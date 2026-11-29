@@ -545,15 +545,18 @@ export function createStardustServer(options: AppOptions = {}): Server {
         if (!trusted(false)) { sendJson(response, 403, { error: "LOCAL_ONLY" }); return; }
         if (!isSameOrigin(request) || (request.method !== "GET" && !request.headers.origin)) { sendJson(response, 403, { error: "INVALID_ORIGIN" }); return; }
         const store = (await openConversations()).globalContext;
-        if (pathname === "/api/v1/global-context" && request.method === "GET") { sendJson(response, 200, { owner: WEB_CONTEXT_OWNER, entries: store.entries(WEB_CONTEXT_OWNER), counts: store.counts(WEB_CONTEXT_OWNER), lastCompletedAt: store.lastCompletedAt(WEB_CONTEXT_OWNER) }); return; }
-        if (pathname === "/api/v1/global-context/jobs" && request.method === "GET") { sendJson(response, 200, { jobs: store.jobs(WEB_CONTEXT_OWNER), counts: store.counts(WEB_CONTEXT_OWNER) }); return; }
-        if (pathname === "/api/v1/global-context" && request.method === "DELETE") { store.clear(WEB_CONTEXT_OWNER); sendJson(response, 200, { ok: true }); return; }
+        if (pathname === "/api/v1/global-context/scopes" && request.method === "GET") { sendJson(response,200,{scopes:store.qqScopesForAdministration()});return; }
+        const owner=new URL(request.url ?? '/', 'http://localhost').searchParams.get('scope') ?? WEB_CONTEXT_OWNER;
+        if(owner!==WEB_CONTEXT_OWNER && !store.qqScopesForAdministration().some(scope=>scope.id===owner)) {sendJson(response,404,{error:'NOT_FOUND'});return;}
+        if (pathname === "/api/v1/global-context" && request.method === "GET") { sendJson(response, 200, { owner, entries: store.entries(owner), counts: store.counts(owner), lastCompletedAt: store.lastCompletedAt(owner) }); return; }
+        if (pathname === "/api/v1/global-context/jobs" && request.method === "GET") { sendJson(response, 200, { jobs: store.jobs(owner), counts: store.counts(owner) }); return; }
+        if (pathname === "/api/v1/global-context" && request.method === "DELETE") { store.clear(owner); sendJson(response, 200, { ok: true }); return; }
         const retry = /^\/api\/v1\/global-context\/jobs\/(\d{1,15})\/retry$/.exec(pathname);
         if (retry && request.method === "POST") {
           if (!/^application\/json(?:\s*;|\s*$)/i.test(request.headers["content-type"] ?? "")) { sendJson(response, 400, { error: "INVALID_INPUT" }); return; }
           let body: unknown; try { body = await readSetupBody(request); } catch { sendJson(response, 400, { error: "INVALID_INPUT" }); return; }
           if (!body || typeof body !== "object" || Array.isArray(body) || Object.keys(body).length) { sendJson(response, 400, { error: "INVALID_INPUT" }); return; }
-          store.retry(WEB_CONTEXT_OWNER, Number(retry[1])); sendJson(response, 200, { ok: true }); return;
+          store.retry(owner, Number(retry[1])); sendJson(response, 200, { ok: true }); return;
         }
         sendJson(response, 404, { error: "NOT_FOUND" });
       } catch (error) {

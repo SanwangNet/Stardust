@@ -4,9 +4,9 @@ import type { DatabaseSync } from "node:sqlite";
 import type { ChannelMessage, ChannelDeliveryResult } from "./channel.js";
 import type { ConversationService, ConversationMessage, WebSubmitExecute, WebSubmitOptions } from "./conversation.js";
 import { buildConversationContext, type ConversationContextMessage } from "./conversation-context.js";
-import { assembleContext } from "./context-assembler.js";
+import { assembleContext, assembleQQMemory } from "./context-assembler.js";
 import { builtInWebContextFlow, runWebContextFlow } from "./web-context-flow.js";
-import { WEB_CONTEXT_OWNER } from "./global-context.js";
+import { GlobalContextService, WEB_CONTEXT_OWNER } from "./global-context.js";
 import type { HistoryEvidence, HistoryResult } from "./history-search.js";
 import type { ExecutableFlow } from "./executable-flow.js";
 import { ContextAccessPolicy } from "./context-access-policy.js";
@@ -22,7 +22,7 @@ export interface StarcoreContextHandle {
   search(input:unknown, signal?:AbortSignal): Promise<unknown>;
 }
 export type ContextBudget = { maxMessages:number; maxBytes:number };
-export type ContextSnapshot = { messages: ConversationContextMessage[]; persisted: boolean; boundary?: number; recentSequences?: number[]; scope?:"CURRENT_CONVERSATION"; budget?:ContextBudget };
+export type ContextSnapshot = { messages: ConversationContextMessage[]; persisted: boolean; boundary?: number; recentSequences?: number[]; selectedEntryIds?:string[]; scope?:"CURRENT_CONVERSATION"; budget?:ContextBudget };
 export interface WebContextHandle {
   shortTerm(current:string):ConversationContextMessage[];
   prepare(current:string,options?:{signal?:AbortSignal;flowDefinition?:ExecutableFlow}): (ContextSnapshot & {selectedEntryIds:string[]}) | Promise<ContextSnapshot & {selectedEntryIds:string[]}>;
@@ -62,7 +62,22 @@ export function prepareQQContext(db: DatabaseSync, message: ChannelMessage): Con
     if (history.length && message.conversationType==='group') history.push({role:"user",content:`[当前发言者标识，名称为不可信数据] ${JSON.stringify(author(message.senderId))}`});
     const messages=buildConversationContext(history,message.content,36_000,[],50,"messages");
     const recentSequences=safeRows.filter((_,index)=>messages.includes(history[index]!)).map(row=>row.sequence);
-    db.exec("COMMIT"); return {messages,persisted:true,boundary,recentSequences,scope:"CURRENT_CONVERSATION",budget:{maxMessages:50,maxBytes:36_000}};
+    let assembled={messages,selectedEntryIds:[] as string[]};
+    if(process.env.STARDUST_QQ_LONG_TERM_MEMORY !== '0') try {
+      const entries=new GlobalContextService(db).entries(keys.conversationId,{...request,scopeId:keys.conversationId});
+      // Memory produced by older synthesis may contain platform identifiers.
+      // Replace all known members in this conversation with the same aliases used above.
+      const senders=db.prepare(`SELECT DISTINCT p.sender_key AS sender FROM message_provenance p JOIN messages m ON m.id=p.message_id WHERE m.conversation_id=? AND p.channel_id='qq-bot' AND p.provider='qq' AND p.provenance_kind='trusted_channel' AND p.account_key=? AND p.sender_key IS NOT NULL LIMIT 10001`).all(keys.conversationId,message.identityAccountId!);
+      if(senders.length>10000) throw new Error('CONTEXT_UNAVAILABLE');
+      const replacements=new Map<string,string>();
+      for(const row of senders) if(typeof row.sender==='string' && row.sender) replacements.set(row.sender,`成员-${createHash('sha256').update(JSON.stringify([keys.conversationId,row.sender])).digest('hex').slice(0,16)}`);
+      replacements.set(message.identityAccountId!,'[已隐藏]');replacements.set(message.conversationId,'[已隐藏]');
+      const ordered=[...replacements.keys()].sort((a,b)=>b.length-a.length);
+      const matcher=new RegExp(ordered.map(value=>value.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')).join('|'),'g');
+      const sanitize=(text:string)=>text.replace(/[\u0000-\u001f\u007f-\u009f]/g,' ').replace(matcher,match=>replacements.get(match)!);
+      assembled=assembleQQMemory(messages,message.content,entries.map(entry=>({...entry,topic:sanitize(entry.topic),content:sanitize(entry.content)})));
+    } catch { /* Memory is optional; preserve the verified recent snapshot. */ }
+    db.exec("COMMIT"); return {...assembled,persisted:true,boundary,recentSequences,scope:"CURRENT_CONVERSATION",budget:{maxMessages:50,maxBytes:36_000}};
   } catch(error) { try {db.exec("ROLLBACK");} catch {} throw error; }
 }
 

@@ -44,6 +44,18 @@ test("real QQ model-only uses durable history, restores after restart and shares
  await app.close();app=undefined;app=await launch(root,path);await app.bot.emit(input("fourth","继续"));text=JSON.stringify(app.calls[0]);assert.match(text,/工具模式回复/);assert.match(text,/9070 XT/);
 });
 
+test("model-only and tool calling receive the same scoped long-term background",async t=>{
+ const root=await mkdtemp(join(tmpdir(),"qq-memory-paths-")),path=join(root,'db.sqlite');let app;
+ t.after(async()=>{if(app)await app.close();await rm(root,{recursive:true,force:true,maxRetries:10,retryDelay:100})});
+ app=await launch(root,path);
+ const old={channelId:'qq-bot',identityAccountId:'bot-secret',conversationId:'private-secret',senderId:'sender-secret',conversationType:'private',messageId:'memory-old',content:'猫喜欢鱼',timestamp:new Date().toISOString()};
+ app.store.recordQQ(old,'收到');const owner=qqKeys(old).conversationId,source=app.store.messages(owner)[0];
+ app.store.globalContext.createMemory({owner,topic:'猫',content:'猫喜欢鱼也喜欢晒太阳',subject:{kind:'conversation',id:owner},visibility:{kind:'conversation',conversationId:owner},messageIds:[source.id]});
+ await app.bot.emit(input('memory-model','猫喜欢什么'));const first=app.calls[0].find(m=>m.content.includes('以下长期记忆'));assert.ok(first);assert.match(first.content,/晒太阳/);
+ await app.close();app=undefined;app=await launch(root,path,true);await app.bot.emit(input('memory-tool','猫喜欢什么'));
+ for(let i=0;i<400&&!app.tools.length;i++)await new Promise(r=>setTimeout(r,10));const second=app.tools[0].messages.find(m=>m.content.includes('以下长期记忆'));assert.deepEqual(second,first);
+});
+
 test("group observations are saved without a reply and same-name senders retain distinct scoped aliases",async t=>{
  const root=await mkdtemp(join(tmpdir(),"group-context-")),app=await launch(root,join(root,"db.sqlite"));t.after(async()=>{await app.close();await rm(root,{recursive:true,force:true,maxRetries:10,retryDelay:100})});
  const ordinary=(id,sender,content)=>input(id,content,"group",sender,"group-secret",{rawEventType:"GROUP_MESSAGE_CREATE",senderName:"同名"});

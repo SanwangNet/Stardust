@@ -302,6 +302,11 @@ export class GlobalContextService {
   jobs(owner: string): Job[] {
     return this.db.prepare("SELECT id, owner, conversation_id AS conversationId, request_id AS requestId, start_sequence AS startSequence, end_sequence AS endSequence, status, attempts, created_at AS createdAt, updated_at AS updatedAt, next_attempt_at AS nextAttemptAt, last_error AS lastError, outcome FROM synthesis_jobs WHERE owner = ? ORDER BY id DESC LIMIT 200").all(owner) as unknown as Job[];
   }
+  /** Local administration only; this does not grant model access. */
+  qqScopesForAdministration(): {id:string;title:string;conversationType:string|null}[] {
+    return this.db.prepare(`SELECT c.id,c.title,(SELECT p.conversation_type FROM messages m JOIN message_provenance p ON p.message_id=m.id WHERE m.conversation_id=c.id AND p.channel_id='qq-bot' AND p.provenance_kind='trusted_channel' LIMIT 1) AS conversationType FROM conversations c WHERE c.channel_id='qq-bot' AND c.scope_id=c.id
+      AND (EXISTS(SELECT 1 FROM global_context_entries e WHERE e.owner=c.id) OR EXISTS(SELECT 1 FROM synthesis_jobs j WHERE j.owner=c.id AND j.conversation_id=c.id)) ORDER BY c.updated_at DESC,c.id LIMIT 500`).all() as unknown as {id:string;title:string;conversationType:string|null}[];
+  }
   counts(owner: string): Record<string, number> {
     const counts: Record<string, number> = { pending: 0, processing: 0, done: 0, failed: 0 };
     for (const row of this.db.prepare("SELECT status, COUNT(*) AS count FROM synthesis_jobs WHERE owner = ? GROUP BY status").all(owner)) counts[String(row.status)] = Number(row.count);

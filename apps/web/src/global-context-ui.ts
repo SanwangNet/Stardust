@@ -9,6 +9,7 @@ export function initializeGlobalContextUI(): void {
   const entries = element<HTMLElement>("global-entries");
   const jobs = element<HTMLElement>("global-jobs");
   const feedback = element<HTMLElement>("global-feedback");
+  const scope = element<HTMLSelectElement>("global-scope");
   let loading = false;
 
   async function request<T>(path: string, method = "GET", body?: unknown): Promise<T> {
@@ -22,10 +23,16 @@ export function initializeGlobalContextUI(): void {
   async function refresh(): Promise<void> {
     if (loading) return;
     loading = true;
+    scope.disabled = true;
     try {
+      const available=await request<{scopes:{id:string;conversationType:string|null}[]}>("/api/v1/global-context/scopes");
+      const selected=scope.value || 'web:default';
+      scope.replaceChildren(new Option('Web 记忆','web:default'),...available.scopes.map(item=>new Option(`QQ ${item.conversationType==='group'?'群聊':item.conversationType==='private'?'私聊':'会话'} · ${item.id.slice(0,12)}`,item.id)));
+      scope.value=selected; if(!scope.value) scope.value='web:default';
+      const query=`?scope=${encodeURIComponent(scope.value)}`;
       const [context, work] = await Promise.all([
-        request<{ owner: string; entries: Entry[]; counts: Counts; lastCompletedAt: string | null }>("/api/v1/global-context"),
-        request<{ jobs: Job[]; counts: Counts }>("/api/v1/global-context/jobs"),
+        request<{ owner: string; entries: Entry[]; counts: Counts; lastCompletedAt: string | null }>(`/api/v1/global-context${query}`),
+        request<{ jobs: Job[]; counts: Counts }>(`/api/v1/global-context/jobs${query}`),
       ]);
       feedback.textContent = "";
       const latest = context.entries[0]?.updatedAt;
@@ -56,18 +63,19 @@ export function initializeGlobalContextUI(): void {
         row.append(detail);
         if (job.status === "failed") {
           const retry = document.createElement("button"); retry.type = "button"; retry.className = "setup-secondary"; retry.textContent = "重试";
-          retry.addEventListener("click", () => { retry.disabled = true; void request(`/api/v1/global-context/jobs/${job.id}/retry`, "POST", {}).then(() => refresh()).catch(() => { feedback.textContent = "任务重试失败。"; retry.disabled = false; }); });
+          retry.addEventListener("click", () => { retry.disabled = true; void request(`/api/v1/global-context/jobs/${job.id}/retry${query}`, "POST", {}).then(() => refresh()).catch(() => { feedback.textContent = "任务重试失败。"; retry.disabled = false; }); });
           row.append(retry);
         }
         jobs.append(row);
       }
     } catch { feedback.textContent = "无法读取全局上下文，请检查服务连接。"; }
-    finally { loading = false; }
+    finally { loading = false; scope.disabled = false; }
   }
   element<HTMLButtonElement>("global-refresh").addEventListener("click", () => { void refresh(); });
+  scope.addEventListener('change',()=>{void refresh();});
   element<HTMLButtonElement>("global-clear").addEventListener("click", () => {
     if (!window.confirm("清除当前范围内的所有摘要和综合任务？原始会话记录会保留，旧记录不会自动重新综合。")) return;
-    void request("/api/v1/global-context", "DELETE").then(() => refresh()).catch(() => { feedback.textContent = "清除失败。"; });
+    void request(`/api/v1/global-context?scope=${encodeURIComponent(scope.value)}`, "DELETE").then(() => refresh()).catch(() => { feedback.textContent = "清除失败。"; });
   });
   const onRoute = () => { if (location.hash === "#/model/context") void refresh(); };
   window.addEventListener("hashchange", onRoute);
