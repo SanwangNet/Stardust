@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { Worker } from "node:worker_threads";
-import { ConversationService } from "../apps/server/dist/conversation.js";
+import { ConversationService } from "./fixtures/legacy-context.mjs";
 import { migratePeople } from "../apps/server/dist/people.js";
 
 const model = { chatContext: async () => "测试回复" };

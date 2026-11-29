@@ -1,6 +1,7 @@
 import { setTimeout as delay } from "node:timers/promises";
 import type { ConversationContextMessage } from "./conversation-context.js";
 import { ModelError, type ModelService, type ModelTurnMessage, type ToolCall } from "./model.js";
+import type { ContextModelObserver } from "./context-observability.js";
 
 /** Source is server-supplied provenance. It does not grant capabilities. */
 export type AgentSource = { starcoreId: string; channelId: string; conversationId: string };
@@ -10,6 +11,7 @@ export type AgentRequest = {
   messages: ConversationContextMessage[];
   signal?: AbortSignal;
   modelContext?: { eventId?: string };
+  modelObserver?: ContextModelObserver;
 };
 export type AgentResult = { source: AgentSource; content: string };
 type AgentModel = Partial<Pick<ModelService, "chatContext" | "chatWithTools">>;
@@ -31,6 +33,7 @@ export type AgentStepState = {
   limits: { toolCalls: number };
   signal: AbortSignal;
   isWorking(): boolean;
+  modelObserver?: ContextModelObserver;
 };
 export type AgentCoreTools = {
   /** Core appends a tool result before returning true, or returns false to pause the run. */
@@ -46,9 +49,20 @@ export class AgentOrchestrator {
   async execute(request: AgentRequest, execution: AgentRunFactory | { mode: "model-only" }): Promise<AgentResult> {
     const source = { ...request.source };
     if (request.signal?.aborted) throw new ModelError("REQUEST_CANCELLED", 499);
+    const bytes=Buffer.byteLength(JSON.stringify(request.messages),"utf8");
+    if (bytes > 96_000) {
+      request.modelObserver?.(bytes,"CONTEXT_TOO_LARGE");
+      throw new ModelError("CONTEXT_TOO_LARGE",400);
+    }
     if (typeof execution !== "function" || typeof this.model.chatWithTools !== "function") {
       if (!this.model.chatContext) throw new ModelError("NOT_CONFIGURED", 400);
-      const content = await this.model.chatContext(request.messages, request.signal, request.modelContext);
+      request.modelObserver?.(bytes);
+      let content:string;
+      try { content=await this.model.chatContext(request.messages,request.signal,request.modelContext); }
+      catch (error) {
+        if (error instanceof ModelError && error.code==="CONTEXT_TOO_LARGE") request.modelObserver?.(bytes,error.code);
+        throw error;
+      }
       if (request.signal?.aborted) throw new ModelError("REQUEST_CANCELLED", 499);
       return { source, content };
     }
@@ -82,8 +96,18 @@ export class AgentOrchestrator {
         if (state.signal.aborted) return { status: "cancelled" };
       }
       const tools = core.definitions();
-      if (Buffer.byteLength(JSON.stringify(state.messages), "utf8") > 96_000) return { status: "error", error: "CONTEXT_TOO_LARGE" };
-      const response = await this.model.chatWithTools(state.messages, tools, state.signal);
+      const bytes=Buffer.byteLength(JSON.stringify(state.messages),"utf8");
+      if (bytes > 96_000) {
+        state.modelObserver?.(bytes,"CONTEXT_TOO_LARGE");
+        return { status: "error", error: "CONTEXT_TOO_LARGE" };
+      }
+      state.modelObserver?.(bytes);
+      let response:Awaited<ReturnType<NonNullable<AgentModel["chatWithTools"]>>>;
+      try { response=await this.model.chatWithTools(state.messages,tools,state.signal); }
+      catch (error) {
+        if (error instanceof ModelError && error.code==="CONTEXT_TOO_LARGE") state.modelObserver?.(bytes,error.code);
+        throw error;
+      }
       if (state.signal.aborted) return { status: "cancelled" };
       if (!response.toolCalls.length) return { status: "done", content: response.content };
       state.messages.push({

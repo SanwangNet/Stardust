@@ -6,7 +6,8 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
-import { ConversationService } from "../apps/server/dist/conversation.js";
+import { ConversationService } from "./fixtures/legacy-context.mjs";
+import { ConversationService as CurrentConversationService } from "../apps/server/dist/conversation.js";
 import { ContextService } from "../apps/server/dist/context-service.js";
 import { createStardustServer } from "../apps/server/dist/app.js";
 import { ExtensionManager } from "../apps/server/dist/extension-manager.js";
@@ -17,16 +18,107 @@ import { ScopedHistorySearch } from "../apps/server/dist/scoped-history-search.j
 
 const input=(id,content,kind="c2c",sender="sender-secret",target="private-secret",extra={})=>({kind,rawEventType:kind==='group'?"GROUP_AT_MESSAGE_CREATE":"C2C_MESSAGE_CREATE",senderId:sender,messageId:id,timestamp:new Date().toISOString(),content,...(kind==='group'?{groupOpenid:target}:{}),replyTarget:{scope:kind,targetId:target,msgId:id},...extra});
 const channel=(id,content,conversation="group-secret",sender="user-secret",account="bot-secret")=>({channelId:"qq-bot",identityAccountId:account,conversationType:"group",conversationId:conversation,senderId:sender,messageId:id,content,timestamp:new Date().toISOString()});
-async function launch(root,path,tool=false){
+async function launch(root,path,tool=false,Store=ConversationService){
  const handlers=new Map(),sent=[],calls=[],tools=[];let finish,sendFail=false;
  const bot={on(n,fn){handlers.set(n,fn)},start(){handlers.get("ready")();return new Promise(r=>finish=r)},stop(){finish?.()},async sendText(target,content){if(sendFail)throw Object.assign(new Error("rejected"),{httpStatus:403});sent.push({target,content});return{id:`reply-${sent.length}`}},emit(e){return handlers.get("message")({},e)}};
- const model={async chatContext(messages){calls.push(structuredClone(messages));return `答复:${messages.at(-1).content}`},async chatWithTools(messages,definitions){tools.push(structuredClone({messages,definitions}));return{content:`工具模式回复:${messages.at(-1).content}`,toolCalls:[]}}};
- const managerRoot=join(root,randomUUID());await mkdir(managerRoot);const store=new ConversationService(model,path),manager=new ExtensionManager(managerRoot,model,[createQQBotExtension(async()=>bot)],new LogService(100,()=>{}));
+ const model={async chatContext(messages){calls.push(structuredClone(messages));return `答复:${messages.at(-1).content}`},async chatWithTools(messages,definitions){tools.push(structuredClone({messages,definitions}));return{content:`工具模式回复:${messages.at(-1).content}`,toolCalls:[]}},async compressContext(){return '{"decision":"compress","content":"新长期上下文"}'}};
+ const managerRoot=join(root,randomUUID());await mkdir(managerRoot);const store=new Store(model,path),manager=new ExtensionManager(managerRoot,model,[createQQBotExtension(async()=>bot)],new LogService(100,()=>{}));
  const server=createStardustServer({setupService:{getInitializationState:()=>({initialized:true})},extensionManager:manager,modelService:model,conversationService:store,qqToolCalling:{enabled:tool,policy:{private:["search_history"],privateSenders:["sender-secret"]}}});
  server.listen(0,"127.0.0.1");await once(server,"listening");await manager.install("qq-bot");await manager.saveConfig("qq-bot",{appId:"bot-secret",appSecret:"mock-secret"});await manager.enable("qq-bot");
  for(let i=0;i<300&&!handlers.has("message");i++)await new Promise(r=>setTimeout(r,10));
  return{bot,model,store,calls,tools,sent,origin:`http://127.0.0.1:${server.address().port}`,setFail(v){sendFail=v},async close(){server.closeAllConnections();await new Promise(r=>server.close(r));await manager.shutdown()}};
 }
+
+test("QQ adapter delivers both model modes using the same authorized compressed context",async t=>{
+ const root=await mkdtemp(join(tmpdir(),"qq-active-context-")),path=join(root,"db.sqlite");
+ let app;
+ t.after(async()=>{await app?.close();await rm(root,{recursive:true,force:true,maxRetries:10,retryDelay:100});});
+ app=await launch(root,path,false,CurrentConversationService);
+ app.store.lifecycle.registerChannel({channelId:"qq-bot",capacity:2});
+ app.store.lifecycle.configure({modelId:"compress",prompt:"",threshold:4,maxLevel:2});
+ const first="早期对话中需要留下的原始信息，比摘要更长。";
+ await app.bot.emit(input("active-first",first));
+ const id=app.store.lifecycle.overview().partitions.find(row=>row.channelId==="qq-bot").id;
+ for(let n=0;n<300 && !app.store.lifecycle.blocks(id).length;n++)await new Promise(r=>setTimeout(r,15));
+ assert.equal(app.store.lifecycle.blocks(id).length,1);
+ app.store.lifecycle.configure({modelId:"",prompt:"",threshold:4,maxLevel:2});
+ await app.bot.emit(input("active-next","当前消息"));
+ const background=app.calls.at(-1).find(message=>message.content.includes("新长期上下文"));
+ assert.ok(background);assert.equal(app.calls.at(-1).filter(message=>message.content==="当前消息").length,1);
+ assert.doesNotMatch(JSON.stringify(app.calls.at(-1)),/早期对话中需要留下的原始信息/);
+ await app.close();app=undefined;
+ app=await launch(root,path,true,CurrentConversationService);
+ await app.bot.emit(input("active-tool","工具模式当前消息"));
+ for(let n=0;n<300 && !app.tools.length;n++)await new Promise(r=>setTimeout(r,15));
+ assert.deepEqual(app.tools[0].messages.find(message=>message.content.includes("新长期上下文")),background);
+ for(let n=0;n<300 && !app.sent.length;n++)await new Promise(r=>setTimeout(r,15));
+ assert.ok(app.sent.length);
+ for(let n=0;n<300 && !app.store.messages(id).some(message=>message.status==="complete" && message.content==="工具模式回复:工具模式当前消息");n++)await new Promise(r=>setTimeout(r,15));
+ assert.ok(app.store.messages(id).some(message=>message.status==="complete" && message.content==="工具模式回复:工具模式当前消息"));
+});
+
+test("explicit directional grants reach actual Web and QQ model calls and are revocable",async t=>{
+ const root=await mkdtemp(join(tmpdir(),"shared-context-")),path=join(root,"db.sqlite");
+ const app=await launch(root,path,false,CurrentConversationService);
+ t.after(async()=>{await app.close();await rm(root,{recursive:true,force:true,maxRetries:10,retryDelay:100});});
+ const web=app.store.create();
+ await app.store.submit(web.id,randomUUID(),"WEB-LOCAL-CONTEXT");
+ const allowed={...channel("allowed","QQ-GRANTED-CONTEXT","private-secret","sender-secret","bot-secret"),conversationType:"private"};
+ const hidden=channel("hidden","QQ-HIDDEN-CONTEXT","hidden-group","sender-secret","bot-secret");
+ const meta={observedAt:new Date().toISOString(),source:"message_sender"};
+ const privatePerson=app.store.people.observeIdentity({providerId:"qq",accountId:"bot-secret",identityType:"qq_c2c_user",scope:{kind:"account"},externalId:"sender-secret",...meta});
+ const groupPerson=app.store.people.observeSpaceMember({space:{providerId:"qq",accountId:"bot-secret",spaceType:"group",externalId:"hidden-group",...meta},
+   identity:{identityType:"qq_group_member",scopeKind:"space",externalId:"sender-secret",...meta},membership:meta});
+ app.store.people.reassignIdentity(groupPerson.identity.id,privatePerson.personId,0,"测试关联");
+ const qqId=qqKeys(allowed).conversationId,hiddenId=qqKeys(hidden).conversationId;
+ app.store.lifecycle.registerChannel({channelId:"qq-bot",capacity:2});
+ app.store.lifecycle.configure({modelId:"compress",prompt:"",threshold:4,maxLevel:1});
+ app.store.recordQQ({...allowed,messageId:"archive-a",content:"QQ 压缩前的第一条原始材料，应由长期块代表。"});
+ app.store.recordQQ({...allowed,messageId:"archive-b",content:"QQ 压缩前的第二条原始材料，应由长期块代表。"});
+ for(let i=0;i<300 && !app.store.lifecycle.blocks(qqId).length;i++)await new Promise(r=>setTimeout(r,10));
+ const sharedBlock=app.store.lifecycle.blocks(qqId)[0];
+ assert.ok(sharedBlock);
+ app.store.lifecycle.configure({modelId:"",prompt:"",threshold:4,maxLevel:1});
+ app.store.recordQQ(allowed);app.store.recordQQ(hidden);
+ const send=(route,body,origin=app.origin)=>fetch(app.origin+route,{method:"POST",headers:{origin,"content-type":"application/json"},body:JSON.stringify(body)});
+ const authorize=(sourceId,targetId)=>send("/api/v1/context/grants",{sourceId,targetId});
+ assert.equal((await send("/api/v1/context/grants",{sourceId:qqId,targetId:web.id},"https://other.test")).status,403);
+ const toWeb=await authorize(qqId,web.id);
+ assert.equal(toWeb.status,201);const grant=await toWeb.json();
+ const webRequest=await send(`/api/v1/conversations/${web.id}/messages`,{requestId:randomUUID(),content:"WEB-TRIGGER"});
+ assert.equal(webRequest.status,200);
+ const webInput=JSON.stringify(app.tools.at(-1).messages);
+ assert.match(webInput,/QQ-GRANTED-CONTEXT/);assert.match(webInput,/WEB-LOCAL-CONTEXT/);
+ assert.match(webInput,/新长期上下文/);
+ assert.doesNotMatch(webInput,/QQ-HIDDEN-CONTEXT|hidden-group|sender-secret/);
+ const before=await app.store.context.forQQ({...allowed,messageId:"before-grant",content:"QQ preparation"}).prepare();
+ assert.doesNotMatch(JSON.stringify(before.messages),/WEB-LOCAL-CONTEXT/);
+ assert.equal((await authorize(web.id,qqId)).status,201);
+ await app.bot.emit(input("shared-live","QQ-TRIGGER"));
+ const qqInput=JSON.stringify(app.calls.at(-1));
+ assert.match(qqInput,/WEB-LOCAL-CONTEXT/);assert.match(qqInput,/QQ-GRANTED-CONTEXT/);assert.doesNotMatch(qqInput,/QQ-HIDDEN-CONTEXT/);
+ assert.equal(app.calls.at(-1).filter(message=>message.content==="QQ-TRIGGER").length,1);
+ const data=await (await fetch(app.origin+"/api/v1/context")).json();
+ assert.ok(data.partitions.some(partition=>partition.id===hiddenId));
+ const webRun=data.runs.find(run=>run.conversationId===web.id),qqRun=data.runs.find(run=>run.conversationId===qqId);
+ assert.ok(webRun.long.some(block=>block.id===sharedBlock.id && block.channelId==="qq-bot" && block.level===1));
+ assert.equal(webRun.inputBytes,Buffer.byteLength(webInput));
+ assert.equal(qqRun.inputBytes,Buffer.byteLength(qqInput));
+ for(const run of [webRun,qqRun]) {
+   assert.deepEqual(new Set(run.short.map(record=>record.channelId)),new Set(["web","qq-bot"]));
+   assert.equal(run.triggerOccurrences,1);assert.ok(run.excludedByPermission.short>=1);
+   assert.equal(run.dispatches,1);assert.ok(run.inputBytes>0);
+ }
+ assert.doesNotMatch(JSON.stringify(data.runs),/QQ-GRANTED-CONTEXT|WEB-TRIGGER|QQ-HIDDEN-CONTEXT/);
+ const preRevocation=await app.store.context.forWeb(web.id).prepare("queued run");
+ const observe=app.store.context.diagnostics.observe(app.store.lifecycle,web.id,"web",preRevocation.selection);
+ assert.equal((await fetch(app.origin+`/api/v1/context/grants/${grant.id}`,{method:"DELETE",headers:{origin:app.origin}})).status,200);
+ assert.throws(()=>observe(123),/CONTEXT_GRANT_REVOKED/);
+ assert.doesNotMatch(JSON.stringify(await app.store.context.forWeb(web.id).prepare("after revocation")),/QQ-GRANTED-CONTEXT/);
+ assert.ok(app.store.lifecycle.grants().some(item=>item.id===grant.id && item.revokedAt));
+ app.store.delete(web.id);
+ assert.equal(app.store.lifecycle.grants().filter(item=>!item.revokedAt).length,0);
+});
 
 test("real QQ model-only uses durable history, restores after restart and shares it with tool mode",async t=>{
  const root=await mkdtemp(join(tmpdir(),"starcore-context-")),path=join(root,"db.sqlite");let app;

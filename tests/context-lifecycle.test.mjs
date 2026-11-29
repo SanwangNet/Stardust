@@ -1,0 +1,390 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { once } from "node:events";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { test } from "node:test";
+import { DatabaseSync } from "node:sqlite";
+import { setTimeout as sleep } from "node:timers/promises";
+import { ConversationService } from "../apps/server/dist/conversation.js";
+import { ConversationService as Legacy } from "./fixtures/legacy-context.mjs";
+import { qqKeys } from "../apps/server/dist/history-provenance.js";
+import { builtInWebContextFlow } from "../apps/server/dist/web-context-flow.js";
+import { createStardustServer } from "../apps/server/dist/app.js";
+import { ModelError, ModelService } from "../apps/server/dist/model.js";
+import { migrateContextWindow } from "../apps/server/dist/context-lifecycle.js";
+
+const group = (n, room = "group-a", bot = "bot-a", sender = n % 2 ? "source-alice" : "source-bob") => ({
+  channelId:"qq-bot", identityAccountId:bot, conversationType:"group", conversationId:room,
+  messageId:`message-${n}`, senderId:sender, timestamp:new Date().toISOString(), content:`原始消息 ${n}，关于项目及后续行动的完整内容。`,
+});
+const settings = { modelId:"compression-model", prompt:"保留测试决策。", threshold:2, maxLevel:2 };
+const decision = content => JSON.stringify({decision:"compress",content});
+async function until(get, message = "condition not reached") {
+  for (let n=0;n<400;n++) {
+    const value = get();
+    if (value) return value;
+    await sleep(20);
+  }
+  assert.fail(message);
+}
+function file() {
+  const root = mkdtempSync(join(tmpdir(),"stardust-context-"));
+  return join(root,"conversations.sqlite");
+}
+const clean = path => rmSync(dirname(path),{recursive:true,force:true,maxRetries:10,retryDelay:100});
+function configure(store, capacity, config = settings) {
+  store.lifecycle.registerChannel({channelId:"qq-bot",capacity});
+  store.lifecycle.configure(config);
+  store.startContext();
+}
+
+test("50 records freeze a batch, buffer remains readable, and exactly one result advances the window", async t => {
+  let release, called = 0, compressionInput;
+  const model = {
+    chatContext:async()=> "Web 回复",
+    synthesizeGlobalContext:async()=>assert.fail("legacy synthesis should not run"),
+    async compressContext(id, prompt, input) {
+      called++;
+      assert.equal(id,settings.modelId);
+      assert.match(prompt,/保留测试决策/);
+      compressionInput=JSON.parse(input);
+      await new Promise(resolve=>release=resolve);
+      return decision("已记录项目进展");
+    },
+  };
+  const store = new ConversationService(model,":memory:");
+  t.after(()=>{release?.();store.close();});
+  store.startContext();
+  const id=qqKeys(group(0)).conversationId;
+  const web=store.create();
+  await store.submit(web.id,randomUUID(),"Web 私有输入");
+  for(let n=0;n<50;n++) await store.context.forQQ(group(n)).observe();
+  const pending=await until(()=>store.lifecycle.overview(id).jobs.find(job=>job.status==="pending"));
+  assert.equal(store.lifecycle.overview().configured,false);
+  assert.equal(called,0);
+  assert.equal(pending.refs.length,50);
+  assert.deepEqual(store.lifecycle.overview().channels.map(({channelId,capacity,count})=>[channelId,capacity,count]),[["qq-bot",50,50],["web",50,2]]);
+  store.lifecycle.configure(settings);
+  await until(()=>release);
+  assert.equal(compressionInput.length,50);
+  assert.equal(new Set(compressionInput.map(row=>row.sender)).size,2);
+  assert.doesNotMatch(JSON.stringify(compressionInput),/source-alice|source-bob|Web 私有输入/);
+  for(let n=50;n<58;n++) await store.context.forQQ(group(n)).observe();
+  assert.equal(store.lifecycle.overview(id).partitions.find(row=>row.id===id).buffered,8);
+  const current=group(58), snapshot=await store.context.forQQ(current).prepare();
+  assert.equal(snapshot.recentSequences.length,58);
+  assert.equal(snapshot.messages.filter(m=>m.content===current.content).length,1);
+  assert.match(JSON.stringify(snapshot.messages),/原始消息 57/);
+  assert.doesNotMatch(JSON.stringify(snapshot.messages),/Web 私有输入/);
+  release();
+  await until(()=>store.lifecycle.blocks(id).length===1);
+  assert.equal(called,1);
+  assert.equal(store.lifecycle.records(id).length,9);
+  assert.equal(store.messages(id).length,59);
+  assert.equal(store.lifecycle.sources(pending.id).length,50);
+  await store.context.forQQ(group(0)).observe();
+  assert.equal(store.lifecycle.records(id).length,9);
+  const next=await store.context.forQQ(group(59)).prepare();
+  assert.deepEqual(next.selectedEntryIds,[pending.id]);
+  assert.match(JSON.stringify(next.messages),/已记录项目进展/);
+  assert.doesNotMatch(JSON.stringify(next.messages),/原始消息 0，/);
+  const unrelated=await store.context.forQQ(group(60,"group-a","another-bot")).prepare();
+  assert.deepEqual(unrelated.selectedEntryIds,[]);
+  assert.doesNotMatch(JSON.stringify(await store.context.forWeb(web.id).prepare("项目怎么样")),/已记录项目进展/);
+  assert.equal(store.globalContext.jobs("web:default").length,0);
+  assert.equal(store.globalContext.jobs(id).length,0);
+});
+
+test("L1 to L2 retires children, traces sources, and stays within the conversation and maximum layer", async t=>{
+  const traces=[];
+  const store=new ConversationService({chatContext:async()=> "答复",compressContext:async(_id,prompt,input)=>{
+    traces.push({prompt,input});
+    return decision(prompt.includes("递归压缩") ? "合并" : "任务要点");
+  }},":memory:");
+  t.after(()=>store.close());
+  configure(store,2);
+  const id=qqKeys(group(0)).conversationId;
+  for(let n=0;n<8;n++) store.recordQQ(group(n));
+  await until(()=>store.lifecycle.blocks(id).filter(block=>block.level===2).length===2);
+  const data=store.lifecycle.overview(id);
+  assert.equal(data.blocks.filter(block=>block.level===1 && !block.active).length,4);
+  assert.ok(!traces.some(item=>item.prompt.includes("L3")));
+  assert.ok(data.jobs.every(job=>job.level<2));
+  assert.deepEqual(data.topLevel,{level:2,count:2,bytes:12,overThresholdPartitions:1});
+  const outer=store.lifecycle.blocks(id)[0], children=store.lifecycle.sources(outer.id);
+  assert.equal(children.length,2);
+  assert.deepEqual(children.flatMap(child=>store.lifecycle.sources(child.id)).map(source=>source.sequence),[1,2,3,4]);
+  const snapshot=await store.context.forQQ(group(9)).prepare();
+  assert.equal(snapshot.selectedEntryIds.length,2);
+  assert.doesNotMatch(JSON.stringify(snapshot.messages),/任务要点|原始消息 0/);
+  const other=await store.context.forQQ(group(10,"group-b")).prepare();
+  assert.deepEqual(other.selectedEntryIds,[]);
+});
+
+test("failed output remains active across retries, while explicit omission archives only the fixed input", async t=>{
+  let broken=true;
+  const store=new ConversationService({chatContext:async()=> "答复",compressContext:async()=>broken ? "{}" : '{"decision":"omit"}'},":memory:");
+  t.after(()=>store.close());
+  configure(store,2);
+  const id=qqKeys(group(1)).conversationId;
+  store.recordQQ(group(1));store.recordQQ(group(2));
+  const job=await until(()=>store.lifecycle.overview(id).jobs.find(job=>job.status==="failed"));
+  assert.equal(job.attempts,3);assert.equal(job.error,"INVALID_COMPRESSION");
+  assert.equal(store.lifecycle.records(id).length,2);
+  broken=false;store.lifecycle.retry(job.id);
+  await until(()=>store.lifecycle.overview(id).jobs.find(item=>item.id===job.id && item.status==="omitted"));
+  assert.deepEqual(store.lifecycle.records(id),[]);
+  assert.deepEqual(store.lifecycle.blocks(id),[]);
+  assert.equal(store.messages(id).length,2);
+});
+
+test("an interrupted file worker batch resumes with the same job and original references", async t=>{
+  const path=file(), id=qqKeys(group(0)).conversationId;
+  const model={chatContext:async()=> "答复",compressContext:async()=>new Promise(()=>{})};
+  let store=new ConversationService(model,path);
+  t.after(()=>{store.close();clean(path);});
+  configure(store,2);
+  await store.context.forQQ(group(0)).observe();
+  await store.context.forQQ(group(1)).observe();
+  const running=await until(()=>store.lifecycle.overview(id).jobs.find(job=>job.status==="processing"));
+  await store.context.forQQ(group(2)).observe();
+  store.close();
+  store=new ConversationService({...model,compressContext:async()=>decision("恢复成功")},path);
+  configure(store,2);
+  await until(()=>store.lifecycle.blocks(id)[0]);
+  const result=store.lifecycle.overview(id);
+  assert.equal(result.jobs.length,1);
+  assert.equal(result.jobs[0].id,running.id);
+  assert.equal(result.jobs[0].attempts,2);
+  assert.deepEqual(result.jobs[0].refs,running.refs);
+  assert.equal(result.records.length,1);
+  const source=store.messages(id)[0];
+  const db=new DatabaseSync(path);
+  db.prepare("DELETE FROM messages WHERE id=?").run(source.id);
+  db.close();
+  assert.deepEqual(store.lifecycle.blocks(id),[]);
+  assert.equal(store.lifecycle.overview(id).blocks[0].valid,false);
+});
+
+test("schema 11 upgrades with bounded bootstrap, archived summaries, and no topic job replay", async t=>{
+  const path=file(), legacy=new Legacy({chatContext:async()=> "长回应"},path);
+  const id=qqKeys(group(0)).conversationId, web=legacy.create();
+  await legacy.submit(web.id,randomUUID(),"旧 Web 历史");
+  for(let n=0;n<56;n++) legacy.recordQQ(group(n));
+  const source=legacy.messages(id)[0];
+  const entry=legacy.globalContext.createMemory({owner:id,topic:"旧主题",content:"旧摘要",subject:{kind:"conversation",id},
+    visibility:{kind:"conversation",conversationId:id},messageIds:[source.id]});
+  legacy.close();
+  const store=new ConversationService({chatContext:async()=> "新回应",synthesizeGlobalContext:async()=>assert.fail("legacy job replayed")},path);
+  t.after(()=>{store.close();clean(path);});store.startContext();
+  assert.equal(store.messages(id).length,56);
+  assert.equal(store.lifecycle.records(id).length,50);
+  assert.equal(store.globalContext.memorySources(entry)[0].messageId,source.id);
+  assert.equal(store.globalContext.counts("web:default").pending,1);
+  await store.context.forQQ(group(0)).observe();
+  assert.equal(store.lifecycle.records(id).length,50);
+  assert.doesNotMatch(JSON.stringify(await store.context.forQQ(group(56)).prepare()),/旧摘要/);
+  const db=new DatabaseSync(path);
+  assert.equal(db.prepare("PRAGMA user_version").get().user_version,13);
+  assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(),[]);
+  db.close();
+});
+
+test("channel capacity spans groups, private talks and Bot accounts, with isolated subjobs and bounded failure", async t=>{
+  const inputs=[];
+  const low=group(0,"low-room"), first=qqKeys(low).conversationId;
+  const middle=group(1,"main-room");
+  const priv={...group(20,"private-target","bot-b"),conversationType:"private"};
+  const store=new ConversationService({
+    chatContext:async()=> "Web回复",
+    async compressContext(_model,_prompt,input) {
+      const rows=JSON.parse(input);
+      inputs.push(rows);
+      if (rows.some(row=>row.content.includes("低活跃"))) throw new Error("NETWORK_ERROR");
+      return decision("项目记录");
+    },
+  },":memory:");
+  t.after(()=>store.close());store.startContext();
+  store.recordQQ({...low,content:"低活跃会话里的项目事项"});
+  for(let i=1;i<=19;i++) store.recordQQ({...middle,messageId:`middle-${i}`,content:`群聊项目原文 ${i}`});
+  for(let i=20;i<=48;i++) store.recordQQ({...priv,messageId:`private-${i}`,content:`私聊项目原文 ${i}`});
+  const web=store.create();
+  await store.submit(web.id,randomUUID(),"Web 独立容量");
+  await sleep(80);
+  assert.equal(store.lifecycle.overview().jobs.length,0);
+  store.recordQQ({...priv,messageId:"private-49",content:"私聊最后一条项目原文"});
+  const queued=await until(()=>{const data=store.lifecycle.overview();return data.jobs.length===3 && data;});
+  const qq=queued.channels.find(channel=>channel.channelId==="qq-bot");
+  assert.equal(qq.queued,50);assert.equal(qq.reason,"MODEL_NOT_CONFIGURED");
+  assert.deepEqual(queued.jobs.map(job=>job.refs.length).sort((a,b)=>a-b),[1,19,30]);
+  assert.equal(inputs.length,0);
+  store.lifecycle.configure(settings);
+  const finished=await until(()=>{const data=store.lifecycle.overview();return data.jobs.some(job=>job.conversationId===first && job.attempts===3 && job.status==="failed") && data;});
+  assert.equal(finished.jobs.filter(job=>job.status==="done").length,2);
+  assert.equal(finished.jobs.some(job=>job.resolution==="split"),false);
+  assert.equal(store.lifecycle.records(first).length,1);
+  for(const rows of inputs) assert.equal(new Set(rows.map(row=>row.conversationType)).size,1);
+  assert.equal(store.messages(qqKeys(priv).conversationId).length,30);
+  assert.equal(store.lifecycle.records(web.id).length,2);
+});
+
+test("confirmed input limits split ordered fixed batches and isolate a single blocked record", async t=>{
+  const attempts=[];
+  const store=new ConversationService({chatContext:async()=> "答复",compressContext:async(_id,_prompt,input)=>{
+    const rows=JSON.parse(input);attempts.push(rows.map(row=>row.firstSequence));
+    if (rows.length>2 || rows.some(row=>row.content.includes("永远超限"))) throw new ModelError("CONTEXT_TOO_LARGE",400);
+    return decision("事项");
+  }},":memory:");
+  t.after(()=>store.close());configure(store,4,{...settings,maxLevel:1});
+  const start=group(0),id=qqKeys(start).conversationId;
+  store.recordQQ({...start,content:"永远超限的记录原文"});
+  for(let n=1;n<4;n++) store.recordQQ(group(n));
+  const finished=await until(()=>{const data=store.lifecycle.overview(id);return data.jobs.filter(job=>job.status==="done").length===2 && data;});
+  assert.deepEqual(attempts,[[1,2,3,4],[1,2],[3,4],[1],[2]]);
+  assert.deepEqual(store.lifecycle.records(id).map(record=>record.sequence),[1]);
+  assert.equal(finished.channels[0].blocked,1);
+  assert.equal(finished.jobs.find(job=>job.resolution==="blocked").error,"SINGLE_SOURCE_TOO_LARGE");
+  assert.ok(finished.jobs.filter(job=>job.resolution==="split").every(job=>job.inputBytes>0));
+  assert.equal(store.messages(id).length,4);
+});
+
+test("deleting a frozen source replans only surviving segments, even below channel capacity", async t=>{
+  const path=file(),id=qqKeys(group(0)).conversationId;
+  let release,calls=0;
+  const store=new ConversationService({chatContext:async()=> "答复",async compressContext(){
+    if (++calls===1) await new Promise(resolve=>release=resolve);
+    return decision("新摘要");
+  }},path);
+  t.after(()=>{release?.();store.close();clean(path);});
+  configure(store,3,{...settings,maxLevel:1});
+  for(let n=0;n<3;n++) store.recordQQ(group(n));
+  await until(()=>release);
+  const original=store.messages(id);
+  const db=new DatabaseSync(path);db.prepare("DELETE FROM messages WHERE id=?").run(original[1].id);db.close();
+  release();
+  const data=await until(()=>{const view=store.lifecycle.overview(id);return view.jobs.filter(job=>job.status==="done").length===2 && view;});
+  const invalid=data.jobs.find(job=>job.resolution==="replanned");
+  assert.equal(invalid.error,"SOURCE_INVALID");
+  assert.deepEqual(data.jobs.filter(job=>job.parentId===invalid.id).flatMap(job=>job.refs).sort(),[original[0].id,original[2].id].sort());
+  assert.equal(store.lifecycle.records(id).length,0);
+  assert.equal(store.lifecycle.blocks(id).length,2);
+});
+
+test("an invalid ancestor is retired and its surviving descendants return to active context",async t=>{
+  const path=file(),id=qqKeys(group(0)).conversationId;
+  const store=new ConversationService({chatContext:async()=> "答复",compressContext:async(_id,prompt)=>decision(prompt.includes("递归压缩")?"合并":"事项")},path);
+  t.after(()=>{store.close();clean(path);});
+  configure(store,2);
+  for(let n=0;n<4;n++) store.recordQQ(group(n));
+  const root=await until(()=>store.lifecycle.blocks(id).find(block=>block.level===2));
+  const children=store.lifecycle.sources(root.id);
+  const db=new DatabaseSync(path);db.prepare("DELETE FROM messages WHERE id=?").run(store.messages(id)[0].id);db.close();
+  const restored=await until(()=>store.lifecycle.blocks(id).find(block=>block.id===children[1].id));
+  assert.equal(restored.level,1);
+  assert.deepEqual(store.lifecycle.records(id).map(record=>record.sequence),[2]);
+  assert.deepEqual(store.lifecycle.sources(restored.id).map(source=>source.sequence),[3,4]);
+  const old=store.lifecycle.overview(id).blocks.find(block=>block.id===root.id);
+  assert.equal(old.active,0);assert.equal(old.valid,false);
+});
+
+test("oversized model context reports zero dispatches with authorized sources intact", async t=>{
+  let sends=0;
+  const store=new ConversationService({chatContext:async()=>{sends++;return "答复";}},":memory:",1000);
+  t.after(()=>store.close());
+  const web=store.create(), q={...group(0),content:"较大的已授权输入".repeat(130)};
+  store.recordQQ(q);
+  store.lifecycle.grant(qqKeys(q).conversationId,web.id);
+  await assert.rejects(store.submit(web.id,randomUUID(),"当前触发"),/CONTEXT_TOO_LARGE/);
+  const trace=store.context.diagnostics.list()[0];
+  assert.equal(sends,0);assert.equal(trace.dispatches,0);
+  assert.equal(trace.error,"CONTEXT_TOO_LARGE");assert.ok(trace.inputBytes>1000);
+  assert.equal(trace.short[0].channelId,"qq-bot");
+  assert.equal(store.lifecycle.records(qqKeys(q).conversationId).length,1);
+});
+
+test("schema 12 upgrade retains active references, blocks and pending jobs without rewriting history", async t=>{
+  const path=file(), legacy=new Legacy({chatContext:async()=> "答复"},path);
+  const first=group(1), id=qqKeys(first).conversationId;
+  legacy.recordQQ(first);legacy.recordQQ(group(2));legacy.recordQQ(group(3));
+  const original=legacy.messages(id);
+  legacy.close();
+  const db=new DatabaseSync(path);
+  migrateContextWindow(db);
+  db.prepare("UPDATE context_records SET active=0 WHERE message_id=?").run(original[0].id);
+  const done=randomUUID(), pending=randomUUID();
+  const insert=db.prepare("INSERT INTO context_jobs(id,conversation_id,level,refs,status,created_at) VALUES(?,?,0,?,?,?)");
+  insert.run(done,id,JSON.stringify([original[0].id]),"done","2026-01-01");
+  insert.run(pending,id,JSON.stringify([original[1].id]),"pending","2026-01-02");
+  db.prepare(`INSERT INTO context_blocks(id,conversation_id,level,content,first_at,last_at,first_sequence,last_sequence,created_at,model_id)
+    VALUES(?,?,1,'已有压缩','2026-01-01','2026-01-01',1,1,'2026-01-01','original')`).run(done,id);
+  assert.equal(db.prepare("PRAGMA user_version").get().user_version,12);db.close();
+  const store=new ConversationService({chatContext:async()=> "答复"},path);
+  t.after(()=>{store.close();clean(path);});
+  assert.deepEqual(store.messages(id),original);
+  assert.deepEqual(store.lifecycle.records(id).map(row=>row.id),original.slice(1).map(row=>row.id));
+  assert.equal(store.lifecycle.blocks(id)[0].id,done);
+  assert.equal(store.lifecycle.sources(done)[0].id,original[0].id);
+  assert.equal(store.lifecycle.overview(id).jobs.find(job=>job.id===pending).status,"pending");
+});
+
+test("new Web flow reads active blocks only when connected and retains complete authorized input or fails", async t=>{
+  const store=new ConversationService({chatContext:async()=> "原始助手答复",compressContext:async()=>decision("Web 事件摘要")},":memory:",48_000,50,{contextFlow:{enabled:true}});
+  t.after(()=>store.close());
+  store.lifecycle.registerChannel({channelId:"web",capacity:2});
+  store.lifecycle.configure(settings);store.startContext();
+  const web=store.create(), handle=store.context.forWeb(web.id);
+  await handle.submit(randomUUID(),"完整原始用户内容，后续需要关注的事件。");
+  await until(()=>store.lifecycle.blocks(web.id)[0]);
+  assert.match(JSON.stringify(await handle.prepare("当前新问题")),/Web 事件摘要/);
+  const flow=builtInWebContextFlow(), graph=flow.graphs.find(g=>g.id==="context");
+  graph.edges=graph.edges.filter(edge=>edge.to.port!=="global");
+  const read=store.lifecycle.blocks.bind(store.lifecycle);
+  store.lifecycle.blocks=()=>assert.fail("disconnected long-term source was queried");
+  assert.doesNotMatch(JSON.stringify(await handle.prepare("当前新问题",{flowDefinition:flow})),/Web 事件摘要/);
+  store.lifecycle.blocks=read;
+  graph.edges=graph.edges.filter(edge=>edge.to.port!=="current");
+  await assert.rejects(handle.prepare("当前新问题",{flowDefinition:flow}),/MISSING_REQUIRED_INPUT/);
+  const id=qqKeys(group(1)).conversationId;
+  store.lifecycle.configure({...settings,modelId:""});
+  store.recordQQ({...group(1),content:"甲".repeat(10000)});
+  await assert.rejects(store.context.forQQ({...group(2),content:"乙".repeat(10000)}).prepare(),/CONTEXT_TOO_LARGE/);
+  assert.equal(store.lifecycle.records(id).length,2);
+});
+
+test("control plane selects a compression model and reports independent provider requests", async t=>{
+  const sent=[];
+  const model=new ModelService({loadConfig:()=>({model:{baseUrl:"https://example.test/v1",modelId:"main-model",timeoutMs:5000,stream:false}})},
+    {getKey:()=>({key:"credential-value",fileKey:""})},async(_url,init)=>{
+      sent.push(JSON.parse(init.body));
+      assert.equal(init.headers.Authorization,"Bearer credential-value");
+      return Response.json({choices:[{message:{content:"答复"}}]});
+    });
+  const store=new ConversationService(model,":memory:");
+  const app=createStardustServer({setupService:{getInitializationState:()=>({initialized:true})},extensionManager:{restore:async()=>{},shutdown:async()=>{},availableTools:()=>[]},
+    modelService:model,conversationService:store});
+  app.listen(0,"127.0.0.1");await once(app,"listening");
+  t.after(()=>new Promise(resolve=>{app.closeAllConnections();app.close(resolve);}));
+  const origin=`http://127.0.0.1:${app.address().port}`;
+  const put=(originHeader)=>fetch(origin+"/api/v1/context/settings",{method:"PUT",headers:{origin:originHeader,"content-type":"application/json"},body:JSON.stringify(settings)});
+  assert.equal((await put("https://other.test")).status,403);
+  assert.equal((await put(origin)).status,200);
+  const state=await (await fetch(origin+"/api/v1/context")).json();
+  assert.equal(state.settings.modelId,"compression-model");
+  await model.chatContext([{role:"user",content:"普通输入"}]);
+  await model.compressContext(state.settings.modelId,"独立压缩提示","来源输入",new AbortController().signal);
+  assert.deepEqual(sent.map(item=>item.model),["main-model","compression-model"]);
+  assert.equal(sent[1].tools,undefined);
+  assert.equal(sent[1].messages[0].content,"独立压缩提示");
+});
+
+test("provider rejects context capacity with a structured error, distinct from ordinary bad requests",async ()=>{
+  let code="context_length_exceeded";
+  const model=new ModelService({loadConfig:()=>({model:{baseUrl:"https://example.test/v1",modelId:"primary",timeoutMs:5000,stream:false}})},
+    {getKey:()=>({key:"",fileKey:""})},async()=>Response.json({error:{code}},{status:400}));
+  const run=()=>model.compressContext("compress","指令","输入",new AbortController().signal);
+  await assert.rejects(run(),{code:"CONTEXT_TOO_LARGE"});
+  code="invalid_model";
+  await assert.rejects(run(),{code:"UPSTREAM_BAD_REQUEST"});
+});

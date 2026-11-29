@@ -17,24 +17,34 @@ import { logger } from "./logger.js";
 import { AgentCore, migrateAgentCore, WEB_CHANNEL_ID, WEB_SCOPE_ID, WEB_STARCORE_ID } from "./agent-core.js";
 import { migratePeople, migratePeopleManagement, migratePeopleMerge, PeopleRepository } from "./people.js";
 import type { ExecutableFlow } from "./executable-flow.js";
+import { admitContextRecords, CONTEXT_SCHEMA, ContextLifecycle, migrateContextLifecycle } from "./context-lifecycle.js";
+import type { ContextModelObserver, ContextSelection } from "./context-observability.js";
 
 export type Conversation = { id: string; title: string; source: string; starcoreId: string; channelId: string; scopeId: string; createdAt: string; updatedAt: string };
 export type ConversationMessage = { id: string; conversationId: string; role: "user" | "assistant"; content: string; createdAt: string; status: "pending" | "complete" | "failed" | "unknown"; requestId: string; sequence: number };
 export interface ConversationModel {
   chatContext(messages: ConversationContextMessage[], signal?: AbortSignal): Promise<string>;
   synthesizeGlobalContext?(system: string, input: string, signal?: AbortSignal): Promise<string>;
+  compressContext?(modelId: string, system: string, input: string, signal: AbortSignal): Promise<string>;
+  contextCompressionAvailable?(): boolean;
   chatWithTools?: HistoryToolModel["chatWithTools"];
 }
-export type ConversationOptions = { contextFlow?: { enabled: boolean; definition?: ExecutableFlow } };
-export type WebSubmitExecute = (context: ConversationContextMessage[], activity: (activity: Omit<ModelActivity, "requestId">) => void, evidence: (item: HistoryEvidence) => void) => Promise<string>;
+export type ConversationOptions = {
+  contextFlow?: { enabled: boolean; definition?: ExecutableFlow };
+  /** Compatibility fixture for exercising pre-migration behavior against schema 11. */
+  legacyContextFixture?: boolean;
+};
+export type WebSubmitExecute = (context: ConversationContextMessage[], activity: (activity: Omit<ModelActivity, "requestId">) => void, evidence: (item: HistoryEvidence) => void, modelObserver?:ContextModelObserver) => Promise<string>;
 export type WebSubmitOptions = { signal?: AbortSignal; flowDefinition?: ExecutableFlow; prepareSkills?: (context: ConversationContextMessage[], budgetBytes: number) => Promise<{ message?: ConversationContextMessage; assertAvailable: () => void }>; contextHandle?: WebContextHandle };
 
 /** Single-server conversation store. Request IDs are unique within a conversation. */
 export class ConversationService {
   private readonly db: DatabaseSync;
+  private contextDb?: DatabaseSync;
   private readonly running = new Set<string>();
   private readonly activities = new Map<string, ModelActivity>();
   readonly globalContext: GlobalContextService;
+  readonly lifecycle?: ContextLifecycle;
   readonly agent: AgentCore;
   readonly people: PeopleRepository;
   readonly context: ContextService;
@@ -53,7 +63,7 @@ export class ConversationService {
     try {
     this.db.exec("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;");
     const version = Number(this.db.prepare("PRAGMA user_version").get()?.user_version);
-    if (version > 11) throw new Error("UNSUPPORTED_SCHEMA");
+    if (version > (this.options.legacyContextFixture ? 11 : CONTEXT_SCHEMA)) throw new Error("UNSUPPORTED_SCHEMA");
     if (version === 0) this.db.exec(`BEGIN IMMEDIATE;
       CREATE TABLE conversations (id TEXT PRIMARY KEY, title TEXT NOT NULL, source TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
       CREATE TABLE messages (sequence INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE, role TEXT NOT NULL CHECK(role IN ('user','assistant')), content TEXT NOT NULL, created_at TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('pending','complete','failed','unknown')), request_id TEXT NOT NULL, UNIQUE(conversation_id, request_id, role));
@@ -69,12 +79,20 @@ export class ConversationService {
     if (version < 9) migrateHistoryProvenance(this.db);
     if (version < 10) migrateMemoryScopes(this.db);
     if (version < 11) migrateMemoryIdentity(this.db);
+    if (!this.options.legacyContextFixture) {
+      migrateContextLifecycle(this.db);
+      if (path !== ":memory:") {
+        this.contextDb = new DatabaseSync(path);
+        this.contextDb.exec("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=0");
+      }
+      this.lifecycle = new ContextLifecycle(this.contextDb ?? this.db, model.compressContext?.bind(model),model.contextCompressionAvailable?.bind(model));
+    }
     this.db.prepare("UPDATE messages SET status = 'unknown' WHERE status = 'pending' AND conversation_id IN (SELECT id FROM conversations WHERE channel_id != 'qq-bot')").run();
-    this.globalContext = new GlobalContextService(this.db, model.synthesizeGlobalContext ? { synthesizeGlobalContext: model.synthesizeGlobalContext.bind(model) } : undefined);
+    this.globalContext = new GlobalContextService(this.db, this.options.legacyContextFixture && model.synthesizeGlobalContext ? { synthesizeGlobalContext: model.synthesizeGlobalContext.bind(model) } : undefined);
     this.agent = new AgentCore(this.db);
     this.people = new PeopleRepository(this.db);
     this.context = new ContextService(this);
-    } catch (error) { try { this.db.close(); } catch {} throw error; }
+    } catch (error) { try { this.contextDb?.close(); this.db.close(); } catch {} throw error; }
   }
 
   create(title = "新对话", source = "web"): Conversation {
@@ -98,7 +116,10 @@ export class ConversationService {
   private requestMessages(id: string, requestId: string): ConversationMessage[] {
     return this.db.prepare("SELECT sequence, id, conversation_id AS conversationId, role, content, created_at AS createdAt, status, request_id AS requestId FROM messages WHERE conversation_id = ? AND request_id = ? ORDER BY sequence ASC").all(id, requestId) as unknown as ConversationMessage[];
   }
-  readRecentContext(id: string) {
+  readRecentContext(id: string, excludeMessageId?: string) {
+    if (this.lifecycle && this.get(id).channelId===WEB_CHANNEL_ID) {
+      return this.lifecycle.records(id).filter(record=>record.id!==excludeMessageId).map(({id,role,content,sequence,channelId,conversationId})=>({id,role,content,sequence,channelId,conversationId}));
+    }
     return this.messages(id).filter((message) => message.status === "complete").map(({ role, content, sequence }) => ({ role, content, sequence }));
   }
   readWebMemories(id:string) {
@@ -121,8 +142,19 @@ export class ConversationService {
   getWeb(id: string): Conversation { const item = this.get(id); if (item.channelId !== WEB_CHANNEL_ID || item.scopeId !== WEB_SCOPE_ID) throw new Error("NOT_FOUND"); return item; }
   listWeb(): Conversation[] { return this.list().filter((item) => item.channelId === WEB_CHANNEL_ID && item.scopeId === WEB_SCOPE_ID); }
   /** Trusted Core ingress; this never exposes provenance to a model or public API. */
-  recordQQ(message: ChannelMessage, reply?: string, status?: "pending" | "complete" | "failed" | "unknown"): void { recordQQ(this.db, message, reply, status); this.globalContext.wake(); }
-  prepareQQContext(message: ChannelMessage) { return prepareQQContext(this.db,message); }
+  startContext(): void {
+    if (this.lifecycle) this.lifecycle.start();
+    else this.globalContext.start();
+  }
+  wakeContext(): void {
+    if (this.lifecycle) this.lifecycle.wake();
+    else this.globalContext.wake();
+  }
+  recordQQ(message: ChannelMessage, reply?: string, status?: "pending" | "complete" | "failed" | "unknown"): void { recordQQ(this.db, message, reply, status); this.wakeContext(); }
+  prepareQQContext(message: ChannelMessage) {
+    try { return prepareQQContext(this.db,message,this.lifecycle?.capacity("qq-bot")); }
+    finally { this.wakeContext(); }
+  }
   /** Restricted to the caller's current conversation. Other dimensions require future policy. */
   historyProvenance(currentConversationId: string, requestedConversationId: string, after = 0, limit = 50) {
     const current = this.get(currentConversationId);
@@ -155,6 +187,25 @@ export class ConversationService {
   searchHistory(input: unknown, onResult?: (evidence: HistoryEvidence) => void) {
     return searchHistory(this.db, WEB_CONTEXT_OWNER, input, onResult);
   }
+  private saveUserRequest(id: string, requestId: string, content: string, existing: ConversationMessage | undefined, status: "pending" | "failed"): number {
+    const now = new Date().toISOString();
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      let sequence: number;
+      if (existing) {
+        sequence = existing.sequence;
+        this.db.prepare("UPDATE messages SET status=? WHERE id=?").run(status,existing.id);
+      } else {
+        sequence = Number(this.db.prepare(`INSERT INTO messages(id,conversation_id,role,content,created_at,status,request_id)
+          VALUES(?,?,'user',?,?,?,?)`).run(randomUUID(),id,content,now,status,requestId).lastInsertRowid);
+      }
+      this.db.prepare("UPDATE conversations SET updated_at=? WHERE id=?").run(now,id);
+      if (this.lifecycle) admitContextRecords(this.db,id,requestId);
+      this.db.exec("COMMIT");
+      if (this.lifecycle) this.wakeContext();
+      return sequence;
+    } catch (error) { this.db.exec("ROLLBACK"); throw error; }
+  }
   async submit(id: string, requestId: string, content: string, retry = false, execute?: WebSubmitExecute, options: WebSubmitOptions = {}): Promise<ConversationMessage[]> {
     const conversation = this.get(id);
     if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(requestId) || typeof content !== "string" || !content.trim() || Buffer.byteLength(content, "utf8") > 32_000) throw new Error("INVALID_INPUT");
@@ -172,14 +223,21 @@ export class ConversationService {
     this.running.add(id);
     try {
       let context: ConversationContextMessage[], selectedEntryIds: string[] = [];
-      let webSnapshot: { persisted:boolean; boundary?:number } | undefined;
+      let webSnapshot: { persisted:boolean; boundary?:number; selection?:ContextSelection } | undefined;
       if (conversation.channelId === WEB_CHANNEL_ID && conversation.scopeId === WEB_SCOPE_ID) {
         const handle=options.contextHandle ?? this.context.forWeb(id);
         if (!this.context.ownsWebHandle(handle,id)) throw new Error("HISTORY_ACCESS_DENIED");
-        const prepared = handle.prepare(content, { signal: options.signal, flowDefinition: options.flowDefinition });
-        const snapshot = prepared instanceof Promise ? await prepared : prepared;
-        webSnapshot = snapshot;
-        context = snapshot.messages; selectedEntryIds = snapshot.selectedEntryIds;
+        try {
+          const prepared = handle.prepare(content, { signal: options.signal, flowDefinition: options.flowDefinition, excludeMessageId: existing[0]?.id });
+          const snapshot = prepared instanceof Promise ? await prepared : prepared;
+          webSnapshot = snapshot;
+          context = snapshot.messages; selectedEntryIds = snapshot.selectedEntryIds;
+        } catch (error) {
+          if (this.lifecycle && error instanceof Error && ["CONTEXT_TOO_LARGE","CONTEXT_FLOW_FAILED: CONTEXT_TOO_LARGE"].includes(error.message)) {
+            this.saveUserRequest(id,requestId,content,existing[0],"failed");
+          }
+          throw error;
+        }
       } else {
         const history = this.readRecentContext(id);
         context = buildConversationContext(history.map(({ role, content: text }) => ({ role, content: text })), content, this.budgetBytes, [], this.recentMessageLimit);
@@ -194,15 +252,7 @@ export class ConversationService {
         assertSkills();
       }
       for (const entryId of selectedEntryIds) logger.write("DEBUG", "context", "已选取全局上下文条目。", { requestId, code: entryId });
-      const now = new Date().toISOString();
-      let currentSequence = existing[0]?.sequence;
-      this.db.exec("BEGIN IMMEDIATE");
-      try {
-        if (retry) this.db.prepare("UPDATE messages SET status = 'pending' WHERE conversation_id = ? AND request_id = ? AND role = 'user'").run(id, requestId);
-        else currentSequence = Number(this.db.prepare("INSERT INTO messages (id, conversation_id, role, content, created_at, status, request_id) VALUES (?, ?, 'user', ?, ?, 'pending', ?)").run(randomUUID(), id, content, now, requestId).lastInsertRowid);
-        this.db.prepare("UPDATE conversations SET updated_at = ? WHERE id = ?").run(now, id);
-        this.db.exec("COMMIT");
-      } catch (error) { this.db.exec("ROLLBACK"); throw error; }
+      const currentSequence = this.saveUserRequest(id,requestId,content,existing[0],"pending");
       if (webSnapshot) { webSnapshot.boundary=currentSequence; webSnapshot.persisted=true; }
       const evidenceEpoch = this.globalContext.epoch(WEB_CONTEXT_OWNER);
       const evidence = new Map<number, HistoryEvidence>();
@@ -210,7 +260,20 @@ export class ConversationService {
       try {
         const key = `${id}/${requestId}`;
         const setActivity = (activity: Omit<ModelActivity, "requestId">) => this.activities.set(key, { requestId, ...activity });
-        try { assertSkills(); reply = execute ? await execute(context, setActivity, (item) => { if (evidence.size < 30 && !evidence.has(item.sequence)) evidence.set(item.sequence, item); }) : await this.model.chatContext(context); }
+        const observer=this.lifecycle && webSnapshot?.selection ? this.context.diagnostics.observe(this.lifecycle,id,conversation.channelId,webSnapshot.selection) : undefined;
+        try {
+          assertSkills();
+          if (execute) reply=await execute(context,setActivity,item=>{if (evidence.size<30 && !evidence.has(item.sequence)) evidence.set(item.sequence,item);},observer);
+          else {
+            const bytes=Buffer.byteLength(JSON.stringify(context));
+            observer?.(bytes);
+            try { reply=await this.model.chatContext(context); }
+            catch (error) {
+              if (error instanceof ModelError && error.code==="CONTEXT_TOO_LARGE") observer?.(bytes,error.code);
+              throw error;
+            }
+          }
+        }
         finally { this.activities.delete(key); }
         if (typeof reply !== "string" || !reply.trim()) throw new Error("INVALID_RESPONSE");
       } catch (error) {
@@ -224,7 +287,9 @@ export class ConversationService {
         this.db.prepare("UPDATE messages SET status = 'complete' WHERE conversation_id = ? AND request_id = ? AND role = 'user'").run(id, requestId);
         this.db.prepare("INSERT INTO messages (id, conversation_id, role, content, created_at, status, request_id) VALUES (?, ?, 'assistant', ?, ?, 'complete', ?)").run(randomUUID(), id, reply, completed, requestId);
         this.db.prepare("UPDATE conversations SET updated_at = ? WHERE id = ?").run(completed, id);
-        if (conversation.channelId === WEB_CHANNEL_ID && conversation.scopeId === WEB_SCOPE_ID) {
+        if (this.lifecycle) {
+          admitContextRecords(this.db,id,requestId);
+        } else if (conversation.channelId === WEB_CHANNEL_ID && conversation.scopeId === WEB_SCOPE_ID) {
           const range = this.db.prepare("SELECT MIN(sequence) AS first, MAX(sequence) AS last FROM messages WHERE conversation_id = ? AND request_id = ? AND status = 'complete'").get(id, requestId);
           this.globalContext.enqueue(WEB_CONTEXT_OWNER, id, requestId, Number(range?.first), Number(range?.last), completed, evidenceEpoch === this.globalContext.epoch(WEB_CONTEXT_OWNER) ? [...evidence.values()] : []);
         }
@@ -234,14 +299,16 @@ export class ConversationService {
         try { this.db.prepare("UPDATE messages SET status = 'unknown' WHERE conversation_id = ? AND request_id = ? AND role = 'user' AND status = 'pending'").run(id, requestId); } catch { /* Preserve the database error. */ }
         throw error;
       }
-      this.globalContext.wake();
+      this.wakeContext();
       return this.requestMessages(id, requestId);
     } finally { this.running.delete(id); }
   }
   close(): void {
+    this.lifecycle?.stop();
     this.globalContext.stop();
     if (this.running.size) throw new Error("CONVERSATION_BUSY");
     this.context.shutdown();
+    this.contextDb?.close();
     this.db.close();
   }
 }

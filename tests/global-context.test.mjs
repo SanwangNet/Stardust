@@ -7,7 +7,7 @@ import { once } from "node:events";
 import { get } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { ConversationService } from "../apps/server/dist/conversation.js";
+import { ConversationService } from "./fixtures/legacy-context.mjs";
 import { WEB_CONTEXT_OWNER } from "../apps/server/dist/global-context.js";
 import { createStardustServer } from "../apps/server/dist/app.js";
 import { ModelService } from "../apps/server/dist/model.js";

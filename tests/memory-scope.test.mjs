@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
-import { ConversationService } from '../apps/server/dist/conversation.js';
+import { ConversationService } from './fixtures/legacy-context.mjs';
 import { migrateMemoryScopes } from '../apps/server/dist/global-context.js';
 import { ContextAccessPolicy } from '../apps/server/dist/context-access-policy.js';
 import { qqKeys } from '../apps/server/dist/history-provenance.js';

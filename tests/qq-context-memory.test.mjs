@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { once } from 'node:events';
-import { ConversationService } from '../apps/server/dist/conversation.js';
+import { ConversationService } from './fixtures/legacy-context.mjs';
 import { createStardustServer } from '../apps/server/dist/app.js';
 import { qqKeys } from '../apps/server/dist/history-provenance.js';
 import { assembleQQMemory } from '../apps/server/dist/context-assembler.js';

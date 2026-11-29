@@ -1,5 +1,5 @@
 import { parentPort, workerData } from "node:worker_threads";
-import { ConversationService } from "../../apps/server/dist/conversation.js";
+import { ConversationService } from "./legacy-context.mjs";
 try {
   const store = new ConversationService({ chatContext: async () => "unused" }, workerData.path);
   const result = store.people.observeIdentity(workerData.input);

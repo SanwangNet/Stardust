@@ -64,7 +64,36 @@
 
           <section class="nav-page content-section" data-page="/model/context" hidden>
             <div class="global-context-panel">
-              <div id="global-content"><div class="global-context-heading"><div><strong>交流摘要</strong><label for="global-scope">管理范围</label> <select id="global-scope"><option value="web:default">Web 记忆</option></select><p id="global-overview" role="status"></p></div><div class="model-actions"><button id="global-refresh" class="setup-secondary" type="button">刷新</button><button id="global-clear" class="setup-secondary" type="button">清除当前范围</button></div></div><div id="global-entries"></div><h2>综合任务</h2><div id="global-jobs"></div><p id="global-feedback" class="model-feedback" role="status"></p></div>
+              <div id="global-content">
+                <div class="global-context-heading"><div><strong>全局上下文</strong> <label for="global-scope">会话范围</label> <select id="global-scope"><option value="">全部渠道</option></select><p id="global-overview" role="status"></p></div><div class="model-actions"><button id="global-refresh" class="setup-secondary" type="button">刷新</button></div></div>
+                <div id="global-channels"></div>
+                <div id="global-records"></div>
+                <h2>长期上下文</h2><div id="global-entries"></div>
+                <details><summary>压缩设置</summary>
+                  <form id="context-settings">
+                    <label for="context-model">压缩模型 ID（留空暂停压缩）</label>
+                    <input id="context-model" list="context-model-list" maxlength="256"><datalist id="context-model-list"></datalist>
+                    <button id="context-load-models" class="setup-secondary" type="button">读取已配置 Provider 的模型</button>
+                    <label for="context-prompt">补充压缩提示词</label><textarea id="context-prompt" rows="3"></textarea>
+                    <label for="context-threshold">递归合并块数</label><input id="context-threshold" type="number" min="2" max="32" required>
+                    <label for="context-level">最高层级</label><input id="context-level" type="number" min="1" max="4" required>
+                    <button class="setup-secondary" type="submit">保存压缩设置</button>
+                  </form>
+                </details>
+                <h2>压缩任务</h2><div id="global-jobs"></div>
+                <details><summary>跨渠道读取授权</summary>
+                  <p class="model-note">目标会话的模型请求可以收到来源会话当前和未来的活跃上下文。只给确实可以分享的会话授权。</p>
+                  <form id="context-grant-form">
+                    <label for="context-grant-source">来源会话</label><select id="context-grant-source" required></select>
+                    <label for="context-grant-target">目标会话</label><select id="context-grant-target" required></select>
+                    <button type="submit" class="setup-secondary">授权读取</button>
+                  </form>
+                  <div id="context-grants"></div>
+                </details>
+                <details id="context-run-details"><summary>模型上下文诊断</summary><div id="context-runs"></div></details>
+                <details id="context-legacy"><summary>旧主题摘要和任务</summary><div id="context-legacy-entries"></div></details>
+                <p id="global-feedback" class="model-feedback" role="status"></p>
+              </div>
             </div>
           </section>
           <section class="nav-page content-section people-page" data-page="/model/people" aria-label="人物与群组" hidden>

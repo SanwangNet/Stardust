@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { Worker } from "node:worker_threads";
-import { ConversationService } from "../apps/server/dist/conversation.js";
+import { ConversationService } from "./fixtures/legacy-context.mjs";
 import { ExtensionManager } from "../apps/server/dist/extension-manager.js";
 import { createStardustServer } from "../apps/server/dist/app.js";
 import { LogService } from "../apps/server/dist/logger.js";

@@ -112,6 +112,10 @@ export async function upstreamDiagnostic(response: Response, endpoint: string, s
       if (!/^\s*[<{\[]/.test(raw)) diagnostic.message = safeText(raw, secrets, prompt);
     }
   }
+  if (response.status===413 || (response.status===400 || response.status===422) &&
+    [diagnostic.code,diagnostic.type].some(value=>value && ["context_length_exceeded","context_window_exceeded","input_too_long","max_context_length_exceeded"].includes(value.toLowerCase()))) {
+    diagnostic.category="CONTEXT_TOO_LARGE";
+  }
   return diagnostic;
 }
 

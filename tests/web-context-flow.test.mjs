@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { assembleContext } from "../apps/server/dist/context-assembler.js";
-import { ConversationService } from "../apps/server/dist/conversation.js";
+import { ConversationService } from "./fixtures/legacy-context.mjs";
 import { createStardustServer } from "../apps/server/dist/app.js";
 import { builtInWebContextFlow, runWebContextFlow } from "../apps/server/dist/web-context-flow.js";
 

@@ -8,7 +8,7 @@ import { test } from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import { ExtensionManager } from "../apps/server/dist/extension-manager.js";
 import { webChatExtension } from "../apps/server/dist/extensions/web-chat.js";
-import { ConversationService } from "../apps/server/dist/conversation.js";
+import { ConversationService } from "./fixtures/legacy-context.mjs";
 import { createStardustServer } from "../apps/server/dist/app.js";
 import { ToolRuns } from "../apps/server/dist/tool-runs.js";
 

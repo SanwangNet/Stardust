@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
-import { ConversationService } from '../apps/server/dist/conversation.js';
+import { ConversationService } from './fixtures/legacy-context.mjs';
 import { qqKeys } from '../apps/server/dist/history-provenance.js';
 
 const event=(id,conversation='group-a',sender='alice',account='bot',type='group')=>({channelId:'qq-bot',identityAccountId:account,conversationType:type,conversationId:conversation,senderId:sender,messageId:id,content:`事实 ${id}`,timestamp:new Date().toISOString()});

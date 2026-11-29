@@ -1,3 +1,4 @@
+import { supportedContextSchema } from "./context-lifecycle.js";
 import { DatabaseSync } from "node:sqlite";
 import { statSync } from "node:fs";
 import { parentPort, workerData } from "node:worker_threads";
@@ -9,7 +10,7 @@ if (typeof path !== "string" || !path || path === ":memory:" || !parentPort) thr
 if (!statSync(path).isFile()) throw new Error("OBSERVER_UNAVAILABLE");
 const db = new DatabaseSync(path);
 db.exec("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=250;");
-if (Number(db.prepare("PRAGMA user_version").get()?.user_version) !== 11) throw new Error("OBSERVER_SCHEMA_UNAVAILABLE");
+if (!supportedContextSchema(Number(db.prepare("PRAGMA user_version").get()?.user_version))) throw new Error("OBSERVER_SCHEMA_UNAVAILABLE");
 const port = parentPort;
 port.on("message", (job: { observation: ChannelObservation; cancellation: SharedArrayBuffer }) => {
   try {

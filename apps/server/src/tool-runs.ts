@@ -8,8 +8,9 @@ import type { HistoryResult } from "./history-search.js";
 import { runToolExecutionFlow } from "./web-tool-execution-flow.js";
 import type { ExecutableFlow } from "./executable-flow.js";
 import { AgentOrchestrator, type AgentSource } from "./agent-orchestrator.js";
+import type { ContextModelObserver } from "./context-observability.js";
 
-type InternalTools = { searchHistory: (input: unknown, signal: AbortSignal) => HistoryResult[] | Promise<unknown>; scopedHistory?: boolean; activity: (event: Omit<ModelActivity, "requestId">) => void; allowTool?: (name: string) => boolean; allowInput?: (name: string, input: Readonly<ToolInput>) => boolean; targetRef?: string; executionFlow?: ExecutableFlow; maxPromptBytes?: number };
+type InternalTools = { searchHistory: (input: unknown, signal: AbortSignal) => HistoryResult[] | Promise<unknown>; scopedHistory?: boolean; activity: (event: Omit<ModelActivity, "requestId">) => void; allowTool?: (name: string) => boolean; allowInput?: (name: string, input: Readonly<ToolInput>) => boolean; targetRef?: string; executionFlow?: ExecutableFlow; maxPromptBytes?: number; modelObserver?:ContextModelObserver };
 
 type CallView = { id: string; name: string; status: string; input?: ToolInput; approval?: ToolApproval; approvalStatus?: "pending" | "approved" | "denied" | "feedback" | "expired" | "cancelled" | "unavailable"; createdAt?: string; expiresAt?: string; result?: unknown };
 type Run = {
@@ -36,7 +37,10 @@ export class ToolRuns {
     const prompt = `以下是已知的可用消息渠道及目标引用。仅可使用这些引用；同类型多个目标无法明确区分时必须询问用户，不可猜测。\n${JSON.stringify(targets)}`;
     const messages: ModelTurnMessage[] = history ? structuredClone(history) : [{ role: "user", content: text }];
     const scopedInternal = internal?.executionFlow ? { ...internal, executionFlow: structuredClone(internal.executionFlow) } : internal;
-    if (scopedInternal?.maxPromptBytes !== undefined && [prompt, ...messages.map(message => typeof message.content === "string" ? message.content : "")].reduce((total, content) => total + Buffer.byteLength(content, "utf8") + 32, 0) > scopedInternal.maxPromptBytes) throw new Error("CONTEXT_TOO_LARGE");
+    if (scopedInternal?.maxPromptBytes !== undefined && [prompt, ...messages.map(message => typeof message.content === "string" ? message.content : "")].reduce((total, content) => total + Buffer.byteLength(content, "utf8") + 32, 0) > scopedInternal.maxPromptBytes) {
+      scopedInternal.modelObserver?.(Buffer.byteLength(JSON.stringify([{role:"system",content:prompt},...messages])),"CONTEXT_TOO_LARGE");
+      throw new Error("CONTEXT_TOO_LARGE");
+    }
     const run: Run = { id: randomUUID(), owner, source: source ? { ...source } : { starcoreId: "local", channelId: "local", conversationId: owner }, status: "working", messages: [{ role: "system", content: prompt }, ...messages], calls: [], queue: [], limits: { toolCalls: 0 }, searches: 0, internal: scopedInternal, created: Date.now(), controller: new AbortController() };
     this.runs.set(run.id, run); void this.advance(run); return run.id;
   }
@@ -242,6 +246,7 @@ export class ToolRuns {
         limits: run.limits,
         signal: run.controller.signal,
         isWorking: () => run.status === "working",
+        modelObserver:run.internal?.modelObserver ? (bytes,error)=>run.internal!.modelObserver!(bytes,error,run.id) : undefined,
       }, {
         process: call => this.processTool(run, call),
         definitions: () => this.toolDefinitions(run),

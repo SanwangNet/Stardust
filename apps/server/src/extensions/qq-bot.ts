@@ -190,7 +190,16 @@ export function createQQBotExtension(factory: BotFactory = defaultFactory, diagn
           let reply: Awaited<ReturnType<typeof host.message>>;
           host.log("DEBUG", "QQ 消息开始调用模型。", { eventId, scope });
           try { reply = await host.message({ channelId: "qq-bot", eventId, messageId: message.messageId, senderId: message.senderId, conversationId: replyTarget.targetId, conversationType: message.kind === "c2c" ? "private" : "group", content: message.content.trim(), timestamp: message.timestamp, targetRef }, controller.signal, deliver); }
-          catch (error) { if (!stopped && !controller.signal.aborted && !(error instanceof Error && error.message === "REQUEST_CANCELLED")) { host.log("ERROR", "QQ 消息的模型调用失败。", { eventId, scope }); host.reportError("MODEL_FAILED"); } return; }
+          catch (error) {
+            if (!stopped && !controller.signal.aborted && !(error instanceof Error && error.message === "REQUEST_CANCELLED")) {
+              const full = error instanceof Error && error.message === "CONTEXT_TOO_LARGE";
+              host.log("ERROR", full ? "QQ 活跃上下文超出模型请求容量。" : "QQ 消息的模型调用失败。", {
+                eventId, scope, ...(full ? {code:"CONTEXT_TOO_LARGE"} : {}),
+              });
+              host.reportError("MODEL_FAILED");
+            }
+            return;
+          }
           if (typeof reply !== "string") return;
           const outcome = await deliver(reply, controller.signal);
           if (outcome.status === "unavailable") filtered("expired_stopped_or_empty_reply");

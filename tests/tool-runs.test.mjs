@@ -145,10 +145,13 @@ test("denial, disabled tool or channel, missing target and ambiguous targets nev
 
 test("expired approval and unknown delivery results are returned without retry", async (t) => {
   const f = await fixture(t);
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
   f.setTargets([{ id: f.targetId, scope: "private", description: "测试私聊", expiresAt: new Date(Date.now() + 80).toISOString() }]);
   const expired = f.runs.start("owner", "send");
   await until(() => f.runs.get("owner", expired).status === "waiting");
-  await new Promise((resolve) => setTimeout(resolve, 100));
+  // Expire the target after the run has actually reached approval, independent of CPU load.
+  now += 100;
   assert.throws(() => f.runs.decide("owner", expired, "call_1", true), /APPROVAL_UNAVAILABLE/);
   await until(() => f.runs.get("owner", expired).status === "done"); assert.equal(f.sent.length, 0);
   f.setTargets([{ id: f.targetId, scope: "private", description: "测试私聊", expiresAt: new Date(Date.now() + 60000).toISOString() }]);

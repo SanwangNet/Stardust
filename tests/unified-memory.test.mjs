@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
-import { ConversationService } from '../apps/server/dist/conversation.js';
+import { ConversationService } from './fixtures/legacy-context.mjs';
 import { qqKeys } from '../apps/server/dist/history-provenance.js';
 
 const event=(id,conversation='group-a',type='group',account='bot-a',sender='same-member')=>({channelId:'qq-bot',identityAccountId:account,conversationType:type,conversationId:conversation,senderId:sender,messageId:id,content:`猫的信息 ${id}`,timestamp:new Date().toISOString()});

@@ -37,8 +37,8 @@ export function initializeConversationUI(): void {
 
   async function request<T>(url: string, method = "GET", body?: unknown): Promise<T> {
     const response = await fetch(url, { method, cache: "no-store", ...(body === undefined ? {} : { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }) });
-    const data = await response.json() as T & { error?: string };
-    if (!response.ok) throw new Error(data.error ?? "REQUEST_FAILED");
+    const data = await response.json() as T & { error?: string; reason?: string };
+    if (!response.ok) throw new Error(data.reason === "CONTEXT_TOO_LARGE" ? data.reason : data.error ?? "REQUEST_FAILED");
     return data;
   }
   const base = (id: string) => `/api/v1/conversations/${encodeURIComponent(id)}`;
@@ -180,13 +180,13 @@ export function initializeConversationUI(): void {
       watchActivity(id, requestId, generation);
       messages.scrollTop = messages.scrollHeight;
     }
-    let failed = false;
+    let failed = false, capacityExceeded = false;
     try {
       const submitted = request(`${base(id)}/messages`, "POST", { content, requestId, ...(retry ? { retry: true } : {}) });
       if (selected === id) void refreshMessages(id, generation).catch(() => {});
       await submitted;
     }
-    catch { failed = true; }
+    catch (error) { failed = true; capacityExceeded = error instanceof Error && error.message==="CONTEXT_TOO_LARGE"; }
     finally {
       sending.delete(id); updateControls();
       if (selected === id) {
@@ -197,7 +197,7 @@ export function initializeConversationUI(): void {
           const token = generation;
           await refreshMessages(id, token);
           if (selected !== id || token !== generation) return;
-          status.textContent = failed ? "请求未完成，请查看消息状态。" : "";
+          status.textContent = capacityExceeded ? "活跃上下文超出模型请求容量。请在上下文页查看压缩设置及积压。" : failed ? "请求未完成，请查看消息状态。" : "";
           if (failed && !retry && !history.some((message) => message.requestId === requestId) && selected === id && !input.value) input.value = content;
         } catch {
           const local = pending.get(id);

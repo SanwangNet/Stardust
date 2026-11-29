@@ -104,7 +104,7 @@ export function webContextDeclaration(version: string, definition: ExecutableFlo
   const flow = structuredClone(definition);
   const core = createWebContextRegistry({ recent: () => [], global: () => [] }, { conversationId: "catalog", current: "", instructions: "", budgetBytes: 48000, recentLimit: 50, useHistoryTool: true });
   const mapped: Record<string, string> = { "web-recent": "web-chat:recent", "web-global": "web-chat:global", "web-assembler": "web-chat:assembler", "json-output": "web-chat:json-output" };
-  const names: Record<string, string> = { "web-recent": "Web 近期上下文", "web-global": "Web 全局上下文", "web-assembler": "Web 上下文组装器", "json-output": "结构化输出" };
+  const names: Record<string, string> = { "web-recent": "Web 短期上下文", "web-global": "Web 长期上下文", "web-assembler": "Web 上下文组装器", "json-output": "结构化输出" };
   const nodes = Object.entries(mapped).map(([original, id]): StarcoreFlowNode => {
     const contract = core.get(original)!;
     return { id, owner: "web-chat", name: names[original]!, description: "对应现有 Web 上下文流程的 Core 节点；执行仍由原请求链负责。", category: "context", role: contract.role, inputs: contract.inputs, outputs: contract.outputs, executable: true, capability: "channel", adapter: "core:web-context" };

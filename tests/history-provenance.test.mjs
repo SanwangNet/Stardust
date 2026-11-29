@@ -6,16 +6,17 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { ConversationService } from "../apps/server/dist/conversation.js";
+import { ConversationService as LegacyConversationService } from "./fixtures/legacy-context.mjs";
 import { qqKeys, migrateHistoryProvenance } from "../apps/server/dist/history-provenance.js";
 import { ContextAccessPolicy } from "../apps/server/dist/context-access-policy.js";
 const model = { chatContext: async () => "答复" };
 const event = (conversationId = "group-a", senderId = "sender-a", messageId = "event-a", account = "bot-a", type = "group") => ({ channelId:"qq-bot", identityAccountId:account, senderId, messageId, conversationId, conversationType:type, content:"消息正文", timestamp:"2025-01-01T00:00:00.000Z" });
 const meta = { observedAt:"2025-01-01T00:00:00.000Z", source:"message_sender" };
-function fixture(t) { const root=mkdtempSync(join(tmpdir(),"history-source-")), path=join(root,"db.sqlite"); let store=new ConversationService(model,path); t.after(()=>{try{store.close()}catch{} rmSync(root,{recursive:true,force:true})}); return {path,get store(){return store}, reopen(){store.close();store=new ConversationService(model,path)}}; }
+function fixture(t,Store=ConversationService) { const root=mkdtempSync(join(tmpdir(),"history-source-")), path=join(root,"db.sqlite"); let store=new Store(model,path); t.after(()=>{try{store.close()}catch{} rmSync(root,{recursive:true,force:true})}); return {path,get store(){return store}, reopen(){store.close();store=new Store(model,path)}}; }
 function observe(store, e) { return store.people.observeSpaceMember({ space:{providerId:"qq",accountId:e.identityAccountId,spaceType:"group",externalId:e.conversationId,...meta}, identity:{identityType:"qq_group_member",scopeKind:"space",externalId:e.senderId,...meta},membership:{...meta} }); }
 const history=(f,e)=>{const id=qqKeys(e).conversationId;return f.store.historyProvenance(id,id)};
 test("Web and legacy messages preserve authors without inventing identities",async t=>{
- const f=fixture(t), c=f.store.create(); await f.store.submit(c.id,randomUUID(),"旧消息");
+ const f=fixture(t,LegacyConversationService), c=f.store.create(); await f.store.submit(c.id,randomUUID(),"旧消息");
  const original=f.store.messages(c.id); let rows=f.store.historyProvenance(c.id,c.id);
  assert.deepEqual(rows.map(x=>x.authorKind),["web_user","agent"]); assert.ok(rows.every(x=>x.currentPersonId===null));
  f.store.close(); const db=new DatabaseSync(f.path); db.exec("DROP TRIGGER global_context_scope_default; DROP TRIGGER global_context_source_removed; DROP TABLE global_context_message_sources; DROP TABLE global_context_revisions; DROP TABLE global_context_scope; DROP TRIGGER message_provenance_default; DROP TABLE message_provenance; PRAGMA user_version=8"); db.close();

@@ -6,7 +6,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative } from "node:path";
 import { FlowPublication } from "../apps/server/dist/flow-publication.js";
-import { ConversationService } from "../apps/server/dist/conversation.js";
+import { ConversationService } from "./fixtures/legacy-context.mjs";
 import { createStardustServer } from "../apps/server/dist/app.js";
 
 test("draft CAS, validation, atomic publish and restart recovery", async () => {

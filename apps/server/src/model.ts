@@ -162,6 +162,16 @@ export class ModelService {
       throw error;
     }
   }
+  contextCompressionAvailable(): boolean {
+    return !!this.store.loadConfig().model.baseUrl;
+  }
+  async compressContext(modelId: string, system: string, input: string, signal: AbortSignal): Promise<string> {
+    const settings = this.store.loadConfig().model;
+    const { key, fileKey } = this.secrets.getKey();
+    if (!modelId.trim() || [key,fileKey].some(secret=>secret && modelId.includes(secret))) throw new ModelError("INVALID_INPUT",400);
+    return this.performChat(input,signal,undefined,[{role:"system",content:system},{role:"user",content:input}],3000,
+      {...settings,modelId,stream:false});
+  }
   async chatWithTools(messages: ModelTurnMessage[], tools: { type: "function"; function: { name: string; description: string; parameters: Record<string, unknown> } }[], cancellation?: AbortSignal): Promise<{ content: string; toolCalls: ToolCall[] }> {
     const { baseUrl, modelId, timeoutMs, stream } = this.store.loadConfig().model;
     if (!baseUrl || !modelId) throw new ModelError("NOT_CONFIGURED", 400);
@@ -212,10 +222,10 @@ export class ModelService {
       throw normalized;
     }
   }
-  private async performChat(message: unknown, cancellation?: AbortSignal, onContent?: (chunk: string) => void, messages?: ConversationContextMessage[], maxTokens?: number): Promise<string> {
-    if (typeof message !== "string" || !message.trim() || Buffer.byteLength(message, "utf8") > maxMessage) throw new ModelError("INVALID_INPUT", 400);
+  private async performChat(message: unknown, cancellation?: AbortSignal, onContent?: (chunk: string) => void, messages?: ConversationContextMessage[], maxTokens?: number, compressionSettings?: ModelSettings): Promise<string> {
+    if (typeof message !== "string" || !message.trim() || Buffer.byteLength(message, "utf8") > (compressionSettings ? 256_000 : maxMessage)) throw new ModelError("INVALID_INPUT", 400);
     const privateText = messages?.map((entry) => entry.content).join("\n") ?? message;
-    const { baseUrl, modelId, timeoutMs, stream } = this.store.loadConfig().model;
+    const { baseUrl, modelId, timeoutMs, stream } = compressionSettings ?? this.store.loadConfig().model;
     if (!baseUrl || !modelId) throw new ModelError("NOT_CONFIGURED", 400);
     const { key, fileKey } = this.secrets.getKey();
     const endpoint = `${baseUrl.replace(/\/+$/, "")}/chat/completions`;

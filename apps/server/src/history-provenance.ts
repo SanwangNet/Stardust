@@ -3,6 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { PeopleRepository } from "./people.js";
 import { resolveIdentity } from "./identity-resolver.js";
 import type { ChannelMessage } from "./channel.js";
+import { admitContextRecords, CONTEXT_SCHEMA } from "./context-lifecycle.js";
 
 /** A range is a query dimension, never an authorization grant. */
 export type HistoryScope = "CURRENT_CONVERSATION" | "CURRENT_SPACE" | "SAME_IDENTITY" | "SAME_PERSON" | "OTHER_CHANNEL";
@@ -58,12 +59,13 @@ export function qqKeys(message: ChannelMessage) {
  return { conversationId: hash('qq',message.identityAccountId,message.conversationType,message.conversationId), eventKey: hash(message.conversationType,message.conversationId,message.messageId) };
 }
 /** Called only from Core after QQ channel admission. Idempotent, including after restart. */
-export function recordQQ(db: DatabaseSync, message: ChannelMessage, reply?: string, replyStatus: "pending" | "complete" | "failed" | "unknown" = "complete"): void {
+export function recordQQ(db: DatabaseSync, message: ChannelMessage, reply?: string, replyStatus: "pending" | "complete" | "failed" | "unknown" = "complete", withinTransaction=false): void {
  const keys = qqKeys(message), account = message.identityAccountId!, now = new Date().toISOString();
  const timestamp = Number.isFinite(Date.parse(message.timestamp)) ? new Date(Math.min(Date.parse(message.timestamp),Date.now())).toISOString() : now;
  const requestId = keys.eventKey;
- db.exec('BEGIN IMMEDIATE');
+ if (!withinTransaction) db.exec('BEGIN IMMEDIATE');
  try {
+  const compressedContext = db.prepare("PRAGMA user_version").get()?.user_version === CONTEXT_SCHEMA;
   db.prepare("INSERT OR IGNORE INTO conversations(id,title,source,created_at,updated_at,starcore_id,channel_id,scope_id) VALUES(?, 'QQ 对话', 'qq-bot', ?, ?, 'qq-bot', 'qq-bot', ?)").run(keys.conversationId,now,now,keys.conversationId);
   const people = new PeopleRepository(db);
   const space = message.conversationType === 'group' ? people.findSpace('qq', account, 'group', message.conversationId) : null;
@@ -89,7 +91,7 @@ export function recordQQ(db: DatabaseSync, message: ChannelMessage, reply?: stri
    // incoming identifiers here while leaving the user event key compatible.
    const origin=JSON.stringify([message.conversationId,message.messageId]);
    db.prepare("UPDATE message_provenance SET event_key=? WHERE message_id=(SELECT id FROM messages WHERE conversation_id=? AND request_id=? AND role='assistant') AND channel_id='qq-bot' AND provider='qq' AND provenance_kind='trusted_channel' AND author_kind='agent' AND (event_key IS NULL OR event_key=?)").run(origin,keys.conversationId,requestId,origin);
-   if (replyStatus === 'complete' && existing?.status !== 'complete') {
+   if (!compressedContext && replyStatus === 'complete' && existing?.status !== 'complete') {
     db.prepare(`INSERT OR IGNORE INTO synthesis_jobs(owner,conversation_id,request_id,start_sequence,end_sequence,status,created_at,updated_at,next_attempt_at)
      SELECT c.scope_id,c.id,u.request_id,u.sequence,a.sequence,'pending',?,?,? FROM conversations c
      JOIN messages u ON u.conversation_id=c.id AND u.request_id=? AND u.role='user' AND u.status='complete'
@@ -97,6 +99,8 @@ export function recordQQ(db: DatabaseSync, message: ChannelMessage, reply?: stri
      WHERE c.id=? AND c.channel_id='qq-bot' AND c.scope_id=c.id`).run(now,now,now,requestId,keys.conversationId);
    }
   }
-  db.prepare('UPDATE conversations SET updated_at=? WHERE id=?').run(now,keys.conversationId); db.exec('COMMIT');
- } catch(error) { try { db.exec('ROLLBACK'); } catch {} throw error; }
+  if (compressedContext) admitContextRecords(db,keys.conversationId,requestId);
+  db.prepare('UPDATE conversations SET updated_at=? WHERE id=?').run(now,keys.conversationId);
+  if (!withinTransaction) db.exec('COMMIT');
+ } catch(error) { if (!withinTransaction) db.exec('ROLLBACK'); throw error; }
 }

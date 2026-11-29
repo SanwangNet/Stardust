@@ -93,16 +93,16 @@ test("QQ applications sharing a database keep identical private and group identi
   assert.notEqual(spaces[0].id, spaces[1].id); assert.deepEqual(spaces.map(item => item.accountId).sort(), ["123", "456"]);
 });
 
-test("a busy observation database fails independently of model replies and a later event can succeed", async t => {
+test("a busy shared database rejects an unpersisted context and a later event can succeed", async t => {
   const f = await fixture(t), locked = new DatabaseSync(f.database); locked.exec("PRAGMA busy_timeout=100; BEGIN IMMEDIATE");
   try {
     const started = Date.now(); await f.bot.emit(message("c2c", "locked", "locked-sender", "target"));
-    assert.ok(Date.now() - started < 1000); assert.equal(f.sent.length, 1);
+    assert.ok(Date.now() - started < 2000); assert.equal(f.sent.length, 0);
     await until(() => f.logs.read().entries.some(entry => entry.details?.code === "OBSERVATION_FAILED"));
     assert.equal(f.store.people.listPersons().length, 0);
   } finally { locked.exec("ROLLBACK"); locked.close(); }
-  await f.bot.emit(message("c2c", "after-lock", "later-sender", "target"));
-  await until(() => f.identity("qq_c2c_user", "later-sender")); assert.equal(f.sent.length, 2);
+  await f.bot.emit(message("c2c", "after-lock", "later-sender", "target-after-lock"));
+  await until(() => f.identity("qq_c2c_user", "later-sender")); assert.equal(f.sent.length, 1);
 });
 
 test("model failure does not undo an accepted observation; stopping revokes in-flight writes", async t => {

@@ -18,6 +18,8 @@ import { pipeline } from "node:stream/promises";
 import { ToolRuns } from "./tool-runs.js";
 import { ScopedHistorySearch } from "./scoped-history-search.js";
 import { ContextService, deliveryStatus } from "./context-service.js";
+import { qqKeys } from "./history-provenance.js";
+import type { ContextModelObserver } from "./context-observability.js";
 import { PeopleObserver } from "./people-observer.js";
 import { PeopleManagementReader, type ManagementQuery, type ManagementMutation } from "./people-management.js";
 import { QQToolRuns, type QQToolPolicy, type QQToolStarter } from "./qq-tool-runs.js";
@@ -245,7 +247,7 @@ export function createStardustServer(options: AppOptions = {}): Server {
       try { conversations = await conversationOpening; }
       catch (error) { conversationOpening = undefined; throw error; }
     }
-    conversations.globalContext.start();
+    conversations.startContext();
     if (!contextService) { contextService = conversations.context; contextService.setHistorySearch(scopedHistory); }
     return conversations;
   }
@@ -264,7 +266,7 @@ export function createStardustServer(options: AppOptions = {}): Server {
   const qqRuns = new QQToolRuns(toolRuns, extensions, async () => (await openConversations()).agent, qqPolicy, options.qqToolAdapter?.runTimeoutMs, options.qqToolAdapter?.retentionMs, options.qqToolCalling?.maxActive, async (context, input, signal) => scopedHistory.search((await openConversations()).databasePath, context, input, signal));
   if (typeof extensions.setChannelContextObservation === "function") extensions.setChannelContextObservation(async (message,signal) => {
     await openConversations();
-    await contextService!.forQQ(message).prepare(signal);
+    await contextService!.forQQ(message).observe(signal);
   });
   options.qqToolAdapter?.register((message, signal) => {
     if (!validApprovalToken) throw new Error("ADMIN_NOT_CONFIGURED");
@@ -280,9 +282,18 @@ export function createStardustServer(options: AppOptions = {}): Server {
       const personContext = identityInput && resolution ? scopedPersonContext(identityInput, resolution) : undefined;
       let contextMessages: import("./conversation-context.js").ConversationContextMessage[] = [{ role:"user", content:message.content }];
       let handle: import("./context-service.js").StarcoreContextHandle | undefined;
+      let modelObserver:ContextModelObserver | undefined;
       if (identityInput) {
-        try { handle=contextService!.forQQ(message); const snapshot=await handle.prepare(signal); contextMessages=snapshot.messages; }
-        catch { handle=undefined; logs.write("WARN", "history", "QQ 上下文不可用，使用当前消息。", { code:"CONTEXT_UNAVAILABLE" }); }
+        try {
+          handle=contextService!.forQQ(message);
+          const snapshot=await handle.prepare(signal);
+          contextMessages=snapshot.messages;
+          if (store.lifecycle && snapshot.selection) modelObserver=contextService!.diagnostics.observe(store.lifecycle,qqKeys(message).conversationId,"qq-bot",snapshot.selection);
+        }
+        catch (error) {
+          if (store.lifecycle) throw new ModelError(error instanceof Error && error.message==="CONTEXT_TOO_LARGE" ? "CONTEXT_TOO_LARGE" : "CONTEXT_UNAVAILABLE", 503);
+          handle=undefined; logs.write("WARN", "history", "QQ 上下文不可用，使用当前消息。", { code:"CONTEXT_UNAVAILABLE" });
+        }
       }
       const deliverAndRecord = async (reply:string, deliverySignal:AbortSignal) => {
         const text=Array.from(reply).slice(0,1500).join("");
@@ -294,7 +305,7 @@ export function createStardustServer(options: AppOptions = {}): Server {
         await save(deliveryStatus(result)); return result;
       };
       if (message.channelId === "qq-bot" && qqEnabled && typeof model.chatWithTools === "function" && deliver && qqRuns.productionAllowed(message)) {
-        const runId = await qqRuns.start(message, signal, { deliver: deliverAndRecord, personContext, contextMessages, ...(handle ? {searchHistory: handle.search} : {}) });
+        const runId = await qqRuns.start(message, signal, { deliver: deliverAndRecord, personContext, contextMessages, modelObserver, ...(handle ? {searchHistory: handle.search} : {}) });
         if (runId) return { kind: "deferred" as const };
       }
       // ExtensionManager verifies the channel against the running extension; QQ has
@@ -304,7 +315,7 @@ export function createStardustServer(options: AppOptions = {}): Server {
         source: { starcoreId: message.channelId, channelId: message.channelId, conversationId },
         current: message.content,
         messages: [{ role: "system", content: core.instructions(message.channelId) }, ...(personContext ? [personContext] : []), ...contextMessages],
-        signal, modelContext: { eventId: message.eventId },
+        signal, modelContext: { eventId: message.eventId }, modelObserver,
       }, { mode: "model-only" });
       if (message.channelId === "qq-bot" && deliver) { await deliverAndRecord(result.content,signal); return {kind:"deferred" as const}; }
       return result.content;
@@ -539,17 +550,63 @@ export function createStardustServer(options: AppOptions = {}): Server {
       return;
     }
 
+    if (pathname === "/api/v1/context" || pathname.startsWith("/api/v1/context/")) {
+      try {
+        if (!setup.getInitializationState().initialized) { sendJson(response,403,{error:"SETUP_REQUIRED"}); return; }
+        if (!trusted(false) || !isSameOrigin(request) || (request.method !== "GET" && !request.headers.origin)) { sendJson(response,403,{error:"INVALID_ORIGIN"}); return; }
+        const store = await openConversations();
+        const lifecycle = store.lifecycle;
+        if (!lifecycle) { sendJson(response,404,{error:"NOT_FOUND"}); return; }
+        if (pathname === "/api/v1/context" && request.method === "GET") {
+          const scope = new URL(request.url ?? "/","http://localhost").searchParams.get("conversation") ?? undefined;
+          if (scope && !/^[a-f0-9-]{36,64}$/.test(scope)) { sendJson(response,400,{error:"INVALID_INPUT"}); return; }
+          const data = lifecycle.overview(scope);
+          if (scope && !data.partitions.some(partition=>partition.id===scope)) { sendJson(response,404,{error:"NOT_FOUND"}); return; }
+          sendJson(response,200,{...data,grants:lifecycle.grants(),runs:store.context.diagnostics.list().filter(run=>!scope || run.conversationId===scope)}); return;
+        }
+        if (pathname === "/api/v1/context/grants" && request.method === "POST") {
+          if (!/^application\/json(?:\s*;|\s*$)/i.test(request.headers["content-type"] ?? "")) { sendJson(response,400,{error:"INVALID_INPUT"}); return; }
+          let body: unknown;
+          try { body=await readSetupBody(request); } catch { sendJson(response,400,{error:"INVALID_INPUT"}); return; }
+          const grant=body as {sourceId?:string;targetId?:string};
+          if (!grant || typeof grant.sourceId!=="string" || typeof grant.targetId!=="string" || Object.keys(grant).sort().join(",")!=="sourceId,targetId") {
+            sendJson(response,400,{error:"INVALID_INPUT"}); return;
+          }
+          sendJson(response,201,lifecycle.grant(grant.sourceId,grant.targetId)); return;
+        }
+        const revoke = /^\/api\/v1\/context\/grants\/([a-f0-9-]{36})$/.exec(pathname);
+        if (revoke && request.method==="DELETE") { lifecycle.revokeGrant(revoke[1]!); sendJson(response,200,{ok:true}); return; }
+        if (pathname === "/api/v1/context/settings" && request.method === "PUT") {
+          if (!/^application\/json(?:\s*;|\s*$)/i.test(request.headers["content-type"] ?? "")) { sendJson(response,400,{error:"INVALID_INPUT"}); return; }
+          let body: unknown;
+          try { body = await readSetupBody(request); } catch { sendJson(response,400,{error:"INVALID_INPUT"}); return; }
+          sendJson(response,200,lifecycle.configure(body)); return;
+        }
+        const sources = /^\/api\/v1\/context\/jobs\/([a-f0-9-]{36})\/sources$/.exec(pathname);
+        if (sources && request.method === "GET") { sendJson(response,200,{sources:lifecycle.sources(sources[1]!)}); return; }
+        const retry = /^\/api\/v1\/context\/jobs\/([a-f0-9-]{36})\/retry$/.exec(pathname);
+        if (retry && request.method === "POST") { lifecycle.retry(retry[1]!); sendJson(response,200,{ok:true}); return; }
+        sendJson(response,404,{error:"NOT_FOUND"});
+      } catch (error) {
+        const code = error instanceof Error ? error.message : "";
+        sendJson(response,code==="INVALID_INPUT"?400:code==="NOT_FOUND"?404:code==="GRANT_EXISTS"?409:500,{error:["INVALID_INPUT","NOT_FOUND","GRANT_EXISTS"].includes(code)?code:"CONTEXT_UNAVAILABLE"});
+      }
+      return;
+    }
+
     if (pathname === "/api/v1/global-context" || pathname.startsWith("/api/v1/global-context/")) {
       try {
         if (!setup.getInitializationState().initialized) { sendJson(response, 403, { error: "SETUP_REQUIRED" }); return; }
         if (!trusted(false)) { sendJson(response, 403, { error: "LOCAL_ONLY" }); return; }
         if (!isSameOrigin(request) || (request.method !== "GET" && !request.headers.origin)) { sendJson(response, 403, { error: "INVALID_ORIGIN" }); return; }
-        const store = (await openConversations()).globalContext;
+        const conversations = await openConversations();
+        const store = conversations.globalContext;
+        if (conversations.lifecycle && request.method !== "GET") { sendJson(response,405,{error:"LEGACY_CONTEXT_READ_ONLY"}); return; }
         if (pathname === "/api/v1/global-context/scopes" && request.method === "GET") { sendJson(response,200,{scopes:store.qqScopesForAdministration()});return; }
         const owner=new URL(request.url ?? '/', 'http://localhost').searchParams.get('scope') ?? WEB_CONTEXT_OWNER;
         if(owner==='all' && request.method==='GET') {
           const jobs=store.allJobsForAdministration(),counts:Record<string,number>={pending:0,processing:0,done:0,failed:0};for(const job of jobs) counts[job.status]=(counts[job.status] ?? 0)+1;
-          if(pathname==='/api/v1/global-context') {sendJson(response,200,{owner,entries:store.allEntriesForAdministration(),counts,lastCompletedAt:jobs.find(job=>job.status==='done')?.updatedAt ?? null});return;}
+          if(pathname==='/api/v1/global-context') {sendJson(response,200,{owner,entries:store.allEntriesForAdministration().map(entry=>({...entry,scope:store.memoryScope(entry.id)})),counts,lastCompletedAt:jobs.find(job=>job.status==='done')?.updatedAt ?? null});return;}
           if(pathname==='/api/v1/global-context/jobs') {sendJson(response,200,{jobs,counts});return;}
         }
         if(owner!==WEB_CONTEXT_OWNER && !store.qqScopesForAdministration().some(scope=>scope.id===owner)) {sendJson(response,404,{error:'NOT_FOUND'});return;}
@@ -575,7 +632,7 @@ export function createStardustServer(options: AppOptions = {}): Server {
         if (!setup.getInitializationState().initialized) { sendJson(response, 403, { error: "SETUP_REQUIRED" }); return; }
         if (!trusted(false) || !isSameOrigin(request) || (request.method !== "GET" && !request.headers.origin)) { sendJson(response, 403, { error: "INVALID_ORIGIN" }); return; }
         const store = await openConversations();
-        const tools = [{ name: "search_history", description: "跨会话记忆 Tool" }, ...extensions.availableTools().filter((tool) => tool.name !== "search_history").map(({ name, description }) => ({ name, description }))];
+        const tools = [{ name: "search_history", description: "搜索授权范围内的原始聊天历史" }, ...extensions.availableTools().filter((tool) => tool.name !== "search_history").map(({ name, description }) => ({ name, description }))];
         if (request.method === "GET") { sendJson(response, 200, { ...store.agent.settings(), tools: tools.map((tool) => ({ ...tool, enabled: store.agent.toolAllowed(tool.name) })) }); return; }
         if (request.method !== "PATCH" || !/^application\/json(?:\s*;|\s*$)/i.test(request.headers["content-type"] ?? "")) { sendJson(response, 400, { error: "INVALID_INPUT" }); return; }
         const body = await readSetupBody(request, 32 * 1024);
@@ -663,7 +720,7 @@ export function createStardustServer(options: AppOptions = {}): Server {
           const skillGraph = skillEnabled ? structuredClone(options.skillFlow?.definition ?? builtInSkillFlow(skills)) : undefined;
           let assertSkills = () => {};
           let skillBudget: number | undefined;
-          const execute = async (context: import("./conversation-context.js").ConversationContextMessage[], activity: (event: Omit<import("./history-agent.js").ModelActivity, "requestId">) => void, evidence: (item: import("./history-search.js").HistoryEvidence) => void) => {
+          const execute = async (context: import("./conversation-context.js").ConversationContextMessage[], activity: (event: Omit<import("./history-agent.js").ModelActivity, "requestId">) => void, evidence: (item: import("./history-search.js").HistoryEvidence) => void,modelObserver?:ContextModelObserver) => {
             const key = `${id}/${requestId}`;
             const conversation = store.getWeb(id);
             // Web has no authenticated account binding yet; the shared resolver returns unresolved.
@@ -673,7 +730,7 @@ export function createStardustServer(options: AppOptions = {}): Server {
             const scopedContext = webPersonContext ? [...context.slice(0, -1), webPersonContext, ...context.slice(-1)] : context;
             const result = await agent.execute({
               source: { starcoreId: conversation.starcoreId, channelId: conversation.channelId, conversationId: conversation.id },
-              current: content, messages: scopedContext, signal: controller.signal,
+              current: content, messages: scopedContext, signal: controller.signal, modelObserver,
             }, async request => {
               const coreAllows = (name: string) => webChannelAvailable() && store.agent.toolAllowed(name);
               const capabilitySnapshot = typeof extensions.requestCapabilities === "function" ? extensions.requestCapabilities({ channel: "web", allowTool: coreAllows, allowSkill: () => false }) : undefined;
@@ -682,7 +739,7 @@ export function createStardustServer(options: AppOptions = {}): Server {
               assertSkills();
               if (controller.signal.aborted) throw new ModelError("REQUEST_CANCELLED", 499);
               const runId = toolRuns.start(conversationOwner(id), request.current, request.messages, {
-                searchHistory: input => webContext.search(input, evidence), activity,
+                searchHistory: input => webContext.search(input, evidence), activity,modelObserver:request.modelObserver,
                 allowTool: name => (!selected || selected.has(name)) && coreAllows(name) && (name === "search_history" || !capabilitySnapshot || (!!visibleTools?.has(name) && capabilitySnapshot.isEligible(visibleTools.get(name)!))),
                 ...(skillBudget === undefined ? {} : { maxPromptBytes: skillBudget }),
                 ...(executionEnabled ? { executionFlow: options.toolExecutionFlow?.definition ?? builtInWebToolExecutionFlow() } : {}),

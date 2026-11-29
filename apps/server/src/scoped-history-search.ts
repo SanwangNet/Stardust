@@ -38,15 +38,18 @@ export function searchScopedHistory(db: DatabaseSync, context: HistoryRunContext
   const conditions = q.keywords.map(() => "m.content LIKE ? ESCAPE '\\'").join(" OR ");
   const patterns = q.keywords.map(w => `%${w.replace(/[\\%_]/g, "\\$&")}%`);
   const excluded=context.recentSequences ?? [];
-  if (excluded.length>50 || excluded.some(value=>!Number.isSafeInteger(value)||value<1) || (context.beforeSequence !== undefined && (!Number.isSafeInteger(context.beforeSequence) || context.beforeSequence < 1))) throw new Error("HISTORY_SOURCE_UNAVAILABLE");
-  const excludeSql=excluded.length ? `AND m.sequence NOT IN (${excluded.map(()=>"?").join(",")})` : "";
+  // A channel may exceed its nominal capacity while compression runs. The
+  // assembler bounds the snapshot by request size, and this guard bounds the
+  // worker input without treating the channel's capacity as a history limit.
+  if (excluded.length>2000 || excluded.some(value=>!Number.isSafeInteger(value)||value<1) || (context.beforeSequence !== undefined && (!Number.isSafeInteger(context.beforeSequence) || context.beforeSequence < 1))) throw new Error("HISTORY_SOURCE_UNAVAILABLE");
   const rows = db.prepare(`SELECT m.conversation_id AS conversationId,m.sequence,m.content,m.created_at AS createdAt,m.role,
     p.channel_id AS channelId,p.provider,p.conversation_type AS conversationType,p.author_kind AS authorKind,p.provenance_kind AS provenanceKind,p.account_key AS accountKey,p.space_key AS spaceKey,p.sender_key AS senderKey
     FROM messages m JOIN conversations c ON c.id=m.conversation_id JOIN message_provenance p ON p.message_id=m.id
     WHERE c.id=? AND c.channel_id='qq-bot' AND c.scope_id=? AND p.channel_id='qq-bot' AND p.provider='qq' AND p.provenance_kind='trusted_channel'
-    AND p.conversation_type=? AND p.account_key=? AND p.space_key IS ? AND m.status='complete' AND m.request_id<>? AND (? IS NULL OR m.sequence<?) ${excludeSql}
+    AND p.conversation_type=? AND p.account_key=? AND p.space_key IS ? AND m.status='complete' AND m.request_id<>? AND (? IS NULL OR m.sequence<?)
+    AND m.sequence NOT IN (SELECT value FROM json_each(?))
     AND (? IS NULL OR m.created_at>=?) AND (? IS NULL OR m.created_at<=?) AND (${conditions}) ORDER BY m.sequence DESC LIMIT 501`)
-    .all(context.conversationId,context.conversationId,context.conversationType,context.accountId,context.spaceKey ?? null,context.currentEvent,context.beforeSequence ?? null,context.beforeSequence ?? null,...excluded,q.from ?? null,q.from ?? null,q.to ?? null,q.to ?? null,...patterns) as unknown as { conversationId:string; sequence:number; content:string; createdAt:string; role:string; channelId:string; provider:string; conversationType:string; authorKind:string; provenanceKind:string; accountKey:string; spaceKey:string|null; senderKey:string|null }[];
+    .all(context.conversationId,context.conversationId,context.conversationType,context.accountId,context.spaceKey ?? null,context.currentEvent,context.beforeSequence ?? null,context.beforeSequence ?? null,JSON.stringify(excluded),q.from ?? null,q.from ?? null,q.to ?? null,q.to ?? null,...patterns) as unknown as { conversationId:string; sequence:number; content:string; createdAt:string; role:string; channelId:string; provider:string; conversationType:string; authorKind:string; provenanceKind:string; accountKey:string; spaceKey:string|null; senderKey:string|null }[];
   const ranked = rows.slice(0,500).filter(r => policy.evaluateHistory(context, r, "CURRENT_CONVERSATION") === "allow" && r.accountKey === context.accountId && r.spaceKey === (context.spaceKey ?? null) && r.conversationType === context.conversationType && r.provenanceKind === "trusted_channel" && ((r.role === "user" && r.authorKind === "platform_user" && !!r.senderKey) || (r.role === "assistant" && r.authorKind === "agent"))).map(row => {
     const hits = q.keywords.filter(w => row.content.toLowerCase().includes(w));
     return { row, hits, score: hits.length * 100 + hits.reduce((s,w) => s + Math.min(w.length,16),0) };

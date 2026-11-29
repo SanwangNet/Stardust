@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { test } from "node:test";
-import { ConversationService } from "../apps/server/dist/conversation.js";
+import { ConversationService } from "./fixtures/legacy-context.mjs";
 import { assembleContext } from "../apps/server/dist/context-assembler.js";
 import { createStardustServer } from "../apps/server/dist/app.js";
 import { ToolRuns } from "../apps/server/dist/tool-runs.js";

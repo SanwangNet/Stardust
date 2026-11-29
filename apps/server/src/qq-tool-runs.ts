@@ -1,5 +1,9 @@
 import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import type { ConversationContextMessage } from "./conversation-context.js";
+import type { ContextModelObserver } from "./context-observability.js";
+
+type QQProductionContext = { deliver:ChannelDeliver; personContext?:ConversationContextMessage; contextMessages?:ConversationContextMessage[];
+  searchHistory?: (input:unknown,signal:AbortSignal)=>Promise<unknown>; modelObserver?:ContextModelObserver };
 import type { AgentCore } from "./agent-core.js";
 import type { ChannelMessage, ChannelDeliver } from "./channel.js";
 import type { ExtensionManager } from "./extension-manager.js";
@@ -37,8 +41,8 @@ export class QQToolRuns {
       : message.conversationType === "group" && this.groups.has(message.conversationId) && this.groupSenders.has(message.senderId));
   }
   start(message: ChannelMessage, signal?: AbortSignal): Promise<string>;
-  start(message: ChannelMessage, signal: AbortSignal | undefined, production: { deliver: ChannelDeliver; personContext?: ConversationContextMessage; contextMessages?: ConversationContextMessage[]; searchHistory?: (input:unknown,signal:AbortSignal)=>Promise<unknown> }): Promise<string | undefined>;
-  async start(message: ChannelMessage, signal?: AbortSignal, production?: { deliver: ChannelDeliver; personContext?: ConversationContextMessage; contextMessages?: ConversationContextMessage[]; searchHistory?: (input:unknown,signal:AbortSignal)=>Promise<unknown> }): Promise<string | undefined> {
+  start(message: ChannelMessage, signal: AbortSignal | undefined, production: QQProductionContext): Promise<string | undefined>;
+  async start(message: ChannelMessage, signal?: AbortSignal, production?: QQProductionContext): Promise<string | undefined> {
     message = { ...message };
     if (this.closed || signal?.aborted || message.channelId !== "qq-bot" || !["private", "group"].includes(message.conversationType) || !message.conversationId || !message.senderId || !message.messageId || typeof message.content !== "string" || !message.content.trim() || Buffer.byteLength(message.content, "utf8") > 32000) throw new Error("INVALID_QQ_REQUEST");
     if (production && !this.productionAllowed(message)) return undefined;
@@ -73,6 +77,7 @@ export class QQToolRuns {
       searchHistory: (input, signal) => production?.searchHistory ? production.searchHistory(input,signal) : historySource && this.searchHistory ? this.searchHistory(historySource, input, signal) : Promise.reject(new Error("HISTORY_SOURCE_UNAVAILABLE")), scopedHistory: true, activity: () => {},
       allowTool: name => name === "search_history" ? historyAllowed() : allow(name) && !!tools.get(name) && snapshot.isEligible(tools.get(name)!.id),
       targetRef: message.targetRef ?? "",
+      modelObserver:production?.modelObserver,
       allowInput: (name, input) => name !== "send_message" || (!!message.targetRef && input.channel === "qq-bot" && input.target === message.targetRef),
     }, source);
     const combined = signal ? AbortSignal.any([sourceLease, signal]) : sourceLease;
