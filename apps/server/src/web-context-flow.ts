@@ -8,7 +8,7 @@ type Sources = {
   recent: (signal: AbortSignal) => RecentMessage[] | Promise<RecentMessage[]>;
   global: (signal: AbortSignal) => ContextEntry[] | Promise<ContextEntry[]>;
 };
-type RunOptions = { conversationId: string; current: string; instructions: string; budgetBytes: number; recentLimit: number; useHistoryTool: boolean; signal?: AbortSignal };
+type RunOptions = { conversationId: string; current: string; instructions: string; budgetBytes: number; recentLimit: number; useHistoryTool: boolean; memoryEnabled?:boolean; unifiedMemory?:boolean; signal?: AbortSignal };
 
 const edge = (from: string, fromPort: string, to: string, toPort: string) => ({ from: { node: from, port: fromPort }, to: { node: to, port: toPort } });
 
@@ -44,12 +44,13 @@ export function createWebContextRegistry(sources: Sources, options: RunOptions) 
   const str = { type: "string" as const, required: true }, json = { type: "json" as const };
   registry.register("json-output", { role: "output", inputs: { value: { ...json, required: true } }, outputs: { value: json }, execute: i => ({ value: i.value }) });
   registry.register("web-recent", { role: "node", inputs: { trigger: str }, outputs: { value: json }, execute: async (_i, _c, signal) => ({ value: await sources.recent(signal) }) });
-  registry.register("web-global", { role: "node", inputs: { trigger: str }, outputs: { value: json }, execute: async (_i, _c, signal) => ({ value: options.useHistoryTool ? await sources.global(signal) : [] }) });
+  registry.register("web-global", { role: "node", inputs: { trigger: str }, outputs: { value: json }, execute: async (_i, _c, signal) => ({ value: options.useHistoryTool || options.memoryEnabled ? await sources.global(signal) : [] }) });
   registry.register("web-assembler", { role: "node", inputs: { current: str, recent: json, global: json }, outputs: { value: json }, execute: i => {
     const recent = (i.recent ?? []) as RecentMessage[], global = (i.global ?? []) as ContextEntry[];
-    const value: Assembled = options.useHistoryTool
-      ? assembleContext(recent, i.current as string, options.conversationId, global, Math.min(options.budgetBytes, 36_000), options.recentLimit, options.instructions)
+    let value: Assembled = options.useHistoryTool || options.memoryEnabled
+      ? assembleContext(recent, i.current as string, options.conversationId, global, Math.min(options.budgetBytes, 36_000), options.recentLimit, options.instructions, !options.unifiedMemory)
       : { messages: buildConversationContext(recent.map(({ role, content }) => ({ role, content })), i.current as string, options.budgetBytes, [], options.recentLimit), selectedEntryIds: [] };
+    if(!options.useHistoryTool && !value.selectedEntryIds.length) value={messages:buildConversationContext(recent.map(({role,content})=>({role,content})),i.current as string,options.budgetBytes,[],options.recentLimit),selectedEntryIds:[]};
     return { value };
   } });
   return registry;

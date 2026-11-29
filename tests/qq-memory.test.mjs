@@ -22,7 +22,7 @@ test('QQ delivered turns are deduplicated, scoped, attributed and revised',async
  const b=event('two','group-a','bob');await store.context.forQQ(b).saveReply('答复二','complete');await until(()=>store.globalContext.counts(owner).done===2);
  const updated=store.globalContext.entries(owner)[0];assert.equal(updated.id,first.id);assert.equal(updated.version,2);
  const sources=store.globalContext.memorySources(first.id);assert.deepEqual(sources.map(x=>x.role),['user','assistant','user','assistant']);assert.deepEqual(sources.filter(x=>x.role==='user').map(x=>x.senderKey),['alice','bob']);
- assert.equal(JSON.parse(sources[1].eventKey)[1],'one');assert.equal(inputs[1].turn[0].senderKey,'bob');assert.equal(inputs[1].priorSources.find(x=>x.role==='user').senderKey,'alice');
+ assert.equal(JSON.parse(sources[1].eventKey)[1],'one');assert.match(inputs[1].turn[0].senderKey,/^成员-[0-9a-f]{16}$/);assert.match(inputs[1].priorSources.find(x=>x.role==='user').senderKey,/^成员-[0-9a-f]{16}$/);assert.notEqual(inputs[1].turn[0].senderKey,inputs[1].priorSources.find(x=>x.role==='user').senderKey);
  for(const other of [event('three','group-b'),event('four','group-a','alice','other'),event('five','private-a','alice','bot','private')]) {await store.context.forQQ(other).saveReply('答复','complete');await until(()=>store.globalContext.counts(qqKeys(other).conversationId).done===1);assert.equal(store.globalContext.entries(qqKeys(other).conversationId).length,1);}
  assert.equal(store.globalContext.entries('web:default').length,0);
  for(const status of ['pending','failed','unknown']) {const msg=event(status);await store.context.forQQ(msg).saveReply('不可用',status);}assert.equal(store.globalContext.jobs(owner).length,2);

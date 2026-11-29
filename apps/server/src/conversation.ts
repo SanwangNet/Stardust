@@ -1,5 +1,5 @@
 import { migrateHistoryProvenance, recordQQ } from "./history-provenance.js";
-import { ContextService, prepareQQContext, type WebContextHandle } from "./context-service.js";
+import { ContextService, prepareQQContext, modelMemories, type WebContextHandle } from "./context-service.js";
 import { ContextAccessPolicy } from "./context-access-policy.js";
 import { resolveIdentity } from "./identity-resolver.js";
 import type { ChannelMessage } from "./channel.js";
@@ -100,6 +100,9 @@ export class ConversationService {
   }
   readRecentContext(id: string) {
     return this.messages(id).filter((message) => message.status === "complete").map(({ role, content, sequence }) => ({ role, content, sequence }));
+  }
+  readWebMemories(id:string) {
+    return modelMemories(this.db,this.globalContext.entriesForContext(WEB_CONTEXT_OWNER,{channelId:'web',scopeId:WEB_CONTEXT_OWNER,conversationId:id}));
   }
   rename(id: string, title: string): Conversation {
     if (typeof title !== "string" || !title.trim() || title.length > 120) throw new Error("INVALID_INPUT");

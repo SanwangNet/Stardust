@@ -17,6 +17,7 @@ function seed(store,msg,topic,content) {
 }
 
 for(const mode of ['memory','file']) test(`QQ memory is scoped, selected and member identifiers are protected (${mode})`,async t=>{
+ const oldUnified=process.env.STARDUST_UNIFIED_MEMORY;process.env.STARDUST_UNIFIED_MEMORY='0';t.after(()=>{if(oldUnified===undefined)delete process.env.STARDUST_UNIFIED_MEMORY;else process.env.STARDUST_UNIFIED_MEMORY=oldUnified;});
  const dir=mkdtempSync(join(tmpdir(),'qq-context-memory-')),path=mode==='memory'?':memory:':join(dir,'db.sqlite');const store=new ConversationService({chatContext:async()=>''},path);
  t.after(()=>{store.close();rmSync(dir,{recursive:true,force:true});});
  const old=event('old','猫原始消息'),id=seed(store,old,'猫','sender-alice 说猫喜欢吃鱼，sender-bob 说猫喜欢睡觉；bot-secret group-secret');
@@ -65,6 +66,7 @@ test('local management lists QQ scopes, entries and jobs without granting model 
  app.listen(0,'127.0.0.1');await once(app,'listening');t.after(async()=>{app.closeAllConnections();await new Promise(r=>app.close(r));rmSync(dir,{recursive:true,force:true});});const origin=`http://127.0.0.1:${app.address().port}`;
  const scopes=await (await fetch(`${origin}/api/v1/global-context/scopes`)).json();assert.ok(scopes.scopes.some(scope=>scope.id===owner && scope.conversationType==='group'));
  const data=await (await fetch(`${origin}/api/v1/global-context?scope=${owner}`)).json();assert.equal(data.entries[0].content,'管理可见的猫');
+ const all=await (await fetch(`${origin}/api/v1/global-context?scope=all`)).json();assert.ok(all.entries.some(entry=>entry.owner===owner && entry.content==='管理可见的猫'));
  const jobs=await (await fetch(`${origin}/api/v1/global-context/jobs?scope=${owner}`)).json();assert.equal(jobs.jobs.length,1);
  assert.equal((await fetch(`${origin}/api/v1/global-context?scope=other`)).status,404);assert.equal((await fetch(`${origin}/api/v1/global-context?scope=${owner}`,{headers:{origin:'https://evil.test'}})).status,403);
  assert.deepEqual(store.globalContext.entries('web:default',{channelId:'web',scopeId:'web:default'}),[]);

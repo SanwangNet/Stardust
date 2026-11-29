@@ -25,8 +25,9 @@ test("draft CAS, validation, atomic publish and restart recovery", async () => {
 });
 
 test("authorized Web publish changes next request but not draft or in-flight request", async t => {
-  const env = ["STARDUST_WEB_CONTEXT_FLOW", "STARDUST_WEB_TOOL_FLOW", "STARDUST_FLOW_EDITOR", "STARDUST_ADMIN_TOKEN"], previous = env.map(k => process.env[k]);
+  const env = ["STARDUST_WEB_CONTEXT_FLOW", "STARDUST_WEB_TOOL_FLOW", "STARDUST_FLOW_EDITOR", "STARDUST_ADMIN_TOKEN", "STARDUST_UNIFIED_MEMORY"], previous = env.map(k => process.env[k]);
   process.env.STARDUST_WEB_CONTEXT_FLOW = "1"; process.env.STARDUST_WEB_TOOL_FLOW = "1"; process.env.STARDUST_FLOW_EDITOR = "0"; delete process.env.STARDUST_ADMIN_TOKEN;
+  process.env.STARDUST_UNIFIED_MEMORY='0';
   const dir = mkdtempSync(join(tmpdir(), "stardust-flow-http-")), flow = new FlowPublication(join(dir, "flows.json"));
   const contexts = [], toolsSeen = [], searches = []; let globalReads = 0, recentReads = 0, hold, entered;
   const model = { chatContext: async () => "unused", chatWithTools: async (messages, tools) => {
@@ -37,6 +38,7 @@ test("authorized Web publish changes next request but not draft or in-flight req
   const store = new ConversationService(model, ":memory:");
   const recent = store.readRecentContext.bind(store); store.readRecentContext = async id => { recentReads++; if (hold) { entered?.(); await hold; } return recent(id); };
   store.globalContext.entries = () => { globalReads++; return [{ id: "g", topic: "猫", content: "猫在窗台", sources: [] }]; };
+  store.globalContext.validMemoryEvidence = () => true; // This fixture substitutes the memory provider entirely.
   store.searchHistory = () => { searches.push(true); return []; };
   const extensions = { restore: async () => {}, shutdown: async () => {}, availableTools: () => [], availableTargets: () => [] };
   const server = createStardustServer({ setupService: { getInitializationState: () => ({ initialized: true }) }, extensionManager: extensions, modelService: model, conversationService: store, flowPublication: flow });

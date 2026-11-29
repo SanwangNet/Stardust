@@ -1,6 +1,6 @@
 type Source = { conversationId: string; startSequence: number; endSequence: number };
-type Entry = { topic: string; content: string; updatedAt: string; version: number; sources: Source[] };
-type Job = { id: number; conversationId: string; startSequence: number; endSequence: number; status: string; attempts: number; updatedAt: string; lastError: string | null; outcome: string | null };
+type Entry = { owner:string; topic: string; content: string; updatedAt: string; version: number; sources: Source[] };
+type Job = { id: number; owner:string; conversationId: string; startSequence: number; endSequence: number; status: string; attempts: number; updatedAt: string; lastError: string | null; outcome: string | null };
 type Counts = Record<string, number>;
 
 export function initializeGlobalContextUI(): void {
@@ -27,8 +27,9 @@ export function initializeGlobalContextUI(): void {
     try {
       const available=await request<{scopes:{id:string;conversationType:string|null}[]}>("/api/v1/global-context/scopes");
       const selected=scope.value || 'web:default';
-      scope.replaceChildren(new Option('Web 记忆','web:default'),...available.scopes.map(item=>new Option(`QQ ${item.conversationType==='group'?'群聊':item.conversationType==='private'?'私聊':'会话'} · ${item.id.slice(0,12)}`,item.id)));
+      scope.replaceChildren(new Option('全局记忆','all'),new Option('Web 记忆','web:default'),...available.scopes.map(item=>new Option(`QQ ${item.conversationType==='group'?'群聊':item.conversationType==='private'?'私聊':'会话'} · ${item.id.slice(0,12)}`,item.id)));
       scope.value=selected; if(!scope.value) scope.value='web:default';
+      element<HTMLButtonElement>('global-clear').disabled=scope.value==='all';
       const query=`?scope=${encodeURIComponent(scope.value)}`;
       const [context, work] = await Promise.all([
         request<{ owner: string; entries: Entry[]; counts: Counts; lastCompletedAt: string | null }>(`/api/v1/global-context${query}`),
@@ -44,7 +45,7 @@ export function initializeGlobalContextUI(): void {
         const card = document.createElement("article"); card.className = "global-context-card";
         const heading = document.createElement("h3"); heading.textContent = entry.topic;
         const body = paragraph(entry.content); body.className = "global-context-text";
-        const meta = paragraph(`更新于 ${time(entry.updatedAt)} · 修订 ${entry.version}`); meta.className = "model-note";
+        const meta = paragraph(`来源范围 ${entry.owner==='web:default'?'Web':entry.owner} · 更新于 ${time(entry.updatedAt)} · 修订 ${entry.version}`); meta.className = "model-note";
         card.append(heading, body, meta);
         if (entry.sources.length) {
           const detail = document.createElement("details");
@@ -63,7 +64,7 @@ export function initializeGlobalContextUI(): void {
         row.append(detail);
         if (job.status === "failed") {
           const retry = document.createElement("button"); retry.type = "button"; retry.className = "setup-secondary"; retry.textContent = "重试";
-          retry.addEventListener("click", () => { retry.disabled = true; void request(`/api/v1/global-context/jobs/${job.id}/retry${query}`, "POST", {}).then(() => refresh()).catch(() => { feedback.textContent = "任务重试失败。"; retry.disabled = false; }); });
+          retry.addEventListener("click", () => { retry.disabled = true; void request(`/api/v1/global-context/jobs/${job.id}/retry?scope=${encodeURIComponent(job.owner)}`, "POST", {}).then(() => refresh()).catch(() => { feedback.textContent = "任务重试失败。"; retry.disabled = false; }); });
           row.append(retry);
         }
         jobs.append(row);

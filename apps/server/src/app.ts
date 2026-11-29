@@ -547,6 +547,11 @@ export function createStardustServer(options: AppOptions = {}): Server {
         const store = (await openConversations()).globalContext;
         if (pathname === "/api/v1/global-context/scopes" && request.method === "GET") { sendJson(response,200,{scopes:store.qqScopesForAdministration()});return; }
         const owner=new URL(request.url ?? '/', 'http://localhost').searchParams.get('scope') ?? WEB_CONTEXT_OWNER;
+        if(owner==='all' && request.method==='GET') {
+          const jobs=store.allJobsForAdministration(),counts:Record<string,number>={pending:0,processing:0,done:0,failed:0};for(const job of jobs) counts[job.status]=(counts[job.status] ?? 0)+1;
+          if(pathname==='/api/v1/global-context') {sendJson(response,200,{owner,entries:store.allEntriesForAdministration(),counts,lastCompletedAt:jobs.find(job=>job.status==='done')?.updatedAt ?? null});return;}
+          if(pathname==='/api/v1/global-context/jobs') {sendJson(response,200,{jobs,counts});return;}
+        }
         if(owner!==WEB_CONTEXT_OWNER && !store.qqScopesForAdministration().some(scope=>scope.id===owner)) {sendJson(response,404,{error:'NOT_FOUND'});return;}
         if (pathname === "/api/v1/global-context" && request.method === "GET") { sendJson(response, 200, { owner, entries: store.entries(owner), counts: store.counts(owner), lastCompletedAt: store.lastCompletedAt(owner) }); return; }
         if (pathname === "/api/v1/global-context/jobs" && request.method === "GET") { sendJson(response, 200, { jobs: store.jobs(owner), counts: store.counts(owner) }); return; }

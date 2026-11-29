@@ -61,6 +61,7 @@ test("invalid required connection, provider errors and cancellation never fall b
 });
 
 test("actual Web request obeys rewired graph, scoped reads, errors and reconnection", async (t) => {
+  const oldUnified=process.env.STARDUST_UNIFIED_MEMORY;process.env.STARDUST_UNIFIED_MEMORY='0';t.after(()=>{if(oldUnified===undefined)delete process.env.STARDUST_UNIFIED_MEMORY;else process.env.STARDUST_UNIFIED_MEMORY=oldUnified;});
   const root = mkdtempSync(join(tmpdir(), "stardust-web-flow-")), path = join(root, "conversation.sqlite");
   const calls = [], flow = builtInWebContextFlow();
   const model = { chatContext: async () => { throw Error("unexpected plain model"); }, chatWithTools: async messages => { calls.push(structuredClone(messages)); return { content: "答复", toolCalls: [] }; } };
@@ -68,7 +69,10 @@ test("actual Web request obeys rewired graph, scoped reads, errors and reconnect
   const db = new DatabaseSync(path);
   const insert = db.prepare("INSERT INTO global_context_entries (id,owner,topic,content,created_at,updated_at,version) VALUES (?,?,?,?,?,?,1)");
   insert.run("web-entry", "web:default", "猫", "猫全局记忆", "2026", "2026");
-  insert.run("qq-entry", "unbound:qq", "猫", "猫私密QQ记忆", "2026", "2026"); db.close();
+  insert.run("qq-entry", "unbound:qq", "猫", "猫私密QQ记忆", "2026", "2026");
+  const evidence=store.create('来源'),messageId=randomUUID();
+  db.prepare("INSERT INTO messages(id,conversation_id,role,content,created_at,status,request_id) VALUES(?,?,'user','来源资料','2026','complete',?)").run(messageId,evidence.id,randomUUID());
+  db.prepare("INSERT INTO global_context_message_sources(entry_id,message_id) VALUES('web-entry',?)").run(messageId);db.close();
   const recentIds = [], owners = [], originalMessages = store.messages.bind(store), originalEntries = store.globalContext.entries.bind(store.globalContext);
   store.messages = (...args) => { recentIds.push(args[0]); return originalMessages(...args); };
   store.globalContext.entries = (owner, request) => { owners.push(owner); return originalEntries(owner, request); };

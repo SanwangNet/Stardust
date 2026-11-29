@@ -85,6 +85,7 @@ test('subjects, evidence and visibility remain separate, with conservative multi
 });
 
 test('real Web model request loads only allowed memories through the handle', async t=>{
+ const oldUnified=process.env.STARDUST_UNIFIED_MEMORY;process.env.STARDUST_UNIFIED_MEMORY='0';t.after(()=>{if(oldUnified===undefined)delete process.env.STARDUST_UNIFIED_MEMORY;else process.env.STARDUST_UNIFIED_MEMORY=oldUnified;});
  const root=mkdtempSync(join(tmpdir(),'memory-web-')),path=join(root,'db.sqlite'),calls=[];
  const model={chatContext:async()=> '答复',chatWithTools:async messages=>{calls.push(structuredClone(messages));return {content:'答复',toolCalls:[]};}};
  const store=new ConversationService(model,path),src=store.create(),target=store.create();await store.submit(src.id,randomUUID(),'猫的来源');

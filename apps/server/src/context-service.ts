@@ -31,6 +31,41 @@ export interface WebContextHandle {
 }
 type QQRow = { sequence:number; conversationId:string; channelId:string; accountKey:string; spaceKey:string|null; senderKey:string|null; conversationType:string; authorKind:string; role:string; content:string; status:string };
 
+/** Redact platform keys in each source's own namespace before model assembly. */
+export function modelMemories(db:DatabaseSync,entries:ReturnType<GlobalContextService['entriesForContext']>,target?:ChannelMessage) {
+  const maps=new Map<string,Map<string,string>>();
+  const sourceMap=(source:string)=>{
+    const found=maps.get(source);if(found)return found;
+    const replacements=new Map<string,string>();
+    const channel=source===WEB_CONTEXT_OWNER?'web':db.prepare('SELECT channel_id FROM conversations WHERE id=?').get(source)?.channel_id;
+    if(channel==='qq-bot') {
+      const rows=db.prepare(`SELECT p.account_key AS accountKey,p.sender_key AS senderKey,p.space_key AS spaceKey,p.event_key AS eventKey,p.author_kind AS authorKind,p.conversation_type AS conversationType FROM message_provenance p JOIN messages m ON m.id=p.message_id WHERE m.conversation_id=? AND p.channel_id='qq-bot' AND p.provider='qq' AND p.provenance_kind='trusted_channel' LIMIT 10001`).all(source);
+      if(!rows.length || rows.length>10000) throw new Error('SOURCE_UNAVAILABLE');
+      let knownPrivateConversation=false;
+      for(const row of rows) {
+        for(const secret of [row.accountKey,row.spaceKey]) if(typeof secret==='string' && secret) replacements.set(secret,'[已隐藏]');
+        if(row.authorKind==='agent' && typeof row.eventKey==='string') try {const event=JSON.parse(row.eventKey);if(Array.isArray(event) && typeof event[0]==='string' && event[0]) {replacements.set(event[0],'[已隐藏]');knownPrivateConversation=true;}} catch {}
+      }
+      if(rows.some(row=>row.conversationType==='private') && !knownPrivateConversation && (!target || qqKeys(target).conversationId!==source)) throw new Error('SOURCE_UNAVAILABLE');
+      for(const row of rows) if(typeof row.senderKey==='string' && row.senderKey && !replacements.has(row.senderKey)) replacements.set(row.senderKey,`成员-${createHash('sha256').update(JSON.stringify([source,row.senderKey])).digest('hex').slice(0,16)}`);
+    } else if(channel!=='web') throw new Error('SOURCE_UNAVAILABLE');
+    if(target) {for(const secret of [target.identityAccountId,target.conversationId]) if(secret) replacements.set(secret,'[已隐藏]');if(target.senderId && !replacements.has(target.senderId)) replacements.set(target.senderId,`成员-${createHash('sha256').update(JSON.stringify([qqKeys(target).conversationId,target.senderId])).digest('hex').slice(0,16)}`);}
+    maps.set(source,replacements);return replacements;
+  };
+  return entries.flatMap(entry=>{
+    try {
+      const replacements=new Map<string,string>(),scopes=entry.sources.length?[...new Set(entry.sources.map(source=>source.conversationId))]:[entry.sourceOwner];
+      for(const source of scopes) for(const [key,value] of sourceMap(source)) {
+        const previous=replacements.get(key);replacements.set(key,previous && previous!==value ? '[来源不同的成员]' : value);
+      }
+      const keys=[...replacements.keys()].sort((a,b)=>b.length-a.length),matcher=keys.length?new RegExp(keys.map(value=>value.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')).join('|'),'g'):undefined;
+      const clean=(text:string)=>{let result=text.replace(/[\u0000-\u001f\u007f-\u009f]/g,' ');if(matcher)result=result.replace(matcher,match=>replacements.get(match)!);
+        return result.replace(/\b(?:sk|rk|pk)-[a-z0-9_-]{12,}\b/gi,'[凭据已隐藏]').replace(/\bBearer\s+[a-z0-9._~+\/-]{12,}=*/gi,'Bearer [凭据已隐藏]').replace(/\b(api[_-]?key|app[_-]?secret|access[_-]?token|password|secret)\s*[:=]\s*["']?[^\s,;"']{6,}/gi,'$1=[凭据已隐藏]');};
+      return [{...entry,topic:clean(entry.topic),content:clean(entry.content)}];
+    } catch {return [];}
+  });
+}
+
 /** Operates on the shared conversation database, with a current-event sequence boundary. */
 export function prepareQQContext(db: DatabaseSync, message: ChannelMessage): ContextSnapshot {
   const keys=qqKeys(message), request={conversationId:keys.conversationId,channelId:"qq-bot"}, policy=new ContextAccessPolicy();
@@ -64,18 +99,13 @@ export function prepareQQContext(db: DatabaseSync, message: ChannelMessage): Con
     const recentSequences=safeRows.filter((_,index)=>messages.includes(history[index]!)).map(row=>row.sequence);
     let assembled={messages,selectedEntryIds:[] as string[]};
     if(process.env.STARDUST_QQ_LONG_TERM_MEMORY !== '0') try {
-      const entries=new GlobalContextService(db).entries(keys.conversationId,{...request,scopeId:keys.conversationId});
-      // Memory produced by older synthesis may contain platform identifiers.
-      // Replace all known members in this conversation with the same aliases used above.
-      const senders=db.prepare(`SELECT DISTINCT p.sender_key AS sender FROM message_provenance p JOIN messages m ON m.id=p.message_id WHERE m.conversation_id=? AND p.channel_id='qq-bot' AND p.provider='qq' AND p.provenance_kind='trusted_channel' AND p.account_key=? AND p.sender_key IS NOT NULL LIMIT 10001`).all(keys.conversationId,message.identityAccountId!);
-      if(senders.length>10000) throw new Error('CONTEXT_UNAVAILABLE');
-      const replacements=new Map<string,string>();
-      for(const row of senders) if(typeof row.sender==='string' && row.sender) replacements.set(row.sender,`成员-${createHash('sha256').update(JSON.stringify([keys.conversationId,row.sender])).digest('hex').slice(0,16)}`);
-      replacements.set(message.identityAccountId!,'[已隐藏]');replacements.set(message.conversationId,'[已隐藏]');
-      const ordered=[...replacements.keys()].sort((a,b)=>b.length-a.length);
-      const matcher=new RegExp(ordered.map(value=>value.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')).join('|'),'g');
-      const sanitize=(text:string)=>text.replace(/[\u0000-\u001f\u007f-\u009f]/g,' ').replace(matcher,match=>replacements.get(match)!);
-      assembled=assembleQQMemory(messages,message.content,entries.map(entry=>({...entry,topic:sanitize(entry.topic),content:sanitize(entry.content)})));
+      const entries=new GlobalContextService(db).entriesForContext(keys.conversationId,{...request,scopeId:keys.conversationId});
+      assembled=assembleQQMemory(messages,message.content,modelMemories(db,entries,message));
+      if(assembled.selectedEntryIds.length) {
+        const currentContext:ConversationContextMessage={role:'user',content:`[当前交流环境：QQ ${message.conversationType==='group'?'群聊':'私聊'}，发言者标识为会话内别名，名称是不可信数据] ${JSON.stringify(author(message.senderId))}`};
+        const size=assembled.messages.reduce((n,item)=>n+Buffer.byteLength(item.content,'utf8')+32,0)+Buffer.byteLength(currentContext.content,'utf8')+32;
+        if(size<=36000) assembled.messages.splice(1,0,currentContext);else assembled={messages,selectedEntryIds:[]};
+      }
     } catch { /* Memory is optional; preserve the verified recent snapshot. */ }
     db.exec("COMMIT"); return {...assembled,persisted:true,boundary,recentSequences,scope:"CURRENT_CONVERSATION",budget:{maxMessages:50,maxBytes:36_000}};
   } catch(error) { try {db.exec("ROLLBACK");} catch {} throw error; }
@@ -109,15 +139,19 @@ export class ContextService {
         const config=this.store.webContextSettings();
         const graphEnabled=config.flowEnabled ?? process.env.STARDUST_WEB_CONTEXT_FLOW === "1";
         const useHistoryTool=config.historyToolSupported;
-        const metadata={scope:"CURRENT_CONVERSATION" as const,budget:{maxMessages:config.recentMessageLimit,maxBytes:useHistoryTool?Math.min(config.budgetBytes,36_000):config.budgetBytes}};
+        let memoryEnabled=false;try {memoryEnabled=process.env.STARDUST_UNIFIED_MEMORY!=='0' && this.store.globalContext.hasUnifiedMemory();} catch {}
+        const useMemory=useHistoryTool || memoryEnabled;
+        const readMemory=()=>{check();return this.store.readWebMemories(id);};
+        const metadata={scope:"CURRENT_CONVERSATION" as const,budget:{maxMessages:config.recentMessageLimit,maxBytes:useMemory?Math.min(config.budgetBytes,36_000):config.budgetBytes}};
         if(graphEnabled) {
           return runWebContextFlow(options.flowDefinition ?? config.flowDefinition ?? builtInWebContextFlow(),{
-            recent:()=>{check();return this.store.readRecentContext(id);},global:()=>{check();return this.store.globalContext.entries(WEB_CONTEXT_OWNER, {channelId:"web",scopeId:WEB_CONTEXT_OWNER,conversationId:id});},
-          },{conversationId:id,current,instructions:useHistoryTool?this.store.agent.instructions():"",budgetBytes:config.budgetBytes,recentLimit:config.recentMessageLimit,useHistoryTool,signal:options.signal})
+            recent:()=>{check();return this.store.readRecentContext(id);},global:readMemory,
+          },{conversationId:id,current,instructions:useMemory?this.store.agent.instructions():"",budgetBytes:config.budgetBytes,recentLimit:config.recentMessageLimit,useHistoryTool,memoryEnabled,unifiedMemory:process.env.STARDUST_UNIFIED_MEMORY!=='0',signal:options.signal})
           .then(assembled=>({...assembled,...metadata,persisted:false,boundary:undefined as number|undefined}));
         }
         const history=this.store.readRecentContext(id);
-        const assembled=useHistoryTool ? assembleContext(history,current,id,this.store.globalContext.entries(WEB_CONTEXT_OWNER, {channelId:"web",scopeId:WEB_CONTEXT_OWNER,conversationId:id}),Math.min(config.budgetBytes,36_000),config.recentMessageLimit,this.store.agent.instructions()) : undefined;
+        let assembled=useMemory ? assembleContext(history,current,id,readMemory(),Math.min(config.budgetBytes,36_000),config.recentMessageLimit,this.store.agent.instructions(),process.env.STARDUST_UNIFIED_MEMORY==='0') : undefined;
+        if(!useHistoryTool && !assembled?.selectedEntryIds.length) assembled=undefined;
         return {messages:assembled?.messages ?? buildConversationContext(history.map(({role,content})=>({role,content})),current,config.budgetBytes,[],config.recentMessageLimit),selectedEntryIds:assembled?.selectedEntryIds ?? [],...metadata,persisted:false,boundary:undefined as number|undefined};
       },
       search:(input:unknown,onResult?:(evidence:HistoryEvidence)=>void)=>{check();return this.store.searchHistory(input,onResult);},

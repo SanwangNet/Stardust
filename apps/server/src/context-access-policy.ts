@@ -12,6 +12,10 @@ export class ContextAccessPolicy {
     if (memory.visibility === "conversation" && !!request.channelId && request.channelId === memory.visibilityChannelId && !!request.conversationId && request.conversationId === memory.visibilityConversationId) return "allow";
     return "deny";
   }
+  evaluateUnifiedMemory(request:{channelId?:string;scopeId?:string;conversationId?:string},memory:{visibility:string;subjectStatus?:string}):"allow"|"deny" {
+    const trusted=this.evaluateWebHistory(request)==='allow' || (request.channelId==='qq-bot' && !!request.conversationId && request.scopeId===request.conversationId);
+    return trusted && memory.visibility!=='none' && memory.subjectStatus!=='needs_review' ? 'allow' : 'deny';
+  }
   /** The trusted local Web control plane retains its established Web-only search scope. */
   evaluateWebHistory(request: { channelId?: string; scopeId?: string }): "allow" | "deny" {
     return request.channelId === "web" && request.scopeId === "web:default" ? "allow" : "deny";
