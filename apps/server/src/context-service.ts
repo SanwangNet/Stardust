@@ -117,7 +117,7 @@ export class ContextService {
     return new Promise((resolve,reject)=>{
       let worker:Worker; try {worker=new Worker(new URL("./context-worker.js",import.meta.url),{workerData:{path:this.store.databasePath,message,operation,reply,status}});} catch {reject(new Error("CONTEXT_UNAVAILABLE"));return;}
       this.workers.add(worker); let done=false;
-      const finish=(ok:boolean,value?:unknown)=>{if(done)return;done=true;clearTimeout(timer);signal?.removeEventListener("abort",abort);this.workers.delete(worker);void worker.terminate().catch(()=>{});ok?resolve(value):reject(new Error("CONTEXT_UNAVAILABLE"));};
+      const finish=(ok:boolean,value?:unknown)=>{if(done)return;done=true;clearTimeout(timer);signal?.removeEventListener("abort",abort);this.workers.delete(worker);void worker.terminate().catch(()=>{});if(ok && operation==='reply') this.store.globalContext.wake();ok?resolve(value):reject(new Error("CONTEXT_UNAVAILABLE"));};
       const abort=()=>finish(false),timer=setTimeout(()=>finish(false),2000);
       signal?.addEventListener("abort",abort,{once:true});if(signal?.aborted)abort();
       worker.once("message",(result:{ok:boolean;value?:unknown})=>finish(result.ok,result.value));worker.once("error",()=>finish(false));worker.once("exit",()=>finish(false));

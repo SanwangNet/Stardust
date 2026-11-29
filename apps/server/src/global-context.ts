@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type { HistoryEvidence } from "./history-search.js";
 import { ContextAccessPolicy } from "./context-access-policy.js";
@@ -292,7 +292,7 @@ export class GlobalContextService {
   /** Internal evidence: original author and provenance, never inferred from summary text. */
   memorySources(entryId:string) {
     return this.db.prepare(`SELECT m.id AS messageId,m.conversation_id AS conversationId,m.sequence,m.role,m.created_at AS createdAt,
-      p.channel_id AS channelId,p.conversation_type AS conversationType,p.author_kind AS authorKind,p.provenance_kind AS provenanceKind,p.identity_id AS identityId,p.space_id AS spaceId
+      p.channel_id AS channelId,p.conversation_type AS conversationType,p.author_kind AS authorKind,p.provenance_kind AS provenanceKind,p.identity_id AS identityId,p.space_id AS spaceId,p.account_key AS accountKey,p.sender_key AS senderKey,p.event_key AS eventKey
       FROM messages m LEFT JOIN message_provenance p ON p.message_id=m.id WHERE m.id IN (
         SELECT message_id FROM global_context_message_sources WHERE entry_id=?
         UNION SELECT m2.id FROM global_context_sources s JOIN messages m2 ON m2.conversation_id=s.conversation_id AND m2.sequence BETWEEN s.start_sequence AND s.end_sequence WHERE s.entry_id=?
@@ -346,6 +346,82 @@ export class GlobalContextService {
     this.timer = setTimeout(() => { this.timer = undefined; void this.process().catch(() => { this.running = false; this.active = false; }); }, delay);
     this.timer.unref();
   }
+  private qqTurn(job:Job) {
+    const rows=this.db.prepare(`SELECT m.id,m.sequence,m.role,m.content,m.created_at AS createdAt,m.status,m.request_id AS requestId,
+      c.id AS conversationId,c.scope_id AS scopeId,c.channel_id AS conversationChannel,
+      p.channel_id AS channelId,p.provider,p.conversation_type AS conversationType,p.author_kind AS authorKind,
+      p.provenance_kind AS provenanceKind,p.account_key AS accountKey,p.sender_key AS senderKey,p.space_key AS spaceKey,p.event_key AS eventKey
+      FROM messages m JOIN conversations c ON c.id=m.conversation_id JOIN message_provenance p ON p.message_id=m.id
+      WHERE c.id=? AND m.request_id=? ORDER BY m.sequence`).all(job.conversationId,job.requestId);
+    if(rows.length!==2) throw new Error('SOURCE_UNAVAILABLE');
+    const u=rows[0]!,a=rows[1]!;
+    const hash=(...parts:string[])=>createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+    let event:unknown; try {event=JSON.parse(String(a.eventKey));} catch {throw new Error('SOURCE_UNAVAILABLE');}
+    if (!Array.isArray(event) || event.length!==2 || event.some(x=>typeof x!=='string' || !x) ||
+      !['group','private'].includes(String(u.conversationType)) || typeof u.accountKey!=='string' || !u.accountKey || typeof u.senderKey!=='string' || !u.senderKey ||
+      u.eventKey!==job.requestId || hash(String(u.conversationType),event[0],event[1])!==job.requestId ||
+      hash('qq',u.accountKey,String(u.conversationType),event[0])!==job.conversationId ||
+      (u.conversationType==='group' ? u.spaceKey!==event[0] : u.spaceKey!==null) ||
+      rows.some(r=>r.conversationId!==job.conversationId || r.scopeId!==job.owner || job.owner!==job.conversationId || r.conversationChannel!=='qq-bot' || r.channelId!=='qq-bot' || r.provider!=='qq' || r.provenanceKind!=='trusted_channel' || r.status!=='complete' || r.accountKey!==u.accountKey || r.conversationType!==u.conversationType || r.spaceKey!==u.spaceKey) ||
+      u.role!=='user' || u.authorKind!=='platform_user' || a.role!=='assistant' || a.authorKind!=='agent' || Number(u.sequence)!==job.startSequence || Number(a.sequence)!==job.endSequence) throw new Error('SOURCE_UNAVAILABLE');
+    return rows;
+  }
+  private async processQQ(job:Job):Promise<void> {
+    const turn=this.qqTurn(job), scope=JSON.stringify(['conversation',null,null,job.conversationId,'conversation',job.conversationId,null]);
+    const readEntries=()=>this.db.prepare(`SELECT e.id,e.owner,e.topic,e.content,e.created_at AS createdAt,e.updated_at AS updatedAt,e.version,e.scope_key AS scopeKey,
+      s.subject_kind AS subjectKind,s.conversation_id AS subjectId,s.visibility,s.visibility_conversation_id AS visibilityId
+      FROM global_context_entries e JOIN global_context_scope s ON s.entry_id=e.id WHERE e.owner=? AND e.scope_key=? ORDER BY e.id`).all(job.owner,scope);
+    const candidates=readEntries();
+    const allowed=candidates.filter(e=>e.subjectKind==='conversation' && e.subjectId===job.conversationId && e.visibility==='conversation' && e.visibilityId===job.conversationId) as unknown as Entry[];
+    const existing=relevantEntries(allowed,String(turn[0]!.content));
+    const readSources=()=>this.db.prepare(`SELECT ms.entry_id AS entryId,m.id,m.sequence,m.role,m.content,m.status,m.request_id AS requestId,
+      p.channel_id AS channelId,p.provider,p.provenance_kind AS provenanceKind,p.author_kind AS authorKind,p.account_key AS accountKey,p.sender_key AS senderKey,p.event_key AS eventKey
+      FROM global_context_message_sources ms JOIN messages m ON m.id=ms.message_id JOIN message_provenance p ON p.message_id=m.id
+      JOIN global_context_entries e ON e.id=ms.entry_id JOIN global_context_scope s ON s.entry_id=e.id
+      WHERE e.owner=? AND e.scope_key=? AND s.subject_kind='conversation' AND s.conversation_id=? AND s.visibility='conversation' AND s.visibility_conversation_id=? ORDER BY ms.entry_id,m.sequence`).all(job.owner,scope,job.conversationId,job.conversationId);
+    const sources=readSources();
+    const validateSources=()=>{for (const source of sources) {
+      const pair=this.db.prepare(`SELECT u.sequence AS startSequence,a.sequence AS endSequence FROM messages u JOIN messages a ON a.conversation_id=u.conversation_id AND a.request_id=u.request_id AND a.role='assistant' WHERE u.conversation_id=? AND u.request_id=? AND u.role='user'`).get(job.conversationId,String(source.requestId));
+      if(!pair || !this.qqTurn({...job,requestId:String(source.requestId),startSequence:Number(pair.startSequence),endSequence:Number(pair.endSequence)}).some(row=>row.id===source.id)) throw new Error('SOURCE_UNAVAILABLE');
+    }};
+    validateSources();
+    for(let i=existing.length-1;i>=0;i--) if(!sources.some(source=>source.entryId===existing[i]!.id)) existing.splice(i,1);
+    const priorSources=sources.filter(s=>existing.some(e=>e.id===s.entryId)).slice(-8).map(s=>({topic:existing.find(e=>e.id===s.entryId)?.topic,role:s.role,senderKey:s.senderKey,content:String(s.content).slice(0,480),messageId:s.id}));
+    const currentTurn=turn.map(r=>({messageId:r.id,platformMessageId:r.role==='user'?JSON.parse(String(turn[1]!.eventKey))[1]:undefined,role:r.role,senderKey:r.senderKey,content:r.content,createdAt:r.createdAt}));
+    const serialize=()=>JSON.stringify({existing:existing.map(({id:_id,...e})=>e),turn:currentTurn,priorSources});
+    let input=serialize();
+    while(Buffer.byteLength(input,'utf8')>28000 && (priorSources.length || existing.length)) {if(priorSources.length) priorSources.pop();else existing.pop();input=serialize();}
+    if(Buffer.byteLength(input,'utf8')>28000) throw new Error('INPUT_TOO_LARGE');
+    const output=await this.model!.synthesizeGlobalContext(synthesisPrompt+'\nQQ群中 senderKey 标识不同发言者，严禁混淆。只把用户明确陈述或确认归属于对应发言者，助手内容仅为助手所说。',input,AbortSignal.any([this.controller!.signal,AbortSignal.timeout(60000)]));
+    if(!this.active) return;
+    const updates=validateOutput(output), now=new Date().toISOString();
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      if(!this.db.prepare("SELECT 1 FROM synthesis_jobs WHERE id=? AND owner=? AND status='processing'").get(job.id,job.owner)) {this.db.exec('COMMIT');return;}
+      if(JSON.stringify(this.qqTurn(job))!==JSON.stringify(turn) || JSON.stringify(readEntries())!==JSON.stringify(candidates) || JSON.stringify(readSources())!==JSON.stringify(sources)) throw new Error('EVIDENCE_CHANGED');
+      validateSources();
+      if(candidates.length+updates.filter(u=>!candidates.some(e=>e.topic===u.topic)).length>200) throw new Error('ENTRY_LIMIT');
+      for(const update of updates) {
+        const candidate=candidates.find(e=>e.topic===update.topic);
+        let id:string;
+        if(candidate) {
+          if(!existing.some(e=>e.id===candidate.id)) throw new Error('EVIDENCE_CHANGED');
+          id=String(candidate.id);
+          this.db.prepare('INSERT INTO global_context_revisions(entry_id,version,content,updated_at) SELECT id,version,content,updated_at FROM global_context_entries WHERE id=?').run(id);
+          this.db.prepare('UPDATE global_context_entries SET content=?,updated_at=?,version=version+1 WHERE id=?').run(update.content,now,id);
+        } else {
+          id=randomUUID();
+          this.db.prepare('INSERT INTO global_context_entries(id,owner,topic,content,created_at,updated_at,version,scope_key) VALUES(?,?,?,?,?,?,1,?)').run(id,job.owner,update.topic,update.content,now,now,scope);
+        }
+        const evidenceIds=new Set(turn.map(r=>String(r.id)));
+        if(!candidate) for(const source of sources) if(existing.some(entry=>entry.id===source.entryId)) evidenceIds.add(String(source.id));
+        this.checkMemorySources(job.owner,{kind:'conversation',conversationId:job.conversationId},[...evidenceIds]);
+        for(const messageId of evidenceIds) this.db.prepare('INSERT OR IGNORE INTO global_context_message_sources(entry_id,message_id) VALUES(?,?)').run(id,messageId);
+      }
+      this.db.prepare("UPDATE synthesis_jobs SET status='done',updated_at=?,last_error=NULL,outcome=? WHERE id=?").run(now,updates.length?'updated':'no_change',job.id);
+      this.db.exec('COMMIT');
+    } catch(error) {this.db.exec('ROLLBACK');throw error;}
+  }
   private async process(): Promise<void> {
     if (!this.active || this.running || !this.model) return;
     const now = new Date().toISOString();
@@ -356,6 +432,7 @@ export class GlobalContextService {
     this.db.prepare("UPDATE synthesis_jobs SET status = 'processing', attempts = attempts + 1, updated_at = ? WHERE id = ? AND status = 'pending'").run(now, job.id);
     this.controller = new AbortController();
     try {
+      if (this.db.prepare("SELECT 1 FROM conversations WHERE id=? AND channel_id='qq-bot'").get(job.conversationId)) { await this.processQQ(job); return; }
       const turn = this.db.prepare("SELECT m.role, m.content, m.sequence, m.created_at AS createdAt FROM messages m JOIN conversations c ON c.id = m.conversation_id WHERE m.conversation_id = ? AND c.scope_id = ? AND (? != 'web:default' OR c.channel_id='web') AND c.channel_id != 'qq-bot' AND m.request_id = ? AND m.status = 'complete' ORDER BY m.sequence").all(job.conversationId, job.owner, job.owner, job.requestId);
       if (turn.length !== 2 || turn[0]?.role !== "user" || turn[1]?.role !== "assistant" || Number(turn[0]?.sequence) !== job.startSequence || Number(turn[1]?.sequence) !== job.endSequence) throw new Error("SOURCE_UNAVAILABLE");
       const candidates = this.db.prepare("SELECT e.id, e.owner, e.topic, e.content, e.created_at AS createdAt, e.updated_at AS updatedAt, e.version FROM global_context_entries e JOIN global_context_scope s ON s.entry_id=e.id WHERE e.owner = ? AND s.subject_kind='legacy' AND s.visibility=CASE WHEN e.owner='web:default' THEN 'web_local' ELSE 'none' END AND e.scope_key=json_array('legacy',NULL,NULL,NULL,CASE WHEN e.owner='web:default' THEN 'web_local' ELSE 'none' END,NULL,NULL) ORDER BY e.updated_at DESC, e.id LIMIT 200").all(job.owner) as unknown as Entry[];
@@ -438,7 +515,7 @@ export class GlobalContextService {
       if (!this.active) return;
       const code = error instanceof Error && ["INVALID_OUTPUT", "INPUT_TOO_LARGE", "SOURCE_UNAVAILABLE", "ENTRY_LIMIT", "EVIDENCE_CHANGED"].includes(error.message) ? error.message : "SYNTHESIS_FAILED";
       const attempts = job.attempts + 1;
-      const permanent = attempts >= maxAttempts || ["INPUT_TOO_LARGE", "SOURCE_UNAVAILABLE", "ENTRY_LIMIT"].includes(code);
+      const permanent = attempts >= maxAttempts || ["INPUT_TOO_LARGE", "SOURCE_UNAVAILABLE", "ENTRY_LIMIT"].includes(code) || (code === 'EVIDENCE_CHANGED' && job.owner === job.conversationId);
       const updated = new Date();
       const next = new Date(updated.getTime() + (code === "EVIDENCE_CHANGED" ? 0 : Math.min(60_000, 5000 * 2 ** (attempts - 1)))).toISOString();
       this.db.prepare("UPDATE synthesis_jobs SET status = ?, updated_at = ?, next_attempt_at = ?, last_error = ? WHERE id = ? AND owner = ? AND status = 'processing'").run(permanent ? "failed" : "pending", updated.toISOString(), next, code, job.id, job.owner);

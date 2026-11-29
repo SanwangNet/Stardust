@@ -78,13 +78,24 @@ export function recordQQ(db: DatabaseSync, message: ChannelMessage, reply?: stri
    if (space) db.prepare("UPDATE message_provenance SET space_state='known',space_id=? WHERE message_id=?").run(space.id,mid);
   }
   if (reply !== undefined && typeof reply === 'string' && reply.trim()) {
-   const existing=db.prepare("SELECT content FROM messages WHERE conversation_id=? AND request_id=? AND role='assistant'").get(keys.conversationId,requestId);
+   const existing=db.prepare("SELECT content,status FROM messages WHERE conversation_id=? AND request_id=? AND role='assistant'").get(keys.conversationId,requestId);
    if (existing && existing.content !== reply) throw new Error('QQ_EVENT_CONFLICT');
    if (!existing) {
     const mid=randomUUID(); db.prepare("INSERT INTO messages(id,conversation_id,role,content,created_at,status,request_id) VALUES(?,?,'assistant',?,?,?,?)").run(mid,keys.conversationId,reply,now,replyStatus,requestId);
     db.prepare("UPDATE message_provenance SET channel_id='qq-bot',provider='qq',conversation_type=?,author_kind='agent',provenance_kind='trusted_channel',identity_state='not_applicable',space_state=?,account_key=?,space_key=?,observed_at=? WHERE message_id=?").run(message.conversationType,message.conversationType==='group'?'unknown':'not_applicable',account,message.conversationType==='group'?message.conversationId:null,now,mid);
     if (space) db.prepare("UPDATE message_provenance SET space_state='known',space_id=? WHERE message_id=?").run(space.id,mid);
-   } else db.prepare("UPDATE messages SET status=? WHERE conversation_id=? AND request_id=? AND role='assistant'").run(replyStatus,keys.conversationId,requestId);
+   } else if (existing.status !== 'complete') db.prepare("UPDATE messages SET status=? WHERE conversation_id=? AND request_id=? AND role='assistant'").run(replyStatus,keys.conversationId,requestId);
+   // The agent provenance has no platform event of its own; retain the original
+   // incoming identifiers here while leaving the user event key compatible.
+   const origin=JSON.stringify([message.conversationId,message.messageId]);
+   db.prepare("UPDATE message_provenance SET event_key=? WHERE message_id=(SELECT id FROM messages WHERE conversation_id=? AND request_id=? AND role='assistant') AND channel_id='qq-bot' AND provider='qq' AND provenance_kind='trusted_channel' AND author_kind='agent' AND (event_key IS NULL OR event_key=?)").run(origin,keys.conversationId,requestId,origin);
+   if (replyStatus === 'complete' && existing?.status !== 'complete') {
+    db.prepare(`INSERT OR IGNORE INTO synthesis_jobs(owner,conversation_id,request_id,start_sequence,end_sequence,status,created_at,updated_at,next_attempt_at)
+     SELECT c.scope_id,c.id,u.request_id,u.sequence,a.sequence,'pending',?,?,? FROM conversations c
+     JOIN messages u ON u.conversation_id=c.id AND u.request_id=? AND u.role='user' AND u.status='complete'
+     JOIN messages a ON a.conversation_id=c.id AND a.request_id=u.request_id AND a.role='assistant' AND a.status='complete'
+     WHERE c.id=? AND c.channel_id='qq-bot' AND c.scope_id=c.id`).run(now,now,now,requestId,keys.conversationId);
+   }
   }
   db.prepare('UPDATE conversations SET updated_at=? WHERE id=?').run(now,keys.conversationId); db.exec('COMMIT');
  } catch(error) { try { db.exec('ROLLBACK'); } catch {} throw error; }
