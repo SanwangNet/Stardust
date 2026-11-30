@@ -25,7 +25,7 @@ export type ConversationMessage = { id: string; conversationId: string; role: "u
 export interface ConversationModel {
   chatContext(messages: ConversationContextMessage[], signal?: AbortSignal): Promise<string>;
   synthesizeGlobalContext?(system: string, input: string, signal?: AbortSignal): Promise<string>;
-  compressContext?(modelId: string, system: string, input: string, signal: AbortSignal, context?: {taskId:string}): Promise<string>;
+  compressContext?(modelId: string, system: string, input: string, signal: AbortSignal, context?: {taskId:string;stream?:boolean}): Promise<string>;
   contextCompressionAvailable?(): boolean;
   chatWithTools?: HistoryToolModel["chatWithTools"];
 }

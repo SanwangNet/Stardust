@@ -171,7 +171,7 @@ export class ModelService {
   contextCompressionAvailable(): boolean {
     return !!this.store.loadConfig().model.baseUrl;
   }
-  async compressContext(modelId: string, system: string, input: string, signal: AbortSignal, context?: { taskId: string }): Promise<string> {
+  async compressContext(modelId: string, system: string, input: string, signal: AbortSignal, context?: { taskId: string; stream?: boolean }): Promise<string> {
     const started = Date.now();
     let secrets: string[] = [];
     let keysLoaded = false;
@@ -191,7 +191,7 @@ export class ModelService {
       const safeModelId = compressionDiagnostic({source:"stardust",category:"VALID",modelId},secrets,privateTexts).modelId;
       if (safeModelId && context) validatedCompressionModels.set(context,safeModelId);
       return await this.performChat(input,signal,undefined,[{role:"system",content:system},{role:"user",content:input}],3000,
-        {...settings,modelId,stream:false});
+        {...settings,modelId,stream:context?.stream === true});
     } catch (error) {
       const original = error instanceof ModelError ? error : new ModelError("COMPRESSION_FAILED", 502);
       const diagnostic = compressionDiagnostic({...original.diagnostic, modelId:keysLoaded ? modelId : undefined, durationMs: Date.now()-started}, secrets, privateTexts);

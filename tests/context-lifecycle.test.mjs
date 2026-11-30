@@ -381,11 +381,14 @@ test("control plane selects a compression model and reports independent provider
   app.listen(0,"127.0.0.1");await once(app,"listening");
   t.after(()=>new Promise(resolve=>{app.closeAllConnections();app.close(resolve);}));
   const origin=`http://127.0.0.1:${app.address().port}`;
-  const put=(originHeader)=>fetch(origin+"/api/v1/context/settings",{method:"PUT",headers:{origin:originHeader,"content-type":"application/json"},body:JSON.stringify(settings)});
+  const put=(originHeader,value=settings)=>fetch(origin+"/api/v1/context/settings",{method:"PUT",headers:{origin:originHeader,"content-type":"application/json"},body:JSON.stringify(value)});
   assert.equal((await put("https://other.test")).status,403);
   assert.equal((await put(origin)).status,200);
   const state=await (await fetch(origin+"/api/v1/context")).json();
   assert.equal(state.settings.modelId,"compression-model");
+  assert.equal(state.settings.stream,false);
+  assert.equal((await put(origin,{...settings,stream:true})).status,200);
+  assert.equal((await (await fetch(origin+"/api/v1/context")).json()).settings.stream,true);
   await model.chatContext([{role:"user",content:"普通输入"}]);
   await model.compressContext(state.settings.modelId,"独立压缩提示","来源输入",new AbortController().signal);
   assert.deepEqual(sent.map(item=>item.model),["main-model","compression-model"]);
@@ -483,4 +486,101 @@ test("compression network diagnostics distinguish connection failures without lo
     return true;
   });
   assert.doesNotMatch(JSON.stringify(logs.read()),/private exception data|private content/);
+});
+
+function sseFrame(content) {
+  return `data: ${JSON.stringify({choices:[{delta:{content}}]})}\n\n`;
+}
+
+test("compression stream setting defaults for old data, persists, and validates input",async t=>{
+  const path=file();
+  let store=new ConversationService({chatContext:async()=>"答复"},path);
+  t.after(()=>{store?.close();clean(path);});
+  const db=new DatabaseSync(path);
+  db.prepare("INSERT OR REPLACE INTO agent_settings(key,value) VALUES(?,?)").run("context.compression.v1",JSON.stringify(settings));
+  db.close();
+  assert.equal(store.lifecycle.settings().stream,false);
+  assert.equal(store.lifecycle.configure({...settings,stream:true}).stream,true);
+  assert.throws(()=>store.lifecycle.configure({...settings,stream:"true"}),/INVALID_INPUT/);
+  // Old clients can still save without discarding a setting they do not know about.
+  assert.equal(store.lifecycle.configure(settings).stream,true);
+  store.close();store=undefined;
+  store=new ConversationService({chatContext:async()=>"答复"},path);
+  assert.equal(store.lifecycle.settings().stream,true);
+  assert.equal(store.lifecycle.configure({...settings,stream:false}).stream,false);
+});
+
+test("compression streaming is independent of the main model and joins SSE chunks",async ()=>{
+  const requests=[];
+  let mainStream=false;
+  const model=new ModelService({loadConfig:()=>({model:{baseUrl:"https://example.test/v1",modelId:"main",timeoutMs:5000,stream:mainStream}})},
+    {getKey:()=>({key:"",fileKey:""})},async(_url,init)=>{
+      const body=JSON.parse(init.body);requests.push({body,accept:init.headers.Accept});
+      if(!body.stream) return Response.json({choices:[{message:{content:"普通回复"}}]});
+      const raw=Buffer.from(sseFrame('{"decision":"compress","content":"摘')+sseFrame('要"}')+'data: [DONE]\n\n');
+      return new Response(new ReadableStream({start(c){ for(let i=0;i<raw.length;i+=3)c.enqueue(raw.subarray(i,i+3));c.close(); }}),{headers:{"content-type":"text/event-stream"}});
+    },new LogService(20,()=>{}));
+  await model.chatContext([{role:"user",content:"普通输入"}]);
+  assert.equal(await model.compressContext("compress","指令","输入",new AbortController().signal,{taskId:"test",stream:true}),'{"decision":"compress","content":"摘要"}');
+  mainStream=true;
+  await model.compressContext("compress","指令","输入",new AbortController().signal,{taskId:"test",stream:false});
+  await model.chatContext([{role:"user",content:"普通输入"}]);
+  assert.deepEqual(requests.map(r=>r.body.stream),[false,true,false,true]);
+  assert.deepEqual(requests.map(r=>r.accept),["application/json","text/event-stream","application/json","text/event-stream"]);
+});
+
+test("saving stream setting retries failed compression and waits for the complete SSE result",async t=>{
+  const requests=[];let controller;
+  const model=new ModelService({loadConfig:()=>({model:{baseUrl:"https://example.test/v1",modelId:"main",timeoutMs:5000,stream:false}})},
+    {getKey:()=>({key:"",fileKey:""})},async(_url,init)=>{
+      const body=JSON.parse(init.body);requests.push(body.stream);
+      if(!body.stream)return Response.json({error:{code:"stream_required",message:"Streaming required."}},{status:400});
+      return new Response(new ReadableStream({start(c){controller=c;c.enqueue(Buffer.from(sseFrame('{"decision":"compress",')));}}),{headers:{"content-type":"text/event-stream"}});
+    },new LogService(20,()=>{}));
+  const store=new ConversationService(model,":memory:");t.after(()=>{try{controller?.close();}catch{}store.close();});
+  store.lifecycle.registerChannel({channelId:"qq-bot",capacity:2});store.lifecycle.configure(settings);
+  const id=qqKeys(group(1)).conversationId;
+  await store.context.forQQ(group(1)).observe();await store.context.forQQ(group(2)).observe();store.startContext();
+  const failed=await until(()=>store.lifecycle.overview(id).jobs.find(j=>j.status==="failed"));
+  assert.equal(failed.failureDiagnostic.code,"stream_required");assert.equal(failed.failureDiagnostic.status,400);
+  store.lifecycle.configure({...settings,stream:true});
+  await until(()=>controller);
+  assert.equal(store.lifecycle.overview(id).jobs.find(j=>j.id===failed.id).status,"processing");
+  assert.equal(store.lifecycle.records(id).length,2);
+  const tail=Buffer.from(sseFrame('"content":"摘要"}')+'data: [DONE]\n\n');
+  for(let i=0;i<tail.length;i+=2)controller.enqueue(tail.subarray(i,i+2));controller.close();controller=undefined;
+  const done=await until(()=>store.lifecycle.overview(id).jobs.find(j=>j.id===failed.id && j.status==="done"));
+  assert.equal(done.attempts,1);assert.equal(done.failureDiagnostic,null);
+  assert.equal(store.lifecycle.blocks(id)[0].content,"摘要");assert.equal(store.lifecycle.records(id).length,0);
+  assert.deepEqual(requests,[false,false,false,true]);
+});
+
+test("streamed compression still validates completed JSON and preserves source records",async t=>{
+  let output='{}';
+  const model=new ModelService({loadConfig:()=>({model:{baseUrl:"https://example.test/v1",modelId:"main",timeoutMs:5000,stream:false}})},
+    {getKey:()=>({key:"",fileKey:""})},async()=>new Response(sseFrame(output)+'data: [DONE]\n\n',{headers:{"content-type":"text/event-stream"}}),new LogService(20,()=>{}));
+  const store=new ConversationService(model,":memory:");t.after(()=>store.close());
+  store.lifecycle.registerChannel({channelId:"qq-bot",capacity:2});store.lifecycle.configure({...settings,stream:true});
+  const id=qqKeys(group(1)).conversationId;
+  await store.context.forQQ(group(1)).observe();await store.context.forQQ(group(2)).observe();store.startContext();
+  const job=await until(()=>store.lifecycle.overview(id).jobs.find(j=>j.status==="pending" && j.attempts===1));
+  assert.equal(job.error,"INVALID_COMPRESSION");assert.equal(job.failureDiagnostic.category,"INVALID_COMPRESSION");
+  assert.equal(store.lifecycle.records(id).length,2);assert.equal(store.lifecycle.blocks(id).length,0);
+  output=JSON.stringify({decision:"compress",content:"超长".repeat(500)});
+  const oversized=await until(()=>store.lifecycle.overview(id).jobs.find(j=>j.id===job.id && j.status==="pending" && j.attempts===2));
+  assert.equal(oversized.error,"INVALID_COMPRESSION");assert.equal(store.lifecycle.records(id).length,2);
+});
+
+test("streamed compression diagnoses incomplete streams, timeouts, and SSE provider errors",async ()=>{
+  let mode="incomplete";const logs=new LogService(20,()=>{});
+  const model=new ModelService({loadConfig:()=>({model:{baseUrl:"https://example.test/v1",modelId:"main",timeoutMs:40,stream:false}})},
+    {getKey:()=>({key:"",fileKey:""})},async()=>{
+      const body=mode==="incomplete" ? sseFrame('{"decision":') : mode==="error" ? 'event: error\ndata: {"error":{"code":"stream_problem","message":"Upstream failed."}}\n\n' : new ReadableStream({start(c){c.enqueue(Buffer.from(sseFrame('{"decision":')));}});
+      return new Response(body,{headers:{"content-type":"text/event-stream"}});
+    },logs);
+  const run=()=>model.compressContext("compress","指令","输入",new AbortController().signal,{taskId:"stream-task",stream:true});
+  await assert.rejects(run(),error=>error.code==="STREAM_INCOMPLETE" && error.diagnostic.category==="STREAM_INCOMPLETE");
+  mode="error";await assert.rejects(run(),error=>error.diagnostic.code==="stream_problem" && error.diagnostic.status===200);
+  mode="timeout";await assert.rejects(run(),error=>error.code==="TIMEOUT" && error.diagnostic.category==="TIMEOUT");
+  const entries=logs.read().entries;assert.equal(entries.length,3);assert.ok(entries.every(e=>e.details.taskId==="stream-task"));
 });
