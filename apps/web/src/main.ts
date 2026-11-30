@@ -73,16 +73,22 @@ const pageDescriptions: Record<string, string> = {
   "/model/service/config": "连接模型，调整请求方式与访问凭证。",
   "/model/service/test": "确认当前模型配置可以正常响应。",
   "/model/logs": "观察服务、模型与扩展的实时运行记录。",
-  "/extensions/installed": "管理消息渠道，让 Stardust 连接更多可能。",
+  "/extensions/installed": "管理消息渠道与扩展能力模块的装载、接入凭据及运行连接。",
   "/settings/general": "查看当前工作空间的基本信息。",
   "/settings/server": "查看当前服务的连接信息。",
   "/settings/update": "检查已发布的软件包和本地历史版本。",
   "/settings/backups": "创建、下载或恢复 Stardust 数据备份。",
 };
+const pageEyebrows: Record<string, string> = {
+  "/extensions/installed": "STARCORE CENTER · 模块总成",
+};
+const dynamicDescriptions = new Map<string, string>();
+const dynamicEyebrows = new Map<string, string>();
 const primaryNav = getElement<HTMLElement>("primary-nav");
 const secondaryNav = getElement<HTMLElement>("secondary-nav");
 const sidebar = document.querySelector<HTMLElement>(".sidebar")!;
 const menuToggle = getElement<HTMLButtonElement>("menu-toggle");
+const pageEyebrow = getElement<HTMLElement>("page-eyebrow");
 let pageTitle = getElement<HTMLElement>("page-title");
 const pageDescription = getElement<HTMLElement>("page-description");
 const pageHeading = document.querySelector<HTMLElement>(".page-heading")!;
@@ -904,9 +910,13 @@ function renderNavigation(origin: "click" | "history" | "programmatic" | "initia
     pageTitle.setAttribute("aria-label", currentTitle);
     pageTitle.replaceChildren(returningTitle.element);
   }
-  pageDescription.textContent = pageDescriptions[path] ?? "配置扩展，管理它的连接与服务能力。";
+  const eyebrowText = dynamicEyebrows.get(path) ?? pageEyebrows[path] ?? "";
+  pageEyebrow.textContent = eyebrowText;
+  pageEyebrow.hidden = !eyebrowText;
+  pageDescription.textContent = dynamicDescriptions.get(path) ?? pageDescriptions[path] ?? "管理模块的连接参数、状态与服务能力。";
   sidebarHeading.textContent = category.label;
-  menuToggleLabel.textContent = `${category.label} / ${page.label}`;
+  const breadcrumbTrail = nextLevels.length > 1 ? nextLevels.map((level) => titleForPath(level) ?? page.label).join(" / ") : page.label;
+  menuToggleLabel.textContent = `${category.label} / ${breadcrumbTrail}`;
   document.title = `${currentTitle} · ${webTitle}`;
   for (const section of navPages) {
     const hidden = section.dataset.page !== path;
@@ -916,7 +926,7 @@ function renderNavigation(origin: "click" | "history" | "programmatic" | "initia
   }
   pageHeading.hidden = false;
   pageTitleBlock.append(pageTitle);
-  headingCopy.append(pageTitleBlock, pageDescription);
+  headingCopy.append(pageEyebrow, pageTitleBlock, pageDescription);
   spaceShell.classList.toggle("is-space", nextLevels.length > 0);
   refreshButton.hidden = path !== "/overview/status";
   primaryLinks.forEach((link, item) => {
@@ -1431,10 +1441,30 @@ type ExtensionToolView = { name: string; description: string; parameters: Record
 type ExtensionPageView = { pageId: string; title: string; description: string; pageKind: string };
 type ExtensionView = { id: string; name: string; version: string; description: string; type: string; builtin?: boolean; installed: boolean; enabled: boolean; state: string; error?: string; fields: ExtensionFieldView[]; managementPages: ExtensionPageView[]; skills: { id: string; name: string; description: string; enabled: boolean; available: boolean; trusted: boolean; status: string }[]; skillWarnings?: string[]; tools: ExtensionToolView[] };
 const extensionList = getElement<HTMLElement>("extension-list");
+const extensionAvailableGroup = getElement<HTMLElement>("extension-available-group");
+const extensionAvailableList = getElement<HTMLElement>("extension-available-list");
+const extensionDiagnosticList = getElement<HTMLElement>("extension-diagnostic-list");
 const extensionFeedback = getElement<HTMLElement>("extension-feedback");
-type ExtensionUI = { sections: HTMLElement[]; statuses: HTMLElement[]; errors: HTMLElement[]; fields: Map<string, { input: HTMLInputElement; clear?: HTMLInputElement; note?: HTMLElement }>; enable?: HTMLButtonElement; disable?: HTMLButtonElement; tools: Map<string, { status: HTMLElement; toggle: HTMLButtonElement }> };
+const starcoreCountInstalled = getElement<HTMLElement>("starcore-count-installed");
+const starcoreCountEnabled = getElement<HTMLElement>("starcore-count-enabled");
+const starcoreCountConnected = getElement<HTMLElement>("starcore-count-connected");
+const starcoreCountAvailable = getElement<HTMLElement>("starcore-count-available");
+type StatusTone = "connected" | "pending" | "unconfigured" | "disabled" | "error";
+type StatusSpec = { tone: StatusTone; label: string; detail?: string };
+type StatusBadgeHandle = { element: HTMLElement; update: (spec: StatusSpec) => void };
+type ExtensionFieldUI = { input: HTMLInputElement; clear?: HTMLInputElement; note?: HTMLElement; meta: HTMLElement };
+type ExtensionUI = {
+  sections: HTMLElement[];
+  statuses: StatusBadgeHandle[];
+  errors: HTMLElement[];
+  fields: Map<string, ExtensionFieldUI>;
+  enables: HTMLButtonElement[];
+  disables: HTMLButtonElement[];
+  tools: Map<string, { status: StatusBadgeHandle; toggle: HTMLButtonElement }>;
+  syncCallbacks: ((item: ExtensionView) => void)[];
+};
 const extensionPages = new Map<string, ExtensionUI>();
-const extensionListStatuses = new Map<string, HTMLElement>();
+const extensionListCards = new Map<string, { card: HTMLAnchorElement; status: StatusBadgeHandle }>();
 let extensionsLoaded = false;
 let extensionsBusy = false;
 let extensionSignature = "";
@@ -1494,9 +1524,13 @@ function buildQQCapabilityTests(id: string): HTMLElement {
   let entries: Target[] = []; let busy = false;
   const targetControls = document.createElement("div"); targetControls.className = "capability-target-controls";
   const targetSelects = new Map<Target["scope"], HTMLSelectElement>();
+  const emptyTargetLabel = (scope: Target["scope"]) => scope === "private" ? "暂无已接收的私聊消息" : "暂无已接收的群聊 @消息";
   for (const scope of ["private", "group"] as const) {
     const selectLabel = document.createElement("label"); selectLabel.className = "capability-select"; selectLabel.append(document.createTextNode(scope === "private" ? "私聊目标" : "群聊目标"));
-    const select = document.createElement("select"); select.setAttribute("aria-label", scope === "private" ? "私聊测试目标" : "群聊测试目标"); selectLabel.append(select); targetSelects.set(scope, select);
+    const select = document.createElement("select"); select.setAttribute("aria-label", scope === "private" ? "私聊测试目标" : "群聊测试目标");
+    const placeholder = document.createElement("option"); placeholder.value = ""; placeholder.textContent = emptyTargetLabel(scope);
+    select.append(placeholder); select.disabled = true;
+    selectLabel.append(select); targetSelects.set(scope, select);
     select.addEventListener("change", updateTargets); targetControls.append(selectLabel);
   }
   const targetStatus = document.createElement("p"); targetStatus.className = "capability-target-status"; targetStatus.setAttribute("role", "status");
@@ -1530,6 +1564,10 @@ function buildQQCapabilityTests(id: string): HTMLElement {
       for (const scope of ["private", "group"] as const) {
         const select = targetSelects.get(scope)!; select.replaceChildren();
         const scoped = entries.filter((target) => target.scope === scope);
+        if (!scoped.length) {
+          const placeholder = document.createElement("option"); placeholder.value = ""; placeholder.textContent = emptyTargetLabel(scope);
+          select.append(placeholder);
+        }
         for (const [index, target] of scoped.entries()) {
           const option = document.createElement("option"); option.value = target.id;
           option.textContent = `${new Date(target.receivedAt).toLocaleTimeString()} · 消息 ${index + 1}`; select.append(option);
@@ -1706,7 +1744,9 @@ function buildQQCapabilityTests(id: string): HTMLElement {
     });
     controls.append(button); row.append(header, details, ...(streamNotice ? [streamNotice] : []), controls, result, ...(observation ? [observation.parentElement!] : []), dialog); list.append(row);
   }
-  section.append(introduction, interfaceNotes, targetPanel, list);
+  const lead = document.createElement("div"); lead.className = "capability-lead";
+  lead.append(introduction, interfaceNotes);
+  section.append(lead, targetPanel, list);
   updateTargets(); queueMicrotask(refreshTargets);
   return section;
 }
@@ -1722,22 +1762,78 @@ async function extensionAction(id: string, action: string, body: unknown, feedba
   finally { extensionsBusy = false; }
 }
 
-function extensionStatus(item: ExtensionView): string {
-  const labels: Record<string, string> = { connecting: "连接中", connected: "已连接", disconnected: "已断开", error: "错误" };
-  return `${item.enabled ? "已启用" : "已停用"} · ${labels[item.state] ?? "已断开"}`;
+function createStatusBadge(initial: StatusSpec): StatusBadgeHandle {
+  const element = document.createElement("span");
+  element.className = "sd-status";
+  element.setAttribute("role", "status");
+  const mark = document.createElement("span");
+  mark.className = "sd-status-mark";
+  mark.setAttribute("aria-hidden", "true");
+  const label = document.createElement("span");
+  label.className = "sd-status-label";
+  const sep = document.createElement("span");
+  sep.className = "sd-status-sep";
+  sep.setAttribute("aria-hidden", "true");
+  sep.textContent = "·";
+  const detail = document.createElement("span");
+  detail.className = "sd-status-detail";
+  element.append(mark, label, sep, detail);
+  const update = (spec: StatusSpec): void => {
+    element.dataset.tone = spec.tone;
+    label.textContent = spec.label;
+    detail.textContent = spec.detail ?? "";
+    sep.hidden = !spec.detail;
+    detail.hidden = !spec.detail;
+  };
+  update(initial);
+  return { element, update };
 }
+
+function resolveExtensionStatus(item: ExtensionView): StatusSpec {
+  if (!item.installed) return { tone: "unconfigured", label: "未装载", detail: "待添加至工作台" };
+  const missingRequired = item.fields.some((field) => field.required && !field.configured);
+  if (!item.enabled) {
+    return missingRequired
+      ? { tone: "unconfigured", label: "已停用", detail: "待配置凭据" }
+      : { tone: "disabled", label: "已停用", detail: "已断开" };
+  }
+  if (item.state === "connected") {
+    return item.error
+      ? { tone: "pending", label: "已连接", detail: "存在运行告警" }
+      : { tone: "connected", label: "运行中", detail: "已连接" };
+  }
+  if (item.state === "connecting") return { tone: "pending", label: "已启用", detail: "正在连接" };
+  if (item.state === "error") return { tone: "error", label: "连接异常", detail: "需检查凭据或网络" };
+  return { tone: "disabled", label: "已启用", detail: "已断开" };
+}
+
+function extensionTypeLabel(item: Pick<ExtensionView, "type" | "builtin">): string {
+  const kind = item.type === "channel" ? "渠道星核" : item.type === "tool" ? "工具星核" : "扩展星核";
+  return `${kind} · ${item.builtin ? "核心内置" : "可选模块"}`;
+}
+
 function extensionPath(id: string): string { return `/extensions/installed/${id}`; }
+function starcoreIconKind(id: string): string {
+  if (id === "web-chat") return "starcore-web";
+  if (id === "qq-bot") return "starcore-qq";
+  if (id === "navigation-test-star") return "starcore-diagnostic";
+  return "extension";
+}
 function extensionIcon(kind: string): SVGSVGElement {
   const paths: Record<string, string[]> = {
-    extension: ["M8 3h3a2 2 0 1 1 4 0h3v5a2 2 0 1 1 0 4v5h-5a2 2 0 1 0-4 0H4v-5a2 2 0 1 1 0-4V3h4"],
-    config: ["M4 7h16M4 17h16", "M9 4v6M15 14v6"],
-    capabilities: ["M3 12h4l3-7 4 14 3-7h4"],
-    tools: ["M14 6a5 5 0 0 0-6 6l-5 5a2 2 0 0 0 3 3l5-5a5 5 0 0 0 6-6l-3 3-3-3z"],
-    skills: ["M12 3 4 7v5c0 5 3.4 8 8 9 4.6-1 8-4 8-9V7l-8-4z", "m9 12 2 2 4-4"],
+    "starcore-web": ["M3 5h18v14H3z", "M3 9h18", "M7 13h4", "M7 16h8"],
+    "starcore-qq": ["M4 5h11v9H8.5L4 17.5V5z", "M16 9h4v9.5L16.5 16H12v-2", "M8 9.5h3"],
+    "starcore-diagnostic": ["M4 15.5l8 3.5 8-3.5", "M4 11.5l8 3.5 8-3.5", "M12 4L4 7.5 12 11l8-3.5L12 4z"],
+    extension: ["M6 6h12v12H6z", "M9 3v3M15 3v3M9 18v3M15 18v3M3 9h3M3 15h3M18 9h3M18 15h3", "M10 10h4v4h-4z"],
+    config: ["M4 7h16M4 17h16", "M8 4h3v6H8zM13 14h3v6h-3z"],
+    capabilities: ["M3 12h4l2.5-6 5 12 2.5-6H21"],
+    tools: ["M4 8h6V5h4v3h6v8h-6v3h-4v-3H4z", "M9 12h6"],
+    skills: ["M4 5h7v6H4zM13 5h7v6h-7zM4 13h7v6H4z", "M16.5 14v4M14.5 16h4"],
+    "web-prompt": ["M5 4h14v16H5z", "M8 9h8M8 13h8M8 17h5"],
   };
   const icon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
   icon.setAttribute("viewBox", "0 0 24 24"); icon.setAttribute("aria-hidden", "true"); icon.classList.add("extension-icon");
-  const iconKind = kind === "web-tools" ? "tools" : kind === "web-prompt" ? "config" : kind;
+  const iconKind = kind === "web-tools" ? "tools" : kind === "qq-capabilities" ? "capabilities" : kind;
   for (const d of paths[iconKind] ?? paths.extension!) {
     const path = document.createElementNS("http://www.w3.org/2000/svg", "path"); path.setAttribute("d", d); icon.append(path);
   }
@@ -1746,78 +1842,267 @@ function extensionIcon(kind: string): SVGSVGElement {
 function extensionLink(label: string, path: string, className = "extension-link"): HTMLAnchorElement {
   return createPageLink({ label, path }, location.hash.slice(1), className);
 }
+
+function createPanelSection(kicker: string, title: string, description: string, wide = false): { section: HTMLElement; body: HTMLElement } {
+  const section = document.createElement("section");
+  section.className = "sd-panel-section";
+  const heading = document.createElement("div");
+  heading.className = "sd-panel-heading";
+  const label = document.createElement("span");
+  label.className = "small-label";
+  label.textContent = kicker;
+  const h2 = document.createElement("h2");
+  h2.textContent = title;
+  const copy = document.createElement("p");
+  copy.textContent = description;
+  heading.append(label, h2, copy);
+  const body = document.createElement("div");
+  body.className = wide ? "sd-panel-body is-wide" : "sd-panel-body";
+  section.append(heading, body);
+  return { section, body };
+}
+
 function configPage(item: ExtensionView, ui: ExtensionUI): HTMLElement {
-  const container = document.createElement("div");
-  const status = document.createElement("p"); status.setAttribute("role", "status"); ui.statuses.push(status);
-  const error = document.createElement("p"); error.setAttribute("role", "status"); ui.errors.push(error);
-  const feedback = document.createElement("p"); feedback.className = "model-feedback"; feedback.setAttribute("role", "status");
-  const form = document.createElement("form"); form.className = "extension-form";
-  for (const field of item.fields) {
-    const label = document.createElement("label"); label.textContent = field.label;
-    const input = document.createElement("input"); input.type = field.sensitive ? "password" : "text"; input.autocomplete = field.sensitive ? "new-password" : "off"; input.maxLength = 4096;
-    if (!field.sensitive) input.value = field.value ?? ""; else input.placeholder = "留空以保留已保存的凭据";
-    label.append(input); form.append(label);
-    const entry: { input: HTMLInputElement; clear?: HTMLInputElement; note?: HTMLElement } = { input };
-    if (field.sensitive) {
-      const note = document.createElement("p"); form.append(note); entry.note = note;
-      const clearLabel = document.createElement("label"); clearLabel.className = "model-check";
-      const clear = document.createElement("input"); clear.type = "checkbox"; clear.addEventListener("change", () => { input.disabled = clear.checked; });
-      clearLabel.append(clear, document.createTextNode(`清除${field.label}`)); form.append(clearLabel); entry.clear = clear;
-    }
-    ui.fields.set(field.key, entry);
-  }
-  const actions = document.createElement("div"); actions.className = "extension-actions";
-  const save = extensionButton("保存配置"); save.type = "submit";
-  const enable = extensionButton("启用"); const disable = extensionButton("停用"); const uninstall = extensionButton("卸载");
-  ui.enable = enable; ui.disable = disable;
-  const deleteLabel = document.createElement("label"); deleteLabel.className = "model-check";
-  const deleteConfig = document.createElement("input"); deleteConfig.type = "checkbox"; deleteLabel.append(deleteConfig, document.createTextNode("卸载时删除配置"));
-  if (item.builtin) { actions.append(enable, disable); const note = document.createElement("p"); note.textContent = "内置星核，不可卸载。"; form.append(actions, note); }
-  else { actions.append(save, enable, disable, uninstall); form.append(actions, deleteLabel); }
-  form.addEventListener("submit", (event) => {
-    event.preventDefault(); const values: Record<string, string | null> = {};
-    for (const field of item.fields) { const entry = ui.fields.get(field.key)!; if (entry.clear?.checked) values[field.key] = null; else if (!field.sensitive || entry.input.value) values[field.key] = entry.input.value; }
-    void extensionAction(item.id, "config", values, feedback).then((ok) => { if (ok) for (const field of item.fields) if (field.sensitive) { const entry = ui.fields.get(field.key)!; entry.input.value = ""; entry.input.disabled = false; if (entry.clear) entry.clear.checked = false; } });
-  });
+  const stack = document.createElement("div");
+  stack.className = "sd-panel-stack";
+  const feedback = document.createElement("p");
+  feedback.className = "starcore-feedback";
+  feedback.setAttribute("role", "status");
+  feedback.setAttribute("aria-live", "polite");
+
+  const runtimeSection = createPanelSection(
+    "01 / RUNTIME",
+    "运行状态与连接控制",
+    item.type === "channel" ? "保存必填凭据后可启用或停用渠道网关连接。" : "控制此星核模块的运行与停用状态。",
+  );
+  const statusBadge = createStatusBadge(resolveExtensionStatus(item));
+  ui.statuses.push(statusBadge);
+  const error = document.createElement("p");
+  error.className = "sd-alert-banner";
+  error.setAttribute("role", "status");
+  error.hidden = !item.error;
+  error.textContent = item.error ?? "";
+  ui.errors.push(error);
+
+  const runtimeActions = document.createElement("div");
+  runtimeActions.className = "extension-actions";
+  const enable = extensionButton("启用星核");
+  const disable = extensionButton("停用星核");
+  ui.enables.push(enable);
+  ui.disables.push(disable);
   enable.addEventListener("click", () => { void extensionAction(item.id, "enable", {}, feedback); });
   disable.addEventListener("click", () => { void extensionAction(item.id, "disable", {}, feedback); });
-  uninstall.addEventListener("click", () => { void extensionAction(item.id, "uninstall", { deleteConfig: deleteConfig.checked }, feedback); });
-  container.append(status, error, form, feedback); return container;
+  runtimeActions.append(enable, disable);
+  runtimeSection.body.append(statusBadge.element, error, runtimeActions);
+  stack.append(runtimeSection.section);
+
+  if (item.fields.length) {
+    const credentialSection = createPanelSection(
+      "02 / CREDENTIALS",
+      "平台接入凭据",
+      `凭据独立存储于 env/${item.id}/.env，敏感密钥不会回传浏览器。`,
+    );
+    const form = document.createElement("form");
+    form.className = "extension-form";
+    for (const field of item.fields) {
+      const wrapper = document.createElement("div");
+      wrapper.className = "sd-field";
+      const header = document.createElement("div");
+      header.className = "sd-field-header";
+      const fieldId = `ext-field-${item.id}-${field.key}`;
+      const label = document.createElement("label");
+      label.className = "sd-field-label";
+      label.htmlFor = fieldId;
+      label.textContent = field.label;
+      const meta = document.createElement("span");
+      meta.className = "sd-field-meta";
+      meta.dataset.configured = String(field.configured);
+      meta.textContent = `${field.required ? "必填" : "可选"} · ${field.configured ? "已配置" : "未配置"}`;
+      header.append(label, meta);
+
+      const input = document.createElement("input");
+      input.id = fieldId;
+      input.type = field.sensitive ? "password" : "text";
+      input.autocomplete = field.sensitive ? "new-password" : "off";
+      input.maxLength = 4096;
+      if (!field.sensitive) input.value = field.value ?? "";
+      else input.placeholder = "留空以保留已保存的密钥";
+      wrapper.append(header, input);
+
+      const entry: ExtensionFieldUI = { input, meta };
+      if (field.sensitive) {
+        const note = document.createElement("p");
+        note.className = "sd-field-note";
+        note.textContent = field.configured ? `${field.label} 已配置；留空不会覆盖现有密钥。` : `${field.label} 尚未配置。`;
+        const clearLabel = document.createElement("label");
+        clearLabel.className = "model-check";
+        const clear = document.createElement("input");
+        clear.type = "checkbox";
+        clear.addEventListener("change", () => { input.disabled = clear.checked; });
+        clearLabel.append(clear, document.createTextNode(`清除已保存的 ${field.label}`));
+        wrapper.append(note, clearLabel);
+        entry.note = note;
+        entry.clear = clear;
+      }
+      form.append(wrapper);
+      ui.fields.set(field.key, entry);
+    }
+    const saveActions = document.createElement("div");
+    saveActions.className = "extension-actions";
+    const save = document.createElement("button");
+    save.type = "submit";
+    save.className = "setup-primary";
+    save.textContent = "保存凭据配置";
+    saveActions.append(save);
+    form.append(saveActions);
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      const values: Record<string, string | null> = {};
+      for (const field of item.fields) {
+        const entry = ui.fields.get(field.key)!;
+        if (entry.clear?.checked) values[field.key] = null;
+        else if (!field.sensitive || entry.input.value) values[field.key] = entry.input.value;
+      }
+      void extensionAction(item.id, "config", values, feedback).then((ok) => {
+        if (ok) for (const field of item.fields) if (field.sensitive) {
+          const entry = ui.fields.get(field.key)!;
+          entry.input.value = "";
+          entry.input.disabled = false;
+          if (entry.clear) entry.clear.checked = false;
+        }
+      });
+    });
+    credentialSection.body.append(form);
+    stack.append(credentialSection.section);
+  }
+
+  const lifecycleSection = createPanelSection(
+    item.fields.length ? "03 / LIFECYCLE" : "02 / LIFECYCLE",
+    "模块安装状态",
+    item.builtin ? "内置星核随核心服务提供，不支持移除。" : "卸载将从已装载列表移除此星核；默认保留本地凭据文件。",
+  );
+  if (item.builtin) {
+    const note = document.createElement("div");
+    note.className = "sd-empty-bay";
+    note.textContent = "核心内置星核，不可卸载。";
+    lifecycleSection.body.append(note);
+  } else {
+    const deleteLabel = document.createElement("label");
+    deleteLabel.className = "model-check";
+    const deleteConfig = document.createElement("input");
+    deleteConfig.type = "checkbox";
+    deleteLabel.append(deleteConfig, document.createTextNode("卸载时同时删除本地凭据文件"));
+    const dangerActions = document.createElement("div");
+    dangerActions.className = "extension-actions";
+    const uninstall = document.createElement("button");
+    uninstall.type = "button";
+    uninstall.className = "sd-btn-danger";
+    uninstall.textContent = "卸载星核";
+    uninstall.addEventListener("click", () => { void extensionAction(item.id, "uninstall", { deleteConfig: deleteConfig.checked }, feedback); });
+    dangerActions.append(uninstall);
+    lifecycleSection.body.append(deleteLabel, dangerActions);
+  }
+  stack.append(lifecycleSection.section, feedback);
+  return stack;
 }
+
 function toolsPage(item: ExtensionView, ui: ExtensionUI): HTMLElement {
   const container = document.createElement("div");
-  const feedback = document.createElement("p"); feedback.className = "model-feedback"; feedback.setAttribute("role", "status");
-  if (!item.tools.length) { const empty = document.createElement("p"); empty.textContent = "此扩展尚未提供 Tool"; container.append(empty); }
+  container.className = "sd-module-list";
+  const feedback = document.createElement("p");
+  feedback.className = "starcore-feedback";
+  feedback.setAttribute("role", "status");
+  feedback.setAttribute("aria-live", "polite");
+  if (!item.tools.length) {
+    const empty = document.createElement("div");
+    empty.className = "sd-empty-bay";
+    empty.textContent = "此星核当前未声明可调用的 Tool 模块。";
+    container.append(empty);
+  }
   for (const tool of item.tools) {
     const row = document.createElement("article"); row.className = "extension-item";
+    const head = document.createElement("div"); head.className = "sd-module-head";
+    const titleGroup = document.createElement("div"); titleGroup.className = "sd-module-title-group";
     const heading = document.createElement("h2"); heading.textContent = tool.name;
-    const description = document.createElement("p"); description.textContent = tool.description;
-    const status = document.createElement("p"); status.setAttribute("role", "status");
-    const toggle = extensionButton("启用"); toggle.dataset.enabled = String(tool.enabled);
+    titleGroup.append(heading);
+
+    const controls = document.createElement("div"); controls.className = "sd-module-controls";
+    const status = createStatusBadge({
+      tone: tool.available ? "connected" : tool.enabled ? "pending" : "disabled",
+      label: tool.enabled ? "已启用" : "已停用",
+      detail: tool.available ? "可用" : tool.enabled ? "需星核已连接" : "不可用",
+    });
+    const toggle = extensionButton(tool.enabled ? "停用" : "启用");
+    toggle.dataset.enabled = String(tool.enabled);
     toggle.addEventListener("click", () => { void extensionAction(item.id, "tool", { name: tool.name, enabled: toggle.dataset.enabled !== "true" }, feedback); });
-    const schema = document.createElement("details"); const summary = document.createElement("summary"); summary.textContent = "参数 Schema";
+    controls.append(status.element, toggle);
+    head.append(titleGroup, controls);
+
+    const description = document.createElement("p"); description.textContent = tool.description;
+    const schema = document.createElement("details"); schema.className = "sd-disclosure";
+    const summary = document.createElement("summary"); summary.textContent = "参数 Schema";
     const pre = document.createElement("pre"); pre.className = "extension-schema"; pre.textContent = JSON.stringify(tool.parameters, null, 2);
-    schema.append(summary, pre); row.append(heading, description, status, toggle, schema); container.append(row);
+    schema.append(summary, pre);
+    row.append(head, description, schema);
+    container.append(row);
     ui.tools.set(tool.name, { status, toggle });
   }
-  container.append(feedback); return container;
+  container.append(feedback);
+  return container;
 }
+
 function skillsPage(item: ExtensionView): HTMLElement {
   const container = document.createElement("div");
-  if (item.skillWarnings?.length) { const warning = document.createElement("p"); warning.textContent = "Skill 声明无效或 ID 重复，无法加载；请检查星核契约。"; container.append(warning); }
-  if (!item.skills.length) { const empty = document.createElement("p"); empty.textContent = item.id === "web-chat" ? "暂无可用 Skill。" : "此扩展尚未提供 Skill"; container.append(empty); }
-  else for (const skill of item.skills) {
+  container.className = "sd-module-list";
+  if (item.skillWarnings?.length) {
+    const warning = document.createElement("p");
+    warning.className = "sd-alert-banner";
+    warning.textContent = "Skill 声明无效或 ID 重复，无法加载；请检查星核契约。";
+    container.append(warning);
+  }
+  if (!item.skills.length) {
+    const empty = document.createElement("div");
+    empty.className = "sd-empty-bay";
+    empty.textContent = item.id === "web-chat" ? "当前 Web 对话星核暂无可用 Skill 模块。" : "此星核当前未声明可加载的 Skill 模块。";
+    container.append(empty);
+  } else for (const skill of item.skills) {
     const row = document.createElement("article"); row.className = "extension-item";
+    const head = document.createElement("div"); head.className = "sd-module-head";
+    const titleGroup = document.createElement("div"); titleGroup.className = "sd-module-title-group";
     const title = document.createElement("h2"); title.textContent = skill.name;
+    titleGroup.append(title);
+
+    const resolveSkillSpec = (): StatusSpec => {
+      if (skill.status === "incompatible") return { tone: "error", label: "契约不兼容", detail: "不能加载" };
+      if (!skill.trusted) return { tone: "unconfigured", label: "已声明", detail: "未绑定可信加载器" };
+      if (skill.available) return { tone: "connected", label: "已启用", detail: "可用于 Web 选择" };
+      if (skill.enabled) return { tone: "pending", label: "已启用", detail: "当前不可用" };
+      return { tone: "disabled", label: "已停用" };
+    };
+    const status = createStatusBadge(resolveSkillSpec());
+    const toggle = extensionButton(skill.enabled ? "停用" : "启用");
+    toggle.disabled = !item.installed;
+    const controls = document.createElement("div"); controls.className = "sd-module-controls";
+    controls.append(status.element, toggle);
+    head.append(titleGroup, controls);
+
     const description = document.createElement("p"); description.textContent = `${skill.description} · ${skill.id}`;
-    const status = document.createElement("p"); status.textContent = skill.status === "incompatible" ? "契约不兼容，不能加载" : !skill.trusted ? "已声明，未绑定可信加载器" : skill.available ? "已启用，可用于 Web 选择" : skill.enabled ? "已启用，当前不可用" : "已停用";
-    const feedback = document.createElement("p"); feedback.setAttribute("role", "status");
-    const toggle = extensionButton(skill.enabled ? "停用" : "启用"); toggle.disabled = !item.installed;
-    toggle.addEventListener("click", () => { void extensionAction(item.id, "skill", { id: skill.id, enabled: !skill.enabled }, feedback).then(ok => { if (ok) { skill.enabled = !skill.enabled; toggle.textContent = skill.enabled ? "停用" : "启用"; status.textContent = skill.enabled ? "已启用；可用性以星核状态和可信绑定为准" : "已停用"; } }); });
-    row.append(title, description, status, toggle, feedback); container.append(row);
+    const feedback = document.createElement("p"); feedback.className = "starcore-feedback"; feedback.setAttribute("role", "status");
+    toggle.addEventListener("click", () => {
+      void extensionAction(item.id, "skill", { id: skill.id, enabled: !skill.enabled }, feedback).then((ok) => {
+        if (ok) {
+          skill.enabled = !skill.enabled;
+          toggle.textContent = skill.enabled ? "停用" : "启用";
+          status.update(skill.enabled ? { tone: "pending", label: "已启用", detail: "以星核状态和可信绑定为准" } : { tone: "disabled", label: "已停用" });
+        }
+      });
+    });
+    row.append(head, description, feedback);
+    container.append(row);
   }
   return container;
 }
+
 type AgentSettings = { agentPrompt: string; webPrompt: string; tools: { name: string; description: string; enabled: boolean }[] };
 async function agentSettings(body?: unknown): Promise<AgentSettings> {
   const response = await fetch("/api/v1/agent/settings", body === undefined ? { cache: "no-store" } : { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
@@ -1828,32 +2113,41 @@ function promptSettings(key: "agentPrompt" | "webPrompt"): HTMLElement {
   const form = document.createElement("form"); form.className = "extension-form";
   const label = document.createElement("label"); label.textContent = key === "agentPrompt" ? "星尘主体提示词" : "Web 渠道提示词";
   const input = document.createElement("textarea"); input.rows = 8; input.maxLength = 4000; label.append(input);
-  const feedback = document.createElement("p"); feedback.setAttribute("role", "status");
-  const save = extensionButton("保存提示词"); save.type = "submit";
+  const feedback = document.createElement("p"); feedback.className = "starcore-feedback"; feedback.setAttribute("role", "status");
+  const actions = document.createElement("div"); actions.className = "extension-actions";
+  const save = document.createElement("button"); save.type = "submit"; save.className = "setup-primary"; save.textContent = "保存提示词";
   const reset = extensionButton("恢复默认");
+  actions.append(save, reset);
   const load = async () => { try { input.value = (await agentSettings())[key]; } catch { feedback.textContent = "无法读取提示词。"; } };
   form.addEventListener("submit", (event) => { event.preventDefault(); void agentSettings({ [key]: input.value }).then(() => { feedback.textContent = "已保存。"; }).catch(() => { feedback.textContent = "保存失败。"; }); });
   reset.addEventListener("click", () => { void agentSettings({ [key]: null }).then(async () => { await load(); feedback.textContent = "已恢复默认。"; }).catch(() => { feedback.textContent = "恢复失败。"; }); });
-  form.append(label, save, reset, feedback); queueMicrotask(() => { void load(); });
+  form.append(label, actions, feedback); queueMicrotask(() => { void load(); });
   window.addEventListener("stardust-conversations-ready", () => { void load(); });
   return form;
 }
 getElement<HTMLElement>("agent-prompt-settings").append(promptSettings("agentPrompt"));
 function webToolsPage(): HTMLElement {
-  const container = document.createElement("div");
-  const list = document.createElement("div"); const feedback = document.createElement("p"); feedback.setAttribute("role", "status");
+  const container = document.createElement("div"); container.className = "sd-module-list";
+  const list = document.createElement("div"); list.className = "sd-module-list";
+  const feedback = document.createElement("p"); feedback.className = "starcore-feedback"; feedback.setAttribute("role", "status");
   const load = async () => {
     try {
       const settings = await agentSettings(); list.replaceChildren();
       for (const tool of settings.tools) {
         const row = document.createElement("article"); row.className = "extension-item";
-        const label = document.createElement("strong"); label.textContent = tool.name === "search_history" ? "跨会话记忆 Tool" : tool.name;
-        const description = document.createElement("p"); description.textContent = tool.description;
-        const status = document.createElement("p"); status.textContent = tool.enabled ? "已启用" : "已停用";
+        const head = document.createElement("div"); head.className = "sd-module-head";
+        const titleGroup = document.createElement("div"); titleGroup.className = "sd-module-title-group";
+        const label = document.createElement("strong"); label.textContent = tool.name === "search_history" ? "跨会话记忆 Tool (search_history)" : tool.name;
+        titleGroup.append(label);
+        const status = createStatusBadge({ tone: tool.enabled ? "connected" : "disabled", label: tool.enabled ? "已启用" : "已停用" });
         const toggle = extensionButton(tool.enabled ? "停用" : "启用");
         toggle.setAttribute("aria-label", `${tool.enabled ? "停用" : "启用"} ${label.textContent}`);
         toggle.addEventListener("click", () => { toggle.disabled = true; void agentSettings({ tool: { name: tool.name, enabled: !tool.enabled } }).then(load).catch(() => { feedback.textContent = "保存失败。"; toggle.disabled = false; }); });
-        row.append(label, description, status, toggle); list.append(row);
+        const controls = document.createElement("div"); controls.className = "sd-module-controls";
+        controls.append(status.element, toggle);
+        head.append(titleGroup, controls);
+        const description = document.createElement("p"); description.textContent = tool.description;
+        row.append(head, description); list.append(row);
       }
     } catch { feedback.textContent = "无法读取 Tool 状态。"; }
   };
@@ -1869,115 +2163,358 @@ const extensionPageFactories: Record<string, (item: ExtensionView, ui: Extension
   "web-prompt": () => promptSettings("webPrompt"),
   "web-tools": () => webToolsPage(),
 };
+
+function subsystemCategoryLabel(pageKind: string): string {
+  const map: Record<string, string> = {
+    config: "CREDENTIALS & STATE",
+    "qq-capabilities": "PROTOCOL DIAGNOSTICS",
+    tools: "TOOL CAPABILITIES",
+    skills: "SKILL MODULES",
+    "web-prompt": "CHANNEL PROMPT",
+    "web-tools": "CHANNEL TOOLS",
+  };
+  return map[pageKind] ?? "SUBSYSTEM";
+}
+
+function subsystemLiveSummary(item: ExtensionView, pageKind: string): string {
+  if (pageKind === "config") {
+    if (!item.fields.length) return item.enabled ? "运行中" : "已停用";
+    const configured = item.fields.filter((f) => f.configured).length;
+    return `凭据 ${configured}/${item.fields.length} 已配置`;
+  }
+  if (pageKind === "qq-capabilities") return item.state === "connected" ? "网关在线 · 12 项测试" : "需连接网关 · 12 项测试";
+  if (pageKind === "tools") {
+    const enabledCount = item.tools.filter((t) => t.enabled).length;
+    return `${enabledCount}/${item.tools.length} 项已启用`;
+  }
+  if (pageKind === "skills") return item.skills.length ? `${item.skills.length} 项已声明` : "0 项声明";
+  return "实时生效";
+}
+
 function registerExtensionPages(item: ExtensionView): void {
-  const ui: ExtensionUI = { sections: [], statuses: [], errors: [], fields: new Map(), tools: new Map() };
+  const ui: ExtensionUI = { sections: [], statuses: [], errors: [], fields: new Map(), enables: [], disables: [], tools: new Map(), syncCallbacks: [] };
   extensionPages.set(item.id, ui);
+  const rootPath = extensionPath(item.id);
+  dynamicDescriptions.set(rootPath, item.description);
+  dynamicEyebrows.set(rootPath, `${extensionTypeLabel(item)} · ${item.id} · v${item.version}`);
+
   const register = (path: string, title: string, content: HTMLElement): void => {
     const section = document.createElement("section"); section.className = "nav-page content-section extension-detail"; section.dataset.page = path; section.hidden = true; section.inert = true;
     section.append(content); pageStage.append(section); navPages.push(section); ui.sections.push(section);
-    extensionRoutes.set(path, { page: { label: title, path }, section, owner: item.id, parentPath: path === extensionPath(item.id) ? "/extensions/installed" : extensionPath(item.id) });
+    extensionRoutes.set(path, { page: { label: title, path }, section, owner: item.id, parentPath: path === rootPath ? "/extensions/installed" : rootPath });
   };
-  const root = document.createElement("div"); root.className = "extension-detail-frame extension-overview-frame";
-  const version = document.createElement("p"); version.className = "extension-detail-kicker"; version.textContent = `${item.type} · ${item.version}`;
-  const description = document.createElement("p"); description.textContent = item.description;
-  const status = document.createElement("p"); status.setAttribute("role", "status"); ui.statuses.push(status);
-  const error = document.createElement("p"); error.setAttribute("role", "status"); ui.errors.push(error);
-  root.append(description, status, error);
-  const links = document.createElement("div"); links.className = "extension-page-links";
+
+  const root = document.createElement("div");
+  root.className = "extension-detail-frame extension-overview-frame";
+
+  const ledger = document.createElement("dl");
+  ledger.className = "sd-spec-ledger";
+  const makeSpecCell = (term: string, valueNode: HTMLElement | string, mono = false): HTMLElement => {
+    const cell = document.createElement("div"); cell.className = "sd-spec-cell";
+    const dt = document.createElement("dt"); dt.textContent = term;
+    const dd = document.createElement("dd");
+    if (mono) dd.classList.add("sd-spec-mono");
+    if (typeof valueNode === "string") dd.textContent = valueNode;
+    else dd.append(valueNode);
+    cell.append(dt, dd);
+    ledger.append(cell);
+    return dd;
+  };
+  const overviewStatus = createStatusBadge(resolveExtensionStatus(item));
+  ui.statuses.push(overviewStatus);
+  makeSpecCell("运行与连接", overviewStatus.element);
+  makeSpecCell("星核标识与版本", `${item.id} · v${item.version}`, true);
+  const credentialDd = makeSpecCell("接入凭据状态", "—");
+  const capabilityDd = makeSpecCell("能力模块概况", "—");
+
+  const errorBanner = document.createElement("p");
+  errorBanner.className = "sd-alert-banner";
+  errorBanner.setAttribute("role", "status");
+  errorBanner.hidden = !item.error;
+  errorBanner.textContent = item.error ?? "";
+  ui.errors.push(errorBanner);
+
+  const quickBar = document.createElement("div");
+  quickBar.className = "starcore-quick-bar";
+  const quickCopy = document.createElement("div");
+  quickCopy.className = "starcore-quick-copy";
+  const quickSummary = document.createElement("span");
+  quickCopy.append(quickSummary);
+  const quickActions = document.createElement("div");
+  quickActions.className = "starcore-quick-actions";
+  const quickFeedback = document.createElement("p");
+  quickFeedback.className = "starcore-feedback";
+  quickFeedback.setAttribute("role", "status");
+  const quickEnable = extensionButton("启用连接");
+  const quickDisable = extensionButton("停用连接");
+  ui.enables.push(quickEnable);
+  ui.disables.push(quickDisable);
+  quickEnable.addEventListener("click", () => { void extensionAction(item.id, "enable", {}, quickFeedback); });
+  quickDisable.addEventListener("click", () => { void extensionAction(item.id, "disable", {}, quickFeedback); });
+  const configSubpage = item.managementPages.find((p) => p.pageKind === "config");
+  const quickConfigLink = configSubpage && item.fields.length ? extensionLink("配置凭据 →", `${rootPath}/${configSubpage.pageId}`, "setup-secondary") : undefined;
+  if (quickConfigLink) quickActions.append(quickConfigLink);
+  quickActions.append(quickEnable, quickDisable);
+  quickBar.append(quickCopy, quickActions);
+
+  const subsystemSection = document.createElement("section");
+  subsystemSection.className = "sd-subsystem-section";
+  const subsystemHeader = document.createElement("div");
+  subsystemHeader.className = "starcore-group-header";
+  const subsystemTitleWrap = document.createElement("div");
+  subsystemTitleWrap.className = "starcore-group-title";
+  const square = document.createElement("i"); square.className = "label-square"; square.setAttribute("aria-hidden", "true");
+  const subsystemH2 = document.createElement("h2"); subsystemH2.textContent = "子系统控制面板";
+  subsystemTitleWrap.append(square, subsystemH2);
+  const subsystemMeta = document.createElement("span"); subsystemMeta.className = "starcore-group-meta"; subsystemMeta.textContent = "SUBSYSTEM PANELS · 选择模块展开下级工作面";
+  subsystemHeader.append(subsystemTitleWrap, subsystemMeta);
+
+  const links = document.createElement("div");
+  links.className = "extension-page-links";
+  const subpageStatusSpans: { pageKind: string; node: HTMLElement }[] = [];
   for (const page of item.managementPages) {
     if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(page.pageId) || !Object.hasOwn(extensionPageFactories, page.pageKind)) continue;
-    const path = `${extensionPath(item.id)}/${page.pageId}`;
-    const link = extensionLink("", path, "extension-page-link");
+    const subPath = `${rootPath}/${page.pageId}`;
+    dynamicDescriptions.set(subPath, page.description);
+    dynamicEyebrows.set(subPath, `${item.name} · v${item.version} · 子系统面板`);
+
+    const link = extensionLink("", subPath, "extension-page-link");
+    const top = document.createElement("span"); top.className = "extension-page-top";
+    const kindSpan = document.createElement("span"); kindSpan.textContent = subsystemCategoryLabel(page.pageKind);
+    const liveSpan = document.createElement("span"); liveSpan.textContent = subsystemLiveSummary(item, page.pageKind);
+    subpageStatusSpans.push({ pageKind: page.pageKind, node: liveSpan });
+    top.append(kindSpan, liveSpan);
+
+    const body = document.createElement("span"); body.className = "extension-page-body";
     const icon = document.createElement("span"); icon.className = "extension-icon-box"; icon.append(extensionIcon(page.pageKind));
     const copy = document.createElement("span"); copy.className = "extension-page-copy";
+    // Keep <strong> as the first heading-like element inside the link for shared-title FLIP transition.
     const title = document.createElement("strong"); title.textContent = page.title;
-    const description = document.createElement("span"); description.textContent = page.description;
-    copy.append(title, description); link.append(icon, copy); links.append(link);
+    const desc = document.createElement("span"); desc.textContent = page.description;
+    copy.append(title, desc);
+    const arrow = document.createElement("span"); arrow.className = "extension-page-arrow"; arrow.setAttribute("aria-hidden", "true"); arrow.textContent = "→";
+    body.append(icon, copy, arrow);
+    link.append(top, body);
+    links.append(link);
   }
-  root.prepend(version); root.append(links); register(extensionPath(item.id), item.name, root);
+  subsystemSection.append(subsystemHeader, links);
+  root.append(ledger, errorBanner, quickBar, quickFeedback, subsystemSection);
+  register(rootPath, item.name, root);
+
+  ui.syncCallbacks.push((latest) => {
+    if (!latest.fields.length) {
+      credentialDd.textContent = latest.builtin ? "内置通道 · 无需外部凭据" : "无需凭据";
+    } else {
+      const configuredCount = latest.fields.filter((f) => f.configured).length;
+      const missing = latest.fields.filter((f) => f.required && !f.configured).map((f) => f.label);
+      credentialDd.textContent = missing.length ? `待配置 (${configuredCount}/${latest.fields.length} · 缺 ${missing.join("、")})` : `已就绪 (${configuredCount}/${latest.fields.length})`;
+    }
+    const enabledTools = latest.tools.filter((t) => t.enabled).length;
+    capabilityDd.textContent = `Tool ${enabledTools}/${latest.tools.length} 启用 · Skill ${latest.skills.length} 项`;
+
+    const missingRequired = latest.fields.some((f) => f.required && !f.configured);
+    if (!latest.enabled && missingRequired) {
+      quickSummary.textContent = "尚未完成必填凭据配置；请先前往「机器人信息配置」保存 AppID 与密钥后再启用连接。";
+    } else if (!latest.enabled) {
+      quickSummary.textContent = "模块当前处于停用状态，保存的本地配置仍受保留，可随时启用连接。";
+    } else if (latest.state === "connected") {
+      quickSummary.textContent = latest.id === "qq-bot" ? "QQ Gateway 通道在线，正在按入站过滤策略接收私聊与群聊 @消息。" : "星核通道在线并正常工作。";
+    } else if (latest.state === "connecting") {
+      quickSummary.textContent = "正在建立平台网关连接，请稍候观察状态变化。";
+    } else {
+      quickSummary.textContent = "星核已启用但尚未建立活动连接，请检查凭据、网络或运行日志。";
+    }
+    quickEnable.className = !latest.enabled && !missingRequired ? "setup-primary" : "setup-secondary";
+    for (const sub of subpageStatusSpans) sub.node.textContent = subsystemLiveSummary(latest, sub.pageKind);
+  });
+
   for (const page of item.managementPages) {
     if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(page.pageId) || !Object.hasOwn(extensionPageFactories, page.pageKind)) continue;
     const content = document.createElement("div"); content.className = "extension-detail-frame extension-subpage-frame";
     content.append(extensionPageFactories[page.pageKind]!(item, ui));
-    register(`${extensionPath(item.id)}/${page.pageId}`, page.title, content);
+    register(`${rootPath}/${page.pageId}`, page.title, content);
   }
 }
+
 function removeExtensionPages(id: string): void {
   const ui = extensionPages.get(id); if (!ui) return;
-  for (const [path, route] of extensionRoutes) if (route.owner === id) extensionRoutes.delete(path);
+  for (const [path, route] of extensionRoutes) {
+    if (route.owner === id) {
+      extensionRoutes.delete(path);
+      dynamicDescriptions.delete(path);
+      dynamicEyebrows.delete(path);
+    }
+  }
   extensionPages.delete(id);
   if (currentPath === extensionPath(id) || currentPath.startsWith(`${extensionPath(id)}/`)) { history.replaceState(null, "", "#/extensions/installed"); renderNavigation("programmatic"); }
   for (const section of ui.sections) { const index = navPages.indexOf(section); if (index >= 0) navPages.splice(index, 1); section.remove(); }
 }
+
+function buildInstalledStarcoreCard(item: ExtensionView): HTMLAnchorElement {
+  const spec = resolveExtensionStatus(item);
+  const card = extensionLink("", extensionPath(item.id), "extension-card");
+  card.dataset.tone = spec.tone;
+
+  const top = document.createElement("span"); top.className = "starcore-card-top";
+  const kind = document.createElement("span"); kind.className = "starcore-card-kind"; kind.textContent = extensionTypeLabel(item);
+  const meta = document.createElement("span"); meta.className = "starcore-card-spec"; meta.textContent = `${item.id} · v${item.version}`;
+  top.append(kind, meta);
+
+  const body = document.createElement("span"); body.className = "starcore-card-body";
+  const icon = document.createElement("span"); icon.className = "extension-icon-box"; icon.append(extensionIcon(starcoreIconKind(item.id)));
+  const copy = document.createElement("span"); copy.className = "extension-card-copy";
+  // Keep <h2> with the exact item.name so FLIP title transitions match the child page h1 text.
+  const title = document.createElement("h2"); title.textContent = item.name;
+  const description = document.createElement("p"); description.textContent = item.description;
+  copy.append(title, description);
+  body.append(icon, copy);
+
+  const foot = document.createElement("span"); foot.className = "starcore-card-foot";
+  const status = createStatusBadge(spec);
+  const action = document.createElement("span"); action.className = "starcore-card-action"; action.textContent = "管理面板 →";
+  foot.append(status.element, action);
+
+  card.append(top, body, foot);
+  extensionListCards.set(item.id, { card, status });
+  return card;
+}
+
+function buildAvailableBayCard(item: ExtensionView): HTMLElement {
+  const bay = document.createElement("article"); bay.className = "extension-bay-card";
+  const top = document.createElement("div"); top.className = "starcore-card-top";
+  const kind = document.createElement("span"); kind.className = "starcore-card-kind"; kind.textContent = extensionTypeLabel(item);
+  const meta = document.createElement("span"); meta.className = "starcore-card-spec"; meta.textContent = `${item.id} · v${item.version}`;
+  top.append(kind, meta);
+
+  const body = document.createElement("div"); body.className = "starcore-card-body";
+  const icon = document.createElement("span"); icon.className = "extension-icon-box"; icon.append(extensionIcon(starcoreIconKind(item.id)));
+  const copy = document.createElement("div"); copy.className = "extension-card-copy";
+  const title = document.createElement("h3"); title.textContent = item.name;
+  const description = document.createElement("p"); description.textContent = item.description;
+  copy.append(title, description);
+  body.append(icon, copy);
+
+  const foot = document.createElement("div"); foot.className = "extension-bay-foot";
+  const status = createStatusBadge({ tone: "unconfigured", label: "未装载", detail: "受信任内置包" });
+  const install = document.createElement("button");
+  install.type = "button";
+  install.className = "setup-primary";
+  install.textContent = `装载 ${item.name}`;
+  install.addEventListener("click", () => { void extensionAction(item.id, "install", {}); });
+  foot.append(status.element, install);
+
+  bay.append(top, body, foot);
+  return bay;
+}
+
 function buildExtensionList(items: ExtensionView[]): void {
-  extensionList.replaceChildren(); extensionListStatuses.clear();
+  extensionList.replaceChildren();
+  extensionAvailableList.replaceChildren();
+  extensionListCards.clear();
+
   const installed = items.filter((item) => item.installed);
-  if (!installed.length) { const empty = document.createElement("p"); empty.textContent = "尚未安装扩展。"; extensionList.append(empty); }
-  for (const item of installed) {
-    const card = extensionLink("", extensionPath(item.id), "extension-card");
-    const icon = document.createElement("span"); icon.className = "extension-icon-box extension-card-icon"; icon.append(extensionIcon("extension"));
-    const copy = document.createElement("span"); copy.className = "extension-card-copy";
-    const title = document.createElement("h2"); title.textContent = `${item.name} · ${item.version}`;
-    const description = document.createElement("p"); description.textContent = item.description;
-    const status = document.createElement("span"); status.className = "extension-card-status"; status.setAttribute("role", "status"); extensionListStatuses.set(item.id, status);
-    copy.append(title, description, status); card.append(icon, copy); extensionList.append(card);
+  if (!installed.length) {
+    const empty = document.createElement("div");
+    empty.className = "sd-empty-bay";
+    empty.textContent = "尚未装载任何星核模块，可从下方槽位添加。";
+    extensionList.append(empty);
   }
-  extensionList.append(buildNavigationTestCard());
+  for (const item of installed) extensionList.append(buildInstalledStarcoreCard(item));
+
   const available = items.filter((item) => !item.installed);
-  if (available.length) {
-    const heading = document.createElement("h2"); heading.className = "extension-available"; heading.textContent = "可添加的扩展"; extensionList.append(heading);
-    for (const item of available) { const install = extensionButton(`添加${item.name}`); install.addEventListener("click", () => { void extensionAction(item.id, "install", {}); }); extensionList.append(install); }
-  }
+  extensionAvailableGroup.hidden = available.length === 0;
+  for (const item of available) extensionAvailableList.append(buildAvailableBayCard(item));
 }
 
 const navigationTestStarId = "navigation-test-star";
 function buildNavigationTestCard(): HTMLAnchorElement {
-  const card = extensionLink("", extensionPath(navigationTestStarId), "extension-card");
-  const icon = document.createElement("span"); icon.className = "extension-icon-box extension-card-icon"; icon.append(extensionIcon("extension"));
+  const card = extensionLink("", extensionPath(navigationTestStarId), "extension-card is-diagnostic");
+  const top = document.createElement("span"); top.className = "starcore-card-top";
+  const kind = document.createElement("span"); kind.className = "starcore-card-kind"; kind.textContent = "诊断模块 · 本地页面";
+  const meta = document.createElement("span"); meta.className = "starcore-card-spec"; meta.textContent = "L1 → L5 STACK TEST";
+  top.append(kind, meta);
+
+  const body = document.createElement("span"); body.className = "starcore-card-body";
+  const icon = document.createElement("span"); icon.className = "extension-icon-box"; icon.append(extensionIcon("starcore-diagnostic"));
   const copy = document.createElement("span"); copy.className = "extension-card-copy";
   const title = document.createElement("h2"); title.textContent = "导航测试星核";
-  const description = document.createElement("p"); description.textContent = "用于检查五级子页面的标题层级与返回导航。";
-  const status = document.createElement("span"); status.className = "extension-card-status"; status.textContent = "本地测试页面";
-  copy.append(title, description, status); card.append(icon, copy);
+  const description = document.createElement("p"); description.textContent = "用于验证五级活动工作平面的堆叠边距、粘性祖先导轨与跨级返回动效。";
+  copy.append(title, description);
+  body.append(icon, copy);
+
+  const foot = document.createElement("span"); foot.className = "starcore-card-foot";
+  const status = createStatusBadge({ tone: "disabled", label: "本地基准", detail: "5 级深度链路" });
+  const action = document.createElement("span"); action.className = "starcore-card-action"; action.textContent = "展开层级 →";
+  foot.append(status.element, action);
+
+  card.append(top, body, foot);
   return card;
 }
 function registerNavigationTestStar(): void {
   const id = navigationTestStarId;
+  if (!extensionDiagnosticList.childElementCount) extensionDiagnosticList.append(buildNavigationTestCard());
   if (extensionRoutes.has(extensionPath(id))) return;
-  const register = (path: string, title: string, parentPath: string, content: HTMLElement): void => {
+  const register = (path: string, title: string, parentPath: string, descriptionText: string, eyebrowText: string, content: HTMLElement, isRoot = false): void => {
+    dynamicDescriptions.set(path, descriptionText);
+    dynamicEyebrows.set(path, eyebrowText);
     const section = document.createElement("section"); section.className = "nav-page content-section extension-detail"; section.dataset.page = path; section.hidden = true; section.inert = true;
-    const frame = document.createElement("div"); frame.className = "extension-detail-frame extension-subpage-frame"; frame.append(content); section.append(frame);
+    if (isRoot) section.append(content);
+    else {
+      const frame = document.createElement("div"); frame.className = "extension-detail-frame extension-subpage-frame"; frame.append(content); section.append(frame);
+    }
     pageStage.append(section); navPages.push(section);
     extensionRoutes.set(path, { page: { label: title, path }, section, owner: id, parentPath });
   };
   const root = extensionPath(id);
   const rootContent = document.createElement("div"); rootContent.className = "extension-detail-frame extension-overview-frame";
-  const kicker = document.createElement("p"); kicker.className = "extension-detail-kicker"; kicker.textContent = "导航演示 · 本地页面";
-  const description = document.createElement("p"); description.textContent = "沿着子页面逐层进入，用于检查深层标题与跨级返回。";
   const links = document.createElement("div"); links.className = "extension-page-links";
   const firstPath = `${root}/level-1`;
   const firstLink = extensionLink("", firstPath, "extension-page-link");
-  const firstIcon = document.createElement("span"); firstIcon.className = "extension-icon-box"; firstIcon.append(extensionIcon("extension"));
+  const firstTop = document.createElement("span"); firstTop.className = "extension-page-top";
+  const firstKind = document.createElement("span"); firstKind.textContent = "STACK LEVEL 01";
+  const firstMeta = document.createElement("span"); firstMeta.textContent = "1 / 5";
+  firstTop.append(firstKind, firstMeta);
+  const firstBody = document.createElement("span"); firstBody.className = "extension-page-body";
+  const firstIcon = document.createElement("span"); firstIcon.className = "extension-icon-box"; firstIcon.append(extensionIcon("starcore-diagnostic"));
   const firstCopy = document.createElement("span"); firstCopy.className = "extension-page-copy";
   const firstTitle = document.createElement("strong"); firstTitle.textContent = "第 1 层";
-  const firstDescription = document.createElement("span"); firstDescription.textContent = "进入五级空白页面链。";
-  firstCopy.append(firstTitle, firstDescription); firstLink.append(firstIcon, firstCopy); links.append(firstLink);
-  rootContent.append(kicker, description, links);
-  register(root, "导航测试星核", "/extensions/installed", rootContent);
+  const firstDescription = document.createElement("span"); firstDescription.textContent = "进入五级工作平面链，观察逐层收进与返回导轨。";
+  const firstArrow = document.createElement("span"); firstArrow.className = "extension-page-arrow"; firstArrow.setAttribute("aria-hidden", "true"); firstArrow.textContent = "→";
+  firstCopy.append(firstTitle, firstDescription); firstBody.append(firstIcon, firstCopy, firstArrow); firstLink.append(firstTop, firstBody); links.append(firstLink);
+  rootContent.append(links);
+  register(root, "导航测试星核", "/extensions/installed", "沿着子页面逐层进入，用于检查深层标题基准线与跨级返回导航。", "DIAGNOSTIC MODULE · STACK ROOT", rootContent, true);
   for (let depth = 1; depth <= 5; depth++) {
     const path = `${root}/level-${depth}`;
     const parentPath = depth === 1 ? root : `${root}/level-${depth - 1}`;
     const content = document.createElement("div");
     if (depth < 5) {
-      const links = document.createElement("div"); links.className = "extension-page-links";
+      const nextLinks = document.createElement("div"); nextLinks.className = "extension-page-links";
       const link = extensionLink("", `${root}/level-${depth + 1}`, "extension-page-link");
-      const icon = document.createElement("span"); icon.className = "extension-icon-box"; icon.append(extensionIcon("extension"));
+      const top = document.createElement("span"); top.className = "extension-page-top";
+      const kind = document.createElement("span"); kind.textContent = `STACK LEVEL 0${depth + 1}`;
+      const meta = document.createElement("span"); meta.textContent = `${depth + 1} / 5`;
+      top.append(kind, meta);
+      const body = document.createElement("span"); body.className = "extension-page-body";
+      const icon = document.createElement("span"); icon.className = "extension-icon-box"; icon.append(extensionIcon("starcore-diagnostic"));
       const copy = document.createElement("span"); copy.className = "extension-page-copy";
       const title = document.createElement("strong"); title.textContent = `第 ${depth + 1} 层`;
-      const hint = document.createElement("span"); hint.textContent = "继续进入下一层。";
-      copy.append(title, hint); link.append(icon, copy); links.append(link); content.append(links);
+      const hint = document.createElement("span"); hint.textContent = "继续展开下一级活动工作平面。";
+      const arrow = document.createElement("span"); arrow.className = "extension-page-arrow"; arrow.setAttribute("aria-hidden", "true"); arrow.textContent = "→";
+      copy.append(title, hint); body.append(icon, copy, arrow); link.append(top, body); nextLinks.append(link); content.append(nextLinks);
+    } else {
+      const terminal = document.createElement("div");
+      terminal.className = "sd-empty-bay";
+      terminal.textContent = "已到达第 5 层工作平面末端。可点击上方任意祖先导轨直接跨级返回。";
+      content.append(terminal);
     }
-    register(path, `第 ${depth} 层`, parentPath, content);
+    register(
+      path,
+      `第 ${depth} 层`,
+      parentPath,
+      `第 ${depth} 级堆叠工作平面（共 5 级），上方保留完整祖先边缘与返回导轨。`,
+      `STACK VERIFICATION · DEPTH ${depth} OF 5`,
+      content,
+    );
   }
 }
 async function refreshExtensions(): Promise<void> {
@@ -1986,27 +2523,65 @@ async function refreshExtensions(): Promise<void> {
     const data = await extensionRequest("/api/v1/extensions") as { extensions: ExtensionView[] };
     if (!Array.isArray(data.extensions)) throw new Error("扩展状态不可用。");
     const installed = data.extensions.filter((item) => item.installed);
-    getElement<HTMLElement>("overview-extensions").textContent = installed.length ? `${installed.length} 个已安装 · ${installed.filter((item) => item.enabled).length} 个已启用` : "尚未安装扩展";
+    const enabledCount = installed.filter((item) => item.enabled).length;
+    const connectedCount = installed.filter((item) => item.enabled && item.state === "connected").length;
+    const availableCount = data.extensions.length - installed.length;
+    starcoreCountInstalled.textContent = String(installed.length).padStart(2, "0");
+    starcoreCountEnabled.textContent = String(enabledCount).padStart(2, "0");
+    starcoreCountConnected.textContent = String(connectedCount).padStart(2, "0");
+    starcoreCountAvailable.textContent = String(availableCount).padStart(2, "0");
+    getElement<HTMLElement>("overview-extensions").textContent = installed.length ? `${installed.length} 个已安装 · ${enabledCount} 个已启用` : "尚未安装扩展";
     const signature = data.extensions.map((item) => `${item.id}:${item.installed}`).join("|");
     if (signature !== extensionSignature) { buildExtensionList(data.extensions); extensionSignature = signature; }
     for (const id of extensionPages.keys()) if (!data.extensions.some((item) => item.id === id && item.installed)) removeExtensionPages(id);
     for (const item of data.extensions) if (item.installed && !extensionPages.has(item.id)) registerExtensionPages(item);
     extensionsResolved = true;
     resumeResolvedExtensionNavigation();
+    if (currentPath.startsWith("/extensions/installed")) {
+      const eyebrowText = dynamicEyebrows.get(currentPath) ?? pageEyebrows[currentPath] ?? "";
+      pageEyebrow.textContent = eyebrowText;
+      pageEyebrow.hidden = !eyebrowText;
+      pageDescription.textContent = dynamicDescriptions.get(currentPath) ?? pageDescriptions[currentPath] ?? "管理模块的连接参数、状态与服务能力。";
+    }
     for (const item of data.extensions) {
-      const status = extensionListStatuses.get(item.id); if (status) status.textContent = extensionStatus(item);
+      const spec = resolveExtensionStatus(item);
+      const cardRef = extensionListCards.get(item.id);
+      if (cardRef) {
+        cardRef.card.dataset.tone = spec.tone;
+        cardRef.status.update(spec);
+      }
       const ui = extensionPages.get(item.id); if (!ui) continue;
-      for (const node of ui.statuses) node.textContent = extensionStatus(item);
-      for (const node of ui.errors) node.textContent = item.error ?? "";
-      if (ui.enable) ui.enable.disabled = item.enabled; if (ui.disable) ui.disable.disabled = !item.enabled;
-      for (const field of item.fields) { const entry = ui.fields.get(field.key); if (entry?.note) entry.note.textContent = field.configured ? `${field.label} 已配置。` : `${field.label} 未配置。`; }
-      for (const tool of item.tools) { const entry = ui.tools.get(tool.name); if (!entry) continue; entry.status.textContent = `${tool.enabled ? "已启用" : "已停用"} · ${tool.available ? "可用" : "不可用"}`; entry.toggle.textContent = tool.enabled ? "停用" : "启用"; entry.toggle.dataset.enabled = String(tool.enabled); }
+      for (const badge of ui.statuses) badge.update(spec);
+      for (const node of ui.errors) {
+        node.textContent = item.error ?? "";
+        node.hidden = !item.error;
+      }
+      for (const btn of ui.enables) btn.disabled = item.enabled;
+      for (const btn of ui.disables) btn.disabled = !item.enabled;
+      for (const field of item.fields) {
+        const entry = ui.fields.get(field.key);
+        if (!entry) continue;
+        entry.meta.dataset.configured = String(field.configured);
+        entry.meta.textContent = `${field.required ? "必填" : "可选"} · ${field.configured ? "已配置" : "未配置"}`;
+        if (entry.note) entry.note.textContent = field.configured ? `${field.label} 已配置；留空不会覆盖现有密钥。` : `${field.label} 尚未配置。`;
+      }
+      for (const tool of item.tools) {
+        const entry = ui.tools.get(tool.name);
+        if (!entry) continue;
+        entry.status.update({
+          tone: tool.available ? "connected" : tool.enabled ? "pending" : "disabled",
+          label: tool.enabled ? "已启用" : "已停用",
+          detail: tool.available ? "可用" : tool.enabled ? "需星核已连接" : "不可用",
+        });
+        entry.toggle.textContent = tool.enabled ? "停用" : "启用";
+        entry.toggle.dataset.enabled = String(tool.enabled);
+      }
+      for (const sync of ui.syncCallbacks) sync(item);
     }
     window.dispatchEvent(new Event("stardust-channel-tools-changed"));
   } catch (error) {
     getElement<HTMLElement>("overview-extensions").textContent = "扩展状态读取失败";
     extensionFeedback.textContent = error instanceof Error ? error.message : "无法读取扩展状态。";
-    if (!Array.from(extensionList.querySelectorAll<HTMLAnchorElement>(".extension-card")).some((card) => card.hash.slice(1) === extensionPath(navigationTestStarId))) extensionList.append(buildNavigationTestCard());
     extensionsResolved = true;
     resumeResolvedExtensionNavigation();
   }
