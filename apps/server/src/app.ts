@@ -314,7 +314,7 @@ export function createStardustServer(options: AppOptions = {}): Server {
       const result = await agent.execute({
         source: { starcoreId: message.channelId, channelId: message.channelId, conversationId },
         current: message.content,
-        messages: [{ role: "system", content: core.instructions(message.channelId) }, ...(personContext ? [personContext] : []), ...contextMessages],
+        messages: [{ role: "system", content: [core.instructions(message.channelId),...contextMessages.filter(item=>item.role==="system").map(item=>item.content)].join("\n") }, ...(personContext ? [personContext] : []), ...contextMessages.filter(item=>item.role!=="system")],
         signal, modelContext: { eventId: message.eventId }, modelObserver,
       }, { mode: "model-only" });
       if (message.channelId === "qq-bot" && deliver) { await deliverAndRecord(result.content,signal); return {kind:"deferred" as const}; }

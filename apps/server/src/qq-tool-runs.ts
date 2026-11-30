@@ -73,7 +73,8 @@ export class QQToolRuns {
     }
     const owner = `qq:${randomUUID()}`;
     const source = { starcoreId: "qq-bot", channelId: "qq-bot", conversationId: this.ref(scope, message.conversationId) };
-    const id = this.runs.start(owner, message.content, [{ role: "system", content: core.instructions("qq-bot") }, ...(production?.personContext ? [production.personContext] : []), ...(production?.contextMessages ?? [{ role: "user" as const, content: message.content }])], {
+    const contextMessages=production?.contextMessages ?? [{ role: "user" as const, content: message.content }];
+    const id = this.runs.start(owner, message.content, [{ role: "system", content: [core.instructions("qq-bot"),...contextMessages.filter(item=>item.role==="system").map(item=>item.content)].join("\n") }, ...(production?.personContext ? [production.personContext] : []), ...contextMessages.filter(item=>item.role!=="system")], {
       searchHistory: (input, signal) => production?.searchHistory ? production.searchHistory(input,signal) : historySource && this.searchHistory ? this.searchHistory(historySource, input, signal) : Promise.reject(new Error("HISTORY_SOURCE_UNAVAILABLE")), scopedHistory: true, activity: () => {},
       allowTool: name => name === "search_history" ? historyAllowed() : allow(name) && !!tools.get(name) && snapshot.isEligible(tools.get(name)!.id),
       targetRef: message.targetRef ?? "",

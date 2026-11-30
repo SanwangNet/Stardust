@@ -63,13 +63,14 @@ test("50 records freeze a batch, buffer remains readable, and exactly one result
       called++;
       assert.equal(id,settings.modelId);
       assert.match(prompt,/保留测试决策/);
-      compressionInput=JSON.parse(input);
+      compressionInput=input;
       await new Promise(resolve=>release=resolve);
       return decision("已记录项目进展");
     },
   };
   const store = new ConversationService(model,":memory:");
   t.after(()=>{release?.();store.close();});
+  store.people.upsertSpace({providerId:"qq",accountId:"bot-a",spaceType:"group",externalId:"group-a",displayName:'测试群"&<名称>',observedAt:new Date().toISOString(),source:"test"});
   store.startContext();
   const id=qqKeys(group(0)).conversationId;
   const web=store.create();
@@ -82,9 +83,10 @@ test("50 records freeze a batch, buffer remains readable, and exactly one result
   assert.deepEqual(store.lifecycle.overview().channels.map(({channelId,capacity,count})=>[channelId,capacity,count]),[["qq-bot",50,50],["web",50,2]]);
   store.lifecycle.configure(settings);
   await until(()=>release);
-  assert.equal(compressionInput.length,50);
-  assert.equal(new Set(compressionInput.map(row=>row.sender)).size,2);
-  assert.doesNotMatch(JSON.stringify(compressionInput),/source-alice|source-bob|Web 私有输入/);
+  assert.equal([...compressionInput.matchAll(/<message\b/g)].length,50);
+  assert.match(compressionInput,/groupname="测试群&quot;&amp;&lt;名称&gt;"/);
+  assert.equal(new Set([...compressionInput.matchAll(/\bsender="([^"]+)"/g)].map(match=>match[1])).size,2);
+  assert.doesNotMatch(compressionInput,/source-alice|source-bob|Web 私有输入/);
   for(let n=50;n<58;n++) await store.context.forQQ(group(n)).observe();
   assert.equal(store.lifecycle.overview(id).partitions.find(row=>row.id===id).buffered,8);
   const current=group(58), snapshot=await store.context.forQQ(current).prepare();
@@ -111,6 +113,18 @@ test("50 records freeze a batch, buffer remains readable, and exactly one result
   assert.equal(store.globalContext.jobs(id).length,0);
 });
 
+test("an already compressed QQ trigger cannot reappear inside historical context",async t=>{
+  const store=new ConversationService({chatContext:async()=>"答复",compressContext:async()=>decision("包含之前批次的摘要")},":memory:");
+  t.after(()=>store.close());configure(store,2,{...settings,maxLevel:1});
+  store.recordQQ(group(0));store.recordQQ(group(1));
+  const id=qqKeys(group(0)).conversationId;
+  await until(()=>store.lifecycle.blocks(id).length===1);
+  const snapshot=await store.context.forQQ(group(1)).prepare();
+  assert.equal(snapshot.selectedEntryIds.length,0);
+  assert.doesNotMatch(snapshot.messages[1].content,/包含之前批次的摘要|原始消息 1/);
+  assert.equal(snapshot.messages.at(-1).content,group(1).content);
+});
+
 test("L1 to L2 retires children, traces sources, and stays within the conversation and maximum layer", async t=>{
   const traces=[];
   const store=new ConversationService({chatContext:async()=> "答复",compressContext:async(_id,prompt,input)=>{
@@ -125,6 +139,9 @@ test("L1 to L2 retires children, traces sources, and stays within the conversati
   const data=store.lifecycle.overview(id);
   assert.equal(data.blocks.filter(block=>block.level===1 && !block.active).length,4);
   assert.ok(!traces.some(item=>item.prompt.includes("L3")));
+  assert.ok(traces.some(item=>item.input.includes("<short-term><message")));
+  assert.ok(traces.some(item=>item.input.includes("<long-term level=\"1\"><summary>任务要点</summary></long-term>")));
+  assert.ok(traces.every(item=>item.input.startsWith("<context><channel ") && item.input.endsWith("</context>")));
   assert.ok(data.jobs.every(job=>job.level<2));
   assert.deepEqual(data.topLevel,{level:2,count:2,bytes:12,overThresholdPartitions:1});
   const outer=store.lifecycle.blocks(id)[0], children=store.lifecycle.sources(outer.id);
@@ -214,9 +231,8 @@ test("channel capacity spans groups, private talks and Bot accounts, with isolat
   const store=new ConversationService({
     chatContext:async()=> "Web回复",
     async compressContext(_model,_prompt,input) {
-      const rows=JSON.parse(input);
-      inputs.push(rows);
-      if (rows.some(row=>row.content.includes("低活跃"))) throw new Error("NETWORK_ERROR");
+      inputs.push(input);
+      if (input.includes("低活跃")) throw new Error("NETWORK_ERROR");
       return decision("项目记录");
     },
   },":memory:");
@@ -239,7 +255,7 @@ test("channel capacity spans groups, private talks and Bot accounts, with isolat
   assert.equal(finished.jobs.filter(job=>job.status==="done").length,2);
   assert.equal(finished.jobs.some(job=>job.resolution==="split"),false);
   assert.equal(store.lifecycle.records(first).length,1);
-  for(const rows of inputs) assert.equal(new Set(rows.map(row=>row.conversationType)).size,1);
+  for(const xml of inputs) assert.equal([...xml.matchAll(/<conversation\b/g)].length,1);
   assert.equal(store.messages(qqKeys(priv).conversationId).length,30);
   assert.equal(store.lifecycle.records(web.id).length,2);
 });
@@ -247,8 +263,9 @@ test("channel capacity spans groups, private talks and Bot accounts, with isolat
 test("confirmed input limits split ordered fixed batches and isolate a single blocked record", async t=>{
   const attempts=[];
   const store=new ConversationService({chatContext:async()=> "答复",compressContext:async(_id,_prompt,input)=>{
-    const rows=JSON.parse(input);attempts.push(rows.map(row=>row.firstSequence));
-    if (rows.length>2 || rows.some(row=>row.content.includes("永远超限"))) throw new ModelError("CONTEXT_TOO_LARGE",400);
+    const rows=[...input.matchAll(/<message\b[^>]*>(.*?)<\/message>/gs)].map(match=>match[1]);
+    attempts.push(rows.map(row=>row.includes("永远超限") ? 1 : Number(/原始消息 (\d+)/.exec(row)?.[1])+1));
+    if (rows.length>2 || rows.some(row=>row.includes("永远超限"))) throw new ModelError("CONTEXT_TOO_LARGE",400);
     return decision("事项");
   }},":memory:");
   t.after(()=>store.close());configure(store,4,{...settings,maxLevel:1});
@@ -451,6 +468,23 @@ test("compression failure diagnostics suppress credentials and echoed input",asy
     return true;
   });
   assert.doesNotMatch(JSON.stringify(logs.read()),/sk-private-credential-123|一段不应泄露的私密对话原文|私人压缩指令/);
+});
+
+test("compression XML error diagnostics do not expose raw source fragments",async t=>{
+  const secret="用户说了独特而隐私的内容",logs=new LogService(20,()=>{});
+  const model=new ModelService({loadConfig:()=>({model:{baseUrl:"https://example.test/v1",modelId:"main",timeoutMs:5000,stream:false}})},
+    {getKey:()=>({key:"credential-value",fileKey:""})},async(_url,init)=>{
+      const input=JSON.parse(init.body).messages.at(-1).content;
+      assert.match(input,/<context><channel id="qq-bot">/);assert.match(input,/&lt;隐私&gt;/);
+      return Response.json({error:{code:"invalid_model",message:secret.slice(0,8)}},{status:401});
+    },logs);
+  const store=new ConversationService(model,":memory:");t.after(()=>store.close());
+  store.lifecycle.registerChannel({channelId:"qq-bot",capacity:2});store.lifecycle.configure(settings);
+  await store.context.forQQ({...group(1),content:`${secret}<隐私>`}).observe();
+  await store.context.forQQ(group(2)).observe();store.startContext();
+  const failed=await until(()=>store.lifecycle.overview().jobs.find(job=>job.status==="failed"));
+  assert.equal(failed.failureDiagnostic.code,"invalid_model");
+  assert.doesNotMatch(JSON.stringify([failed.failureDiagnostic,logs.read()]),new RegExp(secret.slice(0,8)));
 });
 
 test("rate-limited compression keeps the diagnostic while retrying and clears it after success",async t=>{

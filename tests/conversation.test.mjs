@@ -26,8 +26,11 @@ test("conversations persist, isolate histories and handle concurrent and duplica
     await store.submit(a.id, first, "cat");
     await store.submit(a.id, randomUUID(), "name?");
     await store.submit(b.id, randomUUID(), "other");
-    assert.deepEqual(calls[1], [{ role: "user", content: "cat" }, { role: "assistant", content: "reply" }, { role: "user", content: "name?" }]);
-    assert.deepEqual(calls[2], [{ role: "user", content: "other" }]);
+    assert.equal(calls[1][0].role,"system");
+    assert.match(calls[1][1].content,/<message role="user"[^>]*>cat<\/message><message role="assistant"[^>]*>reply<\/message>/);
+    assert.deepEqual(calls[1].at(-1),{role:"user",content:"name?"});
+    assert.equal(calls[2][1].content,"<context></context>");
+    assert.deepEqual(calls[2].at(-1),{role:"user",content:"other"});
     await store.submit(a.id, first, "cat");
     assert.equal(calls.length, 3);
     const waiting = store.submit(a.id, randomUUID(), "wait");

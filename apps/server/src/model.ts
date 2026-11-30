@@ -171,11 +171,11 @@ export class ModelService {
   contextCompressionAvailable(): boolean {
     return !!this.store.loadConfig().model.baseUrl;
   }
-  async compressContext(modelId: string, system: string, input: string, signal: AbortSignal, context?: { taskId: string; stream?: boolean }): Promise<string> {
+  async compressContext(modelId: string, system: string, input: string, signal: AbortSignal, context?: { taskId: string; stream?: boolean; privateTexts?:string[] }): Promise<string> {
     const started = Date.now();
     let secrets: string[] = [];
     let keysLoaded = false;
-    const privateTexts = [system, input];
+    const privateTexts = [system, input, ...(context?.privateTexts ?? [])];
     try {
       const rows: unknown = JSON.parse(input);
       if (Array.isArray(rows)) for (const row of rows) {

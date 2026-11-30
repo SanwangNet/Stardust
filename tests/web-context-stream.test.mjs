@@ -41,6 +41,7 @@ test("Web context survives streamed model output without storing partial replies
   incomplete=true;
   assert.equal((await post(path,{requestId:randomUUID(),content:"第二轮"})).status,500);
   assert.equal(requests.length,2);assert.ok(requests.every(r=>r.stream===true));
-  assert.deepEqual(requests[1].messages.slice(-3).map(m=>m.content),["第一轮","你好，世界","第二轮"]);
+  assert.match(requests[1].messages.at(-2).content,/<message role="user"[^>]*>第一轮<\/message><message role="assistant"[^>]*>你好，世界<\/message>/);
+  assert.equal(requests[1].messages.at(-1).content,"第二轮");
   assert.deepEqual(store.messages(id).map(m=>[m.role,m.content,m.status]),[["user","第一轮","complete"],["assistant","你好，世界","complete"],["user","第二轮","unknown"]]);
 });

@@ -25,7 +25,7 @@ export type ConversationMessage = { id: string; conversationId: string; role: "u
 export interface ConversationModel {
   chatContext(messages: ConversationContextMessage[], signal?: AbortSignal): Promise<string>;
   synthesizeGlobalContext?(system: string, input: string, signal?: AbortSignal): Promise<string>;
-  compressContext?(modelId: string, system: string, input: string, signal: AbortSignal, context?: {taskId:string;stream?:boolean}): Promise<string>;
+  compressContext?(modelId: string, system: string, input: string, signal: AbortSignal, context?: {taskId:string;stream?:boolean;privateTexts?:string[]}): Promise<string>;
   contextCompressionAvailable?(): boolean;
   chatWithTools?: HistoryToolModel["chatWithTools"];
 }
@@ -118,7 +118,7 @@ export class ConversationService {
   }
   readRecentContext(id: string, excludeMessageId?: string) {
     if (this.lifecycle && this.get(id).channelId===WEB_CHANNEL_ID) {
-      return this.lifecycle.records(id).filter(record=>record.id!==excludeMessageId).map(({id,role,content,sequence,channelId,conversationId})=>({id,role,content,sequence,channelId,conversationId}));
+      return this.lifecycle.records(id).filter(record=>record.id!==excludeMessageId).map(({id,role,content,sequence,channelId,conversationId,createdAt})=>({id,role,content,sequence,channelId,conversationId,time:createdAt}));
     }
     return this.messages(id).filter((message) => message.status === "complete").map(({ role, content, sequence }) => ({ role, content, sequence }));
   }

@@ -43,6 +43,7 @@ test("QQ adapter delivers both model modes using the same authorized compressed 
  assert.equal(app.store.lifecycle.blocks(id).length,1);
  app.store.lifecycle.configure({modelId:"",prompt:"",threshold:4,maxLevel:2});
  await app.bot.emit(input("active-next","当前消息"));
+ assert.ok(!app.calls.at(-1).some((message,index,all)=>message.role==="system" && all.slice(0,index).some(previous=>previous.role!=="system")));
  const background=app.calls.at(-1).find(message=>message.content.includes("新长期上下文"));
  assert.ok(background);assert.equal(app.calls.at(-1).filter(message=>message.content==="当前消息").length,1);
  assert.doesNotMatch(JSON.stringify(app.calls.at(-1)),/早期对话中需要留下的原始信息/);
@@ -50,7 +51,8 @@ test("QQ adapter delivers both model modes using the same authorized compressed 
  app=await launch(root,path,true,CurrentConversationService);
  await app.bot.emit(input("active-tool","工具模式当前消息"));
  for(let n=0;n<300 && !app.tools.length;n++)await new Promise(r=>setTimeout(r,15));
- assert.deepEqual(app.tools[0].messages.find(message=>message.content.includes("新长期上下文")),background);
+ assert.ok(!app.tools[0].messages.some((message,index,all)=>message.role==="system" && all.slice(0,index).some(previous=>previous.role!=="system")));
+ assert.match(app.tools[0].messages.find(message=>message.content.includes("新长期上下文")).content,/<long-term level="1"><summary>新长期上下文<\/summary><\/long-term>/);
  for(let n=0;n<300 && !app.sent.length;n++)await new Promise(r=>setTimeout(r,15));
  assert.ok(app.sent.length);
  for(let n=0;n<300 && !app.store.messages(id).some(message=>message.status==="complete" && message.content==="工具模式回复:工具模式当前消息");n++)await new Promise(r=>setTimeout(r,15));
@@ -67,7 +69,7 @@ test("explicit directional grants reach actual Web and QQ model calls and are re
  const hidden=channel("hidden","QQ-HIDDEN-CONTEXT","hidden-group","sender-secret","bot-secret");
  const meta={observedAt:new Date().toISOString(),source:"message_sender"};
  const privatePerson=app.store.people.observeIdentity({providerId:"qq",accountId:"bot-secret",identityType:"qq_c2c_user",scope:{kind:"account"},externalId:"sender-secret",...meta});
- const groupPerson=app.store.people.observeSpaceMember({space:{providerId:"qq",accountId:"bot-secret",spaceType:"group",externalId:"hidden-group",...meta},
+ const groupPerson=app.store.people.observeSpaceMember({space:{providerId:"qq",accountId:"bot-secret",spaceType:"group",externalId:"hidden-group",displayName:"未授权群名称",...meta},
    identity:{identityType:"qq_group_member",scopeKind:"space",externalId:"sender-secret",...meta},membership:meta});
  app.store.people.reassignIdentity(groupPerson.identity.id,privatePerson.personId,0,"测试关联");
  const qqId=qqKeys(allowed).conversationId,hiddenId=qqKeys(hidden).conversationId;
@@ -88,6 +90,10 @@ test("explicit directional grants reach actual Web and QQ model calls and are re
  const webRequest=await send(`/api/v1/conversations/${web.id}/messages`,{requestId:randomUUID(),content:"WEB-TRIGGER"});
  assert.equal(webRequest.status,200);
  const webInput=JSON.stringify(app.tools.at(-1).messages);
+ const webXml=app.tools.at(-1).messages.find(message=>message.content.startsWith("<context>"))?.content;
+ assert.ok(webXml);assert.equal([...webXml.matchAll(/<channel id="web">/g)].length,1);assert.equal([...webXml.matchAll(/<channel id="qq-bot">/g)].length,1);
+ assert.match(webXml,/<conversation[^>]*type="private">/);assert.match(webXml,/<long-term level="1"><summary>新长期上下文<\/summary><\/long-term>/);
+ assert.doesNotMatch(webXml,/WEB-TRIGGER|QQ-HIDDEN-CONTEXT|未授权群名称|sender-secret|bot-secret/);
  assert.match(webInput,/QQ-GRANTED-CONTEXT/);assert.match(webInput,/WEB-LOCAL-CONTEXT/);
  assert.match(webInput,/新长期上下文/);
  assert.doesNotMatch(webInput,/QQ-HIDDEN-CONTEXT|hidden-group|sender-secret/);
@@ -96,6 +102,8 @@ test("explicit directional grants reach actual Web and QQ model calls and are re
  assert.equal((await authorize(web.id,qqId)).status,201);
  await app.bot.emit(input("shared-live","QQ-TRIGGER"));
  const qqInput=JSON.stringify(app.calls.at(-1));
+ const qqXml=app.calls.at(-1).find(message=>message.content.startsWith("<context>"))?.content;
+ assert.ok(qqXml);assert.doesNotMatch(qqXml,/QQ-TRIGGER|QQ-HIDDEN-CONTEXT/);
  assert.match(qqInput,/WEB-LOCAL-CONTEXT/);assert.match(qqInput,/QQ-GRANTED-CONTEXT/);assert.doesNotMatch(qqInput,/QQ-HIDDEN-CONTEXT/);
  assert.equal(app.calls.at(-1).filter(message=>message.content==="QQ-TRIGGER").length,1);
  const data=await (await fetch(app.origin+"/api/v1/context")).json();
@@ -118,6 +126,28 @@ test("explicit directional grants reach actual Web and QQ model calls and are re
  assert.ok(app.store.lifecycle.grants().some(item=>item.id===grant.id && item.revokedAt));
  app.store.delete(web.id);
  assert.equal(app.store.lifecycle.grants().filter(item=>!item.revokedAt).length,0);
+});
+
+test("active QQ XML distinguishes senders, delivered and unknown replies, and the current speaker",async t=>{
+ const store=new CurrentConversationService({chatContext:async()=>"答复"},":memory:",48_000,50,{contextFlow:{enabled:true}});t.after(()=>store.close());
+ store.people.upsertSpace({providerId:"qq",accountId:"bot-secret",spaceType:"group",externalId:"group-secret",displayName:'示例群"&<标签>',observedAt:new Date().toISOString(),source:"test"});
+ const first=channel("xml-first","第一条 <消息>","group-secret","sender-a"),one=store.context.forQQ(first);
+ await one.prepare();await one.saveReply("确认送达", "complete");
+ const second=channel("xml-second","第二条 & 内容","group-secret","sender-b"),two=store.context.forQQ(second);
+ await two.prepare();await two.saveReply("送达未知", "unknown");
+ const current=channel("xml-current","本次触发","group-secret","sender-a"),snapshot=await store.context.forQQ(current).prepare();
+ const xml=snapshot.messages.find(message=>message.content.startsWith("<context>"))?.content;
+ assert.ok(xml);assert.match(xml,/<conversation[^>]*type="group" groupname="示例群&quot;&amp;&lt;标签&gt;">/);
+ assert.match(xml,/第一条 &lt;消息&gt;/);assert.match(xml,/第二条 &amp; 内容/);
+ assert.match(xml,/<message role="assistant"[^>]*status="delivered">确认送达<\/message>/);
+ assert.match(xml,/<message role="assistant"[^>]*status="unknown">送达未知<\/message>/);
+ assert.equal(new Set([...xml.matchAll(/sender="(成员-[^"]+)"/g)].map(match=>match[1])).size,2);
+ assert.match(snapshot.messages[0].content,/当前触发消息的发言者会话内标识：成员-/);
+ assert.doesNotMatch(xml,/本次触发|group-secret|sender-a|sender-b|bot-secret/);
+ assert.equal(snapshot.messages.at(-1).content,"本次触发");
+ const web=store.create();store.lifecycle.grant(qqKeys(first).conversationId,web.id);
+ const shared=await store.context.forWeb(web.id).prepare("Web 触发");
+ assert.match(shared.messages.find(message=>message.content.startsWith("<context>")).content,/groupname="示例群&quot;&amp;&lt;标签&gt;"/);
 });
 
 test("real QQ model-only uses durable history, restores after restart and shares it with tool mode",async t=>{
