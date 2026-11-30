@@ -1007,6 +1007,7 @@ input::placeholder, textarea::placeholder { color: var(--muted); opacity: .85; f
 .global-context-heading p, .context-section-heading p { margin:8px 0 0; }
 .context-actions { display:flex; flex-wrap:wrap; gap:8px; }
 .context-feedback { min-height:1.7em; margin:20px 0 8px; color:var(--muted); font-size:12px; }
+.context-service-status { display:flex; flex-wrap:wrap; align-items:center; gap:8px 20px; color:var(--muted); font-size:12px; }
 .context-overview { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); border-top:1px solid var(--text); border-bottom:1px solid var(--line); }
 .context-metric { display:grid; align-content:start; gap:8px; min-width:0; padding:20px 18px 20px 0; }
 .context-metric + .context-metric { border-left:1px solid var(--line); padding-left:18px; }

@@ -13,6 +13,8 @@ import { qqKeys } from "../apps/server/dist/history-provenance.js";
 import { builtInWebContextFlow } from "../apps/server/dist/web-context-flow.js";
 import { createStardustServer } from "../apps/server/dist/app.js";
 import { ModelError, ModelService } from "../apps/server/dist/model.js";
+import { upstreamDiagnostic } from "../apps/server/dist/model-diagnostics.js";
+import { compressionPrompt } from "../apps/server/dist/context-compression-prompt.js";
 import { migrateContextWindow } from "../apps/server/dist/context-lifecycle.js";
 import { LogService } from "../apps/server/dist/logger.js";
 
@@ -162,7 +164,7 @@ test("failed output remains active across retries, while explicit omission archi
   const id=qqKeys(group(1)).conversationId;
   store.recordQQ(group(1));store.recordQQ(group(2));
   const job=await until(()=>store.lifecycle.overview(id).jobs.find(job=>job.status==="failed"));
-  assert.equal(job.attempts,3);assert.equal(job.error,"INVALID_COMPRESSION");
+  assert.equal(job.attempts,3);assert.equal(job.error,"INVALID_COMPRESSION_FORMAT");
   assert.equal(store.lifecycle.records(id).length,2);
   broken=false;store.lifecycle.retry(job.id);
   await until(()=>store.lifecycle.overview(id).jobs.find(item=>item.id===job.id && item.status==="omitted"));
@@ -245,13 +247,13 @@ test("channel capacity spans groups, private talks and Bot accounts, with isolat
   await sleep(80);
   assert.equal(store.lifecycle.overview().jobs.length,0);
   store.recordQQ({...priv,messageId:"private-49",content:"私聊最后一条项目原文"});
-  const queued=await until(()=>{const data=store.lifecycle.overview();return data.jobs.length===3 && data;});
+  const queued=await until(()=>{const data=store.lifecycle.overview();return data.jobs.length===2 && data;});
   const qq=queued.channels.find(channel=>channel.channelId==="qq-bot");
-  assert.equal(qq.queued,50);assert.equal(qq.reason,"MODEL_NOT_CONFIGURED");
-  assert.deepEqual(queued.jobs.map(job=>job.refs.length).sort((a,b)=>a-b),[1,19,30]);
+  assert.equal(qq.queued,49);assert.equal(qq.reason,"MODEL_NOT_CONFIGURED");
+  assert.deepEqual(queued.jobs.map(job=>job.refs.length).sort((a,b)=>a-b),[19,30]);
   assert.equal(inputs.length,0);
   store.lifecycle.configure(settings);
-  const finished=await until(()=>{const data=store.lifecycle.overview();return data.jobs.some(job=>job.conversationId===first && job.attempts===3 && job.status==="failed") && data;});
+  const finished=await until(()=>{const data=store.lifecycle.overview();return data.jobs.filter(job=>job.status==="done").length===2 && data;});
   assert.equal(finished.jobs.filter(job=>job.status==="done").length,2);
   assert.equal(finished.jobs.some(job=>job.resolution==="split"),false);
   assert.equal(store.lifecycle.records(first).length,1);
@@ -272,16 +274,16 @@ test("confirmed input limits split ordered fixed batches and isolate a single bl
   const start=group(0),id=qqKeys(start).conversationId;
   store.recordQQ({...start,content:"永远超限的记录原文"});
   for(let n=1;n<4;n++) store.recordQQ(group(n));
-  const finished=await until(()=>{const data=store.lifecycle.overview(id);return data.jobs.filter(job=>job.status==="done").length===2 && data;});
-  assert.deepEqual(attempts,[[1,2,3,4],[1,2],[3,4],[1],[2]]);
-  assert.deepEqual(store.lifecycle.records(id).map(record=>record.sequence),[1]);
-  assert.equal(finished.channels[0].blocked,1);
-  assert.equal(finished.jobs.find(job=>job.resolution==="blocked").error,"SINGLE_SOURCE_TOO_LARGE");
+  const finished=await until(()=>{const data=store.lifecycle.overview(id);return data.jobs.some(job=>job.status==="done") && data.jobs.some(job=>job.resolution==="blocked") && data;});
+  assert.deepEqual(attempts,[[1,2,3,4],[1,2],[3,4]]);
+  assert.deepEqual(store.lifecycle.records(id).map(record=>record.sequence),[1,2]);
+  assert.equal(finished.channels[0].blocked,2);
+  assert.equal(finished.jobs.find(job=>job.resolution==="blocked").error,"SPLIT_TOO_SMALL");
   assert.ok(finished.jobs.filter(job=>job.resolution==="split").every(job=>job.inputBytes>0));
   assert.equal(store.messages(id).length,4);
 });
 
-test("deleting a frozen source replans only surviving segments, even below channel capacity", async t=>{
+test("deleting a frozen source retains surviving records for later planning", async t=>{
   const path=file(),id=qqKeys(group(0)).conversationId;
   let release,calls=0;
   const store=new ConversationService({chatContext:async()=> "答复",async compressContext(){
@@ -295,12 +297,11 @@ test("deleting a frozen source replans only surviving segments, even below chann
   const original=store.messages(id);
   const db=new DatabaseSync(path);db.prepare("DELETE FROM messages WHERE id=?").run(original[1].id);db.close();
   release();
-  const data=await until(()=>{const view=store.lifecycle.overview(id);return view.jobs.filter(job=>job.status==="done").length===2 && view;});
+  const data=await until(()=>{const view=store.lifecycle.overview(id);return view.jobs.some(job=>job.resolution==="replanned") && view;});
   const invalid=data.jobs.find(job=>job.resolution==="replanned");
   assert.equal(invalid.error,"SOURCE_INVALID");
-  assert.deepEqual(data.jobs.filter(job=>job.parentId===invalid.id).flatMap(job=>job.refs).sort(),[original[0].id,original[2].id].sort());
-  assert.equal(store.lifecycle.records(id).length,0);
-  assert.equal(store.lifecycle.blocks(id).length,2);
+  assert.deepEqual(store.lifecycle.records(id).map(row=>row.id).sort(),[original[0].id,original[2].id].sort());
+  assert.equal(store.lifecycle.blocks(id).length,0);
 });
 
 test("an invalid ancestor is retired and its surviving descendants return to active context",async t=>{
@@ -435,7 +436,7 @@ test("compression diagnostics retain safe provider failures across restart witho
   await store.context.forQQ({...group(1),content:original}).observe();
   await store.context.forQQ({...group(2),content:original}).observe();
   store.startContext();
-  const failed=await until(()=>store.lifecycle.overview().jobs.find(job=>job.status==="failed"));
+  const failed=await until(()=>store.lifecycle.overview().jobs.find(job=>job.error==="PROVIDER_REJECTED"));
   assert.equal(failed.error,"PROVIDER_REJECTED");
   assert.equal(failed.attempts,1);
   assert.equal(failed.failureDiagnostic.category,"AUTH_FAILED");
@@ -482,7 +483,7 @@ test("compression XML error diagnostics do not expose raw source fragments",asyn
   store.lifecycle.registerChannel({channelId:"qq-bot",capacity:2});store.lifecycle.configure(settings);
   await store.context.forQQ({...group(1),content:`${secret}<隐私>`}).observe();
   await store.context.forQQ(group(2)).observe();store.startContext();
-  const failed=await until(()=>store.lifecycle.overview().jobs.find(job=>job.status==="failed"));
+  const failed=await until(()=>store.lifecycle.overview().jobs.find(job=>job.error==="PROVIDER_REJECTED"));
   assert.equal(failed.failureDiagnostic.code,"invalid_model");
   assert.doesNotMatch(JSON.stringify([failed.failureDiagnostic,logs.read()]),new RegExp(secret.slice(0,8)));
 });
@@ -502,7 +503,7 @@ test("rate-limited compression keeps the diagnostic while retrying and clears it
   await store.context.forQQ(group(2)).observe();
   store.startContext();
   const pending=await until(()=>store.lifecycle.overview().jobs.find(job=>job.status==="pending" && job.attempts===1));
-  assert.equal(pending.error,"COMPRESSION_FAILED");
+  assert.equal(pending.error,"RATE_LIMITED");
   assert.equal(pending.failureDiagnostic.category,"RATE_LIMITED");
   assert.equal(pending.failureDiagnostic.status,429);
   const finished=await until(()=>store.lifecycle.overview().jobs.find(job=>job.id===pending.id && job.status==="omitted"));
@@ -598,11 +599,11 @@ test("streamed compression still validates completed JSON and preserves source r
   const id=qqKeys(group(1)).conversationId;
   await store.context.forQQ(group(1)).observe();await store.context.forQQ(group(2)).observe();store.startContext();
   const job=await until(()=>store.lifecycle.overview(id).jobs.find(j=>j.status==="pending" && j.attempts===1));
-  assert.equal(job.error,"INVALID_COMPRESSION");assert.equal(job.failureDiagnostic.category,"INVALID_COMPRESSION");
+  assert.equal(job.error,"INVALID_COMPRESSION_FORMAT");assert.equal(job.failureDiagnostic.category,"INVALID_COMPRESSION_FORMAT");
   assert.equal(store.lifecycle.records(id).length,2);assert.equal(store.lifecycle.blocks(id).length,0);
   output=JSON.stringify({decision:"compress",content:"超长".repeat(500)});
-  const oversized=await until(()=>store.lifecycle.overview(id).jobs.find(j=>j.id===job.id && j.status==="pending" && j.attempts===2));
-  assert.equal(oversized.error,"INVALID_COMPRESSION");assert.equal(store.lifecycle.records(id).length,2);
+  const oversized=await until(()=>store.lifecycle.overview(id).jobs.find(j=>j.id===job.id && j.resolution==="no_gain"));
+  assert.equal(oversized.error,"COMPRESSION_NO_GAIN");assert.equal(store.lifecycle.records(id).length,2);
 });
 
 test("streamed compression diagnoses incomplete streams, timeouts, and SSE provider errors",async ()=>{
@@ -617,4 +618,238 @@ test("streamed compression diagnoses incomplete streams, timeouts, and SSE provi
   mode="error";await assert.rejects(run(),error=>error.diagnostic.code==="stream_problem" && error.diagnostic.status===200);
   mode="timeout";await assert.rejects(run(),error=>error.code==="TIMEOUT" && error.diagnostic.category==="TIMEOUT");
   const entries=logs.read().entries;assert.equal(entries.length,3);assert.ok(entries.every(e=>e.details.taskId==="stream-task"));
+});
+
+const planning = {minRecords:4,minBytes:256,maxWaitMs:1000,maxRecords:50,maxInputBytes:64_000,maxGapMs:1_800_000};
+test("small low-activity sessions wait and then leave the window without losing authorized context",async t=>{
+  const store=new ConversationService({chatContext:async()=>"答复",compressContext:async()=>decision("摘要")},":memory:");t.after(()=>store.close());
+  store.lifecycle.registerChannel({channelId:"qq-bot",capacity:4});store.lifecycle.configure({...settings,planning});store.startContext();
+  const original={...group(1,"quiet-room"),content:"不能丢掉的原始信息"};await store.context.forQQ(original).observe();
+  await until(()=>store.lifecycle.overview().channels.some(c=>c.archived===1));
+  const view=store.lifecycle.overview();assert.equal(view.jobs.length,0);assert.equal(view.channels[0].count,0);
+  assert.equal(store.lifecycle.records(qqKeys(original).conversationId)[0].content,original.content);
+  const web=store.create();store.lifecycle.grant(qqKeys(original).conversationId,web.id);
+  const snapshot=await store.context.forWeb(web.id).prepare("当前问题");assert.match(JSON.stringify(snapshot.messages),/不能丢掉的原始信息/);
+  assert.equal(store.lifecycle.blocks(qqKeys(original).conversationId).length,0);
+});
+
+test("a valid summary over 80 percent may succeed if XML representation shrinks",async t=>{
+  const store=new ConversationService({chatContext:async()=>"答复",compressContext:async()=>decision("c".repeat(75))},":memory:");t.after(()=>store.close());
+  store.lifecycle.registerChannel({channelId:"qq-bot",capacity:2});store.lifecycle.configure(settings);store.startContext();
+  store.recordQQ({...group(1),content:"a".repeat(40)});store.recordQQ({...group(2),content:"b".repeat(40)});
+  const job=await until(()=>store.lifecycle.overview().jobs.find(j=>j.status==="done"));
+  assert.equal(job.inputBytes,80);assert.equal(job.outputBytes,75);
+  assert.ok(job.metrics.contextAfterBytes<job.metrics.contextBeforeBytes);
+  assert.ok(job.metrics.requestBytes>job.metrics.xmlInputBytes);
+});
+
+test("no gain archives raw records without claiming compression and allows a later combined batch",async t=>{
+  let calls=0;
+  const store=new ConversationService({chatContext:async()=>"答复",compressContext:async()=>decision(++calls===1?"c".repeat(1000):"后续摘要")},":memory:");t.after(()=>store.close());
+  store.lifecycle.registerChannel({channelId:"qq-bot",capacity:2});store.lifecycle.configure(settings);store.startContext();
+  store.recordQQ({...group(1),content:"甲"});store.recordQQ({...group(2),content:"乙"});
+  const noGain=await until(()=>store.lifecycle.overview().jobs.find(j=>j.resolution==="no_gain"));
+  assert.equal(noGain.error,"COMPRESSION_NO_GAIN");assert.equal(calls,1);
+  assert.equal(store.lifecycle.overview().channels[0].archived,2);assert.equal(store.lifecycle.records(qqKeys(group(1)).conversationId).length,2);
+  await sleep(1200);assert.equal(calls,1);
+  store.recordQQ({...group(3),content:"后续内容需要保留"});store.recordQQ({...group(4),content:"补充上下文的信息"});
+  const next=await until(()=>store.lifecycle.overview().jobs.find(j=>j.status==="done"));
+  assert.ok(next.priorIds.includes(noGain.id));assert.equal(calls,2);
+});
+
+test("old unstarted and failed fragments are replanned with auditable source links",async t=>{
+  const path=file();let store=new ConversationService({chatContext:async()=>"答复",compressContext:async()=>decision("合并经历")},path);
+  t.after(()=>{store?.close();clean(path);});store.lifecycle.registerChannel({channelId:"qq-bot",capacity:4});store.lifecycle.configure({...settings,maxLevel:1});
+  for(let n=0;n<4;n++)store.recordQQ(group(n));
+  const id=qqKeys(group(0)).conversationId,records=store.lifecycle.records(id),old=[randomUUID(),randomUUID()];
+  const db=new DatabaseSync(path);const insert=db.prepare("INSERT INTO context_jobs(id,conversation_id,level,refs,status,attempts,created_at,resolution,error) VALUES(?,?,0,?,?,?,?,?,?)");
+  insert.run(old[0],id,JSON.stringify([records[0].id]),"pending",0,new Date().toISOString(),null,null);
+  insert.run(old[1],id,JSON.stringify([records[1].id]),"failed",3,new Date().toISOString(),"permanent","COMPRESSION_FAILED");db.close();
+  store.startContext();const completed=await until(()=>store.lifecycle.overview(id).jobs.find(j=>j.status==="done"));
+  assert.equal(completed.refs.length,4);assert.deepEqual(new Set(completed.priorIds),new Set(old));
+  const all=store.lifecycle.overview(id).jobs;assert.ok(old.every(oldId=>all.find(j=>j.id===oldId).resolution==="replanned"));
+  assert.equal(store.messages(id).length,4);
+});
+
+test("schema 13 gains additive metadata without rewriting existing records or jobs",async t=>{
+  const path=file();let store=new ConversationService({chatContext:async()=>"答复"},path);
+  t.after(()=>{store?.close();clean(path);});store.recordQQ(group(1));
+  const id=qqKeys(group(1)).conversationId,record=store.lifecycle.records(id)[0],jobId=randomUUID();store.close();store=undefined;
+  const db=new DatabaseSync(path);db.exec("PRAGMA foreign_keys=ON");
+  db.prepare("INSERT INTO context_jobs(id,conversation_id,level,refs,status,created_at) VALUES(?,?,0,?,'pending',?)").run(jobId,id,JSON.stringify([record.id]),new Date().toISOString());
+  db.exec("DROP TABLE context_job_links; DROP TABLE context_job_failures; DROP TABLE context_archived_records; DROP TABLE context_record_timing; DROP TABLE context_job_metrics; DROP TABLE context_compression_service");
+  assert.equal(db.prepare("PRAGMA user_version").get().user_version,13);db.close();
+  store=new ConversationService({chatContext:async()=>"答复"},path);
+  assert.equal(store.lifecycle.records(id)[0].id,record.id);assert.deepEqual(store.lifecycle.overview(id).jobs[0].refs,[record.id]);
+  const check=new DatabaseSync(path);assert.equal(check.prepare("PRAGMA user_version").get().user_version,13);assert.deepEqual(check.prepare("PRAGMA foreign_key_check").all(),[]);check.close();
+});
+
+test("an old unstarted split fragment is archived without disturbing the parent or calling the model",async t=>{
+  const path=file();let calls=0;const store=new ConversationService({chatContext:async()=>"答复",compressContext:async()=>{calls++;return decision("摘要");}},path);
+  t.after(()=>{store.close();clean(path);});store.lifecycle.registerChannel({channelId:"qq-bot",capacity:4});store.lifecycle.configure(settings);
+  for(let n=0;n<4;n++)store.recordQQ(group(n));
+  const id=qqKeys(group(0)).conversationId,records=store.lifecycle.records(id),parent=randomUUID(),child=randomUUID(),db=new DatabaseSync(path),now=new Date().toISOString();
+  db.prepare("INSERT INTO context_jobs(id,conversation_id,level,refs,status,created_at,resolution,error) VALUES(?,?,0,?,'failed',?,'split','COMPRESSION_INPUT_TOO_LARGE')").run(parent,id,JSON.stringify(records.map(r=>r.id)),now);
+  db.prepare("INSERT INTO context_jobs(id,conversation_id,level,refs,status,created_at,parent_id,depth) VALUES(?,?,0,?,'pending',?,?,1)").run(child,id,JSON.stringify([records[0].id]),now,parent);db.close();
+  store.startContext();const view=await until(()=>{const v=store.lifecycle.overview(id);return v.jobs.find(j=>j.id===child)?.resolution==="replanned"&&v;});
+  assert.equal(calls,0);assert.equal(view.channels[0].archived,1);assert.equal(view.jobs.find(j=>j.id===parent).resolution,"split");
+  assert.equal(store.lifecycle.records(id).length,4);
+});
+
+test("401 pauses the queue without consuming uncalled jobs; settings permit recovery",async t=>{
+  let broken=true,calls=0;
+  const model=new ModelService({loadConfig:()=>({model:{baseUrl:"https://example.test/v1",modelId:"main",timeoutMs:5000,stream:false}})},
+    {getKey:()=>({key:"",fileKey:""})},async()=>{calls++;return broken?Response.json({error:{code:"invalid_api_key"}},{status:401}):Response.json({choices:[{message:{content:'{"decision":"omit"}'}}]});},new LogService(50,()=>{}));
+  const store=new ConversationService(model,":memory:");t.after(()=>store.close());store.lifecycle.registerChannel({channelId:"qq-bot",capacity:4});
+  store.lifecycle.configure({...settings,planning:{...planning,minRecords:2}});
+  for(const [i,room] of [[1,"a"],[2,"a"],[3,"b"],[4,"b"]])store.recordQQ(group(i,room));store.startContext();
+  const paused=await until(()=>{const v=store.lifecycle.overview();return v.service.state==="auth_failed"&&v;});
+  assert.equal(calls,1);assert.deepEqual(paused.jobs.map(j=>j.attempts).sort(),[0,1]);
+  await sleep(1100);assert.equal(calls,1);
+  broken=false;store.lifecycle.configure({...settings,planning:{...planning,minRecords:2}});
+  await until(()=>store.lifecycle.overview().jobs.filter(j=>j.status==="omitted").length===2);
+});
+
+test("429 honors Retry-After globally and manual recovery unblocks the queue",async t=>{
+  let limited=true,calls=0;
+  const model=new ModelService({loadConfig:()=>({model:{baseUrl:"https://example.test/v1",modelId:"main",timeoutMs:5000,stream:false}})},
+    {getKey:()=>({key:"",fileKey:""})},async()=>{calls++;return limited?Response.json({error:{code:"rate_limit_exceeded"}},{status:429,headers:{"Retry-After":"30"}}):Response.json({choices:[{message:{content:'{"decision":"omit"}'}}]});},new LogService(50,()=>{}));
+  const store=new ConversationService(model,":memory:");t.after(()=>store.close());store.lifecycle.registerChannel({channelId:"qq-bot",capacity:2});store.lifecycle.configure(settings);store.startContext();
+  store.recordQQ(group(1));store.recordQQ(group(2));
+  const paused=await until(()=>{const s=store.lifecycle.overview().service;return s.state==="rate_limited"&&s;});
+  assert.ok(paused.retryAt-Date.now()>25_000);await sleep(1100);assert.equal(calls,1);
+  limited=false;store.lifecycle.resumeService();await until(()=>store.lifecycle.overview().jobs.some(j=>j.status==="omitted"));
+});
+
+test("an old in-flight provider failure cannot pause a newly changed configuration",async t=>{
+  let release,calls=0;
+  const model=new ModelService({loadConfig:()=>({model:{baseUrl:"https://example.test/v1",modelId:"main",timeoutMs:5000,stream:false}})},
+    {getKey:()=>({key:"",fileKey:""})},async()=>{calls++;if(calls===1){await new Promise(resolve=>{release=resolve;});return Response.json({error:{code:"invalid_api_key"}},{status:401});}return Response.json({choices:[{message:{content:'{"decision":"omit"}'}}]});},new LogService(20,()=>{}));
+  const store=new ConversationService(model,":memory:");t.after(()=>{release?.();store.close();});
+  store.lifecycle.registerChannel({channelId:"qq-bot",capacity:2});store.lifecycle.configure(settings);store.startContext();store.recordQQ(group(1));store.recordQQ(group(2));
+  await until(()=>release);store.lifecycle.configure({...settings,modelId:"new-model"});release();
+  await until(()=>store.lifecycle.overview().jobs.some(job=>job.status==="omitted"));
+  assert.equal(calls,2);assert.equal(store.lifecycle.overview().service.state,"ready");
+});
+
+test("reserved failed records do not cause one-message follow-up jobs",async t=>{
+  let calls=0;
+  const store=new ConversationService({chatContext:async()=>"答复",compressContext:async()=>{calls++;throw new Error("mock failure");}},":memory:");
+  t.after(()=>store.close());store.lifecycle.registerChannel({channelId:"qq-bot",capacity:4});
+  store.lifecycle.configure({...settings,planning:{...planning,maxWaitMs:60_000}});store.startContext();
+  for(let i=1;i<=4;i++)store.recordQQ(group(i,"failed-room"));
+  await until(()=>store.lifecycle.overview().jobs.some(j=>j.status==="failed"));
+  store.recordQQ(group(10,"small-room"));await sleep(1200);
+  const view=store.lifecycle.overview();assert.equal(calls,3);assert.equal(view.jobs.length,1);
+  assert.equal(view.channels[0].blocked,4);assert.equal(store.lifecycle.records(qqKeys(group(10,"small-room")).conversationId).length,1);
+});
+
+test("service network failure backs off without classifying a split",async t=>{
+  let calls=0;
+  const model=new ModelService({loadConfig:()=>({model:{baseUrl:"https://example.test/v1",modelId:"main",timeoutMs:5000,stream:false}})},
+    {getKey:()=>({key:"",fileKey:""})},async()=>{calls++;throw Object.assign(new Error("private"),{cause:{code:"ECONNRESET"}});},new LogService(20,()=>{}));
+  const store=new ConversationService(model,":memory:");t.after(()=>store.close());store.lifecycle.registerChannel({channelId:"qq-bot",capacity:2});store.lifecycle.configure(settings);store.startContext();
+  store.recordQQ(group(1));store.recordQQ(group(2));
+  const view=await until(()=>{const v=store.lifecycle.overview();return v.service.state==="unavailable"&&v;});
+  assert.equal(calls,1);assert.equal(view.jobs.length,1);assert.equal(view.jobs[0].resolution,null);assert.equal(view.jobs[0].attempts,1);
+  assert.equal(store.lifecycle.records(qqKeys(group(1)).conversationId).length,2);
+});
+
+test("repeated service failures eventually require manual recovery",async t=>{
+  const path=file();let calls=0;
+  const model=new ModelService({loadConfig:()=>({model:{baseUrl:"https://example.test/v1",modelId:"main",timeoutMs:5000,stream:false}})},
+    {getKey:()=>({key:"",fileKey:""})},async()=>{calls++;return Response.json({error:{code:"busy"}},{status:503});},new LogService(20,()=>{}));
+  const store=new ConversationService(model,path);t.after(()=>{store.close();clean(path);});
+  store.lifecycle.registerChannel({channelId:"qq-bot",capacity:2});store.lifecycle.configure(settings);store.startContext();store.recordQQ(group(1));store.recordQQ(group(2));
+  await until(()=>store.lifecycle.overview().service.state==="unavailable");
+  const db=new DatabaseSync(path);db.prepare("UPDATE context_compression_service SET failures=5,retry_at=0 WHERE id=1").run();db.prepare("UPDATE context_jobs SET available_at=0 WHERE status='pending'").run();db.close();
+  store.wakeContext();await until(()=>store.lifecycle.overview().service.state==="recovery_paused");
+  assert.equal(calls,2);await sleep(1100);assert.equal(calls,2);
+});
+
+test("service outages do not exhaust task-specific validation retries",async t=>{
+  let calls=0;
+  const model=new ModelService({loadConfig:()=>({model:{baseUrl:"https://example.test/v1",modelId:"main",timeoutMs:5000,stream:false}})},
+    {getKey:()=>({key:"",fileKey:""})},async()=>++calls<=3 ? Response.json({error:{code:"busy"}},{status:503}) : Response.json({choices:[{message:{content:"{}"}}]}),new LogService(20,()=>{}));
+  const store=new ConversationService(model,":memory:");t.after(()=>store.close());store.lifecycle.registerChannel({channelId:"qq-bot",capacity:2});store.lifecycle.configure(settings);store.startContext();store.recordQQ(group(1));store.recordQQ(group(2));
+  for(let i=1;i<=3;i++) {await until(()=>calls===i && store.lifecycle.overview().service.state==="unavailable");store.lifecycle.resumeService();}
+  const job=await until(()=>store.lifecycle.overview().jobs.find(j=>j.attempts===4 && j.error==="INVALID_COMPRESSION_FORMAT"));
+  assert.equal(job.status,"pending");assert.equal(store.lifecycle.records(qqKeys(group(1)).conversationId).length,2);
+});
+
+test("local oversized request splits without recording a model attempt",async t=>{
+  const path=file();const store=new ConversationService({chatContext:async()=>"答复",compressContext:async()=>decision("摘要")},path);
+  t.after(()=>{store.close();clean(path);});store.lifecycle.registerChannel({channelId:"qq-bot",capacity:10});store.lifecycle.configure({...settings,maxLevel:1});
+  for(let i=0;i<9;i++)store.recordQQ({...group(i),content:"x".repeat(31_000)+i});
+  const id=qqKeys(group(0)).conversationId,refs=store.lifecycle.records(id).map(r=>r.id),jobId=randomUUID();
+  const db=new DatabaseSync(path);db.prepare("INSERT INTO context_jobs(id,conversation_id,level,refs,status,created_at) VALUES(?,?,0,?,'pending',?)").run(jobId,id,JSON.stringify(refs),new Date().toISOString());db.close();
+  store.startContext();const parent=await until(()=>store.lifecycle.overview(id).jobs.find(j=>j.id===jobId && j.resolution==="split"));
+  assert.equal(parent.attempts,0);assert.ok(parent.metrics.requestBytes>256_000);
+});
+
+test("compression prompt keeps XML semantics, layer guidance and the fixed protocol around custom instructions",()=>{
+  for(let level=0;level<4;level++) {
+    const prompt=compressionPrompt(level,"用户补充指引");
+    assert.match(prompt,/<context>/);assert.match(prompt,/<long-term level="x">/);
+    assert.match(prompt,new RegExp(`L${level} → L${level+1}`));
+    assert.ok(prompt.indexOf("用户补充指引")<prompt.lastIndexOf("输出必须严格"));
+    assert.match(prompt,/不要输出完整 XML 文档|不要输出 Markdown 代码围栏/);
+  }
+});
+
+test("a too-large valid output has its own error and never becomes omit",async t=>{
+  const store=new ConversationService({chatContext:async()=>"答复",compressContext:async()=>decision("大".repeat(3000))},":memory:");
+  t.after(()=>store.close());store.lifecycle.registerChannel({channelId:"qq-bot",capacity:2});store.lifecycle.configure(settings);store.startContext();
+  store.recordQQ(group(1));store.recordQQ(group(2));
+  const job=await until(()=>store.lifecycle.overview().jobs.find(j=>j.error==="COMPRESSION_OUTPUT_TOO_LARGE"));
+  assert.equal(job.status,"pending");assert.equal(store.lifecycle.records(qqKeys(group(1)).conversationId).length,2);assert.equal(store.lifecycle.blocks(qqKeys(group(1)).conversationId).length,0);
+});
+
+test("a recursive no-gain result does not repeatedly call the model",async t=>{
+  let calls=0;
+  const store=new ConversationService({chatContext:async()=>"答复",compressContext:async(_model,prompt)=>{calls++;return decision(prompt.includes("递归压缩")?"长".repeat(500):"事项");}},":memory:");
+  t.after(()=>store.close());store.lifecycle.registerChannel({channelId:"qq-bot",capacity:2});store.lifecycle.configure(settings);store.startContext();
+  for(let n=0;n<4;n++)store.recordQQ(group(n));const id=qqKeys(group(0)).conversationId;
+  const failed=await until(()=>store.lifecycle.overview(id).jobs.find(j=>j.level===1 && j.error==="COMPRESSION_NO_GAIN"));
+  assert.equal(failed.status,"failed");const before=calls;await sleep(1200);assert.equal(calls,before);
+  assert.equal(store.lifecycle.blocks(id).filter(b=>b.level===1).length,2);
+});
+
+test("unknown 403 is not guessed to be a service-wide authentication failure",async t=>{
+  const model=new ModelService({loadConfig:()=>({model:{baseUrl:"https://example.test/v1",modelId:"main",timeoutMs:5000,stream:false}})},
+    {getKey:()=>({key:"",fileKey:""})},async()=>Response.json({error:{code:"unknown_restriction"}},{status:403}),new LogService(20,()=>{}));
+  const store=new ConversationService(model,":memory:");t.after(()=>store.close());store.lifecycle.registerChannel({channelId:"qq-bot",capacity:2});store.lifecycle.configure(settings);store.startContext();
+  store.recordQQ(group(1));store.recordQQ(group(2));
+  const view=await until(()=>{const v=store.lifecycle.overview();return v.jobs.some(j=>j.attempts===1&&j.status==="pending")&&v;});
+  assert.equal(view.service.state,"ready");assert.equal(view.jobs[0].resolution,null);
+  assert.equal(view.jobs[0].failureDiagnostic.category,"UPSTREAM_FORBIDDEN");
+});
+
+test("HTTP 413 alone does not prove the model context window was exceeded",async t=>{
+  const model=new ModelService({loadConfig:()=>({model:{baseUrl:"https://example.test/v1",modelId:"main",timeoutMs:5000,stream:false}})},
+    {getKey:()=>({key:"",fileKey:""})},async()=>Response.json({error:{code:"payload_too_large"}},{status:413}),new LogService(20,()=>{}));
+  const store=new ConversationService(model,":memory:");t.after(()=>store.close());store.lifecycle.registerChannel({channelId:"qq-bot",capacity:4});store.lifecycle.configure(settings);store.startContext();
+  for(let n=0;n<4;n++)store.recordQQ(group(n));
+  const view=await until(()=>{const v=store.lifecycle.overview();return v.jobs.some(j=>j.attempts===1&&j.status==="pending")&&v;});
+  assert.equal(view.jobs.length,1);assert.equal(view.jobs[0].failureDiagnostic.category,"UPSTREAM_PAYLOAD_TOO_LARGE");
+  assert.equal(view.jobs[0].resolution,null);assert.equal(view.service.state,"ready");
+});
+
+test("a single locally oversized record is blocked without dispatch or truncation",async t=>{
+  let calls=0;
+  const path=file(),store=new ConversationService({chatContext:async()=>"答复",compressContext:async()=>{calls++;return decision("摘要");}},path);
+  t.after(()=>{store.close();clean(path);});store.lifecycle.registerChannel({channelId:"qq-bot",capacity:50});store.lifecycle.configure(settings);
+  const content="经历".repeat(50_000);store.recordQQ(group(1));
+  const id=qqKeys(group(1)).conversationId;
+  const db=new DatabaseSync(path);db.prepare("UPDATE messages SET content=? WHERE conversation_id=?").run(content,id);db.close();store.startContext();
+  const job=await until(()=>store.lifecycle.overview(id).jobs.find(j=>j.error==="SINGLE_SOURCE_TOO_LARGE"));
+  assert.equal(job.resolution,"blocked");assert.equal(job.attempts,0);assert.equal(calls,0);
+  assert.equal(store.lifecycle.records(id)[0].content,content);
+});
+
+test("Retry-After accepts valid HTTP dates and rejects arbitrary header text",async ()=>{
+  const date=new Date(Date.now()+40_000).toUTCString();
+  const good=await upstreamDiagnostic(Response.json({error:{code:"rate_limit_exceeded"}},{status:429,headers:{"retry-after":date}}),"https://example.test",[],"");
+  const bad=await upstreamDiagnostic(Response.json({error:{code:"rate_limit_exceeded"}},{status:429,headers:{"retry-after":"invalid"}}),"https://example.test",[],"");
+  assert.ok(good.retryAfterMs>=38_000 && good.retryAfterMs<=40_000);assert.equal(bad.retryAfterMs,undefined);
 });

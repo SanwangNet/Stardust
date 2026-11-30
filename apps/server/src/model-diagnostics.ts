@@ -9,6 +9,7 @@ export interface ModelDiagnostic {
   target?: string;
   durationMs?: number;
   modelId?: string;
+  retryAfterMs?: number;
 }
 
 const maxErrorBytes = 16 * 1024;
@@ -74,15 +75,20 @@ export function compressionDiagnostic(diagnostic: ModelDiagnostic, secrets: stri
     }
     return result;
   };
+  const code = sanitize(diagnostic.code, true), type = sanitize(diagnostic.type, true);
+  let category = sanitize(diagnostic.category, true) ?? "COMPRESSION_FAILED";
+  if (diagnostic.status === 403 && ![code, type].some(value => value && ["permission_denied", "insufficient_permissions", "authentication_error", "invalid_api_key", "insufficient_quota"].includes(value.toLowerCase()))) category = "UPSTREAM_FORBIDDEN";
+  if (diagnostic.status === 413 && ![code, type].some(value => value && ["context_length_exceeded", "context_window_exceeded", "input_too_long", "max_context_length_exceeded"].includes(value.toLowerCase()))) category = "UPSTREAM_PAYLOAD_TOO_LARGE";
   return {
     source: diagnostic.source === "upstream" ? "upstream" : "stardust",
-    category: sanitize(diagnostic.category, true) ?? "COMPRESSION_FAILED",
-    code: sanitize(diagnostic.code, true), type: sanitize(diagnostic.type, true),
+    category,
+    code, type,
     message: sanitize(diagnostic.message),
     modelId: typeof diagnostic.modelId === "string" && !privateTexts.some(text => diagnostic.modelId!.length >= 4 && text.includes(diagnostic.modelId!))
       ? safeIdentifier(diagnostic.modelId, secrets, "") : undefined,
     status: Number.isInteger(diagnostic.status) && diagnostic.status! >= 100 && diagnostic.status! <= 599 ? diagnostic.status : undefined,
     durationMs: typeof diagnostic.durationMs === "number" && Number.isFinite(diagnostic.durationMs) && diagnostic.durationMs >= 0 ? diagnostic.durationMs : undefined,
+    retryAfterMs: typeof diagnostic.retryAfterMs === "number" && Number.isFinite(diagnostic.retryAfterMs) && diagnostic.retryAfterMs >= 0 ? diagnostic.retryAfterMs : undefined,
   };
 }
 
@@ -122,6 +128,13 @@ async function readErrorBody(response: Response): Promise<string | undefined> {
 export async function upstreamDiagnostic(response: Response, endpoint: string, secrets: string[], prompt: string): Promise<ModelDiagnostic> {
   const category = statusCategory(response.status);
   const diagnostic: ModelDiagnostic = { source: "upstream", category, status: response.status, target: safeTarget(endpoint, secrets, prompt) };
+  const retryAfter=response.headers.get("retry-after")?.trim();
+  if (retryAfter) {
+    if (/^\d{1,10}$/.test(retryAfter)) diagnostic.retryAfterMs=Number(retryAfter)*1000;
+    else if (/^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(retryAfter)) {
+      const at=Date.parse(retryAfter); if (Number.isFinite(at)) diagnostic.retryAfterMs=Math.max(0,at-Date.now());
+    }
+  }
   diagnostic.requestId = safeIdentifier(response.headers.get("x-request-id") ?? response.headers.get("request-id"), secrets, prompt);
   let raw: string | undefined;
   try { raw = await readErrorBody(response); } catch { raw = undefined; }

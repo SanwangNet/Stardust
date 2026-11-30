@@ -171,7 +171,8 @@ export class ModelService {
   contextCompressionAvailable(): boolean {
     return !!this.store.loadConfig().model.baseUrl;
   }
-  async compressContext(modelId: string, system: string, input: string, signal: AbortSignal, context?: { taskId: string; stream?: boolean; privateTexts?:string[] }): Promise<string> {
+  async compressContext(modelId: string, system: string, input: string, signal: AbortSignal, context?: { taskId: string; stream?: boolean; privateTexts?:string[]; maxOutputTokens?:number;dispatchTracked?:boolean;onDispatch?:()=>void }): Promise<string> {
+    if (context) context.dispatchTracked=true;
     const started = Date.now();
     let secrets: string[] = [];
     let keysLoaded = false;
@@ -190,8 +191,8 @@ export class ModelService {
       if (!modelId.trim() || secrets.some(secret=>secret && modelId.includes(secret))) throw new ModelError("INVALID_INPUT",400);
       const safeModelId = compressionDiagnostic({source:"stardust",category:"VALID",modelId},secrets,privateTexts).modelId;
       if (safeModelId && context) validatedCompressionModels.set(context,safeModelId);
-      return await this.performChat(input,signal,undefined,[{role:"system",content:system},{role:"user",content:input}],3000,
-        {...settings,modelId,stream:context?.stream === true});
+      return await this.performChat(input,signal,undefined,[{role:"system",content:system},{role:"user",content:input}],context?.maxOutputTokens ?? 3000,
+        {...settings,modelId,stream:context?.stream === true},context?.onDispatch);
     } catch (error) {
       const original = error instanceof ModelError ? error : new ModelError("COMPRESSION_FAILED", 502);
       const diagnostic = compressionDiagnostic({...original.diagnostic, modelId:keysLoaded ? modelId : undefined, durationMs: Date.now()-started}, secrets, privateTexts);
@@ -199,7 +200,7 @@ export class ModelService {
         taskId: context?.taskId, modelId: diagnostic.modelId, status: diagnostic.status, code: diagnostic.code,
         category: diagnostic.category, message: diagnostic.message, durationMs: diagnostic.durationMs,
       }, [...secrets, ...privateTexts]);
-      const failure = new ModelError(original.code, original.status, diagnostic);
+      const failure = new ModelError(diagnostic.category === "UPSTREAM_PAYLOAD_TOO_LARGE" ? diagnostic.category : original.code, original.status, diagnostic);
       compressionErrors.add(failure);
       throw failure;
     }
@@ -254,7 +255,7 @@ export class ModelService {
       throw normalized;
     }
   }
-  private async performChat(message: unknown, cancellation?: AbortSignal, onContent?: (chunk: string) => void, messages?: ConversationContextMessage[], maxTokens?: number, compressionSettings?: ModelSettings): Promise<string> {
+  private async performChat(message: unknown, cancellation?: AbortSignal, onContent?: (chunk: string) => void, messages?: ConversationContextMessage[], maxTokens?: number, compressionSettings?: ModelSettings, onDispatch?:()=>void): Promise<string> {
     if (typeof message !== "string" || !message.trim() || Buffer.byteLength(message, "utf8") > (compressionSettings ? 256_000 : maxMessage)) throw new ModelError("INVALID_INPUT", 400);
     const privateText = messages?.map((entry) => entry.content).join("\n") ?? message;
     const { baseUrl, modelId, timeoutMs, stream } = compressionSettings ?? this.store.loadConfig().model;
@@ -266,6 +267,7 @@ export class ModelService {
     const timeout = AbortSignal.timeout(timeoutMs);
     const signal = cancellation ? AbortSignal.any([timeout, cancellation]) : timeout;
     try {
+      onDispatch?.();
       const response = await this.request(endpoint, { method: "POST", headers, body: JSON.stringify({ model: modelId, messages: messages ?? [{ role: "user", content: message }], stream, ...(maxTokens === undefined ? {} : { max_tokens: maxTokens }) }), redirect: "error", signal });
       if (!response.ok) {
         const diagnostic = await upstreamDiagnostic(response, endpoint, [key, fileKey], privateText);

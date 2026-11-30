@@ -564,6 +564,9 @@ export function createStardustServer(options: AppOptions = {}): Server {
           if (scope && !data.partitions.some(partition=>partition.id===scope)) { sendJson(response,404,{error:"NOT_FOUND"}); return; }
           sendJson(response,200,{...data,grants:lifecycle.grants(),runs:store.context.diagnostics.list().filter(run=>!scope || run.conversationId===scope)}); return;
         }
+        if (pathname === "/api/v1/context/service/resume" && request.method === "POST") {
+          lifecycle.resumeService(); sendJson(response,200,{ok:true}); return;
+        }
         if (pathname === "/api/v1/context/grants" && request.method === "POST") {
           if (!/^application\/json(?:\s*;|\s*$)/i.test(request.headers["content-type"] ?? "")) { sendJson(response,400,{error:"INVALID_INPUT"}); return; }
           let body: unknown;
