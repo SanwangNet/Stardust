@@ -14,6 +14,7 @@ import { builtInWebContextFlow } from "../apps/server/dist/web-context-flow.js";
 import { createStardustServer } from "../apps/server/dist/app.js";
 import { ModelError, ModelService } from "../apps/server/dist/model.js";
 import { migrateContextWindow } from "../apps/server/dist/context-lifecycle.js";
+import { LogService } from "../apps/server/dist/logger.js";
 
 const group = (n, room = "group-a", bot = "bot-a", sender = n % 2 ? "source-alice" : "source-bob") => ({
   channelId:"qq-bot", identityAccountId:bot, conversationType:"group", conversationId:room,
@@ -400,4 +401,86 @@ test("provider rejects context capacity with a structured error, distinct from o
   await assert.rejects(run(),{code:"CONTEXT_TOO_LARGE"});
   code="invalid_model";
   await assert.rejects(run(),{code:"UPSTREAM_BAD_REQUEST"});
+});
+
+test("compression diagnostics retain safe provider failures across restart without changing retry behavior", async t=>{
+  const path=file(), key="sk-private-credential-123", original="秘密原文不应出现在诊断记录里";
+  const logs=new LogService(100,()=>{});
+  const model=new ModelService({loadConfig:()=>({model:{baseUrl:"https://example.test/v1",modelId:"primary",timeoutMs:5000,stream:false}})},
+    {getKey:()=>({key,fileKey:""})},async()=>Response.json({error:{code:"model_unavailable",type:"invalid_model",message:"The requested model is unavailable."}},{status:401}),logs);
+  let store=new ConversationService(model,path);
+  t.after(()=>{store?.close();clean(path);});
+  store.lifecycle.registerChannel({channelId:"qq-bot",capacity:2});
+  store.lifecycle.configure({...settings,modelId:"vendor/compression"});
+  await store.context.forQQ({...group(1),content:original}).observe();
+  await store.context.forQQ({...group(2),content:original}).observe();
+  store.startContext();
+  const failed=await until(()=>store.lifecycle.overview().jobs.find(job=>job.status==="failed"));
+  assert.equal(failed.error,"PROVIDER_REJECTED");
+  assert.equal(failed.attempts,1);
+  assert.equal(failed.failureDiagnostic.category,"AUTH_FAILED");
+  assert.equal(failed.failureDiagnostic.status,401);
+  assert.equal(failed.failureDiagnostic.code,"model_unavailable");
+  assert.equal(failed.failureDiagnostic.modelId,"vendor/compression");
+  assert.equal(typeof failed.failureDiagnostic.durationMs,"number");
+  assert.equal(failed.failureDiagnostic.message,"The requested model is unavailable.");
+  const logged=logs.read().entries.find(entry=>entry.source==="context-compression");
+  assert.equal(logged.details.taskId,failed.id);
+  assert.equal(logged.details.modelId,"vendor/compression");
+  assert.equal(logged.details.status,401);
+  assert.equal(logged.details.code,"model_unavailable");
+  assert.doesNotMatch(JSON.stringify([logged,failed.failureDiagnostic]),/sk-private-credential-123|秘密原文/);
+  store.close();store=undefined;
+  store=new ConversationService(model,path);
+  assert.deepEqual(store.lifecycle.overview().jobs.find(job=>job.id===failed.id).failureDiagnostic,failed.failureDiagnostic);
+});
+
+test("compression failure diagnostics suppress credentials and echoed input",async ()=>{
+  const key="sk-private-credential-123", content="一段不应泄露的私密对话原文";
+  const logs=new LogService(20,()=>{});
+  const model=new ModelService({loadConfig:()=>({model:{baseUrl:"https://example.test/v1",modelId:"primary",timeoutMs:5000,stream:false}})},
+    {getKey:()=>({key,fileKey:""})},async()=>Response.json({error:{code:"invalid_model",message:`${key} ${content}`}},{status:400}),logs);
+  const input=JSON.stringify([{content}]);
+  await assert.rejects(model.compressContext("compress","私人压缩指令",input,new AbortController().signal,{taskId:"task-1"}), error=>{
+    assert.equal(error.diagnostic.status,400);
+    assert.equal(error.diagnostic.code,"invalid_model");
+    assert.doesNotMatch(JSON.stringify(error.diagnostic),/sk-private-credential-123|一段不应泄露的私密对话原文/);
+    return true;
+  });
+  assert.doesNotMatch(JSON.stringify(logs.read()),/sk-private-credential-123|一段不应泄露的私密对话原文|私人压缩指令/);
+});
+
+test("rate-limited compression keeps the diagnostic while retrying and clears it after success",async t=>{
+  let calls=0;
+  const logs=new LogService(20,()=>{});
+  const model=new ModelService({loadConfig:()=>({model:{baseUrl:"https://example.test/v1",modelId:"primary",timeoutMs:5000,stream:false}})},
+    {getKey:()=>({key:"",fileKey:""})},async()=>++calls===1
+      ? Response.json({error:{code:"rate_limit_exceeded",message:"Quota exhausted."}},{status:429})
+      : Response.json({choices:[{message:{content:'{"decision":"omit"}'}}]}),logs);
+  const store=new ConversationService(model,":memory:");
+  t.after(()=>store.close());
+  store.lifecycle.registerChannel({channelId:"qq-bot",capacity:2});
+  store.lifecycle.configure(settings);
+  await store.context.forQQ(group(1)).observe();
+  await store.context.forQQ(group(2)).observe();
+  store.startContext();
+  const pending=await until(()=>store.lifecycle.overview().jobs.find(job=>job.status==="pending" && job.attempts===1));
+  assert.equal(pending.error,"COMPRESSION_FAILED");
+  assert.equal(pending.failureDiagnostic.category,"RATE_LIMITED");
+  assert.equal(pending.failureDiagnostic.status,429);
+  const finished=await until(()=>store.lifecycle.overview().jobs.find(job=>job.id===pending.id && job.status==="omitted"));
+  assert.equal(finished.attempts,2);
+  assert.equal(finished.failureDiagnostic,null);
+});
+
+test("compression network diagnostics distinguish connection failures without logging raw exceptions",async ()=>{
+  const logs=new LogService(20,()=>{});
+  const model=new ModelService({loadConfig:()=>({model:{baseUrl:"https://example.test/v1",modelId:"primary",timeoutMs:5000,stream:false}})},
+    {getKey:()=>({key:"",fileKey:""})},async()=>{throw Object.assign(new Error("private exception data"),{cause:{code:"ECONNREFUSED"}});},logs);
+  await assert.rejects(model.compressContext("compress","instructions","private content",new AbortController().signal,{taskId:"task-2"}), error=>{
+    assert.equal(error.diagnostic.category,"CONNECTION_REFUSED");
+    assert.equal(error.diagnostic.code,"ECONNREFUSED");
+    return true;
+  });
+  assert.doesNotMatch(JSON.stringify(logs.read()),/private exception data|private content/);
 });

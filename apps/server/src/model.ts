@@ -1,6 +1,6 @@
 import { createConfigStore, ConfigValidationError, type StardustConfig } from "./config.js";
 import { createSecretStore } from "./model-secret.js";
-import { networkDiagnostic, safeTarget, upstreamDiagnostic, type ModelDiagnostic } from "./model-diagnostics.js";
+import { compressionDiagnostic, networkDiagnostic, safeTarget, upstreamDiagnostic, type ModelDiagnostic } from "./model-diagnostics.js";
 import { collectModelStream, collectModelTurn } from "./model-stream.js";
 import { randomUUID } from "node:crypto";
 import { logger, type LogService } from "./logger.js";
@@ -14,6 +14,12 @@ export class ModelError extends Error {
     this.diagnostic = diagnostic ?? { source: "stardust", category: code, code };
   }
 }
+const compressionErrors = new WeakSet<ModelError>();
+const validatedCompressionModels = new WeakMap<object,string>();
+export function compressionFailureDiagnostic(error: unknown): ModelDiagnostic | undefined {
+  return error instanceof ModelError && compressionErrors.has(error) ? error.diagnostic : undefined;
+}
+export function validatedCompressionModel(context: object): string | undefined { return validatedCompressionModels.get(context); }
 type ModelSettings = StardustConfig["model"];
 export type ToolCall = { id: string; name: string; arguments: string };
 export type ModelTurnMessage = { role: "system" | "user" | "assistant" | "tool"; content: string | null; tool_call_id?: string; tool_calls?: { id: string; type: "function"; function: { name: string; arguments: string } }[] };
@@ -165,12 +171,38 @@ export class ModelService {
   contextCompressionAvailable(): boolean {
     return !!this.store.loadConfig().model.baseUrl;
   }
-  async compressContext(modelId: string, system: string, input: string, signal: AbortSignal): Promise<string> {
-    const settings = this.store.loadConfig().model;
-    const { key, fileKey } = this.secrets.getKey();
-    if (!modelId.trim() || [key,fileKey].some(secret=>secret && modelId.includes(secret))) throw new ModelError("INVALID_INPUT",400);
-    return this.performChat(input,signal,undefined,[{role:"system",content:system},{role:"user",content:input}],3000,
-      {...settings,modelId,stream:false});
+  async compressContext(modelId: string, system: string, input: string, signal: AbortSignal, context?: { taskId: string }): Promise<string> {
+    const started = Date.now();
+    let secrets: string[] = [];
+    let keysLoaded = false;
+    const privateTexts = [system, input];
+    try {
+      const rows: unknown = JSON.parse(input);
+      if (Array.isArray(rows)) for (const row of rows) {
+        if (row && typeof row === "object" && typeof (row as {content?:unknown}).content === "string") privateTexts.push((row as {content:string}).content);
+      }
+    } catch { /* Input may be supplied directly by a caller. */ }
+    try {
+      const settings = this.store.loadConfig().model;
+      const { key, fileKey } = this.secrets.getKey();
+      secrets = [key, fileKey];
+      keysLoaded = true;
+      if (!modelId.trim() || secrets.some(secret=>secret && modelId.includes(secret))) throw new ModelError("INVALID_INPUT",400);
+      const safeModelId = compressionDiagnostic({source:"stardust",category:"VALID",modelId},secrets,privateTexts).modelId;
+      if (safeModelId && context) validatedCompressionModels.set(context,safeModelId);
+      return await this.performChat(input,signal,undefined,[{role:"system",content:system},{role:"user",content:input}],3000,
+        {...settings,modelId,stream:false});
+    } catch (error) {
+      const original = error instanceof ModelError ? error : new ModelError("COMPRESSION_FAILED", 502);
+      const diagnostic = compressionDiagnostic({...original.diagnostic, modelId:keysLoaded ? modelId : undefined, durationMs: Date.now()-started}, secrets, privateTexts);
+      this.logs.write("ERROR", "context-compression", "上下文压缩请求失败。", {
+        taskId: context?.taskId, modelId: diagnostic.modelId, status: diagnostic.status, code: diagnostic.code,
+        category: diagnostic.category, message: diagnostic.message, durationMs: diagnostic.durationMs,
+      }, [...secrets, ...privateTexts]);
+      const failure = new ModelError(original.code, original.status, diagnostic);
+      compressionErrors.add(failure);
+      throw failure;
+    }
   }
   async chatWithTools(messages: ModelTurnMessage[], tools: { type: "function"; function: { name: string; description: string; parameters: Record<string, unknown> } }[], cancellation?: AbortSignal): Promise<{ content: string; toolCalls: ToolCall[] }> {
     const { baseUrl, modelId, timeoutMs, stream } = this.store.loadConfig().model;

@@ -1,7 +1,8 @@
 type Settings = { modelId:string; prompt:string; threshold:number; maxLevel:number };
 type Partition = { id:string; title:string; channelId:string; starcoreId:string; botInstance:string|null; conversationType:string|null; count:number; buffered:number; status:string };
 type Block = { id:string; conversationId:string; level:number; content:string; firstAt:string; lastAt:string; modelId:string; active:number; valid:boolean; replacement?:{id:string;status:string} };
-type Job = { id:string; conversationId:string; level:number; refs:string[]; status:string; attempts:number; error:string|null; inputBytes:number|null; outputBytes:number|null; resolution:string|null; parentId:string|null };
+type FailureDiagnostic = { source:'upstream'|'stardust'; category:string; code?:string; type?:string; message?:string; status?:number; modelId?:string; durationMs?:number };
+type Job = { id:string; conversationId:string; level:number; refs:string[]; status:string; attempts:number; error:string|null; inputBytes:number|null; outputBytes:number|null; resolution:string|null; parentId:string|null; failureDiagnostic:FailureDiagnostic|null };
 type RecordView = { id:string; sequence:number; starcoreId:string; role:string; status:string; createdAt:string; content:string; sender:string|null; personId:string|null; spaceId:string|null; conversationType:string|null };
 type Grant = { id:string; sourceId:string; targetId:string; createdAt:string; revokedAt:string|null };
 type Selected = {id:string;channelId:string;conversationId:string};
@@ -11,6 +12,8 @@ type Overview = {settings:Settings;configured:boolean;channels:Channel[];partiti
 type Source = Partial<Block> & {id:string;kind:'block'|'record'|'missing';sequence?:number;role?:string;status?:string;sender?:string;createdAt?:string};
 const labels:Record<string,string> = {active:'活跃',backlog:'积压',pending:'排队',processing:'压缩中',done:'已完成',omitted:'已省略',failed:'失败'};
 const reasons:Record<string,string> = {MODEL_NOT_CONFIGURED:'未配置压缩模型',PROVIDER_UNAVAILABLE:'Provider 不可用',BLOCKED:'有阻塞任务',COMPRESSING:'压缩中',QUEUED:'排队或等待重试',BACKLOG:'等待调度',split:'已拆分',replanned:'来源失效，已重新规划',blocked:'阻塞',permanent:'停止自动重试'};
+const failureLabels:Record<string,string> = { AUTH_FAILED:'模型服务认证失败', MODEL_NOT_FOUND:'模型或接口不存在', RATE_LIMITED:'模型服务限流', UPSTREAM_BAD_REQUEST:'模型服务拒绝请求', UPSTREAM_ERROR:'模型服务返回错误', CONTEXT_TOO_LARGE:'压缩输入超出模型容量', COMPRESSION_INPUT_TOO_LARGE:'压缩输入超出容量', INVALID_RESPONSE:'模型服务返回无效响应', INVALID_COMPRESSION:'压缩结果格式或长度无效', TIMEOUT:'模型请求超时', COMPRESSION_TIMEOUT:'压缩任务超时', NETWORK_ERROR:'模型服务网络错误', DNS_ERROR:'模型服务地址解析失败', CONNECTION_REFUSED:'模型服务拒绝连接', CONNECTION_INTERRUPTED:'模型服务连接中断', TLS_ERROR:'模型服务 TLS 连接失败', NOT_CONFIGURED:'模型服务未配置', COMPRESSION_FAILED:'压缩失败，未获得具体诊断' };
+const failureSummary=(job:Job)=>job.failureDiagnostic ? failureLabels[job.failureDiagnostic.category] ?? job.failureDiagnostic.category : job.error ?? '';
 const channelName = (id:string) => ({web:'Web','qq-bot':'QQ'} as Record<string,string>)[id] ?? id;
 const time = (value:string|undefined) => value ? new Date(value).toLocaleString() : '—';
 const bytes = (value:number|null) => value === null ? '—' : `${value.toLocaleString()} B`;
@@ -46,13 +49,21 @@ export function initializeGlobalContextUI():void {
   const jobStatus=(job:Job)=>job.resolution ? reasons[job.resolution] ?? job.resolution : job.status==='pending' && job.attempts>0 ? '等待重试' : labels[job.status] ?? job.status;
   function jobDetails(job:Job) {
     const parts:HTMLElement[]=[node('p',name(job.conversationId)),node('p',`${job.refs.length} 个来源 · ${bytes(job.inputBytes)} → ${bytes(job.outputBytes)} · 已尝试 ${job.attempts} 次`),node('p',`任务 ID：${job.id}${job.parentId ? ` · 上游批次：${job.parentId}` : ''}`,'context-note')];
-    if(job.error) parts.push(node('p',job.error,'context-error')); parts.push(sourceButton(job.id));
+    if(job.error || job.failureDiagnostic) {
+      parts.push(node('p',failureSummary(job),'context-error'));
+      const d=job.failureDiagnostic;
+      if(d) {
+        parts.push(node('p',`上次失败 · 类别：${d.category}${d.modelId ? ` · 模型：${d.modelId}` : ''}${d.status !== undefined ? ` · HTTP ${d.status}` : ''}${d.code ? ` · ${d.source==='upstream'?'Provider 错误码':'错误码'}：${d.code}` : ''}${d.type ? ` · 类型：${d.type}` : ''}${d.durationMs !== undefined ? ` · 耗时 ${d.durationMs} ms` : ''}`,'context-note'));
+        if(d.message) parts.push(node('p',d.message,'context-error'));
+      } else if(job.error) parts.push(node('p',job.error,'context-note'));
+    }
+    parts.push(sourceButton(job.id));
     if(job.status==='failed' && (job.resolution===null || job.resolution==='blocked' || job.resolution==='permanent')) { const retry=button('重试',()=>{retry.disabled=true;void request(`/api/v1/context/jobs/${job.id}/retry`,'POST').then(()=>{detail.close();tell('已提交重试。');return refresh();}).catch(()=>{retry.disabled=false;tell('任务重试失败。');});},'setup-secondary');parts.push(retry); }
     showDetail(`L${job.level} → L${job.level+1} · ${jobStatus(job)}`,parts);
   }
   function renderJobs() {if(!data)return;const jobs=el('global-jobs');const list=data.jobs.filter(j=>completed ? j.status==='done'||j.status==='omitted'||j.resolution==='split'||j.resolution==='replanned' : !(j.status==='done'||j.status==='omitted'||j.resolution==='split'||j.resolution==='replanned'));
     jobs.replaceChildren();if(!list.length)jobs.append(node('p',completed?'暂无已完成任务。':'暂无活跃或异常任务。','context-empty'));
-    for(const job of list){const row=node('button','','context-job-row');row.type='button';const main=node('span','','context-job-main');main.append(node('strong',`L${job.level} → L${job.level+1}`),node('span',name(job.conversationId),'context-note'),node('span',`${job.refs.length} 个来源 · ${bytes(job.inputBytes)} → ${bytes(job.outputBytes)} · 尝试 ${job.attempts} 次`,'context-note'));if(job.error)main.append(node('span',job.error,'context-error'));row.append(main,node('span',jobStatus(job),job.status==='failed'?'context-error':'context-status'));row.addEventListener('click',()=>jobDetails(job));jobs.append(row);}
+    for(const job of list){const row=node('button','','context-job-row');row.type='button';const main=node('span','','context-job-main');main.append(node('strong',`L${job.level} → L${job.level+1}`),node('span',name(job.conversationId),'context-note'),node('span',`${job.refs.length} 个来源 · ${bytes(job.inputBytes)} → ${bytes(job.outputBytes)} · 尝试 ${job.attempts} 次`,'context-note'));if(job.error||job.failureDiagnostic)main.append(node('span',failureSummary(job),'context-error'));row.append(main,node('span',jobStatus(job),job.status==='failed'?'context-error':'context-status'));row.addEventListener('click',()=>jobDetails(job));jobs.append(row);}
     el('context-show-completed').textContent=completed?'查看活跃与异常任务':'查看已完成任务';
   }
   function renderChannels(){if(!data)return;const target=el('global-channels');const positions=new Map(Array.from(target.querySelectorAll<HTMLElement>('.context-session-list')).map(list=>[list.dataset.channel,list.scrollTop]));target.replaceChildren();const channels=data.channels.filter(c=>!scope.value||c.channelId===scope.value);if(!channels.length)target.append(node('p','暂无渠道上下文。','context-empty'));

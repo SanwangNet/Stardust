@@ -7,6 +7,8 @@ export interface ModelDiagnostic {
   status?: number;
   requestId?: string;
   target?: string;
+  durationMs?: number;
+  modelId?: string;
 }
 
 const maxErrorBytes = 16 * 1024;
@@ -53,6 +55,35 @@ function safeIdentifier(value: unknown, secrets: string[], prompt: string): stri
   const text = safeText(value, secrets, prompt, 128);
   if (!text || text.includes("[REDACTED]") || !/^[\w.:/-]+$/.test(text)) return undefined;
   return text;
+}
+
+/** Recheck diagnostics before persisting compression failures. Individual source
+ * contents are checked as well as their JSON representation to avoid echoes. */
+export function compressionDiagnostic(diagnostic: ModelDiagnostic, secrets: string[], privateTexts: string[]): ModelDiagnostic {
+  const sanitize = (value: unknown, identifier = false): string | undefined => {
+    let result = typeof value === "string" ? value : undefined;
+    for (const privateText of ["", ...privateTexts]) {
+      result = identifier ? safeIdentifier(result, secrets, privateText) : safeText(result, secrets, privateText);
+      if (!result) return undefined;
+      if (!identifier && privateTexts.indexOf(privateText) >= 2 && privateText.length >= 4) {
+        const source = privateText.toLowerCase(), visible = result.toLowerCase();
+        for (let index = 0; index + 4 <= visible.length; index++) {
+          if (source.includes(visible.slice(index, index + 4))) return undefined;
+        }
+      }
+    }
+    return result;
+  };
+  return {
+    source: diagnostic.source === "upstream" ? "upstream" : "stardust",
+    category: sanitize(diagnostic.category, true) ?? "COMPRESSION_FAILED",
+    code: sanitize(diagnostic.code, true), type: sanitize(diagnostic.type, true),
+    message: sanitize(diagnostic.message),
+    modelId: typeof diagnostic.modelId === "string" && !privateTexts.some(text => diagnostic.modelId!.length >= 4 && text.includes(diagnostic.modelId!))
+      ? safeIdentifier(diagnostic.modelId, secrets, "") : undefined,
+    status: Number.isInteger(diagnostic.status) && diagnostic.status! >= 100 && diagnostic.status! <= 599 ? diagnostic.status : undefined,
+    durationMs: typeof diagnostic.durationMs === "number" && Number.isFinite(diagnostic.durationMs) && diagnostic.durationMs >= 0 ? diagnostic.durationMs : undefined,
+  };
 }
 
 export function safeTarget(endpoint: string, secrets: string[], prompt: string): string | undefined {

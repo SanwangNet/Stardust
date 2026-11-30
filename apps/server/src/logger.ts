@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 
 export type LogLevel = "DEBUG" | "INFO" | "WARN" | "ERROR";
-export type LogDetails = { status?: number; frame?: number; code?: string; category?: string; message?: string; requestId?: string; eventId?: string; runId?: string; toolCallId?: string; toolName?: string; channel?: string; approval?: string; stage?: string; durationMs?: number; reason?: string; scope?: string; rawEventType?: string; kind?: string; msgType?: number | null; mentionsPresent?: boolean; mentionCount?: number; hasGroupOpenid?: boolean; mentionBranch?: string };
+export type LogDetails = { status?: number; frame?: number; code?: string; category?: string; message?: string; requestId?: string; taskId?: string; modelId?: string; eventId?: string; runId?: string; toolCallId?: string; toolName?: string; channel?: string; approval?: string; stage?: string; durationMs?: number; reason?: string; scope?: string; rawEventType?: string; kind?: string; msgType?: number | null; mentionsPresent?: boolean; mentionCount?: number; hasGroupOpenid?: boolean; mentionBranch?: string };
 export interface LogEntry { id: number; timestamp: string; level: LogLevel; source: string; message: string; details?: LogDetails }
 type Sink = (entry: LogEntry) => void;
 
@@ -35,11 +35,11 @@ export class LogService {
       for (const key of ["status", "frame", "durationMs", "msgType", "mentionCount"] as const) if (typeof details?.[key] === "number" && Number.isFinite(details[key])) safeDetails[key] = details[key];
       if (details?.msgType === null) safeDetails.msgType = null;
       for (const key of ["mentionsPresent", "hasGroupOpenid"] as const) if (typeof details?.[key] === "boolean") safeDetails[key] = details[key];
-      for (const key of ["code", "category", "message", "requestId", "eventId", "runId", "toolCallId", "toolName", "channel", "approval", "stage", "reason", "scope", "rawEventType", "kind", "mentionBranch"] as const) {
+      for (const key of ["code", "category", "message", "requestId", "taskId", "modelId", "eventId", "runId", "toolCallId", "toolName", "channel", "approval", "stage", "reason", "scope", "rawEventType", "kind", "mentionBranch"] as const) {
         const value = details?.[key];
         if (typeof value !== "string") continue;
-        const sanitized = clean(value, key === "message" ? 512 : 128, secrets);
-        if (key === "message" || /^[\w.:-]+$/.test(sanitized) || /^[\w.:-]+(?:-[\w.:-]+)+$/.test(sanitized)) safeDetails[key] = sanitized;
+        const sanitized = clean(value, key === "message" ? 512 : key === "modelId" ? 256 : 128, secrets);
+        if (key === "message" || (key === "modelId" && !sanitized.includes("[REDACTED]")) || /^[\w.:-]+$/.test(sanitized) || /^[\w.:-]+(?:-[\w.:-]+)+$/.test(sanitized)) safeDetails[key] = sanitized;
       }
       const entry: LogEntry = { id: ++this.sequence, timestamp: new Date().toISOString(), level, source: clean(source, 48, secrets), message: clean(message, 512, secrets), ...(Object.keys(safeDetails).length ? { details: safeDetails } : {}) };
       const index = (this.start + this.count) % this.capacity;
