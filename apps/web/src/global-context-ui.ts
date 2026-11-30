@@ -1,210 +1,83 @@
-type Settings = { modelId: string; prompt: string; threshold: number; maxLevel: number };
-type Partition = { id: string; title: string; channelId: string; conversationType:string|null; count: number; buffered: number; status: string };
-type Block = { id: string; conversationId: string; level: number; content: string; firstAt: string; lastAt: string; modelId: string; active: number; valid: boolean;
-  replacement?: {id:string; status:string} };
-type Job = { id: string; conversationId: string; level: number; refs: string[]; status: string; attempts: number; error: string | null; inputBytes: number | null; outputBytes: number | null; resolution:string|null; parentId:string|null };
-type RecordView = { id: string; sequence: number; starcoreId: string; role: string; status: string; createdAt: string; content: string; sender: string | null; personId: string | null; spaceId: string | null; conversationType: string | null };
+type Settings = { modelId:string; prompt:string; threshold:number; maxLevel:number };
+type Partition = { id:string; title:string; channelId:string; starcoreId:string; botInstance:string|null; conversationType:string|null; count:number; buffered:number; status:string };
+type Block = { id:string; conversationId:string; level:number; content:string; firstAt:string; lastAt:string; modelId:string; active:number; valid:boolean; replacement?:{id:string;status:string} };
+type Job = { id:string; conversationId:string; level:number; refs:string[]; status:string; attempts:number; error:string|null; inputBytes:number|null; outputBytes:number|null; resolution:string|null; parentId:string|null };
+type RecordView = { id:string; sequence:number; starcoreId:string; role:string; status:string; createdAt:string; content:string; sender:string|null; personId:string|null; spaceId:string|null; conversationType:string|null };
 type Grant = { id:string; sourceId:string; targetId:string; createdAt:string; revokedAt:string|null };
 type Selected = {id:string;channelId:string;conversationId:string};
-type Run = {id:string; conversationId:string; channelId:string; at:string; dispatches:number; inputBytes:number; error?:string;
-  short:Selected[]; long:(Selected & {level:number})[]; grantIds:string[]; excludedByPermission:{short:number;long:number}; triggerOccurrences:number };
+type Run = {id:string;conversationId:string;channelId:string;at:string;dispatches:number;inputBytes:number;error?:string;short:Selected[];long:(Selected & {level:number})[];grantIds:string[];excludedByPermission:{short:number;long:number};triggerOccurrences:number};
 type Channel = {channelId:string;count:number;capacity:number;excess:number;queued:number;compressing:number;buffered:number;blocked:number;reason:string|null};
-type Overview = { settings: Settings; configured: boolean; channels: Channel[]; partitions: Partition[]; blocks: Block[]; jobs: Job[]; records: RecordView[];
-  topLevel:{level:number;count:number;bytes:number;overThresholdPartitions:number}; grants:Grant[]; runs:Run[] };
-type Source = Partial<Block> & { id: string; kind: "block" | "record" | "missing"; sequence?: number; role?: string; status?: string; sender?: string; createdAt?: string };
-const labels: Record<string,string> = { active:"活跃", backlog:"积压", pending:"排队", processing:"压缩中", done:"已压缩", omitted:"已省略", failed:"失败" };
-const reasons: Record<string,string> = { MODEL_NOT_CONFIGURED:"未配置压缩模型",PROVIDER_UNAVAILABLE:"Provider 不可用",
-  BLOCKED:"有阻塞任务",COMPRESSING:"压缩中",QUEUED:"排队或等待重试",BACKLOG:"等待调度",split:"已拆分",replanned:"来源失效，已重新规划",blocked:"超限阻塞",permanent:"停止自动重试" };
-const channelName = (id: string) => ({web:"Web","qq-bot":"QQ"})[id] ?? id;
-const time = (value: string | undefined) => value ? new Date(value).toLocaleString() : "—";
-
-async function request<T>(path: string, method = "GET", value?: unknown): Promise<T> {
-  const response = await fetch(path, { method, cache:"no-store", ...(value === undefined ? {} : {
-    headers:{"Content-Type":"application/json"}, body:JSON.stringify(value),
-  }) });
-  const result = await response.json() as T & {error?:string};
-  if (!response.ok) throw new Error(result.error ?? "REQUEST_FAILED");
-  return result;
+type Overview = {settings:Settings;configured:boolean;channels:Channel[];partitions:Partition[];blocks:Block[];jobs:Job[];records:RecordView[];topLevel:{level:number;count:number;bytes:number;overThresholdPartitions:number};grants:Grant[];runs:Run[]};
+type Source = Partial<Block> & {id:string;kind:'block'|'record'|'missing';sequence?:number;role?:string;status?:string;sender?:string;createdAt?:string};
+const labels:Record<string,string> = {active:'活跃',backlog:'积压',pending:'排队',processing:'压缩中',done:'已完成',omitted:'已省略',failed:'失败'};
+const reasons:Record<string,string> = {MODEL_NOT_CONFIGURED:'未配置压缩模型',PROVIDER_UNAVAILABLE:'Provider 不可用',BLOCKED:'有阻塞任务',COMPRESSING:'压缩中',QUEUED:'排队或等待重试',BACKLOG:'等待调度',split:'已拆分',replanned:'来源失效，已重新规划',blocked:'阻塞',permanent:'停止自动重试'};
+const channelName = (id:string) => ({web:'Web','qq-bot':'QQ'} as Record<string,string>)[id] ?? id;
+const time = (value:string|undefined) => value ? new Date(value).toLocaleString() : '—';
+const bytes = (value:number|null) => value === null ? '—' : `${value.toLocaleString()} B`;
+async function request<T>(path:string, method='GET', value?:unknown):Promise<T> {
+  const response=await fetch(path,{method,cache:'no-store',...(value===undefined?{}:{headers:{'Content-Type':'application/json'},body:JSON.stringify(value)})});
+  const result=await response.json() as T & {error?:string};
+  if (!response.ok) throw new Error(result.error ?? 'REQUEST_FAILED'); return result;
 }
-
-function paragraph(text: string, className?: string) {
-  const node = document.createElement("p");
-  node.textContent = text;
-  if (className) node.className = className;
-  return node;
-}
-
-function card(title: string, ...children: HTMLElement[]) {
-  const node = document.createElement("article");
-  node.className = "global-context-card";
-  const heading = document.createElement("h3");
-  heading.textContent = title;
-  node.append(heading,...children);
-  return node;
-}
-
-function sourcesFor(id: string): HTMLDetailsElement {
-  const detail = document.createElement("details");
-  const summary = document.createElement("summary");
-  summary.textContent = "追溯来源";
-  detail.append(summary);
-  detail.addEventListener("toggle",function load() {
-    if (!detail.open) return;
-    detail.removeEventListener("toggle",load);
-    void request<{sources:Source[]}>(`/api/v1/context/jobs/${id}/sources`).then(data=>{
-      for (const source of data.sources) {
-        if (source.kind==="block") {
-          detail.append(card(`L${source.level} · ${time(source.firstAt)} – ${time(source.lastAt)}`,paragraph(source.content ?? "","global-context-text"),sourcesFor(source.id)));
-        } else if (source.kind==="record") {
-          detail.append(paragraph(`消息 ${source.sequence} · ${time(source.createdAt)} · ${source.sender ?? source.role} · ${source.status} · ${source.id}`));
-        } else detail.append(paragraph(`来源已不可用 · ${source.id}`));
-      }
-    }).catch(()=>detail.append(paragraph("无法读取来源。")));
-  });
-  return detail;
-}
-
-export function initializeGlobalContextUI(): void {
-  const element = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
-  const scope = element<HTMLSelectElement>("global-scope");
-  const feedback = element("global-feedback");
-  const model = element<HTMLInputElement>("context-model");
-  const prompt = element<HTMLTextAreaElement>("context-prompt");
-  const threshold = element<HTMLInputElement>("context-threshold");
-  const level = element<HTMLInputElement>("context-level");
-  const form = element<HTMLFormElement>("context-settings");
-  const grantForm = element<HTMLFormElement>("context-grant-form");
-  const grantSource = element<HTMLSelectElement>("context-grant-source");
-  const grantTarget = element<HTMLSelectElement>("context-grant-target");
-  const root = element("global-content");
-  let loading = false, dirty = false;
-
-  async function refresh() {
-    if (loading) return;
-    loading = true;
-    const selected = scope.value;
-    const query = selected ? `?conversation=${encodeURIComponent(selected)}` : "";
-    try {
-      const data = await request<Overview>(`/api/v1/context${query}`);
-      if (scope.value!==selected) return;
-      const names = new Map(data.partitions.map(partition=>{
-        const kind=partition.conversationType==="group"?"群聊":partition.conversationType==="private"?"私聊":partition.title;
-        return [partition.id,`${channelName(partition.channelId)} · ${kind} · ${partition.id.slice(0,12)}`];
-      }));
-      scope.replaceChildren(new Option("全部渠道",""),...data.partitions.map(partition=>new Option(names.get(partition.id),partition.id)));
-      scope.value = selected;
-      element("global-overview").textContent = data.configured ? `压缩模型 ${data.settings.modelId}` : "压缩模型未配置或不可用。活跃记录将保留，达到容量后显示积压。";
-      if (!dirty) {
-        model.value=data.settings.modelId; prompt.value=data.settings.prompt;
-        threshold.value=String(data.settings.threshold); level.value=String(data.settings.maxLevel);
-      }
-      element("global-channels").replaceChildren(...data.channels.map(channel=>
-        paragraph(`${channelName(channel.channelId)} · 渠道容量 ${channel.capacity} · 活跃短期 ${channel.count} · 超量 ${channel.excess} · 排队 ${channel.queued} · 压缩中 ${channel.compressing} · 缓冲 ${channel.buffered} · 阻塞记录 ${channel.blocked}${channel.reason ? ` · ${reasons[channel.reason] ?? channel.reason}` : ""}`)));
-      const partitions = data.partitions.filter(partition=>!selected || partition.id===selected);
-      const records = element("global-records");
-      records.replaceChildren(...partitions.map(partition=>paragraph(
-        `${names.get(partition.id)} · ${partition.count} 条 · ${labels[partition.status] ?? partition.status} · 缓冲 ${partition.buffered} 条`, "model-note")));
-      for (const record of data.records) records.append(card(`消息 ${record.sequence} · ${record.sender ?? record.role}`,
-        paragraph(`${record.starcoreId} · ${record.conversationType ?? ""} · ${record.role} · ${record.status} · ${time(record.createdAt)}`,"model-note"),
-        paragraph(record.content,"global-context-text"),paragraph(`原始记录 ${record.id}${record.personId ? ` · 人物 ${record.personId}` : ""}${record.spaceId ? ` · 空间 ${record.spaceId}` : ""}`,"model-note")));
-      const entries = element("global-entries");
-      entries.replaceChildren(...data.blocks.map(block=>card(`L${block.level} · ${names.get(block.conversationId) ?? block.conversationId}`,
-        paragraph(`${time(block.firstAt)} – ${time(block.lastAt)} · ${!block.valid ? "来源失效" : block.active ? "活跃" : block.replacement?.status==="omitted" ? "递归压缩时已省略" : "已被更高层替代"} · ${block.modelId}`,"model-note"),
-        paragraph(block.content,"global-context-text"),sourcesFor(block.id))));
-      if (!data.blocks.length) entries.append(paragraph("暂无压缩块。"));
-      entries.prepend(paragraph(`最高层 L${data.topLevel.level} 及以上 · 活跃 ${data.topLevel.count} 块 · 正文 ${data.topLevel.bytes} 字节 · 达合并阈值的会话 ${data.topLevel.overThresholdPartitions} 个`,"model-note"));
-      const jobs = element("global-jobs");
-      jobs.replaceChildren(...data.jobs.map(job=>{
-        const row = card(`L${job.level} → L${job.level+1} · ${job.resolution ? reasons[job.resolution] : labels[job.status] ?? job.status}`,
-          paragraph(`${names.get(job.conversationId) ?? job.conversationId} · ${job.refs.length} 条源记录 · 尝试 ${job.attempts} 次 · 正文 ${job.inputBytes ?? "—"} → ${job.outputBytes ?? "—"} 字节`),
-          sourcesFor(job.id));
-        if (job.error) row.append(paragraph(job.error,"model-note"));
-        if (job.parentId) row.append(paragraph(`上游批次 ${job.parentId}`,"model-note"));
-        if (job.status==="failed" && job.resolution!=="split" && job.resolution!=="replanned") {
-          const button = document.createElement("button");
-          button.type="button"; button.textContent="重试"; button.className="setup-secondary";
-          button.addEventListener("click",()=>{ button.disabled=true; void request(`/api/v1/context/jobs/${job.id}/retry`,"POST")
-            .then(refresh).catch(()=>{ feedback.textContent="任务重试失败。"; button.disabled=false; }); });
-          row.append(button);
-        }
-        return row;
-      }));
-      if (!data.jobs.length) jobs.append(paragraph("暂无压缩任务。"));
-      for (const select of [grantSource,grantTarget]) {
-        if (document.activeElement===select) continue;
-        const value=select.value;
-        select.replaceChildren(new Option("请选择会话",""),...data.partitions.map(partition=>new Option(names.get(partition.id),partition.id)));
-        select.value=names.has(value)?value:"";
-      }
-      element("context-grants").replaceChildren(...data.grants.map(grant=>{
-        const row=card(`${names.get(grant.sourceId) ?? grant.sourceId} → ${names.get(grant.targetId) ?? grant.targetId}`,
-          paragraph(`授权于 ${time(grant.createdAt)}${grant.revokedAt ? ` · 撤销于 ${time(grant.revokedAt)}` : ""}`,"model-note"));
-        if (!grant.revokedAt) {
-          const revoke=document.createElement("button");
-          revoke.className="setup-secondary";revoke.textContent="撤销";
-          revoke.addEventListener("click",()=>{revoke.disabled=true;void request(`/api/v1/context/grants/${grant.id}`,"DELETE").then(refresh)
-            .catch(()=>{feedback.textContent="撤销授权失败。";revoke.disabled=false;});});
-          row.append(revoke);
-        }
-        return row;
-      }));
-      element("context-runs").replaceChildren(...data.runs.map(run=>{
-        const channels=[...new Set([channelName(run.channelId),...[...run.short,...run.long].map(item=>channelName(item.channelId))])];
-        const layers=[...new Set(run.long.map(item=>item.level))].sort((a,b)=>a-b).map(level=>`L${level} × ${run.long.filter(item=>item.level===level).length}`);
-        const refs=document.createElement("details"),summary=document.createElement("summary");
-        summary.textContent="记录、压缩块和授权 ID";
-        refs.append(summary,...run.short.map(item=>paragraph(`${channelName(item.channelId)} · 消息 ${item.id}`)),
-          ...run.long.map(item=>paragraph(`${channelName(item.channelId)} · L${item.level} · ${item.id}`)),...run.grantIds.map(id=>paragraph(`授权 ${id}`)));
-        return card(`${time(run.at)} · ${names.get(run.conversationId) ?? run.conversationId}`,
-          paragraph(`Run ${run.id} · 模型发送 ${run.dispatches} 次 · 输入估算 ${run.inputBytes} 字节`),
-          paragraph(`来源 ${channels.join("、") || "仅当前触发"} · 短期 ${run.short.length} · 长期 ${layers.join("、") || "0"} · 权限排除短期 ${run.excludedByPermission.short}、长期 ${run.excludedByPermission.long} · 触发事件 ${run.triggerOccurrences} 次${run.error ? ` · ${run.error}` : ""}`),refs);
-      }));
-    } catch {
-      feedback.textContent = "无法读取上下文。";
-    } finally {
-      loading=false;
-      if (scope.value!==selected) void refresh();
+function node<K extends keyof HTMLElementTagNameMap>(tag:K, text='', className=''):HTMLElementTagNameMap[K] { const n=document.createElement(tag); n.textContent=text; if(className)n.className=className; return n; }
+function button(text:string, action:()=>void, className='context-link') { const n=node('button',text,className); n.type='button'; n.addEventListener('click',action); return n; }
+function sourceButton(id:string):HTMLElement {
+  const container=node('div','','context-source');
+  container.append(button('追溯来源',()=>{ container.replaceChildren(node('p','正在读取来源…','context-note')); void request<{sources:Source[]}>(`/api/v1/context/jobs/${id}/sources`).then(data=>{
+    container.replaceChildren(); if(!data.sources.length) container.append(node('p','没有可用来源。','context-note'));
+    for(const source of data.sources) { const row=node('div','','context-detail-row');
+      if(source.kind==='block') row.append(node('strong',`L${source.level} · ${time(source.firstAt)} – ${time(source.lastAt)}`),node('p',source.content ?? '','global-context-text'),sourceButton(source.id));
+      else if(source.kind==='record') row.append(node('p',`消息 ${source.sequence} · ${time(source.createdAt)} · ${source.sender ?? source.role} · ${source.status}`),node('p',source.id,'context-note'));
+      else row.append(node('p',`来源已不可用 · ${source.id}`)); container.append(row);
     }
+  }).catch(()=>container.replaceChildren(node('p','无法读取来源。','context-error'))); })); return container;
+}
+export function initializeGlobalContextUI():void {
+  const el=<T extends HTMLElement>(id:string)=>document.getElementById(id) as T;
+  const root=el('global-content'),scope=el<HTMLSelectElement>('global-scope'),feedback=el('global-feedback');
+  const model=el<HTMLInputElement>('context-model'),prompt=el<HTMLTextAreaElement>('context-prompt'),threshold=el<HTMLInputElement>('context-threshold'),level=el<HTMLInputElement>('context-level');
+  const form=el<HTMLFormElement>('context-settings'),grantForm=el<HTMLFormElement>('context-grant-form'),grantSource=el<HTMLSelectElement>('context-grant-source'),grantTarget=el<HTMLSelectElement>('context-grant-target');
+  const detail=el<HTMLDialogElement>('context-detail-dialog'), detailContent=el('context-detail-content');
+  let data:Overview|undefined,loading=false,dirty=false,completed=false,detailGeneration=0;
+  const kind=(p:Partition)=>p.conversationType==='group'?'群聊':p.conversationType==='private'?'私聊':p.channelId==='web'?'Web 会话':'会话';
+  const name=(id:string)=>{const p=data?.partitions.find(item=>item.id===id);return p?`${channelName(p.channelId)} / ${p.title || kind(p)} · ${kind(p)}${p.botInstance ? ` · Bot ${p.botInstance}` : ''} · ${p.id.slice(0,8)}`:id;};
+  const showDetail=(title:string,children:HTMLElement[])=>{detailGeneration++;el('context-detail-title').textContent=title;detailContent.replaceChildren(...children);if(!detail.open)detail.showModal();};
+  const tell=(message:string)=>{feedback.textContent=message;for(const d of Array.from(root.querySelectorAll<HTMLDialogElement>('dialog[open]'))) {const target=d.querySelector<HTMLElement>('.context-dialog-feedback');if(target)target.textContent=message;}};
+  const jobStatus=(job:Job)=>job.resolution ? reasons[job.resolution] ?? job.resolution : job.status==='pending' && job.attempts>0 ? '等待重试' : labels[job.status] ?? job.status;
+  function jobDetails(job:Job) {
+    const parts:HTMLElement[]=[node('p',name(job.conversationId)),node('p',`${job.refs.length} 个来源 · ${bytes(job.inputBytes)} → ${bytes(job.outputBytes)} · 已尝试 ${job.attempts} 次`),node('p',`任务 ID：${job.id}${job.parentId ? ` · 上游批次：${job.parentId}` : ''}`,'context-note')];
+    if(job.error) parts.push(node('p',job.error,'context-error')); parts.push(sourceButton(job.id));
+    if(job.status==='failed' && (job.resolution===null || job.resolution==='blocked' || job.resolution==='permanent')) { const retry=button('重试',()=>{retry.disabled=true;void request(`/api/v1/context/jobs/${job.id}/retry`,'POST').then(()=>{detail.close();tell('已提交重试。');return refresh();}).catch(()=>{retry.disabled=false;tell('任务重试失败。');});},'setup-secondary');parts.push(retry); }
+    showDetail(`L${job.level} → L${job.level+1} · ${jobStatus(job)}`,parts);
   }
-
-  form.addEventListener("input",()=>{dirty=true;});
-  grantForm.addEventListener("submit",event=>{
-    event.preventDefault();
-    void request("/api/v1/context/grants","POST",{sourceId:grantSource.value,targetId:grantTarget.value})
-      .then(()=>{feedback.textContent="已授权目标会话读取。";return refresh();})
-      .catch(()=>{feedback.textContent="授权失败，请选择不同渠道的会话并检查现有授权。";});
-  });
-  form.addEventListener("submit",event=>{
-    event.preventDefault();
-    void request("/api/v1/context/settings","PUT",{modelId:model.value,prompt:prompt.value,threshold:threshold.valueAsNumber,maxLevel:level.valueAsNumber})
-      .then(()=>{dirty=false;feedback.textContent="压缩设置已保存。";return refresh();})
-      .catch(()=>{feedback.textContent="无法保存压缩设置，请检查字段。";});
-  });
-  element("context-load-models").addEventListener("click",()=>{
-    void request<{models:string[]}>("/api/v1/model/list","POST",{}).then(data=>{
-      element("context-model-list").replaceChildren(...data.models.map(id=>new Option(id,id)));
-      feedback.textContent=`已载入 ${data.models.length} 个模型 ID。`;
-    }).catch(()=>{feedback.textContent="无法读取 Provider 的模型列表，可以直接输入模型 ID。";});
-  });
-  const legacy = element<HTMLDetailsElement>("context-legacy");
-  legacy.addEventListener("toggle",()=>{
-    if (!legacy.open) return;
-    const list=element("context-legacy-entries");
-    void Promise.all([
-      request<{entries:{id:string;topic:string;content:string;owner:string;version:number;scope?:{visibility:string};sources:{conversationId:string;startSequence:number;endSequence:number}[]}[]}>("/api/v1/global-context?scope=all"),
-      request<{jobs:{id:number;owner:string;status:string;attempts:number}[]}>("/api/v1/global-context/jobs?scope=all"),
-    ]).then(([data,work])=>{
-      list.replaceChildren(paragraph("旧摘要和任务仅供追溯。"));
-      for (const entry of data.entries) list.append(card(entry.topic,paragraph(entry.content,"global-context-text"),
-        paragraph(`${entry.id} · ${entry.owner} · 修订 ${entry.version} · ${entry.scope?.visibility ?? "—"}`,"model-note"),
-        ...entry.sources.map(source=>paragraph(`${source.conversationId} · 消息 ${source.startSequence}–${source.endSequence}`))));
-      for (const job of work.jobs) list.append(paragraph(`旧任务 ${job.id} · ${job.owner} · ${job.status} · 尝试 ${job.attempts} 次`));
-    }).catch(()=>{list.replaceChildren(paragraph("无法读取旧摘要。"));});
-  });
-  element("global-refresh").addEventListener("click",()=>{void refresh();});
-  scope.addEventListener("change",()=>{void refresh();});
-  const onRoute = () => { if (location.hash==="#/model/context") void refresh(); };
-  window.addEventListener("hashchange",onRoute);
-  window.setInterval(()=>{ if (!document.hidden && !root.querySelector("details[open] :focus") && !root.querySelector("#global-entries details[open], #global-jobs details[open]")) onRoute(); },5000);
-  onRoute();
+  function renderJobs() {if(!data)return;const jobs=el('global-jobs');const list=data.jobs.filter(j=>completed ? j.status==='done'||j.status==='omitted'||j.resolution==='split'||j.resolution==='replanned' : !(j.status==='done'||j.status==='omitted'||j.resolution==='split'||j.resolution==='replanned'));
+    jobs.replaceChildren();if(!list.length)jobs.append(node('p',completed?'暂无已完成任务。':'暂无活跃或异常任务。','context-empty'));
+    for(const job of list){const row=node('button','','context-job-row');row.type='button';const main=node('span','','context-job-main');main.append(node('strong',`L${job.level} → L${job.level+1}`),node('span',name(job.conversationId),'context-note'),node('span',`${job.refs.length} 个来源 · ${bytes(job.inputBytes)} → ${bytes(job.outputBytes)} · 尝试 ${job.attempts} 次`,'context-note'));if(job.error)main.append(node('span',job.error,'context-error'));row.append(main,node('span',jobStatus(job),job.status==='failed'?'context-error':'context-status'));row.addEventListener('click',()=>jobDetails(job));jobs.append(row);}
+    el('context-show-completed').textContent=completed?'查看活跃与异常任务':'查看已完成任务';
+  }
+  function renderChannels(){if(!data)return;const target=el('global-channels');const positions=new Map(Array.from(target.querySelectorAll<HTMLElement>('.context-session-list')).map(list=>[list.dataset.channel,list.scrollTop]));target.replaceChildren();const channels=data.channels.filter(c=>!scope.value||c.channelId===scope.value);if(!channels.length)target.append(node('p','暂无渠道上下文。','context-empty'));
+    for(const channel of channels){const section=node('article','','context-channel');const heading=node('div','','context-channel-heading');heading.append(node('h3',channelName(channel.channelId)),node('span',channel.reason ? reasons[channel.reason] ?? channel.reason : '运行正常',channel.blocked?'context-error':'context-status'));section.append(heading);
+      const count=node('div','','context-capacity-number');count.append(node('strong',channel.count.toLocaleString()),node('span',` / ${channel.capacity.toLocaleString()}`));section.append(count,node('p',channel.excess?`活跃记录 · 超出标称容量 ${channel.excess} 条`:'活跃记录 / 渠道标称容量','context-note'));
+      const bar=node('div','','context-capacity');bar.setAttribute('role','img');bar.setAttribute('aria-label',`活跃 ${channel.count} 条，标称容量 ${channel.capacity} 条，超出 ${channel.excess} 条`);const max=Math.max(channel.count,channel.capacity,1);const fill=node('span','','context-capacity-fill');fill.style.width=`${channel.count/max*100}%`;const mark=node('span','','context-capacity-mark');mark.style.left=`${channel.capacity/max*100}%`;bar.append(fill,mark);section.append(bar);
+      const stats=node('div','','context-channel-stats');for(const [label,n] of [['排队',channel.queued],['压缩中',channel.compressing],['缓冲',channel.buffered],['阻塞',channel.blocked]] as [string,number][]) {const s=node('span');s.append(node('strong',String(n)),document.createTextNode(` ${label}`));stats.append(s);}section.append(stats);
+      const list=node('div','','context-session-list');list.dataset.channel=channel.channelId;const members=data.partitions.filter(p=>p.channelId===channel.channelId);if(!members.length)list.append(node('p','暂无会话。','context-note'));for(const p of members){const row=node('button','','context-session');row.type='button';const label=node('span','','context-session-name');label.append(node('strong',p.title||kind(p)),node('small',`${kind(p)}${p.botInstance ? ` · Bot ${p.botInstance}` : ''} · ${p.id.slice(0,8)}`));row.append(label,node('span',String(p.count),'context-session-count'),node('span',labels[p.status]??p.status,'context-status'));row.addEventListener('click',()=>{showDetail(name(p.id),[node('p','正在读取原始上下文…','context-note')]);const generation=detailGeneration;void request<Overview>(`/api/v1/context?conversation=${encodeURIComponent(p.id)}`).then(result=>{const items:HTMLElement[]=[node('p',`会话 ID：${p.id} · 星核：${p.starcoreId}`,'context-note')];if(!result.records.length)items.push(node('p','暂无活跃原始记录。','context-note'));for(const record of result.records){const item=node('article','','context-detail-row');item.append(node('strong',`消息 ${record.sequence} · ${record.sender ?? record.role}`),node('p',`${time(record.createdAt)} · ${record.role} · ${record.status}`,'context-note'),node('p',record.content,'global-context-text'),node('p',`记录 ID：${record.id}${record.personId?` · 人物 ${record.personId}`:''}${record.spaceId?` · 空间 ${record.spaceId}`:''}`,'context-note'));items.push(item);}if(detail.open && generation===detailGeneration)detailContent.replaceChildren(...items);}).catch(()=>{if(detail.open)detailContent.replaceChildren(node('p','无法读取上下文。','context-error'));});});list.append(row);}section.append(list);target.append(section);list.scrollTop=positions.get(channel.channelId) ?? 0;}
+  }
+  function renderLevels(){if(!data)return;const target=el('global-entries');target.replaceChildren();const levels=[1,2,3,4,...new Set(data.blocks.filter(b=>b.level>4).map(b=>b.level))];for(const l of levels){const active=data.blocks.filter(b=>b.level===l&&b.active&&b.valid);const size=active.reduce((sum,b)=>sum+new TextEncoder().encode(b.content).length,0);const work=data.jobs.filter(j=>j.level===l&&(j.status==='pending'||j.status==='processing'||j.status==='failed') && !['split','replanned'].includes(j.resolution??''));const item=node('button','','context-level');item.type='button';item.append(node('span',`L${l}`,'context-level-label'),node('strong',String(active.length).padStart(2,'0')),node('span',`${size.toLocaleString()} B · ${work.length?`${work.length} 个相关任务（最近 200 项）`:'最近任务中无待处理项'}`,'context-note'),node('span','查看压缩块 →','context-level-link'));item.addEventListener('click',()=>{const blocks=data!.blocks.filter(b=>b.level===l);const rows:HTMLElement[]=[];if(!blocks.length)rows.push(node('p','暂无压缩块。','context-note'));for(const block of blocks){const row=node('article','','context-detail-row');row.append(node('strong',name(block.conversationId)),node('p',`${time(block.firstAt)} – ${time(block.lastAt)} · L${block.level} · ${!block.valid?'来源失效':block.active?'活跃':block.replacement?.status==='omitted'?'递归压缩时已省略':'已被更高层替代'}`,'context-note'),node('p',block.content,'global-context-text'),node('p',`块 ID：${block.id} · 模型：${block.modelId}`,'context-note'),sourceButton(block.id));rows.push(row);}showDetail(`L${l} 压缩块`,rows);});target.append(item);}el('context-top-note').textContent=`当前最高配置层 L${data.topLevel.level} 及以上：${data.topLevel.count} 块 · ${data.topLevel.bytes.toLocaleString()} B · ${data.topLevel.overThresholdPartitions} 个会话达到合并阈值。最高层继续积累。`;
+  }
+  function render(){if(!data)return;const selected=scope.value;scope.replaceChildren(new Option('全部渠道',''),...data.channels.map(c=>new Option(channelName(c.channelId),c.channelId)));scope.value=Array.from(scope.options).some(o=>o.value===selected)?selected:'';
+    const overview=el('global-overview');overview.replaceChildren();const metrics:[string,number,string][]=[['活跃短期记录',data.channels.reduce((n,c)=>n+c.count,0),'所有渠道'],['渠道标称容量合计',data.channels.reduce((n,c)=>n+c.capacity,0),'各渠道容量之和'],['活跃长期压缩块',data.blocks.filter(b=>b.active&&b.valid).length,'所有层级'],['当前压缩任务',data.jobs.filter(j=>j.status==='pending'||j.status==='processing').length,'最近 200 个任务']];for(const [label,value,note] of metrics){const item=node('div','','context-metric');item.append(node('span',label),node('strong',value.toLocaleString()),node('small',note));overview.append(item);}const blocked=data.channels.reduce((n,c)=>n+c.blocked,0);if(blocked){const item=node('div','','context-metric context-metric-alert');item.append(node('span','阻塞记录'),node('strong',String(blocked)),node('small','需要检查任务'));overview.append(item);}
+    el('context-configured').textContent=data.configured?`压缩可用 · ${data.settings.modelId}`:data.settings.modelId?'压缩当前不可用；原始信息仍被保留。':'未配置压缩模型，压缩已暂停；原始信息仍被保留。';if(!dirty){model.value=data.settings.modelId;prompt.value=data.settings.prompt;threshold.value=String(data.settings.threshold);level.value=String(data.settings.maxLevel);}renderChannels();renderLevels();renderJobs();renderManagement();
+  }
+  function renderManagement(){if(!data)return;for(const select of [grantSource,grantTarget]){if(document.activeElement===select)continue;const value=select.value;select.replaceChildren(new Option('请选择会话',''),...data.partitions.map(p=>new Option(name(p.id),p.id)));select.value=data.partitions.some(p=>p.id===value)?value:'';}
+    const grants=el('context-grants');grants.replaceChildren();if(!data.grants.length)grants.append(node('p','暂无授权。','context-note'));for(const grant of data.grants){const row=node('div','','context-detail-row');row.append(node('strong',`${name(grant.sourceId)} → ${name(grant.targetId)}`),node('p',`授权于 ${time(grant.createdAt)}${grant.revokedAt?` · 撤销于 ${time(grant.revokedAt)}`:''}`,'context-note'));if(!grant.revokedAt){const revoke=button('撤销',()=>{revoke.disabled=true;void request(`/api/v1/context/grants/${grant.id}`,'DELETE').then(()=>{tell('授权已撤销。');return refresh();}).catch(()=>{revoke.disabled=false;tell('撤销授权失败。');});},'setup-secondary');row.append(revoke);}grants.append(row);}
+    const runs=el('context-runs');runs.replaceChildren();if(!data.runs.length)runs.append(node('p','暂无运行诊断。','context-note'));for(const run of data.runs){const row=node('div','','context-detail-row');const channels=[...new Set([...run.short,...run.long].map(i=>i.channelId))].map(channelName);row.append(node('strong',`${time(run.at)} · ${name(run.conversationId)}`),node('p',`实际读取渠道：${channels.join('、') || '无'} · 短期 ${run.short.length} 条 · 长期 ${run.long.length} 块`),node('p',`权限排除：短期 ${run.excludedByPermission.short} / 长期 ${run.excludedByPermission.long} · 输入估算 ${bytes(run.inputBytes)} · 发送 ${run.dispatches} 次`,'context-note'));if(run.error)row.append(node('p',run.error,'context-error'));row.append(button('查看引用',()=>{const refs=[node('p',`Run ${run.id} · 触发事件 ${run.triggerOccurrences} 次`,'context-note'),...run.short.map(i=>node('p',`${channelName(i.channelId)} · 消息 ${i.id}`)),...run.long.map(i=>node('p',`${channelName(i.channelId)} · L${i.level} · ${i.id}`)),...run.grantIds.map(id=>node('p',`授权 ${id}`))];const list=node('div','','context-detail-row');list.append(...refs);row.append(list);}));runs.append(row);}
+  }
+  async function refresh(){if(loading)return;loading=true;el<HTMLButtonElement>('global-refresh').disabled=true;try{data=await request<Overview>('/api/v1/context');render();tell(data.configured?'':data.settings.modelId?'压缩当前不可用；原始信息仍被保留。':'压缩模型未配置，压缩已暂停；原始信息仍被保留。');}catch{tell(data?'无法读取上下文。已保留上次成功读取的内容。':'无法读取上下文，请刷新重试。');}finally{loading=false;el<HTMLButtonElement>('global-refresh').disabled=false;}}
+  form.addEventListener('input',()=>{dirty=true;});form.addEventListener('submit',event=>{event.preventDefault();void request('/api/v1/context/settings','PUT',{modelId:model.value,prompt:prompt.value,threshold:threshold.valueAsNumber,maxLevel:level.valueAsNumber}).then(()=>{dirty=false;return refresh();}).then(()=>tell('压缩设置已保存。')).catch(()=>tell('无法保存压缩设置，请检查字段。'));});
+  grantForm.addEventListener('submit',event=>{event.preventDefault();void request('/api/v1/context/grants','POST',{sourceId:grantSource.value,targetId:grantTarget.value}).then(()=>refresh()).then(()=>tell('已授权目标会话读取。')).catch(()=>tell('授权失败，请选择不同渠道的会话并检查现有授权。'));});
+  el('context-load-models').addEventListener('click',()=>{void request<{models:string[]}>('/api/v1/model/list','POST',{}).then(result=>{el('context-model-list').replaceChildren(...result.models.map(id=>new Option(id,id)));tell(`已载入 ${result.models.length} 个模型 ID。`);}).catch(()=>tell('无法读取 Provider 的模型列表，可以直接输入模型 ID。'));});
+  root.querySelectorAll<HTMLButtonElement>('[data-context-open]').forEach(control=>control.addEventListener('click',()=>{const dialog=el<HTMLDialogElement>(control.dataset.contextOpen!);dialog.showModal();if(dialog.id==='context-legacy-dialog'){const list=el('context-legacy-entries');list.replaceChildren(node('p','正在读取归档…','context-note'));void Promise.allSettled([request<{entries:{id:string;topic:string;content:string;owner:string;version:number;scope?:{visibility:string};sources:{conversationId:string;startSequence:number;endSequence:number}[]}[]}>('/api/v1/global-context?scope=all'),request<{jobs:{id:number;owner:string;status:string;attempts:number}[]}>('/api/v1/global-context/jobs?scope=all')]).then(([entries,jobs])=>{list.replaceChildren();if(entries.status==='fulfilled'){for(const entry of entries.value.entries){const row=node('article','','context-detail-row');row.append(node('strong',entry.topic),node('p',entry.content,'global-context-text'),node('p',`${entry.id} · ${entry.owner} · 修订 ${entry.version} · ${entry.scope?.visibility??'—'}`,'context-note'),...entry.sources.map(s=>node('p',`${s.conversationId} · 消息 ${s.startSequence}–${s.endSequence}`,'context-note')));list.append(row);}}else list.append(node('p','无法读取旧摘要。','context-error'));if(jobs.status==='fulfilled'){for(const job of jobs.value.jobs)list.append(node('p',`旧任务 ${job.id} · ${job.owner} · ${job.status} · 尝试 ${job.attempts} 次`,'context-note'));}else list.append(node('p','无法读取旧任务。','context-error'));if(!list.childNodes.length)list.append(node('p','暂无归档。','context-note'));});}}));
+  root.querySelectorAll<HTMLButtonElement>('[data-context-close]').forEach(control=>control.addEventListener('click',()=>control.closest('dialog')?.close()));
+  el('global-refresh').addEventListener('click',()=>{void refresh();});scope.addEventListener('change',renderChannels);el('context-show-completed').addEventListener('click',()=>{completed=!completed;renderJobs();});
+  const onRoute=()=>{if(location.hash==='#/model/context')void refresh();};window.addEventListener('hashchange',onRoute);window.setInterval(()=>{if(!document.hidden&&!root.querySelector('dialog[open]'))onRoute();},5000);onRoute();
 }

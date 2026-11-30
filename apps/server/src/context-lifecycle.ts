@@ -273,6 +273,8 @@ export class ContextLifecycle {
 
   overview(conversationId?: string) {
     const partitions = this.db.prepare(`SELECT c.id,c.title,c.channel_id AS channelId,c.starcore_id AS starcoreId,
+        (SELECT p.account_key FROM messages m JOIN message_provenance p ON p.message_id=m.id
+          WHERE m.conversation_id=c.id AND p.channel_id='qq-bot' AND p.provenance_kind='trusted_channel' AND p.account_key IS NOT NULL LIMIT 1) AS accountKey,
         (SELECT count(*) FROM context_records a JOIN messages m ON m.id=a.message_id JOIN message_provenance p ON p.message_id=m.id
           WHERE a.conversation_id=c.id AND a.active=1 AND ${eligible}) AS count
       FROM conversations c WHERE (c.channel_id='web' AND c.scope_id='web:default') OR (c.channel_id='qq-bot' AND c.scope_id=c.id)
@@ -316,6 +318,7 @@ export class ContextLifecycle {
         const work=summary([String(item.id)],Number(item.count),Number.POSITIVE_INFINITY);
         return { id:String(item.id), title:String(item.title), channelId:String(item.channelId), starcoreId:String(item.starcoreId), count:Number(item.count),
           conversationType:this.contextSource(String(item.id))?.conversationType ?? null,
+          botInstance:typeof item.accountKey === 'string' ? createHash('sha256').update('context-bot:').update(item.accountKey).digest('hex').slice(0,12) : null,
           ...work,status:work.compressing?"processing":work.queued?"pending":work.blocked?"failed":"active" };
       }),
       records: conversationId ? this.records(conversationId).map(({accountKey:_account, spaceKey:_space, senderKey, ...record})=>({

@@ -40,6 +40,19 @@ function configure(store, capacity, config = settings) {
   store.startContext();
 }
 
+test("overview groups QQ sessions by a stable redacted bot instance", async t => {
+  const store = new ConversationService({chatContext:async()=>""}, ":memory:");
+  t.after(()=>store.close());
+  await store.context.forQQ(group(1,"room-a","bot-one")).observe();
+  await store.context.forQQ(group(2,"room-b","bot-one")).observe();
+  await store.context.forQQ(group(3,"room-c","bot-two")).observe();
+  const partitions=store.lifecycle.overview().partitions.filter(row=>row.channelId==="qq-bot");
+  const alias=room=>partitions.find(row=>row.id===qqKeys(group(1,room,room==="room-c"?"bot-two":"bot-one")).conversationId).botInstance;
+  assert.equal(alias("room-a"),alias("room-b"));
+  assert.notEqual(alias("room-a"),alias("room-c"));
+  assert.doesNotMatch(JSON.stringify(partitions),/bot-one|bot-two/);
+});
+
 test("50 records freeze a batch, buffer remains readable, and exactly one result advances the window", async t => {
   let release, called = 0, compressionInput;
   const model = {
