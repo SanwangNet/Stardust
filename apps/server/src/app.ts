@@ -564,6 +564,10 @@ export function createStardustServer(options: AppOptions = {}): Server {
           if (scope && !data.partitions.some(partition=>partition.id===scope)) { sendJson(response,404,{error:"NOT_FOUND"}); return; }
           sendJson(response,200,{...data,grants:lifecycle.grants(),runs:store.context.diagnostics.list().filter(run=>!scope || run.conversationId===scope)}); return;
         }
+        const clearConversation = /^\/api\/v1\/context\/conversations\/([a-f0-9-]{36,64})$/.exec(pathname);
+        if (clearConversation && request.method === "DELETE") {
+          lifecycle.clearConversation(clearConversation[1]!); sendJson(response,200,{ok:true}); return;
+        }
         if (pathname === "/api/v1/context/service/resume" && request.method === "POST") {
           lifecycle.resumeService(); sendJson(response,200,{ok:true}); return;
         }

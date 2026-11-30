@@ -2208,7 +2208,7 @@ details[open] > summary::before { content: "−"; border-color: var(--sd-accent)
 .context-dialog.is-session-reader .context-dialog-head { flex: none; align-items: center; }
 .context-dialog.is-session-reader .context-dialog-head > div:first-child { flex: 1; min-width: 0; }
 .context-dialog.is-session-reader .context-dialog-body { min-height: 0; overflow-y: auto; }
-.context-reader-toolbar { order: 0; }
+.context-reader-toolbar { order: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
 .context-dialog.is-session-reader .context-dialog-head > [data-context-close] { order: 1; }
 .context-reader-toolbar button { flex: none; }
 .context-reader-list { min-width: 0; }

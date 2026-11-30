@@ -181,6 +181,7 @@ export class ContextLifecycle {
   private running = false;
   private timer?: ReturnType<typeof setTimeout>;
   private controller?: AbortController;
+  private processingConversationId?: string;
   private recoveryNeeded = false;
   private readonly capacities = new Map<string, number>();
 
@@ -315,6 +316,19 @@ export class ContextLifecycle {
   records(conversationId: string, before?: number): ContextRecord[] {
     return this.db.prepare(`${recordSelect} WHERE a.conversation_id=? AND a.active=1 AND (? IS NULL OR m.sequence<?) AND ${eligible}
       ORDER BY m.sequence`).all(conversationId, before ?? null, before ?? null) as unknown as ContextRecord[];
+  }
+
+  clearConversation(conversationId: string): void {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      if (!this.contextSource(conversationId)) throw new Error("NOT_FOUND");
+      // Keep admission markers so existing messages cannot be admitted again.
+      this.db.prepare("UPDATE context_records SET active=0 WHERE conversation_id=?").run(conversationId);
+      this.db.prepare("DELETE FROM context_jobs WHERE conversation_id=?").run(conversationId);
+      this.db.exec("COMMIT");
+    } catch (error) { this.db.exec("ROLLBACK"); throw error; }
+    if (this.processingConversationId === conversationId) this.controller?.abort();
+    this.wake();
   }
 
   version(conversationId: string): string {
@@ -726,6 +740,7 @@ export class ContextLifecycle {
         output_budget_tokens=excluded.output_budget_tokens,context_before_bytes=NULL,context_after_bytes=NULL`).run(job.id,Buffer.byteLength(input),requestBytes,maxOutputTokens);
       if (requestBytes > inputBudget) throw new Error("COMPRESSION_INPUT_TOO_LARGE");
       this.controller = new AbortController();
+      this.processingConversationId = job.conversationId;
       const signal = AbortSignal.any([this.controller.signal, AbortSignal.timeout(60_000)]);
       const selected=job;
       const markAttempt=()=>{if(attempted)return;const updated=this.db.prepare("UPDATE context_jobs SET attempts=attempts+1 WHERE id=? AND status='processing' AND attempts=?").run(selected.id,selected.attempts);if(!updated.changes)throw new Error("SOURCE_CHANGED");attempted=true;};
@@ -769,7 +784,7 @@ export class ContextLifecycle {
       });
       nextDelay = 0;
     } catch (error) {
-      if (this.active && job) {
+      if (this.active && job && this.db.prepare("SELECT 1 FROM context_jobs WHERE id=?").get(job.id)) {
         const message = error instanceof Error ? error.message : "";
         const providerStatus=(error as {diagnostic?:{status?:number}} | undefined)?.diagnostic?.status;
         const code = message==="TIMEOUT" ? "COMPRESSION_TIMEOUT" : message==="CONTEXT_TOO_LARGE" ? "COMPRESSION_INPUT_TOO_LARGE"
@@ -837,6 +852,7 @@ export class ContextLifecycle {
     } finally {
       this.running = false;
       this.controller = undefined;
+      this.processingConversationId = undefined;
       this.wake(nextDelay);
     }
   }

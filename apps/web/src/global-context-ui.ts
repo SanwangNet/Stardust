@@ -361,6 +361,31 @@ export function initializeGlobalContextUI(): void {
     if (!detail.open) detail.showModal();
   };
 
+  function clearContextButton(conversationId: string, container: HTMLElement): HTMLButtonElement {
+    const clear = button("清空此上下文", () => {
+      const generation = detailGeneration;
+      if (!window.confirm(`确定清空“${displayName(conversationId)}”的短期上下文、所有层级的长期压缩块和压缩任务？原始聊天记录会保留。`)) return;
+      clear.disabled = true;
+      clear.textContent = "正在清空…";
+      void request(`/api/v1/context/conversations/${encodeURIComponent(conversationId)}`, "DELETE")
+        .then(async () => {
+          if (detail?.open && generation === detailGeneration) detail.close();
+          await refresh();
+          tell("此来源的上下文已清空。", "ok");
+        })
+        .catch(() => {
+          clear.disabled = false;
+          clear.textContent = "清空此上下文";
+          if (detail?.open && generation === detailGeneration) {
+            let error = container.querySelector<HTMLElement>(".context-error");
+            if (!error) { error = node("span", "", "context-error"); error.setAttribute("role", "alert"); container.append(error); }
+            error.textContent = "清空失败，请重试。";
+          }
+        });
+    });
+    return clear;
+  }
+
   function showSessionRecords(partition: Partition, records: RecordView[], generation: number): void {
     if (!detail || !detailContent || !detail.open || generation !== detailGeneration) return;
     detail.classList.add("is-session-reader");
@@ -378,7 +403,7 @@ export function initializeGlobalContextUI(): void {
     });
     toggle.setAttribute("aria-pressed", "false");
     toggle.title = "原始视图展示保存的记录正文与会话内成员标识；模型上下文可能经过处理。";
-    toolbar.append(toggle);
+    toolbar.append(toggle, clearContextButton(partition.id, toolbar));
     detail.querySelector(".context-dialog-head")?.append(toolbar);
     const list = node("div", "", "context-reader-list");
     const names = new Map<string, string>();
@@ -997,11 +1022,14 @@ export function initializeGlobalContextUI(): void {
                 : "已归并至高层";
           const head = node("div", "", "context-detail-item-head");
           head.append(node("strong", displayName(block.conversationId)), node("span", blockStateText, "context-note"));
+          const actions = node("div", "", "context-detail-actions");
+          actions.append(clearContextButton(block.conversationId, actions));
           row.append(
             head,
             node("p", `${time(block.firstAt)} – ${time(block.lastAt)} · 模型 ${block.modelId}`, "context-note"),
             node("p", block.content, "global-context-text"),
             sourceButton(block.id),
+            actions,
           );
           rows.push(row);
         }

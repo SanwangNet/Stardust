@@ -56,6 +56,41 @@ test("overview groups QQ sessions by a stable redacted bot instance", async t =>
   assert.doesNotMatch(JSON.stringify(partitions),/bot-one|bot-two/);
 });
 
+test("clearing one source removes its context and cancels in-flight compression without re-admitting history", async t => {
+  let release;
+  let calls=0;
+  const store=new ConversationService({chatContext:async()=>"",compressContext:async()=>{
+    calls++;
+    if (calls===2) await new Promise(resolve=>release=resolve);
+    return decision("摘要");
+  }},":memory:");
+  t.after(()=>{release?.();store.close();});
+  configure(store,2);
+  const id=qqKeys(group(1)).conversationId;
+  const otherId=qqKeys(group(1,"other-room")).conversationId;
+  await store.context.forQQ(group(1)).observe();
+  await store.context.forQQ(group(2)).observe();
+  await until(()=>store.lifecycle.blocks(id).length===1);
+  await store.context.forQQ(group(3)).observe();
+  await store.context.forQQ(group(4)).observe();
+  await until(()=>release);
+  await store.context.forQQ(group(5,"other-room")).observe();
+  store.lifecycle.clearConversation(id);
+  assert.deepEqual(store.lifecycle.records(id),[]);
+  assert.deepEqual(store.lifecycle.blocks(id),[]);
+  assert.deepEqual(store.lifecycle.overview(id).jobs,[]);
+  assert.equal(store.messages(id).length,4);
+  assert.equal(store.lifecycle.records(otherId).length,1);
+  await store.context.forQQ(group(1)).observe();
+  assert.equal(store.lifecycle.records(id).length,0);
+  release();
+  await sleep(50);
+  assert.deepEqual(store.lifecycle.blocks(id),[]);
+  await store.context.forQQ(group(6)).observe();
+  assert.equal(store.lifecycle.records(id).length,1);
+  assert.throws(()=>store.lifecycle.clearConversation(randomUUID()),/NOT_FOUND/);
+});
+
 test("50 records freeze a batch, buffer remains readable, and exactly one result advances the window", async t => {
   let release, called = 0, compressionInput;
   const model = {
@@ -407,6 +442,16 @@ test("control plane selects a compression model and reports independent provider
   assert.equal(state.settings.stream,false);
   assert.equal((await put(origin,{...settings,stream:true})).status,200);
   assert.equal((await (await fetch(origin+"/api/v1/context")).json()).settings.stream,true);
+  const conversation=store.create();
+  await store.submit(conversation.id,randomUUID(),"保留原始聊天记录");
+  const clear=(id,originHeader)=>fetch(`${origin}/api/v1/context/conversations/${id}`,{method:"DELETE",headers:{origin:originHeader}});
+  assert.equal((await clear(conversation.id,"https://other.test")).status,403);
+  assert.equal(store.lifecycle.records(conversation.id).length,2);
+  assert.equal((await clear(randomUUID(),origin)).status,404);
+  assert.equal((await clear(conversation.id,origin)).status,200);
+  assert.equal(store.lifecycle.records(conversation.id).length,0);
+  assert.equal(store.messages(conversation.id).length,2);
+  sent.length=0;
   await model.chatContext([{role:"user",content:"普通输入"}]);
   await model.compressContext(state.settings.modelId,"独立压缩提示","来源输入",new AbortController().signal);
   assert.deepEqual(sent.map(item=>item.model),["main-model","compression-model"]);

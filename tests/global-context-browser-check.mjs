@@ -54,6 +54,8 @@ let sessionRecords = [
   record(7, "2026-11-30T09:01:00+08:00", null, "没有成员标识的消息。", { identityId: null }),
 ];
 let chrome, socket;
+let clearRequests = 0;
+let clearedPath = "";
 try {
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
@@ -82,7 +84,13 @@ try {
     if (message.method === "Fetch.requestPaused") {
       const { requestId, request } = message.params;
       const url = new URL(request.url);
-      if (url.pathname === "/api/v1/context" || url.pathname === "/api/v1/people/person-1") {
+      if (url.pathname.startsWith("/api/v1/context/conversations/") && request.method === "DELETE") {
+        clearRequests++;
+        clearedPath = url.pathname;
+        const ok = clearRequests > 1;
+        if (ok) { fixture.partitions[1].count = 0; fixture.channels[1].count = 0; }
+        void send("Fetch.fulfillRequest", { requestId, responseCode: ok ? 200 : 500, responseHeaders: [{ name: "Content-Type", value: "application/json" }], body: Buffer.from(JSON.stringify(ok ? {ok:true} : {error:"CONTEXT_UNAVAILABLE"})).toString("base64") });
+      } else if (url.pathname === "/api/v1/context" || url.pathname === "/api/v1/people/person-1") {
         const body = url.pathname.startsWith("/api/v1/people/") ? { person: { displayName: "小林" } } : { ...fixture, records: url.searchParams.has("conversation") ? sessionRecords : [] };
         void send("Fetch.fulfillRequest", { requestId, responseCode: 200, responseHeaders: [{ name: "Content-Type", value: "application/json" }], body: Buffer.from(JSON.stringify(body)).toString("base64") });
       } else void send("Fetch.continueRequest", { requestId });
@@ -419,6 +427,31 @@ try {
   await evaluate(`document.querySelector('#context-detail-dialog [data-context-close]').click()`);
   await evaluate(`document.querySelector('#context-show-completed').click()`);
   assert.equal(await evaluate(`document.querySelector('#global-jobs .context-job-state').textContent`), "已完成");
+
+  await evaluate(`document.querySelector('${changingCard} .context-session').click()`);
+  for (let i = 0; i < 100 && !await evaluate(`document.querySelectorAll('.context-reader-toolbar button').length === 2`); i++) await wait(30);
+  await evaluate(`window.confirm = () => false; document.querySelectorAll('.context-reader-toolbar button')[1].click()`);
+  assert.equal(clearRequests, 0);
+  await evaluate(`window.confirm = () => true; document.querySelectorAll('.context-reader-toolbar button')[1].click()`);
+  for (let i = 0; i < 100 && !await evaluate(`document.querySelector('.context-reader-toolbar [role="alert"]')`); i++) await wait(30);
+  assert.match(await evaluate(`document.querySelector('.context-reader-toolbar [role="alert"]').textContent`), /清空失败/);
+  await evaluate(`document.querySelectorAll('.context-reader-toolbar button')[1].click()`);
+  for (let i = 0; i < 100 && await evaluate(`document.querySelector('#context-detail-dialog').open`); i++) await wait(30);
+  assert.equal(clearRequests, 2);
+  assert.equal(await evaluate(`document.querySelector('#context-detail-dialog').open`), false);
+  for (let i = 0; i < 100 && !await evaluate(`document.querySelector('#global-feedback').textContent.includes('已清空')`); i++) await wait(30);
+  assert.match(await evaluate(`document.querySelector('#global-feedback').textContent`), /已清空/);
+
+  fixture.blocks = [{...retainedBlock("other-l2", 2), conversationId: "full-1"}];
+  await refreshLevels(items => items[1].text.includes("1 块"));
+  await evaluate(`document.querySelector('.context-level[data-level="2"]').click()`);
+  assert.equal(await evaluate(`document.querySelector('.context-detail-item strong').textContent`), "full / 开发讨论（群聊）");
+  assert.equal(await evaluate(`document.querySelector('.context-detail-actions button').textContent`), "清空此上下文");
+  await evaluate(`window.confirm = message => { window.clearPrompt = message; return true; }; document.querySelector('.context-detail-actions button').click()`);
+  for (let i = 0; i < 100 && await evaluate(`document.querySelector('#context-detail-dialog').open`); i++) await wait(30);
+  assert.equal(clearedPath, "/api/v1/context/conversations/full-1");
+  assert.match(await evaluate(`window.clearPrompt`), /开发讨论.*短期上下文.*所有层级的长期压缩块/);
+  assert.equal(await evaluate(`document.querySelector('#context-detail-dialog').open`), false);
 
   await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
   const motion = await evaluate(`getComputedStyle(document.querySelector('.context-geo-fill')).transitionDuration`);
