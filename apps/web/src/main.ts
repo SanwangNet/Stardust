@@ -24,6 +24,7 @@ function getElement<T extends HTMLElement>(id: string): T {
 }
 
 const refreshButton = getElement<HTMLButtonElement>("refresh-button");
+const contextHeaderActions = document.getElementById("context-header-actions");
 const statusLabel = getElement<HTMLElement>("connection-label");
 const statusDot = getElement<HTMLElement>("connection-dot");
 const serverVersion = getElement<HTMLElement>("server-version");
@@ -69,7 +70,7 @@ const pageDescriptions: Record<string, string> = {
   "/model/people": "管理 Stardust 已观察到的人物、平台身份及交流空间。",
   "/model/flow": "查看星尘当前的渠道、上下文与工具关系。",
   "/settings/agent": "设置星尘在各渠道共享的主体提示词。",
-  "/model/context": "查看从交流中综合的经历和状态。",
+  "/model/context": "查看各渠道的短期活跃记录与长期压缩状态。",
   "/model/service/config": "连接模型，调整请求方式与访问凭证。",
   "/model/service/test": "确认当前模型配置可以正常响应。",
   "/model/logs": "观察服务、模型与扩展的实时运行记录。",
@@ -78,9 +79,6 @@ const pageDescriptions: Record<string, string> = {
   "/settings/server": "查看当前服务的连接信息。",
   "/settings/update": "检查已发布的软件包和本地历史版本。",
   "/settings/backups": "创建、下载或恢复 Stardust 数据备份。",
-};
-const pageEyebrows: Record<string, string> = {
-  "/extensions/installed": "STARCORE CENTER · 模块总成",
 };
 const dynamicDescriptions = new Map<string, string>();
 const dynamicEyebrows = new Map<string, string>();
@@ -542,7 +540,12 @@ function animateSpaceExit(exitingPaths: string[], sibling = false): void {
   layer.setAttribute("aria-hidden", "true");
   const scrollPositions: { element: Element; top: number; left: number }[] = [];
   const exiting = new Set(exitingPaths);
-  layer.style.setProperty("--main-gutter", getComputedStyle(spaceOuter).getPropertyValue("--main-gutter"));
+  // The detached visual copy no longer inherits layout variables from .main.
+  // Preserve them so its heading and content keep their original padding.
+  const sourceStyle = getComputedStyle(spaceOuter);
+  for (const property of ["--main-gutter", "--space-plane-pad-x", "--space-sticky-top", "--space-frame-step"]) {
+    layer.style.setProperty(property, sourceStyle.getPropertyValue(property));
+  }
   for (const frame of Array.from(spaceOuter.querySelectorAll<HTMLAnchorElement>(".space-ancestor-frame"))) {
     if (!exiting.has(frame.hash.slice(1))) continue;
     const title = frame.nextElementSibling;
@@ -910,7 +913,7 @@ function renderNavigation(origin: "click" | "history" | "programmatic" | "initia
     pageTitle.setAttribute("aria-label", currentTitle);
     pageTitle.replaceChildren(returningTitle.element);
   }
-  const eyebrowText = dynamicEyebrows.get(path) ?? pageEyebrows[path] ?? "";
+  const eyebrowText = dynamicEyebrows.get(path) ?? "";
   pageEyebrow.textContent = eyebrowText;
   pageEyebrow.hidden = !eyebrowText;
   pageDescription.textContent = dynamicDescriptions.get(path) ?? pageDescriptions[path] ?? "管理模块的连接参数、状态与服务能力。";
@@ -929,6 +932,7 @@ function renderNavigation(origin: "click" | "history" | "programmatic" | "initia
   headingCopy.append(pageEyebrow, pageTitleBlock, pageDescription);
   spaceShell.classList.toggle("is-space", nextLevels.length > 0);
   refreshButton.hidden = path !== "/overview/status";
+  if (contextHeaderActions) contextHeaderActions.hidden = path !== "/model/context";
   primaryLinks.forEach((link, item) => {
     const targetPath = lastVisited.get(item.label) ?? pages(item)[0]!.path;
     link.href = `#${targetPath}`;
@@ -2538,7 +2542,7 @@ async function refreshExtensions(): Promise<void> {
     extensionsResolved = true;
     resumeResolvedExtensionNavigation();
     if (currentPath.startsWith("/extensions/installed")) {
-      const eyebrowText = dynamicEyebrows.get(currentPath) ?? pageEyebrows[currentPath] ?? "";
+      const eyebrowText = dynamicEyebrows.get(currentPath) ?? "";
       pageEyebrow.textContent = eyebrowText;
       pageEyebrow.hidden = !eyebrowText;
       pageDescription.textContent = dynamicDescriptions.get(currentPath) ?? pageDescriptions[currentPath] ?? "管理模块的连接参数、状态与服务能力。";

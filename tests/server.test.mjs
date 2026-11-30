@@ -94,3 +94,17 @@ test("未知资源 404，且不提供任意文件访问", async () => {
   assert.equal(envProbe.status, 404);
 });
 
+test("正式服务提供 Hubot Sans 字体及许可证", async () => {
+  for (const [path, type] of [
+    ["/fonts/hubot-sans.css", "text/css"],
+    ["/fonts/files/hubot-sans-latin-standard-normal.woff2", "font/woff2"],
+    ["/fonts/LICENSE-hubot-sans", "text/plain"],
+  ]) {
+    const response = await fetch(`${origin}${path}`);
+    assert.equal(response.status, 200, path);
+    assert.ok(response.headers.get("content-type").startsWith(type), path);
+    assert.ok((await response.arrayBuffer()).byteLength > 0, path);
+  }
+  assert.equal((await fetch(`${origin}/fonts/files/hubot-sans-other.woff2`)).status, 404);
+});
+

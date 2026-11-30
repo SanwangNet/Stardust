@@ -29,7 +29,13 @@
         <main class="main" id="main-content" tabindex="-1">
           <div class="page-heading">
             <div class="heading-copy"><p id="page-eyebrow" class="page-eyebrow" hidden></p><h1 id="page-title" tabindex="-1">运行概况</h1><p id="page-description" class="page-description">一览服务状态，从这里开始你的工作。</p></div>
-            <button type="button" id="refresh-button" class="refresh-button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 7v5h-5"/><path d="M4 17v-5h5"/><path d="M6.1 9a7 7 0 0 1 12-1.8L20 12M4 12l1.9 2.8A7 7 0 0 0 18 15"/></svg><span id="refresh-label">刷新状态</span></button>
+            <div class="page-heading-actions">
+              <button type="button" id="refresh-button" class="refresh-button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 7v5h-5"/><path d="M4 17v-5h5"/><path d="M6.1 9a7 7 0 0 1 12-1.8L20 12M4 12l1.9 2.8A7 7 0 0 0 18 15"/></svg><span id="refresh-label">刷新状态</span></button>
+              <div id="context-header-actions" class="context-header-actions" hidden>
+                <button class="setup-secondary context-header-btn" type="button" data-context-open="context-settings-dialog">压缩设置</button>
+                <button id="global-refresh" class="setup-primary context-header-btn" type="button">刷新</button>
+              </div>
+            </div>
           </div>
 
           <div id="page-stage" class="page-stage">
@@ -62,19 +68,156 @@
             <div id="flow-board"></div>
           </section>
 
-          <section class="nav-page content-section" data-page="/model/context" hidden>
+          <section class="nav-page content-section context-page" data-page="/model/context" hidden>
             <div class="global-context-panel" id="global-content">
-              <header class="global-context-heading"><div><h1>全局上下文</h1><p>查看各渠道的活跃记录、长期压缩与运行状态。</p></div><div class="context-actions"><button id="global-refresh" class="setup-secondary" type="button">刷新</button><button class="setup-secondary" type="button" data-context-open="context-settings-dialog">压缩设置</button></div></header>
-              <p id="global-feedback" class="context-feedback" role="status" aria-live="polite">正在读取上下文…</p><div id="global-overview" class="context-overview" aria-label="全局运行概览"></div><div class="context-service-status"><p id="context-service-status" role="status"></p><button id="context-service-resume" type="button" class="context-link" hidden>尝试恢复压缩服务</button></div>
-              <section class="context-section"><div class="context-section-heading"><div><h2>渠道上下文</h2><p>各渠道独立计算容量；会话按所属渠道归组。</p></div><label>渠道 <select id="global-scope"><option value="">全部渠道</option></select></label></div><div id="global-channels" class="context-channels"></div></section>
-              <section class="context-section"><div class="context-section-heading"><div><h2>长期上下文</h2><p>活跃压缩块按层级汇总，选择层级查看正文与来源。</p></div></div><div id="global-entries" class="context-levels"></div><p id="context-top-note" class="context-note"></p></section>
-              <section class="context-section"><div class="context-section-heading"><div><h2>压缩任务</h2><p>显示最近 200 个任务中的活跃和异常任务。</p></div><button id="context-show-completed" class="context-link" type="button">查看已完成任务</button></div><div id="global-jobs"></div></section>
-              <section class="context-section context-management"><div class="context-section-heading"><div><h2>管理</h2><p>设置、授权与运行记录。</p></div></div><div class="context-management-links"><button type="button" data-context-open="context-settings-dialog">压缩设置 <span>→</span></button><button type="button" data-context-open="context-grants-dialog">跨渠道读取授权 <span>→</span></button><button type="button" data-context-open="context-runs-dialog">模型上下文诊断 <span>→</span></button><button type="button" data-context-open="context-legacy-dialog">旧上下文归档 <span>→</span></button></div></section>
-              <dialog id="context-settings-dialog" class="context-dialog" aria-labelledby="context-settings-title"><header><div><h2 id="context-settings-title">压缩设置</h2><p id="context-configured" class="context-note"></p></div><button class="setup-secondary" type="button" data-context-close>关闭</button></header><form id="context-settings"><label for="context-model">压缩模型 ID（留空暂停压缩）</label><input id="context-model" list="context-model-list" maxlength="256"><datalist id="context-model-list"></datalist><button id="context-load-models" class="setup-secondary" type="button">读取已配置 Provider 的模型</button><label class="model-check"><input id="context-stream" type="checkbox">流式请求</label><label for="context-prompt">补充压缩提示词</label><textarea id="context-prompt" rows="4"></textarea><label for="context-threshold">递归合并块数</label><input id="context-threshold" type="number" min="2" max="32" required><label for="context-level">最高层级</label><input id="context-level" type="number" min="1" max="4" required><p class="context-note">批次实验参数</p><label for="context-min-records">最少记录数</label><input id="context-min-records" type="number" min="2" max="50" required><label for="context-min-bytes">较大批次最少正文（字节）</label><input id="context-min-bytes" type="number" min="0" max="64000" required><label for="context-max-wait">最长等待（秒）</label><input id="context-max-wait" type="number" min="1" step="0.001" max="86400" required><label for="context-max-records">单批最多记录数</label><input id="context-max-records" type="number" min="2" max="200" required><label for="context-max-input">单批 XML 目标上限（字节）</label><input id="context-max-input" type="number" min="4096" max="200000" required><label for="context-max-gap">经历间隔（秒）</label><input id="context-max-gap" type="number" min="1" step="0.001" max="604800" required><button class="setup-secondary" type="submit">保存压缩设置</button></form><p class="context-dialog-feedback" role="status"></p></dialog>
-              <dialog id="context-grants-dialog" class="context-dialog" aria-labelledby="context-grants-title"><header><div><h2 id="context-grants-title">跨渠道读取授权</h2><p class="context-note">来源会话 → 目标会话。授权仅允许目标读取来源，不是双向授权。</p></div><button class="setup-secondary" type="button" data-context-close>关闭</button></header><form id="context-grant-form"><label for="context-grant-source">来源会话</label><select id="context-grant-source" required></select><label for="context-grant-target">目标会话</label><select id="context-grant-target" required></select><button type="submit" class="setup-secondary">授权读取</button></form><p class="context-dialog-feedback" role="status"></p><div id="context-grants"></div></dialog>
-              <dialog id="context-runs-dialog" class="context-dialog" aria-labelledby="context-runs-title"><header><div><h2 id="context-runs-title">模型上下文诊断</h2><p class="context-note">最近的 Agent Run；输入大小为字节估算。</p></div><button class="setup-secondary" type="button" data-context-close>关闭</button></header><div id="context-runs"></div></dialog>
-              <dialog id="context-legacy-dialog" class="context-dialog" aria-labelledby="context-legacy-title"><header><div><h2 id="context-legacy-title">旧上下文归档</h2><p class="context-note">旧摘要和任务仅供追溯。</p></div><button class="setup-secondary" type="button" data-context-close>关闭</button></header><div id="context-legacy-entries"></div></dialog>
-              <dialog id="context-detail-dialog" class="context-dialog" aria-labelledby="context-detail-title"><header><h2 id="context-detail-title">详情</h2><button class="setup-secondary" type="button" data-context-close>关闭</button></header><p class="context-dialog-feedback" role="status"></p><div id="context-detail-content"></div></dialog>
+              <p id="global-feedback" class="context-feedback" role="status" aria-live="polite">正在读取上下文…</p>
+
+              <section id="context-service-banner" class="context-service-banner" data-tone="warn" aria-label="压缩服务提示" hidden>
+                <div class="context-banner-lead">
+                  <svg class="context-banner-icon" viewBox="0 0 24 24" aria-hidden="true">
+                    <path d="M12 3.5L21 19.5H3L12 3.5Z"/>
+                    <path d="M12 9.5v4.5"/>
+                    <path d="M12 16.8h.01"/>
+                  </svg>
+                  <div class="context-banner-main">
+                    <strong id="context-banner-title" class="context-banner-title"></strong>
+                    <p id="context-service-status" class="context-banner-desc" role="status"></p>
+                  </div>
+                </div>
+                <div class="context-banner-actions">
+                  <button id="context-service-resume" type="button" class="setup-primary" hidden>恢复压缩服务</button>
+                  <a id="context-banner-model-link" class="setup-secondary" href="#/model/service/config" hidden>检查模型服务</a>
+                  <button id="context-banner-settings" type="button" class="setup-primary" data-context-open="context-settings-dialog">设置压缩模型</button>
+                </div>
+              </section>
+
+              <div id="global-overview" class="context-overview" aria-label="全局运行概览"></div>
+
+              <section class="context-section">
+                <div class="context-section-heading">
+                  <div class="context-section-copy">
+                    <h2>渠道上下文</h2>
+                    <p>各渠道独立计算短期容量，点击会话可查看当前活跃消息。</p>
+                  </div>
+                </div>
+                <div id="global-channels" class="context-channels" data-layout="empty"></div>
+              </section>
+
+              <section class="context-section context-longterm-section">
+                <div class="context-section-heading">
+                  <div class="context-section-copy">
+                    <h2>长期上下文</h2>
+                    <p>选择层级查看压缩块与来源。</p>
+                  </div>
+                </div>
+                <div id="global-entries" class="context-levels"></div>
+                <p id="context-top-note" class="context-top-note" hidden></p>
+              </section>
+              <section class="context-section context-tasks-section" aria-labelledby="context-tasks-title">
+                <div class="context-section-heading">
+                  <div class="context-section-copy">
+                    <h2 id="context-tasks-title">压缩任务</h2>
+                    <p id="context-jobs-summary" class="context-jobs-summary">当前没有进行中或异常的任务</p>
+                  </div>
+                  <button id="context-show-completed" class="context-text-btn" type="button" hidden>查看已完成任务</button>
+                </div>
+                <div id="context-jobs-bar" class="context-jobs-bar" data-state="idle">
+                  <div id="global-jobs" class="context-jobs" hidden></div>
+                </div>
+              </section>
+
+              <dialog id="context-settings-dialog" class="context-dialog" aria-labelledby="context-settings-title">
+                <header class="context-dialog-head">
+                  <div>
+                    <h2 id="context-settings-title">压缩设置</h2>
+                    <p id="context-configured" class="context-note"></p>
+                  </div>
+                  <button class="setup-secondary" type="button" data-context-close>关闭</button>
+                </header>
+                <div class="context-dialog-body">
+                  <form id="context-settings" class="context-settings-form">
+                    <div class="context-form-section">
+                      <h3>压缩模型与提示词</h3>
+                      <div class="context-field">
+                        <label for="context-model">压缩模型（留空暂停自动压缩）</label>
+                        <div class="context-input-row">
+                          <input id="context-model" list="context-model-list" maxlength="256" placeholder="输入模型名称，留空则暂停压缩">
+                          <datalist id="context-model-list"></datalist>
+                          <button id="context-load-models" class="setup-secondary" type="button">读取可用模型</button>
+                        </div>
+                      </div>
+                      <label class="model-check context-check-row"><input id="context-stream" type="checkbox"><span>启用流式请求<small>以流式方式接收模型压缩结果，减少长文本等待超时。</small></span></label>
+                      <div class="context-field">
+                        <label for="context-prompt">补充压缩提示词</label>
+                        <textarea id="context-prompt" rows="3" placeholder="可选：补充希望保留的信息重点或术语约定"></textarea>
+                      </div>
+                    </div>
+
+                    <div class="context-form-section">
+                      <h3>层级合并规则</h3>
+                      <div class="context-field-grid is-two">
+                        <div class="context-field">
+                          <label for="context-threshold">单层合并阈值（2–32 块）</label>
+                          <input id="context-threshold" type="number" min="2" max="32" required>
+                        </div>
+                        <div class="context-field">
+                          <label for="context-level">最高压缩层级（L1–L4）</label>
+                          <input id="context-level" type="number" min="1" max="4" required>
+                        </div>
+                      </div>
+                    </div>
+
+                    <details class="context-form-advanced">
+                      <summary>批次调度参数</summary>
+                      <div class="context-field-grid is-three">
+                        <div class="context-field">
+                          <label for="context-min-records">最少记录数</label>
+                          <input id="context-min-records" type="number" min="2" max="50" required>
+                        </div>
+                        <div class="context-field">
+                          <label for="context-max-records">单批最多记录数</label>
+                          <input id="context-max-records" type="number" min="2" max="200" required>
+                        </div>
+                        <div class="context-field">
+                          <label for="context-min-bytes">最少正文字节</label>
+                          <input id="context-min-bytes" type="number" min="0" max="64000" required>
+                        </div>
+                        <div class="context-field">
+                          <label for="context-max-input">单批输入上限（字节）</label>
+                          <input id="context-max-input" type="number" min="4096" max="200000" required>
+                        </div>
+                        <div class="context-field">
+                          <label for="context-max-wait">最长等待（秒）</label>
+                          <input id="context-max-wait" type="number" min="1" step="0.001" max="86400" required>
+                        </div>
+                        <div class="context-field">
+                          <label for="context-max-gap">分段间隔（秒）</label>
+                          <input id="context-max-gap" type="number" min="1" step="0.001" max="604800" required>
+                        </div>
+                      </div>
+                    </details>
+
+                    <div class="context-dialog-foot">
+                      <p class="context-dialog-feedback" role="status"></p>
+                      <button class="setup-primary" type="submit">保存设置</button>
+                    </div>
+                  </form>
+                </div>
+              </dialog>
+
+              <dialog id="context-detail-dialog" class="context-dialog" aria-labelledby="context-detail-title">
+                <header class="context-dialog-head">
+                  <div>
+                    <h2 id="context-detail-title">详情</h2>
+                    <p id="context-detail-subtitle" class="context-reader-subtitle" hidden></p>
+                  </div>
+                  <button class="setup-secondary" type="button" data-context-close>关闭</button>
+                </header>
+                <div class="context-dialog-body">
+                  <p class="context-dialog-feedback" role="status"></p>
+                  <div id="context-detail-content" class="context-detail-list"></div>
+                </div>
+              </dialog>
             </div>
           </section>
           <section class="nav-page content-section people-page" data-page="/model/people" aria-label="人物与群组" hidden>

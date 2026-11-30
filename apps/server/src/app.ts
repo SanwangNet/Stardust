@@ -1114,7 +1114,7 @@ export function createStardustServer(options: AppOptions = {}): Server {
     }
 
     const staticFile = staticFiles[pathname];
-    const fontPath = /^\/fonts\/(?:wght\.css|LICENSE|files\/noto-sans-sc-[a-z0-9-]+\.woff2)$/.test(pathname) ? pathname.slice(1) : undefined;
+    const fontPath = /^\/fonts\/(?:wght\.css|hubot-sans\.css|LICENSE|LICENSE-hubot-sans|files\/noto-sans-sc-[a-z0-9-]+\.woff2|files\/hubot-sans-latin-standard-normal\.woff2)$/.test(pathname) ? pathname.slice(1) : undefined;
     if (!staticFile && !fontPath) {
       sendJson(response, 404, { error: "NOT_FOUND" });
       return;
