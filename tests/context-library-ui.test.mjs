@@ -491,18 +491,46 @@ test("restored global context UI shares channel capacity for QQ and Web, keeps c
   assert.equal(qqOverview.organizeThreshold, 20000);
   settingsDialog.close();
 
-  // 6b. Task row distinguishes Task vs Attempt and clicking a Task opens Task & Attempt detail modal
+  // 6b. Task row distinguishes Task vs Attempt and clicking a Task opens Task & Attempt detail modal with collapsible diagnostics
+  const webScopeId = store.library.overview().scopes.find((s) => s.channelId === "web").id;
+  store.db
+    .prepare(
+      "INSERT INTO context_library_jobs(id,scope_id,kind,status,snapshot,attempts,created_at,finished_at) VALUES('00000000-0000-4000-8000-000000000099',?,'synthesize','done','{}',1,'2026-10-01T00:00:00Z','2026-10-01T00:00:01Z')",
+    )
+    .run(webScopeId);
+  store.db
+    .prepare(
+      "INSERT INTO context_library_attempts(id,job_id,attempt_number,status,snapshot,record_count,entry_count,input_bytes,started_at,finished_at) VALUES('00000000-0000-4000-8000-000000000098','00000000-0000-4000-8000-000000000099',1,'done','{}',2,0,300,'2026-10-01T00:00:00Z','2026-10-01T00:00:01Z')",
+    )
+    .run();
+  fixture.refreshBtn.fire("click");
+  await until(() => fixture.ids.get("context-show-completed").textContent.includes("(4)"));
+
   fixture.ids.get("context-show-completed").fire("click");
   const jobsEl = fixture.ids.get("global-jobs");
   const jobRows = jobsEl.querySelectorAll(".context-job-row");
-  assert.ok(jobRows.length >= 1);
-  assert.match(jobRows[0].textContent, /Attempt ×/);
-  jobRows[0].fire("click");
-  await until(() => detail.open && detailBody.textContent.includes("执行尝试明细"));
+  assert.ok(jobRows.length >= 2);
+  const recentRow = jobRows.find((r) => r.dataset.jobId !== "00000000-0000-4000-8000-000000000099");
+  assert.match(recentRow.textContent, /Attempt ×/);
+  recentRow.fire("click");
+  await until(() => detail.open && detailBody.querySelectorAll(".context-attempt-pre").length >= 3);
   assert.ok(!detail.classList.contains("is-session-reader"));
   assert.match(detailBody.textContent, /Task ID：/);
   assert.match(detailBody.textContent, /Attempt #1/);
+  assert.match(detailBody.textContent, /模型：test-model/);
+  assert.match(detailBody.textContent, /实际输出大小/);
   assert.match(detailBody.textContent, /服务退避状态：/);
+  const disclosures = detailBody.querySelectorAll(".context-attempt-disclosure");
+  assert.equal(disclosures.length, 3);
+  assert.ok(disclosures.every((d) => !d.open));
+  assert.ok(detailBody.querySelectorAll(".context-copy-btn").length >= 3);
+  detail.close();
+
+  // Historical attempt without raw_output explicitly displays "本次执行未记录模型输出"
+  const legacyRow = jobRows.find((r) => r.dataset.jobId === "00000000-0000-4000-8000-000000000099");
+  assert.ok(legacyRow);
+  legacyRow.fire("click");
+  await until(() => detail.open && detailBody.textContent.includes("本次执行未记录模型输出"));
   detail.close();
 
   // 7. Stale cache indicator when refresh fails after data was loaded

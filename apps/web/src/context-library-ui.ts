@@ -85,11 +85,29 @@ type ChannelSummary = {
   conversations: ConversationSummary[];
 };
 
+type PlanValidationDiagnostic = {
+  code: string;
+  message: string;
+  operationIndex?: number;
+  operationType?: string;
+  field?: string;
+  relatedIds?: string[];
+  uncoveredIds?: string[];
+  expectedVersion?: number;
+  actualVersion?: number;
+  position?: number;
+  line?: number;
+  column?: number;
+  markdownWrapped?: boolean;
+  likelyTruncated?: boolean;
+};
+
 type AttemptView = {
   id: string;
   attemptNumber: number;
   conversationId: string | null;
   conversationTitle: string | null;
+  modelId?: string | null;
   status: string;
   recordCount: number;
   entryCount: number;
@@ -97,6 +115,14 @@ type AttemptView = {
   outputBytes: number | null;
   beforeBytes: number | null;
   afterBytes: number | null;
+  finishReason?: string | null;
+  outputTruncated?: boolean | null;
+  rawOutputClipped?: boolean;
+  hasRawOutput?: boolean;
+  validationError?: PlanValidationDiagnostic | null;
+  promptText?: string | null;
+  inputXml?: string | null;
+  rawOutput?: string | null;
   outcome: string | null;
   error: string | null;
   startedAt: string;
@@ -115,6 +141,7 @@ type JobView = {
   status: string;
   attempts: number;
   error: string | null;
+  latestValidationError?: PlanValidationDiagnostic | null;
   organizeOutcome?: string | null;
   proposedBytes?: number | null;
   createdAt: string;
@@ -964,8 +991,135 @@ export function initializeContextLibraryUI(): void {
       });
   }
 
-  function jobDetails(job: JobView): void {
-    const kindLabel = job.kind === "organize" ? "长期整理周期（Task）" : "短期综合周期（Task）";
+  const planErrorCodeLabels: Record<string, string> = {
+    EMPTY_MODEL_OUTPUT: "模型返回空响应",
+    MODEL_OUTPUT_TOO_LARGE: "模型输出超出协议上限",
+    JSON_PARSE_FAILED: "JSON 语法解析失败",
+    INVALID_ROOT_OBJECT: "根对象结构无效",
+    INVALID_OPERATION_TYPE: "操作类型无效或不允许",
+    INVALID_OPERATION_FIELDS: "操作字段格式或取值无效",
+    UNKNOWN_SOURCE_ID: "引用了不存在的来源记录 ID",
+    UNCOVERED_SOURCE_RECORDS: "未完整覆盖全部输入记录",
+    CONFLICTING_SOURCE_USAGE: "来源记录或目标经历被冲突使用",
+    UNKNOWN_ENTRY_ID: "引用了不存在的长期经历 ID",
+    ENTRY_VERSION_MISMATCH: "长期经历版本号不匹配",
+    INVALID_PERSON_REFERENCE: "包含无效或未授权的人物引用",
+    CROSS_CONVERSATION_OPERATION: "禁止跨会话合并或写入",
+  };
+
+  function copyPlainText(text: string, triggerBtn: HTMLButtonElement): void {
+    const restore = (label: string) => {
+      triggerBtn.textContent = label;
+      setTimeout(() => {
+        triggerBtn.textContent = "复制";
+      }, 1600);
+    };
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(text).then(
+        () => restore("已复制"),
+        () => restore("复制失败"),
+      );
+      return;
+    }
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body?.append(ta);
+      ta.select?.();
+      const ok = typeof document.execCommand === "function" ? document.execCommand("copy") : false;
+      ta.remove();
+      restore(ok ? "已复制" : "复制失败");
+    } catch {
+      restore("复制失败");
+    }
+  }
+
+  function buildCollapsiblePayload(
+    title: string,
+    payload: string | null | undefined,
+    payloadsLoaded: boolean,
+    hasRecorded: boolean,
+    missingText: string,
+    clipped = false,
+  ): HTMLElement {
+    const disclosure = node("details", "", "context-attempt-disclosure");
+    disclosure.append(node("summary", title));
+    const body = node("div", "", "context-attempt-payload");
+
+    if (!payloadsLoaded && hasRecorded && payload === undefined) {
+      body.append(node("p", "正在读取诊断内容…", "context-note"));
+    } else if (payload === null || payload === undefined) {
+      body.append(node("p", missingText, "context-note"));
+    } else {
+      const bar = node("div", "", "context-attempt-payload-bar");
+      const byteLen = new TextEncoder().encode(payload).byteLength;
+      bar.append(
+        node(
+          "span",
+          payload.length === 0 ? "空字符串（0 B）" : `纯文本 · ${bytes(byteLen)}`,
+          "context-note",
+        ),
+      );
+      const copyBtn = button("复制", () => copyPlainText(payload, copyBtn), "setup-secondary context-copy-btn");
+      bar.append(copyBtn);
+      body.append(bar);
+
+      const pre = node(
+        "pre",
+        payload.length === 0 ? "（模型返回了空字符串：0 B）" : payload,
+        "context-attempt-pre",
+      );
+      body.append(pre);
+      if (clipped) {
+        body.append(node("p", "诊断正文超出单次持久化上限（64 KB），以上为安全截断后的前段内容。", "context-note"));
+      }
+    }
+    disclosure.append(body);
+    return disclosure;
+  }
+
+  function buildValidationDiagnosticBox(ve: PlanValidationDiagnostic): HTMLElement {
+    const box = node("div", "", "context-validation-box");
+    const label = planErrorCodeLabels[ve.code] ?? "操作计划协议校验未通过";
+    box.append(node("strong", `协议校验错误：${label}（${ve.code}）`));
+    box.append(node("p", ve.message));
+    const metaParts: string[] = [];
+    if (typeof ve.operationIndex === "number") {
+      metaParts.push(
+        `操作序号：第 ${ve.operationIndex + 1} 项（operations[${ve.operationIndex}]${ve.operationType ? ` · ${ve.operationType}` : ""}）`,
+      );
+    }
+    if (ve.field) {
+      metaParts.push(`字段：${ve.field}`);
+    }
+    if (typeof ve.expectedVersion === "number" && typeof ve.actualVersion === "number") {
+      metaParts.push(`期望版本 v${ve.expectedVersion} / 实际提交 v${ve.actualVersion}`);
+    }
+    if (typeof ve.line === "number" && typeof ve.column === "number") {
+      metaParts.push(
+        `位置：第 ${ve.line} 行第 ${ve.column} 列${typeof ve.position === "number" ? `（字符偏移 ${ve.position}）` : ""}`,
+      );
+    }
+    if (metaParts.length) {
+      box.append(node("p", metaParts.join(" · "), "context-note"));
+    }
+    if (ve.uncoveredIds?.length) {
+      box.append(
+        node(
+          "p",
+          `未处理的输入记录（${ve.uncoveredIds.length} 条）：${ve.uncoveredIds.join("、")}`,
+          "context-error",
+        ),
+      );
+    } else if (ve.relatedIds?.length) {
+      box.append(node("p", `相关标识：${ve.relatedIds.join("、")}`, "context-note"));
+    }
+    return box;
+  }
+
+  function buildJobDetailBlocks(job: JobView, payloadsLoaded: boolean): HTMLElement[] {
     const summary = node("div", "", "context-detail-item");
     const sourcesText = job.sourceConversations?.length
       ? job.sourceConversations.join("、")
@@ -995,7 +1149,16 @@ export function initializeContextLibraryUI(): void {
 
     if (job.error) {
       const errBox = node("div", "", "context-detail-alert");
-      errBox.append(node("strong", `最近失败原因：${failureText(job.error)}`));
+      errBox.append(node("strong", `最近失败原因：${failureText(job.error)}（${job.error}）`));
+      if (job.latestValidationError) {
+        const ve = job.latestValidationError;
+        errBox.append(
+          node(
+            "p",
+            `${planErrorCodeLabels[ve.code] ?? ve.code}（${ve.code}）：${ve.message}`,
+          ),
+        );
+      }
       summary.append(errBox);
     }
 
@@ -1007,7 +1170,7 @@ export function initializeContextLibraryUI(): void {
       attemptSection.append(node("strong", `执行尝试明细（共 ${attempts.length} 条记录）`));
       const tree = node("div", "", "context-source-tree");
       for (const att of attempts) {
-        const item = node("div", "", "context-source-item");
+        const item = node("div", "", "context-source-item context-attempt-card");
         const attStatus = statusLabels[att.status] ?? att.status;
         const attOutcome = att.outcome ? ` · ${organizeOutcomeLabels[att.outcome] ?? att.outcome}` : "";
         const attConv = att.conversationTitle ? ` · ${att.conversationTitle}` : "";
@@ -1016,15 +1179,57 @@ export function initializeContextLibraryUI(): void {
             "strong",
             `Attempt #${att.attemptNumber}${attConv} · ${attStatus}${attOutcome}`,
           ),
-          node(
-            "p",
-            `输入记录 ${att.recordCount} 条 / 长期经历 ${att.entryCount} 条 · 输入 ${bytes(att.inputBytes)}${att.beforeBytes !== null && att.afterBytes !== null ? ` · 体积 ${bytes(att.beforeBytes)} → ${bytes(att.afterBytes)}` : ""} · ${stamp(att.startedAt)}${att.finishedAt ? ` → ${stamp(att.finishedAt)}` : ""}`,
-            "context-note",
+        );
+
+        const detailMeta: string[] = [
+          `模型：${att.modelId ?? "未记录"}`,
+          `输入记录 ${att.recordCount} 条 / 已有长期经历 ${att.entryCount} 条`,
+          `输入大小 ${bytes(att.inputBytes)}`,
+          `实际输出大小 ${bytes(att.outputBytes)}${att.outputTruncated ? "（发生截断）" : ""}`,
+        ];
+        if (att.finishReason) {
+          detailMeta.push(`结束原因：${att.finishReason}`);
+        }
+        if (att.beforeBytes !== null && att.afterBytes !== null) {
+          detailMeta.push(`体积 ${bytes(att.beforeBytes)} → ${bytes(att.afterBytes)}`);
+        }
+        detailMeta.push(`${stamp(att.startedAt)}${att.finishedAt ? ` → ${stamp(att.finishedAt)}` : ""}`);
+        item.append(node("p", detailMeta.join(" · "), "context-note"));
+
+        if (att.error) {
+          item.append(node("p", `失败分类：${failureText(att.error)}（${att.error}）`, "context-error"));
+        }
+        if (att.validationError) {
+          item.append(buildValidationDiagnosticBox(att.validationError));
+        }
+
+        const promptLabel = job.kind === "organize" ? "实际长期整理提示词" : "实际短期综合提示词";
+        const disclosures = node("div", "", "context-attempt-disclosures");
+        disclosures.append(
+          buildCollapsiblePayload(
+            "实际模型最终输出",
+            att.rawOutput,
+            payloadsLoaded,
+            Boolean(att.hasRawOutput),
+            "本次执行未记录模型输出",
+            Boolean(att.rawOutputClipped),
+          ),
+          buildCollapsiblePayload(
+            "完整 XML 输入",
+            att.inputXml,
+            payloadsLoaded,
+            payloadsLoaded ? att.inputXml !== null && att.inputXml !== undefined : true,
+            "本次执行未记录 XML 输入",
+          ),
+          buildCollapsiblePayload(
+            promptLabel,
+            att.promptText,
+            payloadsLoaded,
+            payloadsLoaded ? att.promptText !== null && att.promptText !== undefined : true,
+            "本次执行未记录提示词",
           ),
         );
-        if (att.error) {
-          item.append(node("p", `失败原因：${failureText(att.error)}（${att.error}）`, "context-error"));
-        }
+        item.append(disclosures);
         tree.append(item);
       }
       attemptSection.append(tree);
@@ -1078,10 +1283,23 @@ export function initializeContextLibraryUI(): void {
       actions.append(retry);
     }
     blocks.push(actions);
+    return blocks;
+  }
 
+  function jobDetails(job: JobView): void {
+    const kindLabel = job.kind === "organize" ? "长期整理周期（Task）" : "短期综合周期（Task）";
     const jobStateText =
       job.status === "pending" && job.attempts > 0 ? "等待下次尝试" : statusLabels[job.status] ?? job.status;
-    showDetail(`${kindLabel} · ${jobStateText}`, blocks);
+    const generation = showDetail(`${kindLabel} · ${jobStateText}`, buildJobDetailBlocks(job, false));
+    void request<{ job: JobView }>(`/api/v1/context/jobs/${encodeURIComponent(job.id)}`)
+      .then((res) => {
+        if (!detail?.open || generation !== detailGeneration || !detailContent) return;
+        detailContent.replaceChildren(...buildJobDetailBlocks(res.job, true));
+      })
+      .catch(() => {
+        if (!detail?.open || generation !== detailGeneration || !detailContent) return;
+        detailContent.replaceChildren(...buildJobDetailBlocks(job, true));
+      });
   }
 
   function renderServiceBanner(): void {

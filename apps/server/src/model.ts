@@ -171,7 +171,21 @@ export class ModelService {
   contextCompressionAvailable(): boolean {
     return !!this.store.loadConfig().model.baseUrl;
   }
-  async compressContext(modelId: string, system: string, input: string, signal: AbortSignal, context?: { taskId: string; stream?: boolean; privateTexts?:string[]; maxOutputTokens?:number;dispatchTracked?:boolean;onDispatch?:()=>void }): Promise<string> {
+  async compressContext(
+    modelId: string,
+    system: string,
+    input: string,
+    signal: AbortSignal,
+    context?: {
+      taskId: string;
+      stream?: boolean;
+      privateTexts?: string[];
+      maxOutputTokens?: number;
+      dispatchTracked?: boolean;
+      onDispatch?: () => void;
+      responseMeta?: { finishReason?: string; truncated?: boolean };
+    },
+  ): Promise<string> {
     if (context) context.dispatchTracked=true;
     const started = Date.now();
     let secrets: string[] = [];
@@ -191,8 +205,33 @@ export class ModelService {
       if (!modelId.trim() || secrets.some(secret=>secret && modelId.includes(secret))) throw new ModelError("INVALID_INPUT",400);
       const safeModelId = compressionDiagnostic({source:"stardust",category:"VALID",modelId},secrets,privateTexts).modelId;
       if (safeModelId && context) validatedCompressionModels.set(context,safeModelId);
-      return await this.performChat(input,signal,undefined,[{role:"system",content:system},{role:"user",content:input}],context?.maxOutputTokens ?? 3000,
-        {...settings,modelId,stream:context?.stream === true},context?.onDispatch);
+      let rawFinishReason: string | undefined;
+      const output = await this.performChat(
+        input,
+        signal,
+        undefined,
+        [{role:"system",content:system},{role:"user",content:input}],
+        context?.maxOutputTokens ?? 3000,
+        {...settings,modelId,stream:context?.stream === true},
+        context?.onDispatch,
+        { allowEmptyContent: true, onFinishReason: reason => { rawFinishReason = reason; } },
+      );
+      if (context) {
+        const cleanReason =
+          typeof rawFinishReason === "string" &&
+          /^[\w.:/-]{1,64}$/.test(rawFinishReason) &&
+          !secrets.some(secret => secret && rawFinishReason!.includes(secret))
+            ? rawFinishReason
+            : undefined;
+        const truncated =
+          cleanReason !== undefined &&
+          ["length", "max_tokens", "model_context_window_exceeded", "incomplete"].includes(cleanReason.toLowerCase());
+        context.responseMeta = {
+          ...(cleanReason !== undefined ? { finishReason: cleanReason } : {}),
+          truncated,
+        };
+      }
+      return output;
     } catch (error) {
       const original = error instanceof ModelError ? error : new ModelError("COMPRESSION_FAILED", 502);
       const diagnostic = compressionDiagnostic({...original.diagnostic, modelId:keysLoaded ? modelId : undefined, durationMs: Date.now()-started}, secrets, privateTexts);
@@ -255,7 +294,16 @@ export class ModelService {
       throw normalized;
     }
   }
-  private async performChat(message: unknown, cancellation?: AbortSignal, onContent?: (chunk: string) => void, messages?: ConversationContextMessage[], maxTokens?: number, compressionSettings?: ModelSettings, onDispatch?:()=>void): Promise<string> {
+  private async performChat(
+    message: unknown,
+    cancellation?: AbortSignal,
+    onContent?: (chunk: string) => void,
+    messages?: ConversationContextMessage[],
+    maxTokens?: number,
+    compressionSettings?: ModelSettings,
+    onDispatch?: () => void,
+    responseOptions?: { allowEmptyContent?: boolean; onFinishReason?: (reason: string | undefined) => void },
+  ): Promise<string> {
     if (typeof message !== "string" || !message.trim() || Buffer.byteLength(message, "utf8") > (compressionSettings ? 256_000 : maxMessage)) throw new ModelError("INVALID_INPUT", 400);
     const privateText = messages?.map((entry) => entry.content).join("\n") ?? message;
     const { baseUrl, modelId, timeoutMs, stream } = compressionSettings ?? this.store.loadConfig().model;
@@ -303,7 +351,16 @@ export class ModelService {
           pending = pending.slice(end);
           if (safe) onContent?.(safe);
         };
-        const text = await collectModelStream(response, signal, maxResponse, invalidResponse, incomplete, streamError, onContent ? (chunk) => emit(chunk) : undefined);
+        const text = await collectModelStream(
+          response,
+          signal,
+          maxResponse,
+          invalidResponse,
+          incomplete,
+          streamError,
+          onContent ? (chunk) => emit(chunk) : undefined,
+          responseOptions,
+        );
         if (onContent) emit("", true);
         return [key, fileKey].filter(Boolean).reduce((value, secret) => value.replaceAll(secret, "[REDACTED]"), text);
       }
@@ -333,9 +390,24 @@ export class ModelService {
       try { data = JSON.parse(Buffer.concat(chunks).toString("utf8")); }
       catch { throw invalidResponse(); }
       const choices = (data as { choices?: unknown })?.choices;
-      const text = Array.isArray(choices) ? choices[0]?.message?.content : undefined;
-      if (typeof text !== "string" || !text.trim()) throw invalidResponse();
-      return [key, fileKey].filter(Boolean).reduce((value, secret) => value.replaceAll(secret, "[REDACTED]"), text);
+      const firstChoice = Array.isArray(choices) ? choices[0] : undefined;
+      if (!firstChoice || typeof firstChoice !== "object") throw invalidResponse();
+      const rawReason = (firstChoice as { finish_reason?: unknown }).finish_reason;
+      const finishReason = typeof rawReason === "string" && rawReason.trim() ? rawReason.trim().slice(0, 64) : undefined;
+      const msgObj = (firstChoice as { message?: unknown }).message;
+      if (!msgObj || typeof msgObj !== "object" || Array.isArray(msgObj)) throw invalidResponse();
+      const rawContent = (msgObj as { content?: unknown }).content;
+      const rawToolCalls = (msgObj as { tool_calls?: unknown }).tool_calls;
+      if (responseOptions?.allowEmptyContent) {
+        if (rawToolCalls != null && (!Array.isArray(rawToolCalls) || rawToolCalls.length > 0)) throw invalidResponse();
+        if (rawContent !== undefined && rawContent !== null && typeof rawContent !== "string") throw invalidResponse();
+        responseOptions.onFinishReason?.(finishReason);
+        const text = typeof rawContent === "string" ? rawContent : "";
+        return [key, fileKey].filter(Boolean).reduce((value, secret) => value.replaceAll(secret, "[REDACTED]"), text);
+      }
+      if (typeof rawContent !== "string" || !rawContent.trim()) throw invalidResponse();
+      responseOptions?.onFinishReason?.(finishReason);
+      return [key, fileKey].filter(Boolean).reduce((value, secret) => value.replaceAll(secret, "[REDACTED]"), rawContent);
     } catch (error) {
       if (error instanceof ModelError) throw error;
       if (cancellation?.aborted) throw new ModelError("REQUEST_CANCELLED", 499);

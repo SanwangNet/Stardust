@@ -152,16 +152,53 @@ function convergeArchivedAndWindowRecords(db: DatabaseSync): void {
   }
 }
 
+function ensureAttemptDiagnosticColumns(db: DatabaseSync): void {
+  const existing = new Set(db.prepare("PRAGMA table_info(context_library_attempts)").all().map(r => String(r.name)));
+  const additions: [string, string][] = [
+    ["model_id", "TEXT"],
+    ["prompt_text", "TEXT"],
+    ["input_xml", "TEXT"],
+    ["raw_output", "TEXT"],
+    ["raw_output_clipped", "INTEGER NOT NULL DEFAULT 0"],
+    ["finish_reason", "TEXT"],
+    ["output_truncated", "INTEGER"],
+    ["validation_error", "TEXT"],
+  ];
+  for (const [col, def] of additions) {
+    if (!existing.has(col)) {
+      db.exec(`ALTER TABLE context_library_attempts ADD COLUMN ${col} ${def};`);
+    }
+  }
+}
+
+function hasAllAttemptDiagnosticColumns(db: DatabaseSync): boolean {
+  const existing = new Set(db.prepare("PRAGMA table_info(context_library_attempts)").all().map(r => String(r.name)));
+  return [
+    "model_id",
+    "prompt_text",
+    "input_xml",
+    "raw_output",
+    "raw_output_clipped",
+    "finish_reason",
+    "output_truncated",
+    "validation_error",
+  ].every(col => existing.has(col));
+}
+
 /** One-time versioned migration from prior context schemas, retaining all raw history, people, episodes and grants. */
 export function migrateContextLibrary(db:DatabaseSync):void {
   const currentVersion=Number(db.prepare("PRAGMA user_version").get()?.user_version);
   if(currentVersion===CONTEXT_LIBRARY_SCHEMA
     && db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='context_library_attempts'").get()
+    && hasAllAttemptDiagnosticColumns(db)
     && !db.prepare("SELECT 1 FROM context_scopes WHERE channel_id IN ('web','qq-bot') AND mode<>'channel'").get()) return;
   db.exec("BEGIN IMMEDIATE");
   try {
     const version=Number(db.prepare("PRAGMA user_version").get()?.user_version);
     if(version===CONTEXT_LIBRARY_SCHEMA) {
+      if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='context_library_attempts'").get()) {
+        ensureAttemptDiagnosticColumns(db);
+      }
       consolidateChannelScopes(db,["web","qq-bot"]);
       db.exec("COMMIT");return;
     }
@@ -202,6 +239,7 @@ export function migrateContextLibrary(db:DatabaseSync):void {
           UNIQUE(job_id, attempt_number)
         );
         CREATE INDEX IF NOT EXISTS context_library_attempts_job ON context_library_attempts(job_id, attempt_number DESC);`);
+      ensureAttemptDiagnosticColumns(db);
 
       // Ensure at most one unfinished synthesize cycle per scope before creating unique index.
       for(const row of db.prepare("SELECT scope_id AS scopeId FROM context_library_jobs WHERE kind='synthesize' AND status IN ('pending','processing','failed') GROUP BY scope_id HAVING count(*)>1").all()) {

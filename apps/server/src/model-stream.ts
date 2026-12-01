@@ -7,7 +7,8 @@ export async function collectModelTurn(
   incomplete: () => Error,
   streamError: (data: string) => Promise<Error>,
   onContent?: (chunk: string) => void,
-): Promise<{ content: string; toolCalls: { id: string; name: string; arguments: string }[] }> {
+  allowEmptyContent = false,
+): Promise<{ content: string; toolCalls: { id: string; name: string; arguments: string }[]; finishReason?: string }> {
   if (!/^text\/event-stream(?:\s*;|\s*$)/i.test(response.headers.get("content-type") ?? "")) {
     void response.body?.cancel().catch(() => {});
     throw invalid();
@@ -21,6 +22,7 @@ export async function collectModelTurn(
   let dataLines: string[] = [];
   let size = 0;
   let text = "";
+  let finishReason: string | undefined;
   const calls = new Map<number, { id: string; name: string; arguments: string }>();
   let done = false;
   let reachedEnd = false;
@@ -46,6 +48,8 @@ export async function collectModelTurn(
       const choiceIndex = (choice as { index?: unknown }).index;
       if (choiceIndex !== undefined && (!Number.isInteger(choiceIndex) || (choiceIndex as number) < 0)) throw invalid();
       if (choiceIndex !== undefined && choiceIndex !== 0) continue;
+      const reason = (choice as { finish_reason?: unknown }).finish_reason;
+      if (typeof reason === "string" && reason.trim()) finishReason = reason.trim().slice(0, 64);
       const delta = (choice as { delta?: unknown }).delta;
       if (delta == null) continue;
       if (typeof delta !== "object" || Array.isArray(delta)) throw invalid();
@@ -123,8 +127,8 @@ export async function collectModelTurn(
     }
     if (!done) throw incomplete();
     const toolCalls = [...calls.entries()].sort(([a], [b]) => a - b).map(([, value]) => value);
-    if ((!text.trim() && !toolCalls.length) || toolCalls.some((call) => !call.id || !call.name || !call.arguments)) throw invalid();
-    return { content: text, toolCalls };
+    if ((!allowEmptyContent && !text.trim() && !toolCalls.length) || toolCalls.some((call) => !call.id || !call.name || !call.arguments)) throw invalid();
+    return { content: text, toolCalls, ...(finishReason !== undefined ? { finishReason } : {}) };
   } finally {
     signal.removeEventListener("abort", cancel);
     if (!reachedEnd) cancel();
@@ -132,8 +136,18 @@ export async function collectModelTurn(
   }
 }
 
-export async function collectModelStream(response: Response, signal: AbortSignal, limit: number, invalid: () => Error, incomplete: () => Error, streamError: (data: string) => Promise<Error>, onContent?: (chunk: string) => void): Promise<string> {
-  const result = await collectModelTurn(response, signal, limit, invalid, incomplete, streamError, onContent);
-  if (!result.content.trim() || result.toolCalls.length) throw invalid();
+export async function collectModelStream(
+  response: Response,
+  signal: AbortSignal,
+  limit: number,
+  invalid: () => Error,
+  incomplete: () => Error,
+  streamError: (data: string) => Promise<Error>,
+  onContent?: (chunk: string) => void,
+  options?: { allowEmptyContent?: boolean; onFinishReason?: (reason: string | undefined) => void },
+): Promise<string> {
+  const result = await collectModelTurn(response, signal, limit, invalid, incomplete, streamError, onContent, options?.allowEmptyContent === true);
+  if ((!options?.allowEmptyContent && !result.content.trim()) || result.toolCalls.length) throw invalid();
+  options?.onFinishReason?.(result.finishReason);
   return result.content;
 }

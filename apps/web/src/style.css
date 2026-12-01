@@ -2323,6 +2323,78 @@ details[open] > summary::before { content: "−"; border-color: var(--sd-accent)
   display: grid;
   gap: 6px;
 }
+.context-attempt-card {
+  padding-bottom: 10px;
+  border-bottom: 1px dashed var(--sd-border-subtle);
+}
+.context-attempt-card:last-child {
+  padding-bottom: 0;
+  border-bottom: 0;
+}
+.context-validation-box {
+  display: grid;
+  gap: 4px;
+  padding: 10px 12px;
+  border-left: 3px solid var(--sd-status-err);
+  background: var(--sd-status-err-bg);
+}
+.context-validation-box strong {
+  font-size: 13.5px;
+  color: var(--sd-status-err);
+}
+.context-validation-box p {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.55;
+}
+.context-attempt-disclosures {
+  display: grid;
+  gap: 6px;
+  margin-top: 2px;
+}
+.context-attempt-disclosure {
+  border: 1px solid var(--sd-border-subtle);
+  background: var(--sd-surface-inset);
+  padding: 6px 10px;
+}
+.context-attempt-disclosure summary {
+  font-size: 13px;
+  font-weight: 560;
+  color: var(--sd-ink-secondary);
+  cursor: pointer;
+  user-select: none;
+}
+.context-attempt-payload {
+  display: grid;
+  gap: 8px;
+  margin-top: 8px;
+}
+.context-attempt-payload-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.context-copy-btn {
+  min-height: 28px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+.context-attempt-pre {
+  margin: 0;
+  padding: 10px 12px;
+  max-height: 280px;
+  overflow: auto;
+  border: 1px solid var(--sd-border-subtle);
+  background: var(--sd-surface-l1, var(--sd-surface-inset));
+  color: var(--sd-ink-primary);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12.5px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 
 .global-context-panel[data-stale="true"] .context-overview,
 .global-context-panel[data-stale="true"] .context-channels,

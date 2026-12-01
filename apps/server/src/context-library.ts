@@ -121,6 +121,7 @@ export function installContextLibraryTables(db:DatabaseSync):void {
     job_id TEXT NOT NULL REFERENCES context_library_jobs(id) ON DELETE CASCADE,
     attempt_number INTEGER NOT NULL CHECK(attempt_number>0),
     conversation_id TEXT REFERENCES conversations(id) ON DELETE SET NULL,
+    model_id TEXT,
     status TEXT NOT NULL CHECK(status IN ('processing','done','failed','cancelled')),
     snapshot TEXT NOT NULL CHECK(json_valid(snapshot)),
     record_count INTEGER NOT NULL DEFAULT 0,
@@ -129,6 +130,13 @@ export function installContextLibraryTables(db:DatabaseSync):void {
     output_bytes INTEGER,
     before_bytes INTEGER,
     after_bytes INTEGER,
+    prompt_text TEXT,
+    input_xml TEXT,
+    raw_output TEXT,
+    raw_output_clipped INTEGER NOT NULL DEFAULT 0,
+    finish_reason TEXT,
+    output_truncated INTEGER,
+    validation_error TEXT,
     outcome TEXT,
     error TEXT,
     started_at TEXT NOT NULL,
@@ -376,7 +384,7 @@ export function commitContextLibraryPlan(db:DatabaseSync,jobId:string,output:unk
       ? organizeOutcome
       : (appliedOperations.some(op=>op.type!=="omit") ? "synthesized" : "omitted");
     if(metrics?.attemptId) {
-      db.prepare(`UPDATE context_library_attempts SET status='done',output_bytes=?,after_bytes=?,outcome=?,finished_at=?
+      db.prepare(`UPDATE context_library_attempts SET status='done',output_bytes=coalesce(?,output_bytes),after_bytes=?,outcome=?,finished_at=?
         WHERE id=?`).run(metrics.outputBytes ?? null,afterBytes ?? null,attemptOutcome,now,metrics.attemptId);
     }
 

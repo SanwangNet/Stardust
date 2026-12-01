@@ -19,9 +19,10 @@ import {
 import { readLibraryEntries, readLibraryVersion } from "./context-library-reader.js";
 import { contextScopeId, type ContextScopeMode, type TrustedContextSource } from "./context-scope.js";
 import { bindLibraryConversation } from "./context-library-bindings.js";
+import { ContextPlanValidationError, detectIncompleteJsonOutput, parseRawContextPlanOutput, type ContextPlanDiagnostic } from "./context-plan.js";
 import { serializeLibraryXml, type LibraryXmlEntry, type LibraryXmlRecord } from "./context-library-xml.js";
 import { synthesisPrompt, organizationPrompt } from "./context-library-prompt.js";
-import { compressionFailureDiagnostic } from "./model.js";
+import { compressionFailureDiagnostic, validatedCompressionModel } from "./model.js";
 import { contextAlias, redactContextText } from "./context-common.js";
 
 export type StarcoreContextContract = {
@@ -82,7 +83,13 @@ type Compressor = (
   prompt: string,
   input: string,
   signal: AbortSignal,
-  context?: { taskId: string; stream?: boolean; privateTexts?: string[]; maxOutputTokens?: number },
+  context?: {
+    taskId: string;
+    stream?: boolean;
+    privateTexts?: string[];
+    maxOutputTokens?: number;
+    responseMeta?: { finishReason?: string; truncated?: boolean };
+  },
 ) => Promise<string>;
 
 const defaults: Settings = {
@@ -137,6 +144,57 @@ type TaskCycleState = {
 };
 
 const MAX_CYCLE_BATCHES = 20;
+const MAX_DIAGNOSTIC_OUTPUT_BYTES = 65_536;
+const MAX_DIAGNOSTIC_PROMPT_BYTES = 32_768;
+const MAX_DIAGNOSTIC_XML_BYTES = 204_800;
+
+function clipUtf8(text: string, maxBytes: number): { text: string; clipped: boolean } {
+  const buf = Buffer.from(text, "utf8");
+  if (buf.byteLength <= maxBytes) return { text, clipped: false };
+  let end = maxBytes;
+  while (end > 0 && (buf[end]! & 0xc0) === 0x80) end--;
+  if (end > 0) {
+    const lead = buf[end - 1]!;
+    if (lead >= 0xc0) end--;
+  }
+  return { text: buf.subarray(0, end).toString("utf8"), clipped: true };
+}
+
+function sanitizeDiagnosticPayload(
+  raw: string,
+  extraSecrets: readonly string[],
+  maxBytes: number,
+): { text: string; clipped: boolean } {
+  let cleaned = raw.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "");
+  if (extraSecrets.length) {
+    cleaned = redactContextText(cleaned, [...extraSecrets]);
+  }
+  cleaned = cleaned
+    .replace(/\b(?:Authorization|Proxy-Authorization)\s*:\s*[^\r\n"']+/gi, "[REDACTED]")
+    .replace(/\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}\b/gi, "[REDACTED]")
+    .replace(/\b(?:sk|api[-_]?key)[-_][A-Za-z0-9_-]{8,}\b/gi, "[REDACTED]");
+  return clipUtf8(cleaned, maxBytes);
+}
+
+function sanitizeModelLabel(modelId: string, extraSecrets: readonly string[]): string | null {
+  const trimmed = modelId.replace(/[\x00-\x1f\x7f]/g, "").trim();
+  if (!trimmed) return null;
+  const safe = sanitizeDiagnosticPayload(trimmed, extraSecrets, 128).text.trim();
+  return safe && !safe.includes("[REDACTED]") ? safe : null;
+}
+
+function parseStoredValidationError(raw: unknown): ContextPlanDiagnostic | null {
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  try {
+    const parsed = JSON.parse(raw) as Partial<ContextPlanDiagnostic>;
+    if (!parsed || typeof parsed !== "object" || typeof parsed.code !== "string" || typeof parsed.message !== "string") {
+      return null;
+    }
+    return parsed as ContextPlanDiagnostic;
+  } catch {
+    return null;
+  }
+}
 
 function abortable<T>(pending: Promise<T>, signal: AbortSignal): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -916,6 +974,7 @@ export class ContextLibraryCoordinator {
       }
     >,
     attemptLimit = 20,
+    includePayloads = false,
   ) {
     const jobId = String(job.id);
     const scopeId = String(job.scopeId);
@@ -945,10 +1004,16 @@ export class ContextLibraryCoordinator {
         : `${channelName} / ${scope.title}`
       : scopeId;
 
+    const payloadColumns = includePayloads
+      ? ", prompt_text AS promptText, input_xml AS inputXml, raw_output AS rawOutput"
+      : "";
     const attemptRows = this.db
-      .prepare(`SELECT id, attempt_number AS attemptNumber, conversation_id AS conversationId, status,
+      .prepare(`SELECT id, attempt_number AS attemptNumber, conversation_id AS conversationId, model_id AS modelId, status,
         record_count AS recordCount, entry_count AS entryCount, input_bytes AS inputBytes, output_bytes AS outputBytes,
-        before_bytes AS beforeBytes, after_bytes AS afterBytes, outcome, error, started_at AS startedAt, finished_at AS finishedAt
+        before_bytes AS beforeBytes, after_bytes AS afterBytes, finish_reason AS finishReason,
+        output_truncated AS outputTruncated, raw_output_clipped AS rawOutputClipped,
+        (raw_output IS NOT NULL) AS hasRawOutput, validation_error AS validationError,
+        outcome, error, started_at AS startedAt, finished_at AS finishedAt${payloadColumns}
         FROM context_library_attempts WHERE job_id=? ORDER BY attempt_number DESC LIMIT ?`)
       .all(jobId, attemptLimit)
       .map(att => {
@@ -958,6 +1023,7 @@ export class ContextLibraryCoordinator {
           attemptNumber: Number(att.attemptNumber),
           conversationId: aConvId,
           conversationTitle: convTitleFor(aConvId),
+          modelId: typeof att.modelId === "string" ? att.modelId : null,
           status: String(att.status),
           recordCount: Number(att.recordCount ?? 0),
           entryCount: Number(att.entryCount ?? 0),
@@ -965,12 +1031,27 @@ export class ContextLibraryCoordinator {
           outputBytes: typeof att.outputBytes === "number" ? Number(att.outputBytes) : null,
           beforeBytes: typeof att.beforeBytes === "number" ? Number(att.beforeBytes) : null,
           afterBytes: typeof att.afterBytes === "number" ? Number(att.afterBytes) : null,
+          finishReason: typeof att.finishReason === "string" ? att.finishReason : null,
+          outputTruncated: typeof att.outputTruncated === "number" ? att.outputTruncated === 1 : null,
+          rawOutputClipped: Number(att.rawOutputClipped ?? 0) === 1,
+          hasRawOutput: Number(att.hasRawOutput ?? 0) === 1,
+          validationError: parseStoredValidationError(att.validationError),
+          ...(includePayloads
+            ? {
+                promptText: typeof att.promptText === "string" ? att.promptText : null,
+                inputXml: typeof att.inputXml === "string" ? att.inputXml : null,
+                rawOutput: typeof att.rawOutput === "string" ? att.rawOutput : null,
+              }
+            : {}),
           outcome: typeof att.outcome === "string" ? att.outcome : null,
           error: typeof att.error === "string" ? att.error : null,
           startedAt: String(att.startedAt),
           finishedAt: typeof att.finishedAt === "string" ? att.finishedAt : null,
         };
       });
+
+    const latestValidationError =
+      attemptRows.find(a => a.status === "failed" && a.validationError)?.validationError ?? null;
 
     return {
       id: jobId,
@@ -984,6 +1065,7 @@ export class ContextLibraryCoordinator {
       status: String(job.status),
       attempts: Number(job.attempts ?? 0),
       error: typeof job.error === "string" ? job.error : null,
+      latestValidationError,
       organizeOutcome: typeof job.organizeOutcome === "string" ? job.organizeOutcome : null,
       proposedBytes: state.proposedBytes ?? null,
       createdAt: String(job.createdAt),
@@ -1011,7 +1093,7 @@ export class ContextLibraryCoordinator {
     if (!row) throw new Error("NOT_FOUND");
     const overviewData = this.overview();
     const scopeById = new Map(overviewData.scopes.map(item => [item.id, item]));
-    return this.formatJobView(row, scopeById, 100);
+    return this.formatJobView(row, scopeById, 100, true);
   }
 
   /** Administrative projection: raw job snapshots and platform keys never leave Core. */
@@ -1944,21 +2026,29 @@ export class ContextLibraryCoordinator {
       state.lastAttemptMaxOrdinal = this.scopeMaxOrdinal(scopeId);
       state.retryAfter = undefined;
 
+      const convSecrets = this.conversationSecrets(conversationId!);
+      const safeModel = sanitizeModelLabel(settings.modelId, convSecrets);
+      const safePrompt = sanitizeDiagnosticPayload(prompt, convSecrets, MAX_DIAGNOSTIC_PROMPT_BYTES).text;
+      const safeXml = sanitizeDiagnosticPayload(xml, convSecrets, MAX_DIAGNOSTIC_XML_BYTES).text;
+
       if (!fits(xml)) {
         // Explicit bounded diagnostic when even a minimal batch + authorized long-term entries exceed budget.
         this.db
-          .prepare(`INSERT INTO context_library_attempts(id,job_id,attempt_number,conversation_id,status,snapshot,record_count,entry_count,input_bytes,before_bytes,error,started_at,finished_at)
-            VALUES(?,?,?,?,'failed',?,?,?,?,?,'CONTEXT_INPUT_TOO_LARGE',?,?)`)
+          .prepare(`INSERT INTO context_library_attempts(id,job_id,attempt_number,conversation_id,model_id,status,snapshot,record_count,entry_count,input_bytes,before_bytes,prompt_text,input_xml,error,started_at,finished_at)
+            VALUES(?,?,?,?,?,'failed',?,?,?,?,?,?,?,'CONTEXT_INPUT_TOO_LARGE',?,?)`)
           .run(
             attemptId,
             jobId,
             nextAttemptNo,
             conversationId!,
+            safeModel,
             JSON.stringify(attemptSnapshot),
             recordsSnapshot.length,
             entriesSnapshot.length,
             inputBytes,
             currentScopeBytes,
+            safePrompt,
+            safeXml,
             now,
             now,
           );
@@ -1985,18 +2075,21 @@ export class ContextLibraryCoordinator {
       }
 
       this.db
-        .prepare(`INSERT INTO context_library_attempts(id,job_id,attempt_number,conversation_id,status,snapshot,record_count,entry_count,input_bytes,before_bytes,started_at)
-          VALUES(?,?,?,?,'processing',?,?,?,?,?,?)`)
+        .prepare(`INSERT INTO context_library_attempts(id,job_id,attempt_number,conversation_id,model_id,status,snapshot,record_count,entry_count,input_bytes,before_bytes,prompt_text,input_xml,started_at)
+          VALUES(?,?,?,?,?,'processing',?,?,?,?,?,?,?,?)`)
         .run(
           attemptId,
           jobId,
           nextAttemptNo,
           conversationId!,
+          safeModel,
           JSON.stringify(attemptSnapshot),
           recordsSnapshot.length,
           entriesSnapshot.length,
           inputBytes,
           currentScopeBytes,
+          safePrompt,
+          safeXml,
           now,
         );
       this.db
@@ -2099,30 +2192,53 @@ export class ContextLibraryCoordinator {
       this.controller = new AbortController();
       const signal = AbortSignal.any([this.controller.signal, AbortSignal.timeout(60000)]);
       dispatchSettings = JSON.stringify(settings);
-      const response = await abortable(
-        this.compress(settings.modelId, prepared.prompt, prepared.xml, signal, {
-          taskId: jobId,
-          stream: settings.stream,
-          privateTexts: [prepared.xml],
-          maxOutputTokens: 2048,
-        }),
-        signal,
-      );
+      const compressCtx: {
+        taskId: string;
+        stream?: boolean;
+        privateTexts?: string[];
+        maxOutputTokens?: number;
+        responseMeta?: { finishReason?: string; truncated?: boolean };
+      } = {
+        taskId: jobId,
+        stream: settings.stream,
+        privateTexts: [prepared.xml],
+        maxOutputTokens: 2048,
+      };
+      const response = await abortable(this.compress(settings.modelId, prepared.prompt, prepared.xml, signal, compressCtx), signal);
       if (!this.active || signal.aborted) throw new Error("INTERRUPTED");
-      if (typeof response !== "string" || Buffer.byteLength(response) > 24000) throw new Error("INVALID_CONTEXT_PLAN");
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(response);
-      } catch {
-        throw new Error("INVALID_CONTEXT_PLAN");
-      }
+
+      // Persist raw model output & response metadata BEFORE JSON parsing and plan validation so diagnostics survive any failure/rollback.
+      const rawText = typeof response === "string" ? response : "";
+      const actualOutputBytes = typeof response === "string" ? Buffer.byteLength(response, "utf8") : 0;
+      const convSecrets = attemptConvId ? this.conversationSecrets(attemptConvId) : [];
+      const sanitizedOut = sanitizeDiagnosticPayload(rawText, convSecrets, MAX_DIAGNOSTIC_OUTPUT_BYTES);
+      const verifiedModel = validatedCompressionModel(compressCtx);
+      const rawReason = compressCtx.responseMeta?.finishReason;
+      const finishReason =
+        typeof rawReason === "string" && /^[\w.:/-]{1,64}$/.test(rawReason) && !convSecrets.some(s => s && rawReason.includes(s))
+          ? rawReason
+          : null;
+      const providerTruncated =
+        compressCtx.responseMeta?.truncated === true ||
+        (finishReason !== null &&
+          ["length", "max_tokens", "model_context_window_exceeded", "incomplete"].includes(finishReason.toLowerCase()));
+      const outputTruncated = providerTruncated || detectIncompleteJsonOutput(rawText) ? 1 : 0;
+
+      this.db
+        .prepare(`UPDATE context_library_attempts
+          SET model_id=coalesce(?,model_id), output_bytes=?, raw_output=?, raw_output_clipped=?, finish_reason=?, output_truncated=?
+          WHERE id=?`)
+        .run(verifiedModel ?? null, actualOutputBytes, sanitizedOut.text, sanitizedOut.clipped ? 1 : 0, finishReason, outputTruncated, attemptId);
+      this.db.prepare("UPDATE context_library_jobs SET output_bytes=? WHERE id=?").run(actualOutputBytes, jobId);
+
+      const parsed = parseRawContextPlanOutput(response, 24_000);
 
       commitContextLibraryPlan(this.db, jobId, parsed, {
         attemptId,
         attemptSnapshot: prepared.attemptSnapshot,
         beforeBytes: prepared.currentScopeBytes,
         cycleBeforeBytes: prepared.cycleBeforeBytes,
-        outputBytes: Buffer.byteLength(response),
+        outputBytes: actualOutputBytes,
         measure: (_db, sid) => this.measureXmlBytes(this.scopeEntries(sid)),
         resolveTaskState: (db, result) => {
           const jobRow = db.prepare("SELECT snapshot FROM context_library_jobs WHERE id=?").get(jobId!);
@@ -2213,10 +2329,20 @@ export class ContextLibraryCoordinator {
                 "STREAM_INCOMPLETE",
               ].includes(diagnostic.category)));
 
+        const planDiagnostic = error instanceof ContextPlanValidationError ? error.diagnostic : null;
         if (attemptId) {
           this.db
-            .prepare("UPDATE context_library_attempts SET status='failed', error=?, finished_at=? WHERE id=? AND status='processing'")
-            .run(category, now, attemptId);
+            .prepare(`UPDATE context_library_attempts
+              SET status='failed', error=?, validation_error=coalesce(?, validation_error),
+                  output_truncated=CASE WHEN ?=1 THEN 1 ELSE output_truncated END, finished_at=?
+              WHERE id=? AND status='processing'`)
+            .run(
+              category,
+              planDiagnostic ? JSON.stringify(planDiagnostic) : null,
+              planDiagnostic?.likelyTruncated ? 1 : 0,
+              now,
+              attemptId,
+            );
         }
 
         if (permanentService || transient) {
