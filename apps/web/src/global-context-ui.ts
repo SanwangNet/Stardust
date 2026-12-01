@@ -35,6 +35,7 @@ type Block = {
   modelId: string;
   active: number;
   valid: boolean;
+  persons?: Record<string, string>;
   replacement?: { id: string; status: string };
 };
 type FailureDiagnostic = {
@@ -157,6 +158,7 @@ const failureLabels: Record<string, string> = {
   INVALID_RESPONSE: "模型返回无效响应",
   INVALID_COMPRESSION: "压缩结果格式或长度无效",
   INVALID_COMPRESSION_FORMAT: "压缩结果格式无效",
+  INVALID_PERSON_REFERENCE: "压缩结果包含无效的人物引用",
   COMPRESSION_OUTPUT_TOO_LARGE: "压缩结果超过安全上限",
   COMPRESSION_NO_GAIN: "压缩未缩减体积，已保留原文",
   TIMEOUT: "模型请求超时",
@@ -1031,6 +1033,13 @@ export function initializeGlobalContextUI(): void {
             sourceButton(block.id),
             actions,
           );
+          const personRefs = Object.entries(block.persons ?? {});
+          if (personRefs.length) {
+            const references = node("details", "", "context-source");
+            references.append(node("summary", "人物引用"));
+            for (const [ref, name] of personRefs) references.append(node("p", `${name} · ${ref}`, "context-note"));
+            row.append(references);
+          }
           rows.push(row);
         }
         showDetail(`L${l} 长期压缩块`, rows);

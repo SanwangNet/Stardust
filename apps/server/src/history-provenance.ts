@@ -78,6 +78,9 @@ export function recordQQ(db: DatabaseSync, message: ChannelMessage, reply?: stri
    db.prepare("UPDATE message_provenance SET channel_id='qq-bot',provider='qq',conversation_type=?,author_kind='platform_user',provenance_kind='trusted_channel',identity_state='unknown',space_state=?,account_key=?,sender_key=?,space_key=?,event_key=?,observed_at=? WHERE message_id=?").run(message.conversationType,message.conversationType==='group'?'unknown':'not_applicable',account,message.senderId,message.conversationType==='group'?message.conversationId:null,keys.eventKey,timestamp,mid);
    if (resolved.kind === 'resolved') db.prepare("UPDATE message_provenance SET identity_state='known',identity_id=? WHERE message_id=?").run(resolved.identityId,mid);
    if (space) db.prepare("UPDATE message_provenance SET space_state='known',space_id=? WHERE message_id=?").run(space.id,mid);
+   if (compressedContext && typeof message.senderName === 'string' && message.senderName.trim() && Buffer.byteLength(message.senderName,'utf8') <= 512 && !/[\u0000-\u001f\u007f]/.test(message.senderName)) {
+    db.prepare("INSERT INTO context_message_names(message_id,name) VALUES(?,?)").run(mid,message.senderName.trim());
+   }
   }
   if (reply !== undefined && typeof reply === 'string' && reply.trim()) {
    const existing=db.prepare("SELECT content,status FROM messages WHERE conversation_id=? AND request_id=? AND role='assistant'").get(keys.conversationId,requestId);

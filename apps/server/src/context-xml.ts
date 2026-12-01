@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
 
 /** Values supplied here have already passed the source and authorization checks. */
-export type XmlContextMessage = { channelId:string; conversationId:string; conversationType?:string|null; groupname?:string|null; role:string; sender?:string; time?:string; status?:string; content:string; sequence:number };
-export type XmlContextSummary = { channelId:string; conversationId:string; conversationType?:string|null; groupname?:string|null; level:number; firstAt:string; firstSequence:number; id:string; content:string };
+export type XmlContextMessage = { channelId:string; conversationId:string; conversationType?:string|null; groupname?:string|null; role:string; name?:string; sender?:string; time?:string; status?:string; nameSource?:"current"; content:string; sequence:number };
+export type XmlContextSummary = { channelId:string; conversationId:string; conversationType?:string|null; groupname?:string|null; level:number; firstAt:string; firstSequence:number; id:string; content:string; persons?:Record<string,string> };
 export const contextConversationId = (id:string) => createHash("sha256").update(id).digest("hex").slice(0,24);
 
 /** XML 1.0 rejects control characters and lone surrogates. Replace only those
@@ -25,6 +25,18 @@ export function escapeContextXml(value:string, attribute=false):string {
 }
 const attr=(name:string,value:string|undefined|null)=>value ? ` ${name}="${escapeContextXml(value,true)}"` : "";
 
+/** Only references supplied by Core become XML elements; all other text is escaped. */
+function summaryXml(content:string, persons?:Record<string,string>):string {
+  let output="", offset=0;
+  for (const match of content.matchAll(/\[\[person:([^\]\[]+)\]\]/g)) {
+    output+=escapeContextXml(content.slice(offset,match.index));
+    const ref=match[1]!;
+    output+=persons && Object.hasOwn(persons,ref) ? `<person${attr("ref",ref)}>${escapeContextXml(persons[ref]!)}</person>` : escapeContextXml(match[0]);
+    offset=match.index!+match[0].length;
+  }
+  return output+escapeContextXml(content.slice(offset));
+}
+
 /** Compact, deterministic serialization. No permissions are inferred from XML. */
 export function serializeContextXml(messages:XmlContextMessage[], summaries:XmlContextSummary[]):string {
   const channels=new Map<string,Map<string,{type?:string|null; groupname?:string|null; messages:XmlContextMessage[]; summaries:XmlContextSummary[]}>>();
@@ -43,9 +55,9 @@ export function serializeContextXml(messages:XmlContextMessage[], summaries:XmlC
       xml+=`<conversation${attr("id",contextConversationId(id))}${attr("type",group.type)}${attr("groupname",group.type==="group" ? group.groupname : undefined)}>`;
       for(const block of group.summaries.sort((a,b)=>a.firstAt.localeCompare(b.firstAt)||a.firstSequence-b.firstSequence||a.id.localeCompare(b.id))) {
         if (!Number.isSafeInteger(block.level) || block.level<1) throw new Error("CONTEXT_SOURCE_UNAVAILABLE");
-        xml+=`<long-term level="${block.level}"><summary>${escapeContextXml(block.content)}</summary></long-term>`;
+        xml+=`<long-term level="${block.level}"><summary>${summaryXml(block.content,block.persons)}</summary></long-term>`;
       }
-      if(group.messages.length){xml+="<short-term>";for(const message of group.messages.sort((a,b)=>a.sequence-b.sequence)) xml+=`<message${attr("role",message.role)}${attr("sender",message.sender)}${attr("time",message.time)}${attr("status",message.status)}>${escapeContextXml(message.content)}</message>`;xml+="</short-term>";}
+      if(group.messages.length){xml+="<short-term>";for(const message of group.messages.sort((a,b)=>a.sequence-b.sequence)) xml+=`<message${attr("role",message.role)}${attr("name",message.name)}${attr("sender",message.sender)}${attr("time",message.time)}${attr("status",message.status)}${attr("name-source",message.nameSource)}>${escapeContextXml(message.content)}</message>`;xml+="</short-term>";}
       xml+="</conversation>";
     }
     xml+="</channel>";

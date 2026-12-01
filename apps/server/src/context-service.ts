@@ -100,7 +100,7 @@ export function prepareQQContext(db: DatabaseSync, message: ChannelMessage, capa
         record.accountKey === message.identityAccountId && record.conversationType === message.conversationType &&
         record.spaceKey === (message.conversationType === "group" ? message.conversationId : null));
       const secrets = [message.identityAccountId, message.conversationId, message.senderId, ...records.map(record => record.senderKey)];
-      const recent = records.map(record => withGroupName({...sharedContextRecord(record),content:redactContextText(record.content,secrets)},nameFor));
+      const recent = records.map(record => withGroupName({...sharedContextRecord(record),content:redactContextText(record.safeContent ?? record.content,secrets)},nameFor));
       const localBlocks = lifecycle.blocks(keys.conversationId,boundary,{
         accountKey:message.identityAccountId!, conversationType:message.conversationType,
         spaceKey:message.conversationType==="group" ? message.conversationId : null,
@@ -110,7 +110,9 @@ export function prepareQQContext(db: DatabaseSync, message: ChannelMessage, capa
       const blocks=[...localBlocks,...shared.flatMap(source=>lifecycle.blocks(source.id,boundary))].map(block=>withGroupName(block,nameFor)).sort((a,b)=>a.firstSequence-b.firstSequence);
       const selection=contextSelection(lifecycle,keys.conversationId,[...records,...sharedRecords].map(({id,channelId,conversationId})=>({id,channelId,conversationId})),blocks);
       let assembled;
-      try { assembled = assembleActiveContext([...sharedRecords.map(record=>withGroupName(sharedContextRecord(record),nameFor)),...recent],blocks,message.content,36_000,undefined,selection,contextAlias(keys.conversationId,message.senderId)); }
+      const currentName=typeof message.senderName === "string" && message.senderName.trim() && Buffer.byteLength(message.senderName,"utf8")<=512 && !/[\u0000-\u001f\u007f]/.test(message.senderName)
+        ? redactContextText(message.senderName.trim(),secrets) : undefined;
+      try { assembled = assembleActiveContext([...sharedRecords.map(record=>withGroupName(sharedContextRecord(record),nameFor)),...recent],blocks,message.content,36_000,undefined,selection,contextAlias(keys.conversationId,message.senderId),currentName); }
       catch (error) {
         if (error instanceof Error && error.message === "CONTEXT_TOO_LARGE") db.exec("COMMIT");
         throw error;

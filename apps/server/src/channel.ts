@@ -10,6 +10,8 @@ export interface ChannelMessage {
   identityAccountId?: string;
   messageId: string;
   senderId: string;
+  /** Display name observed on this event, when supplied by the trusted adapter. */
+  senderName?: string;
   conversationId: string;
   conversationType: "private" | "group";
   content: string;

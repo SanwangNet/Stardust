@@ -21,18 +21,18 @@ const maxAttempts = 3;
 const inputBudget = 256_000;
 const maxSplitDepth = 8;
 type Job = { id: string; conversationId: string; level: number; refs: string; attempts: number; depth: number };
-type CompressionRow = { content:string; sourceBytes:number; channel:string; conversationType:string|null; role?:string; status?:string; sender?:string; firstAt:string; lastAt:string; firstSequence:number; lastSequence:number };
+type CompressionRow = { content:string; sourceBytes:number; channel:string; conversationType:string|null; role?:string; status?:string; sender?:string; name?:string; nameSource?:"current"; currentName?:string; messageId?:string; persons?:Record<string,string>; refSources?:Record<string,string>; firstAt:string; lastAt:string; firstSequence:number; lastSequence:number };
 const jobFields = "id,conversation_id AS conversationId,level,refs,attempts,depth";
 export type ContextRecord = {
   id: string; sequence: number; conversationId: string; channelId: string; starcoreId: string;
   role: "user" | "assistant"; status: string; content: string; createdAt: string;
   senderKey: string | null; accountKey: string | null; spaceKey: string | null;
   identityId: string | null; personId: string | null; spaceId: string | null;
-  conversationType: string | null; admittedStatus: string;
+  conversationType: string | null; admittedStatus: string; observedName?:string|null; currentName?:string|null; safeContent?:string;
 };
 export type ContextBlock = {
   id: string; conversationId: string; level: number; content: string; firstAt: string; lastAt: string;
-  firstSequence: number; lastSequence: number; createdAt: string; modelId: string; active: number; channelId?: string; conversationType?: string; groupname?:string;
+  firstSequence: number; lastSequence: number; createdAt: string; modelId: string; active: number; channelId?: string; conversationType?: string; groupname?:string; persons?:Record<string,string>;
 };
 export type ContextGrant = { id:string; sourceId:string; targetId:string; createdAt:string; revokedAt:string|null };
 type ContextSource = {id:string;channelId:string;conversationType:string|null};
@@ -58,7 +58,14 @@ const eligible = `((c.channel_id='web' AND c.scope_id='web:default' AND p.channe
     OR (m.role='assistant' AND m.status IN ('complete','unknown') AND p.author_kind='agent'))))`;
 const recordSelect = `SELECT m.id,m.sequence,m.conversation_id AS conversationId,c.channel_id AS channelId,c.starcore_id AS starcoreId,
   m.role,m.status,m.content,m.created_at AS createdAt,p.sender_key AS senderKey,p.account_key AS accountKey,p.space_key AS spaceKey,
-  p.identity_id AS identityId,i.person_id AS personId,p.space_id AS spaceId,p.conversation_type AS conversationType,a.admitted_status AS admittedStatus
+  p.identity_id AS identityId,i.person_id AS personId,p.space_id AS spaceId,p.conversation_type AS conversationType,a.admitted_status AS admittedStatus,
+  (SELECT name FROM context_message_names WHERE message_id=m.id) AS observedName,
+  (SELECT coalesce(mem.display_name, ident.display_name) FROM identities ident
+    LEFT JOIN memberships mem ON mem.identity_id=ident.id AND mem.space_id=ident.scope_space_id
+    LEFT JOIN spaces s ON s.id=ident.scope_space_id
+    WHERE ident.provider_id='qq' AND ident.account_id=p.account_key AND ident.external_id=p.sender_key
+      AND ((p.conversation_type='group' AND ident.identity_type='qq_group_member' AND ident.scope_kind='space' AND s.space_type='group' AND s.external_id=p.space_key)
+        OR (p.conversation_type='private' AND ident.identity_type='qq_c2c_user' AND ident.scope_kind='account')) LIMIT 1) AS currentName
   FROM context_records a JOIN messages m ON m.id=a.message_id AND m.conversation_id=a.conversation_id JOIN conversations c ON c.id=m.conversation_id
   JOIN message_provenance p ON p.message_id=m.id LEFT JOIN identities i ON i.id=p.identity_id`;
 const blockSelect = `SELECT id,conversation_id AS conversationId,level,content,first_at AS firstAt,last_at AS lastAt,
@@ -95,7 +102,35 @@ export function migrateContextLifecycle(db: DatabaseSync): void {
     );
     CREATE TABLE IF NOT EXISTS context_job_failures (
       job_id TEXT PRIMARY KEY REFERENCES context_jobs(id) ON DELETE CASCADE,task_failures INTEGER NOT NULL
-    )`);
+    );
+    CREATE TABLE IF NOT EXISTS context_message_names (
+      message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE, name TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS context_person_refs (
+      block_id TEXT NOT NULL REFERENCES context_blocks(id) ON DELETE CASCADE,
+      ref TEXT NOT NULL, message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+      PRIMARY KEY(block_id,ref)
+    );
+    CREATE TABLE IF NOT EXISTS identity_name_history (
+      identity_id TEXT NOT NULL REFERENCES identities(id) ON DELETE CASCADE, space_id TEXT NOT NULL DEFAULT '',
+      name TEXT NOT NULL, observed_at TEXT NOT NULL, source TEXT NOT NULL,
+      PRIMARY KEY(identity_id,space_id,observed_at,name)
+    );
+    CREATE TRIGGER IF NOT EXISTS context_identity_name_insert AFTER INSERT ON identities WHEN NEW.display_name IS NOT NULL BEGIN
+      INSERT OR IGNORE INTO identity_name_history VALUES(NEW.id,'',NEW.display_name,NEW.display_name_observed_at,NEW.display_name_source);
+    END;
+    CREATE TRIGGER IF NOT EXISTS context_identity_name_update AFTER UPDATE OF display_name ON identities WHEN NEW.display_name IS NOT NULL AND NEW.display_name IS NOT OLD.display_name BEGIN
+      INSERT OR IGNORE INTO identity_name_history VALUES(NEW.id,'',NEW.display_name,NEW.display_name_observed_at,NEW.display_name_source);
+    END;
+    CREATE TRIGGER IF NOT EXISTS context_member_name_insert AFTER INSERT ON memberships WHEN NEW.display_name IS NOT NULL BEGIN
+      INSERT OR IGNORE INTO identity_name_history VALUES(NEW.identity_id,NEW.space_id,NEW.display_name,NEW.display_name_observed_at,NEW.display_name_source);
+    END;
+    CREATE TRIGGER IF NOT EXISTS context_member_name_update AFTER UPDATE OF display_name ON memberships WHEN NEW.display_name IS NOT NULL AND NEW.display_name IS NOT OLD.display_name BEGIN
+      INSERT OR IGNORE INTO identity_name_history VALUES(NEW.identity_id,NEW.space_id,NEW.display_name,NEW.display_name_observed_at,NEW.display_name_source);
+    END;
+    INSERT OR IGNORE INTO identity_name_history SELECT id,'',display_name,display_name_observed_at,display_name_source FROM identities WHERE display_name IS NOT NULL AND display_name_observed_at IS NOT NULL AND display_name_source IS NOT NULL;
+    INSERT OR IGNORE INTO identity_name_history SELECT identity_id,space_id,display_name,display_name_observed_at,display_name_source FROM memberships WHERE display_name IS NOT NULL AND display_name_observed_at IS NOT NULL AND display_name_source IS NOT NULL;
+    `);
     if (version === CONTEXT_SCHEMA) { db.exec("COMMIT"); return; }
     if (version !== 12) throw new Error("UNSUPPORTED_SCHEMA");
     db.exec(`
@@ -314,8 +349,61 @@ export class ContextLifecycle {
   }
 
   records(conversationId: string, before?: number): ContextRecord[] {
-    return this.db.prepare(`${recordSelect} WHERE a.conversation_id=? AND a.active=1 AND (? IS NULL OR m.sequence<?) AND ${eligible}
+    const records=this.db.prepare(`${recordSelect} WHERE a.conversation_id=? AND a.active=1 AND (? IS NULL OR m.sequence<?) AND ${eligible}
       ORDER BY m.sequence`).all(conversationId, before ?? null, before ?? null) as unknown as ContextRecord[];
+    const secrets=this.sourceSecrets(conversationId);
+    return records.map(record=>({...record,
+      safeContent:this.safeSourceText(record.content,secrets),
+      observedName:record.observedName ? this.safeSourceText(record.observedName,secrets) : null,
+      currentName:record.currentName ? this.safeSourceText(record.currentName,secrets) : null}));
+  }
+
+  private sourceSecrets(conversationId:string): (string|null)[] {
+    const rows=this.db.prepare(`SELECT DISTINCT p.account_key AS accountKey,p.space_key AS spaceKey,p.sender_key AS senderKey
+      FROM message_provenance p JOIN messages m ON m.id=p.message_id WHERE m.conversation_id=? AND p.provenance_kind='trusted_channel'`).all(conversationId);
+    return rows.flatMap(row=>[row.accountKey,row.spaceKey,row.senderKey].map(value=>typeof value==="string" ? value : null));
+  }
+
+  private safeSourceText(content:string, secrets:(string|null)[], persons?:Record<string,string>):string {
+    if (persons) {
+      let result="", offset=0;
+      for (const match of content.matchAll(/\[\[person:([^\]\[]+)\]\]/g)) {
+        if (!Object.hasOwn(persons,match[1]!)) continue;
+        result+=this.safeSourceText(content.slice(offset,match.index),secrets)+match[0];
+        offset=match.index!+match[0].length;
+      }
+      return result+this.safeSourceText(content.slice(offset),secrets);
+    }
+    // Older summaries occasionally embedded a raw platform key after the member prefix.
+    for (const secret of [...new Set(secrets.filter((value):value is string=>!!value))].sort((a,b)=>b.length-a.length)) {
+      const escaped=secret.replace(/[.*+?^${}()|[\]\\]/g,"\\$&");
+      content=content.replace(new RegExp(`成员-${escaped}(?![a-zA-Z0-9_-])`,"g"),"[已隐藏的成员]");
+    }
+    return redactContextText(content,secrets);
+  }
+
+  private blockReferences(blockId:string, conversationId:string): {persons:Record<string,string>; sources:Record<string,string>} {
+    const persons:Record<string,string> = Object.create(null), sources:Record<string,string> = Object.create(null);
+    const select=this.db.prepare(`${recordSelect} WHERE a.message_id=? AND a.conversation_id=? AND ${eligible}`);
+    const secrets=this.sourceSecrets(conversationId);
+    for (const row of this.db.prepare("SELECT ref,message_id AS messageId FROM context_person_refs WHERE block_id=?").all(blockId)) {
+      const ref=String(row.ref), messageId=String(row.messageId);
+      const record=select.get(messageId,conversationId) as unknown as ContextRecord|undefined;
+      if (!record?.senderKey || contextAlias(conversationId,record.senderKey)!==ref) continue;
+      persons[ref]=record.currentName ? this.safeSourceText(record.currentName,secrets) : ref;
+      sources[ref]=messageId;
+    }
+    return {persons,sources};
+  }
+
+  private renderBlock(block:ContextBlock): ContextBlock {
+    const {persons}=this.blockReferences(block.id,block.conversationId);
+    return {...block,content:this.safeSourceText(block.content,this.sourceSecrets(block.conversationId),persons),persons};
+  }
+
+  private displayBlock(block:ContextBlock): ContextBlock {
+    const safe=this.renderBlock(block);
+    return {...safe,content:safe.content.replace(/\[\[person:([^\]\[]+)\]\]/g,(text,ref:string)=>safe.persons && Object.hasOwn(safe.persons,ref) ? safe.persons[ref]! : text)};
   }
 
   clearConversation(conversationId: string): void {
@@ -342,7 +430,7 @@ export class ContextLifecycle {
       ORDER BY first_sequence,id`).all(conversationId, before ?? null, before ?? null) as unknown as ContextBlock[];
     const source=this.contextSource(conversationId);
     return blocks.filter(block => this.validBlock(block.id, conversationId, audience)).map(block=>source
-      ? {...block,channelId:source.channelId,...(source.conversationType ? {conversationType:source.conversationType} : {})} : block);
+      ? {...this.renderBlock(block),channelId:source.channelId,...(source.conversationType ? {conversationType:source.conversationType} : {})} : this.renderBlock(block));
   }
 
   sources(id: string) {
@@ -355,7 +443,7 @@ export class ContextLifecycle {
     return refs.map(ref => {
       if (level) {
         const block = blocks.get(ref,String(job.conversationId),level);
-        return block ? { ...block, kind:"block" } : { id:ref, kind:"missing" };
+        return block ? { ...this.displayBlock(block as unknown as ContextBlock), kind:"block" } : { id:ref, kind:"missing" };
       }
       const record = records.get(ref,String(job.conversationId)) as unknown as ContextRecord | undefined;
       if (!record) return { id:ref, kind:"missing" };
@@ -438,7 +526,7 @@ export class ContextLifecycle {
           botInstance:typeof item.accountKey === 'string' ? createHash('sha256').update('context-bot:').update(item.accountKey).digest('hex').slice(0,12) : null,
           ...work,status:work.compressing?"processing":work.queued?"pending":work.blocked?"failed":"active" };
       }),
-      records: conversationId ? this.records(conversationId).map(({accountKey:_account, spaceKey:_space, senderKey, ...record})=>({
+      records: conversationId ? this.records(conversationId).map(({accountKey:_account, spaceKey:_space, senderKey, safeContent:_safeContent, ...record})=>({
         ...record, sender:senderKey ? contextAlias(record.conversationId,senderKey) : null,archived:!!this.db.prepare("SELECT 1 FROM context_archived_records WHERE message_id=?").get(record.id),
       })) : [],
       blocks: this.db.prepare(`${blockSelect} WHERE (? IS NULL OR conversation_id=?) AND (active=1 OR id IN (
@@ -447,7 +535,7 @@ export class ContextLifecycle {
         .map(block => {
           const id = String(block.id);
           const replacement = block.active ? undefined : this.db.prepare("SELECT j.id,j.status FROM context_blocks b JOIN context_jobs j ON j.id=b.retired_by WHERE b.id=?").get(id);
-          return { ...block, valid: this.validBlock(id, String(block.conversationId)), replacement };
+          return { ...this.displayBlock(block as unknown as ContextBlock), valid: this.validBlock(id, String(block.conversationId)), replacement };
         }),
       jobs: jobs.map(job => ({ ...job, refs: JSON.parse(String(job.refs)) as string[], failureDiagnostic:job.failureDiagnostic ? JSON.parse(String(job.failureDiagnostic)) : null,metrics:job.metrics ? JSON.parse(String(job.metrics)) : null,priorIds:job.priorIds ? JSON.parse(String(job.priorIds)) : [] })),
     };
@@ -666,13 +754,18 @@ export class ContextLifecycle {
       const select = this.db.prepare(`${recordSelect} WHERE a.conversation_id=? AND a.message_id=? AND a.active=1 AND ${eligible}`);
       const rows = ids.map(id => select.get(job.conversationId, id) as unknown as ContextRecord | undefined);
       if (rows.some(row => !row)) throw new Error("SOURCE_CHANGED");
+      const secrets=this.sourceSecrets(job.conversationId);
       return rows.map(row => {
         const record = row!;
-        const content = redactContextText(record.content, [record.accountKey,record.spaceKey,record.senderKey]);
+        const content = this.safeSourceText(record.content, secrets);
         const status = record.channelId==="web" && record.role==="user" ? "accepted" : record.status;
+        const name=record.observedName || record.currentName;
         return { content, sourceBytes: Buffer.byteLength(record.content), role: record.role, status,
           channel: record.channelId, conversationType: record.conversationType,
           sender: record.senderKey ? contextAlias(record.conversationId, record.senderKey) : undefined,
+          name:name ? this.safeSourceText(name,secrets) : undefined,
+          nameSource:!record.observedName && record.currentName ? "current" as const : undefined,
+          currentName:record.currentName ? this.safeSourceText(record.currentName,secrets) : undefined, messageId:record.id,
           firstAt: record.createdAt, lastAt: record.createdAt, firstSequence: record.sequence, lastSequence: record.sequence };
       });
     }
@@ -682,7 +775,8 @@ export class ContextLifecycle {
     return ids.map(id => {
       const block = select.get(id, job.conversationId, job.level) as unknown as ContextBlock | undefined;
       if (!block || !this.validBlock(id, job.conversationId)) throw new Error("SOURCE_CHANGED");
-      return { content: block.content, sourceBytes: Buffer.byteLength(block.content), channel:source.channelId, conversationType:source.conversationType, firstAt: block.firstAt,
+      const {persons,sources}=this.blockReferences(block.id,job.conversationId);
+      return { content: this.safeSourceText(block.content,this.sourceSecrets(job.conversationId),persons), persons, refSources:sources, sourceBytes: Buffer.byteLength(block.content), channel:source.channelId, conversationType:source.conversationType, firstAt: block.firstAt,
         lastAt: block.lastAt, firstSequence: block.firstSequence, lastSequence: block.lastSequence };
     });
   }
@@ -690,10 +784,10 @@ export class ContextLifecycle {
   private batchXml(job:Job,rows:CompressionRow[],groupname?:string):string {
     const refs=JSON.parse(job.refs) as string[];
     return serializeContextXml(job.level===0 ? rows.map(row=>({channelId:row.channel,conversationId:job.conversationId,
-      conversationType:row.conversationType,groupname,role:row.role ?? "user",sender:row.sender,
+      conversationType:row.conversationType,groupname,role:row.role ?? "user",name:row.name,nameSource:row.nameSource,sender:row.sender,
       time:row.firstAt,status:row.channel==="qq-bot" && row.role==="assistant" ? (row.status==="complete" ? "delivered" : "unknown") : undefined,
       content:row.content,sequence:row.firstSequence})) : [],job.level>0 ? rows.map((row,index)=>({channelId:row.channel,conversationId:job.conversationId,
-      conversationType:row.conversationType,groupname,level:job.level,firstAt:row.firstAt,firstSequence:row.firstSequence,id:refs[index]!,content:row.content})) : []);
+      conversationType:row.conversationType,groupname,level:job.level,firstAt:row.firstAt,firstSequence:row.firstSequence,id:refs[index]!,content:row.content,persons:row.persons})) : []);
   }
 
   private async process(): Promise<void> {
@@ -744,16 +838,34 @@ export class ContextLifecycle {
       const signal = AbortSignal.any([this.controller.signal, AbortSignal.timeout(60_000)]);
       const selected=job;
       const markAttempt=()=>{if(attempted)return;const updated=this.db.prepare("UPDATE context_jobs SET attempts=attempts+1 WHERE id=? AND status='processing' AND attempts=?").run(selected.id,selected.attempts);if(!updated.changes)throw new Error("SOURCE_CHANGED");attempted=true;};
-      requestContext = {taskId:job.id,stream:settings.stream,maxOutputTokens,privateTexts:[...rows.map(row=>row.content),...(groupname ? [groupname] : [])],onDispatch:markAttempt};
+      requestContext = {taskId:job.id,stream:settings.stream,maxOutputTokens,privateTexts:[...rows.flatMap(row=>[row.content,...(row.name ? [row.name] : []),...Object.values(row.persons ?? {})]),...(groupname ? [groupname] : [])],onDispatch:markAttempt};
       const pending=this.compress!(settings.modelId, prompt, input, signal, requestContext);
       if (!requestContext.dispatchTracked) markAttempt();
       const output = await abortable(pending, signal);
       if (!this.active) return;
       this.db.prepare("DELETE FROM context_compression_service WHERE id=1").run();
       const content = parseDecision(output);
+      const allowed:Record<string,string> = Object.create(null), names:Record<string,string> = Object.create(null);
+      for (const row of rows) {
+        if (row.sender && row.messageId) { allowed[row.sender]=row.messageId; names[row.sender]=row.currentName || row.sender; }
+        for (const [ref,source] of Object.entries(row.refSources ?? {})) if (row.content.includes(`[[person:${ref}]]`) && row.persons && Object.hasOwn(row.persons,ref)) {
+          allowed[ref]=source; names[ref]=row.persons[ref]!;
+        }
+      }
+      const used:Record<string,string> = Object.create(null);
+      if (content !== null) {
+        const marker=/\[\[person:([^\]\[]+)\]\]/g;
+        for (const match of content.matchAll(marker)) {
+          const ref=match[1]!;
+          if (!Object.hasOwn(allowed,ref)) throw new Error("INVALID_PERSON_REFERENCE");
+          used[ref]=allowed[ref]!;
+        }
+        if (content.replace(marker,"").includes("[[person:")) throw new Error("INVALID_PERSON_REFERENCE");
+      }
       if (content!==null) {
         const summaryXml=serializeContextXml([],[{channelId:rows[0]!.channel,conversationId:job.conversationId,conversationType:rows[0]!.conversationType,
-          groupname,level:job.level+1,firstAt:rows[0]!.firstAt,firstSequence:rows[0]!.firstSequence,id:job.id,content}]);
+          groupname,level:job.level+1,firstAt:rows[0]!.firstAt,firstSequence:rows[0]!.firstSequence,id:job.id,
+          content:this.safeSourceText(content,this.sourceSecrets(job.conversationId),names),persons:names}]);
         const otherShort=job.level===0 && this.db.prepare("SELECT 1 FROM context_records WHERE conversation_id=? AND active=1 AND message_id NOT IN (SELECT value FROM json_each(?)) LIMIT 1").get(job.conversationId,job.refs);
         const before=Buffer.byteLength(input)-(otherShort ? Buffer.byteLength("<short-term></short-term>") : 0);
         const after=Buffer.byteLength(summaryXml);
@@ -775,6 +887,8 @@ export class ContextLifecycle {
           this.db.prepare(`INSERT INTO context_blocks(id,conversation_id,level,content,first_at,last_at,first_sequence,last_sequence,created_at,model_id)
             VALUES(?,?,?,?,?,?,?,?,?,?)`).run(job.id,job.conversationId,job.level+1,content,times[0]!,times.at(-1)!,
             Math.min(...rows.map(row=>row.firstSequence)),Math.max(...rows.map(row=>row.lastSequence)),now,settings.modelId);
+          const insertRef=this.db.prepare("INSERT INTO context_person_refs(block_id,ref,message_id) VALUES(?,?,?)");
+          for (const [ref,messageId] of Object.entries(used)) insertRef.run(job.id,ref,messageId);
         }
         if (job.level === 0) this.db.prepare("UPDATE context_records SET active=0 WHERE conversation_id=? AND message_id IN (SELECT value FROM json_each(?))").run(job.conversationId,job.refs);
         else this.db.prepare("UPDATE context_blocks SET active=0,retired_by=? WHERE conversation_id=? AND id IN (SELECT value FROM json_each(?))").run(job.id,job.conversationId,job.refs);
@@ -789,7 +903,7 @@ export class ContextLifecycle {
         const providerStatus=(error as {diagnostic?:{status?:number}} | undefined)?.diagnostic?.status;
         const code = message==="TIMEOUT" ? "COMPRESSION_TIMEOUT" : message==="CONTEXT_TOO_LARGE" ? "COMPRESSION_INPUT_TOO_LARGE"
           : providerStatus && [401,404].includes(providerStatus) ? "PROVIDER_REJECTED" : message;
-        const known = new Set(["SOURCE_CHANGED","COMPRESSION_INPUT_TOO_LARGE","INVALID_RESPONSE","STREAM_INCOMPLETE","INVALID_COMPRESSION_FORMAT","COMPRESSION_OUTPUT_TOO_LARGE","COMPRESSION_NO_GAIN","COMPRESSION_TIMEOUT","NOT_CONFIGURED","PROVIDER_REJECTED"]);
+        const known = new Set(["SOURCE_CHANGED","COMPRESSION_INPUT_TOO_LARGE","INVALID_RESPONSE","STREAM_INCOMPLETE","INVALID_COMPRESSION_FORMAT","INVALID_PERSON_REFERENCE","COMPRESSION_OUTPUT_TOO_LARGE","COMPRESSION_NO_GAIN","COMPRESSION_TIMEOUT","NOT_CONFIGURED","PROVIDER_REJECTED"]);
         const diagnostic = compressionFailureDiagnostic(error) ?? { source:"stardust", category:known.has(code) ? code : "COMPRESSION_FAILED", modelId:requestContext && validatedCompressionModel(requestContext), durationMs:Math.max(0,Date.now()-started) };
         const configChanged=!!runSettings && JSON.stringify(runSettings)!==JSON.stringify(this.settings());
         const serviceProblem=configChanged ? undefined : serviceFailure(compressionFailureDiagnostic(error),error);
@@ -875,8 +989,7 @@ export class ContextLifecycle {
 export function redactContextText(content: string, secrets: (string | null | undefined)[]): string {
   const keys = [...new Set(secrets.filter((key): key is string => !!key))].sort((a,b) => b.length-a.length);
   for (const key of keys) {
-    const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    content = content.replace(new RegExp(`(?<![a-zA-Z0-9_-])${escaped}(?![a-zA-Z0-9_-])`, "g"), "[已隐藏]");
+    content = content.split(key).join("[已隐藏]");
   }
   return content.replace(/\b(?:sk|rk|pk)-[a-z0-9_-]{12,}\b/gi,"[凭据已隐藏]")
     .replace(/\b(api[_-]?key|app[_-]?secret|access[_-]?token|password)\s*[:=]\s*["']?[^\s,;"']{6,}/gi,"$1=[凭据已隐藏]");

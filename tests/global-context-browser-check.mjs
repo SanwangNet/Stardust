@@ -346,7 +346,7 @@ try {
   fixture.topLevel.level = 4;
   fixture.blocks = [
     ...Array.from({ length: 1234 }, (_, index) => retainedBlock(`block-${index}`, 1)),
-    retainedBlock("block-l2", 2), retainedBlock("block-l3", 3),
+    {...retainedBlock("block-l2", 2), persons: {"成员-123456abcdef": "小林"}}, retainedBlock("block-l3", 3),
   ];
   const job = (id, level, status, extras = {}) => ({
     id, level, status, conversationId: "qq-1", refs: ["example"], inputBytes: 7200, outputBytes: null,
@@ -421,6 +421,7 @@ try {
   await send("Input.dispatchKeyEvent", { type: "keyDown", key: " ", code: "Space", windowsVirtualKeyCode: 32, text: " " });
   await send("Input.dispatchKeyEvent", { type: "keyUp", key: " ", code: "Space", windowsVirtualKeyCode: 32 });
   assert.equal(await evaluate(`document.querySelector('#context-detail-dialog[open] h2')?.textContent`), "L2 长期压缩块");
+  assert.match(await evaluate(`document.querySelector('#context-detail-dialog details').textContent`), /人物引用.*小林.*成员-123456abcdef/);
   await evaluate(`document.querySelector('#context-detail-dialog [data-context-close]').click()`);
   await evaluate(`document.querySelector('.context-job-row[data-tone="error"]').click()`);
   assert.match(await evaluate(`document.querySelector('#context-detail-dialog[open]').innerText`), /重试此任务/);

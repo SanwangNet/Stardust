@@ -203,6 +203,11 @@ export class PeopleRepository {
   }
   /** Observations never choose an existing Person by name or any inferred attribute. */
   observeIdentity(input: IdentityObservation): Identity { return this.transaction(() => this.writeIdentity(input)); }
+  private recordObservedName(identityId:string, spaceId:string, name:string|null, at:string, source:string):void {
+    if (name && this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='identity_name_history'").get()) {
+      this.db.prepare("INSERT OR IGNORE INTO identity_name_history(identity_id,space_id,name,observed_at,source) VALUES(?,?,?,?,?)").run(identityId,spaceId,name,at,source);
+    }
+  }
   /** A trusted caller may link a NEW identity only after explicit confirmation; this does not merge or rebind existing identities. */
   upsertIdentity(input: IdentityObservation, link: { personId: string; method: "manual_confirmation" | "platform_verified" }): Identity {
     record(link, ["personId", "method"]); id(link.personId);
@@ -224,12 +229,14 @@ export class PeopleRepository {
           x.observation.at,x.observation.at,link?.method ?? null,link?.method ?? null,x.observation.at,x.observation.source,x.observation.at,x.observation.event,
           x.name,x.observation.at,x.name,x.name,x.observation.at,x.observation.source,x.name,x.observation.at,x.observation.at,
           x.observation.at,x.observation.at,x.name,x.observation.at,link?.method ?? null,now,previous.id);
+      this.recordObservedName(previous.id,"",x.name,x.observation.at,x.observation.source);
       return this.findCheckedIdentity(x)!;
     }
     if (link) this.activePerson(link.personId);
     const person = link ? link.personId : this.insertPerson(x.name, "provisional", x.observation).id, identityId = randomUUID();
     this.db.prepare(`INSERT INTO identities(id,person_id,provider_id,account_id,identity_type,scope_kind,scope_space_id,external_id,display_name,display_name_observed_at,display_name_source,link_method,first_seen_at,last_seen_at,observation_source,source_event_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
       identityId,person,x.provider,x.account,x.type,x.scope,x.scopeId,x.external,x.name,x.name ? x.observation.at : null,x.name ? x.observation.source : null,link?.method ?? "observed",x.observation.at,x.observation.at,x.observation.source,x.observation.event,now,now);
+    this.recordObservedName(identityId,"",x.name,x.observation.at,x.observation.source);
     return this.findCheckedIdentity(x)!;
   }
 
@@ -296,6 +303,7 @@ export class PeopleRepository {
       role_observed_at=CASE WHEN excluded.role IS NOT NULL AND (role_observed_at IS NULL OR excluded.role_observed_at>role_observed_at) THEN excluded.role_observed_at ELSE role_observed_at END,
       updated_at=CASE WHEN excluded.first_seen_at<first_seen_at OR excluded.last_seen_at>last_seen_at OR (excluded.display_name IS NOT NULL AND (display_name_observed_at IS NULL OR excluded.display_name_observed_at>display_name_observed_at)) OR (excluded.role IS NOT NULL AND (role_observed_at IS NULL OR excluded.role_observed_at>role_observed_at)) THEN excluded.updated_at ELSE updated_at END`).run(
         randomUUID(),spaceId,identityId,space.providerId,space.accountId,name,name ? o.at : null,name ? o.source : null,role,role ? o.at : null,role ? o.source : null,o.at,o.at,o.at,o.source,o.event,now,now);
+    this.recordObservedName(identityId,spaceId,name,o.at,o.source);
     return this.db.prepare(`SELECT ${memberCols} FROM memberships WHERE space_id=? AND identity_id=?`).get(spaceId,identityId) as unknown as Membership;
   }
   listSpaceMembers(spaceId: string): Membership[] { if (!this.getSpace(spaceId)) throw new Error("NOT_FOUND"); return this.db.prepare(`SELECT ${memberCols} FROM memberships WHERE space_id=? ORDER BY last_seen_at DESC,id`).all(spaceId) as unknown as Membership[]; }
