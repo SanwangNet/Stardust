@@ -37,8 +37,8 @@ test("authorized Web publish changes next request but not draft or in-flight req
   } };
   const store = new ConversationService(model, ":memory:");
   const recent = store.readRecentContext.bind(store); store.readRecentContext = async id => { recentReads++; if (hold) { entered?.(); await hold; } return recent(id); };
-  store.globalContext.entries = () => { globalReads++; return [{ id: "g", topic: "猫", content: "猫在窗台", sources: [] }]; };
-  store.globalContext.validMemoryEvidence = () => true; // This fixture substitutes the memory provider entirely.
+  const entries=store.library.access.entries.bind(store.library.access);
+  store.library.access.entries=(...args)=>{globalReads++;return entries(...args);};
   store.searchHistory = () => { searches.push(true); return []; };
   const extensions = { restore: async () => {}, shutdown: async () => {}, availableTools: () => [], availableTargets: () => [] };
   const server = createStardustServer({ setupService: { getInitializationState: () => ({ initialized: true }) }, extensionManager: extensions, modelService: model, conversationService: store, flowPublication: flow });

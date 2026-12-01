@@ -1,5 +1,5 @@
-import { migrateHistoryProvenance, recordQQ } from "./history-provenance.js";
-import { ContextService, prepareQQContext, modelMemories, type WebContextHandle } from "./context-service.js";
+import { migrateHistoryProvenance, recordQQ, qqKeys } from "./history-provenance.js";
+import { ContextService, type WebContextHandle } from "./context-service.js";
 import { ContextAccessPolicy } from "./context-access-policy.js";
 import { resolveIdentity } from "./identity-resolver.js";
 import type { ChannelMessage } from "./channel.js";
@@ -17,7 +17,12 @@ import { logger } from "./logger.js";
 import { AgentCore, migrateAgentCore, WEB_CHANNEL_ID, WEB_SCOPE_ID, WEB_STARCORE_ID } from "./agent-core.js";
 import { migratePeople, migratePeopleManagement, migratePeopleMerge, PeopleRepository } from "./people.js";
 import type { ExecutableFlow } from "./executable-flow.js";
-import { admitContextRecords, CONTEXT_SCHEMA, ContextLifecycle, migrateContextLifecycle } from "./context-lifecycle.js";
+import { admitContextRecords } from "./context-lifecycle.js";
+import { CONTEXT_LIBRARY_SCHEMA, migrateContextLibrary } from "./context-library-migration.js";
+import { ContextLibraryCoordinator } from "./context-library-coordinator.js";
+import { prepareLibraryQQContext } from "./context-library-prepare.js";
+import { sharedContextRecord } from "./context-assembler.js";
+import { bindBuiltInLibraryConversation } from "./context-library-bindings.js";
 import type { ContextModelObserver, ContextSelection } from "./context-observability.js";
 
 export type Conversation = { id: string; title: string; source: string; starcoreId: string; channelId: string; scopeId: string; createdAt: string; updatedAt: string };
@@ -31,8 +36,6 @@ export interface ConversationModel {
 }
 export type ConversationOptions = {
   contextFlow?: { enabled: boolean; definition?: ExecutableFlow };
-  /** Compatibility fixture for exercising pre-migration behavior against schema 11. */
-  legacyContextFixture?: boolean;
 };
 export type WebSubmitExecute = (context: ConversationContextMessage[], activity: (activity: Omit<ModelActivity, "requestId">) => void, evidence: (item: HistoryEvidence) => void, modelObserver?:ContextModelObserver) => Promise<string>;
 export type WebSubmitOptions = { signal?: AbortSignal; flowDefinition?: ExecutableFlow; prepareSkills?: (context: ConversationContextMessage[], budgetBytes: number) => Promise<{ message?: ConversationContextMessage; assertAvailable: () => void }>; contextHandle?: WebContextHandle };
@@ -44,7 +47,7 @@ export class ConversationService {
   private readonly running = new Set<string>();
   private readonly activities = new Map<string, ModelActivity>();
   readonly globalContext: GlobalContextService;
-  readonly lifecycle?: ContextLifecycle;
+  readonly library: ContextLibraryCoordinator;
   readonly agent: AgentCore;
   readonly people: PeopleRepository;
   readonly context: ContextService;
@@ -63,7 +66,7 @@ export class ConversationService {
     try {
     this.db.exec("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;");
     const version = Number(this.db.prepare("PRAGMA user_version").get()?.user_version);
-    if (version > (this.options.legacyContextFixture ? 11 : CONTEXT_SCHEMA)) throw new Error("UNSUPPORTED_SCHEMA");
+    if (version > CONTEXT_LIBRARY_SCHEMA) throw new Error("UNSUPPORTED_SCHEMA");
     if (version === 0) this.db.exec(`BEGIN IMMEDIATE;
       CREATE TABLE conversations (id TEXT PRIMARY KEY, title TEXT NOT NULL, source TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
       CREATE TABLE messages (sequence INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE, role TEXT NOT NULL CHECK(role IN ('user','assistant')), content TEXT NOT NULL, created_at TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('pending','complete','failed','unknown')), request_id TEXT NOT NULL, UNIQUE(conversation_id, request_id, role));
@@ -79,16 +82,16 @@ export class ConversationService {
     if (version < 9) migrateHistoryProvenance(this.db);
     if (version < 10) migrateMemoryScopes(this.db);
     if (version < 11) migrateMemoryIdentity(this.db);
-    if (!this.options.legacyContextFixture) {
-      migrateContextLifecycle(this.db);
+    {
+      migrateContextLibrary(this.db);
       if (path !== ":memory:") {
         this.contextDb = new DatabaseSync(path);
-        this.contextDb.exec("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=0");
+        this.contextDb.exec("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=250");
       }
-      this.lifecycle = new ContextLifecycle(this.contextDb ?? this.db, model.compressContext?.bind(model),model.contextCompressionAvailable?.bind(model));
+      this.library = new ContextLibraryCoordinator(this.contextDb ?? this.db,model.compressContext?.bind(model),model.contextCompressionAvailable?.bind(model));
     }
     this.db.prepare("UPDATE messages SET status = 'unknown' WHERE status = 'pending' AND conversation_id IN (SELECT id FROM conversations WHERE channel_id != 'qq-bot')").run();
-    this.globalContext = new GlobalContextService(this.db, this.options.legacyContextFixture && model.synthesizeGlobalContext ? { synthesizeGlobalContext: model.synthesizeGlobalContext.bind(model) } : undefined);
+    this.globalContext = new GlobalContextService(this.db);
     this.agent = new AgentCore(this.db);
     this.people = new PeopleRepository(this.db);
     this.context = new ContextService(this);
@@ -98,7 +101,11 @@ export class ConversationService {
   create(title = "新对话", source = "web"): Conversation {
     if (typeof title !== "string" || !title.trim() || title.length > 120 || !/^[a-z][a-z0-9_-]{0,31}$/.test(source)) throw new Error("INVALID_INPUT");
     const id = randomUUID(), now = new Date().toISOString();
-    this.db.prepare("INSERT INTO conversations (id,title,source,created_at,updated_at,starcore_id,channel_id,scope_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)").run(id, title.trim(), source, now, now, source === "web" ? WEB_STARCORE_ID : source, source, source === "web" ? WEB_SCOPE_ID : `unbound:${source}`);
+    if(this.library && source==="web") this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.db.prepare("INSERT INTO conversations (id,title,source,created_at,updated_at,starcore_id,channel_id,scope_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)").run(id, title.trim(), source, now, now, source === "web" ? WEB_STARCORE_ID : source, source, source === "web" ? WEB_SCOPE_ID : `unbound:${source}`);
+      if(this.library && source==="web") {bindBuiltInLibraryConversation(this.db,id);this.db.exec("COMMIT");}
+    } catch(error) {if(this.library && source==="web")try {this.db.exec("ROLLBACK");} catch {} throw error;}
     return this.get(id);
   }
   list(): Conversation[] {
@@ -117,13 +124,8 @@ export class ConversationService {
     return this.db.prepare("SELECT sequence, id, conversation_id AS conversationId, role, content, created_at AS createdAt, status, request_id AS requestId FROM messages WHERE conversation_id = ? AND request_id = ? ORDER BY sequence ASC").all(id, requestId) as unknown as ConversationMessage[];
   }
   readRecentContext(id: string, excludeMessageId?: string) {
-    if (this.lifecycle && this.get(id).channelId===WEB_CHANNEL_ID) {
-      return this.lifecycle.records(id).filter(record=>record.id!==excludeMessageId).map(({id,role,content,sequence,channelId,conversationId,createdAt})=>({id,role,content,sequence,channelId,conversationId,time:createdAt}));
-    }
+    if(this.library && this.get(id).channelId===WEB_CHANNEL_ID) return this.library.records(id).filter(record=>record.id!==excludeMessageId).map(sharedContextRecord);
     return this.messages(id).filter((message) => message.status === "complete").map(({ role, content, sequence }) => ({ role, content, sequence }));
-  }
-  readWebMemories(id:string) {
-    return modelMemories(this.db,this.globalContext.entriesForContext(WEB_CONTEXT_OWNER,{channelId:'web',scopeId:WEB_CONTEXT_OWNER,conversationId:id}));
   }
   rename(id: string, title: string): Conversation {
     if (typeof title !== "string" || !title.trim() || title.length > 120) throw new Error("INVALID_INPUT");
@@ -143,17 +145,14 @@ export class ConversationService {
   listWeb(): Conversation[] { return this.list().filter((item) => item.channelId === WEB_CHANNEL_ID && item.scopeId === WEB_SCOPE_ID); }
   /** Trusted Core ingress; this never exposes provenance to a model or public API. */
   startContext(): void {
-    if (this.lifecycle) this.lifecycle.start();
-    else this.globalContext.start();
+    this.library.start();
   }
   wakeContext(): void {
-    if (this.lifecycle) this.lifecycle.wake();
-    else this.globalContext.wake();
+    this.library.wake();
   }
   recordQQ(message: ChannelMessage, reply?: string, status?: "pending" | "complete" | "failed" | "unknown"): void { recordQQ(this.db, message, reply, status); this.wakeContext(); }
   prepareQQContext(message: ChannelMessage) {
-    try { return prepareQQContext(this.db,message,this.lifecycle?.capacity("qq-bot")); }
-    finally { this.wakeContext(); }
+    try {return prepareLibraryQQContext(this.db,message,this.library.capacityForConversation(qqKeys(message).conversationId));} finally {this.wakeContext();}
   }
   /** Restricted to the caller's current conversation. Other dimensions require future policy. */
   historyProvenance(currentConversationId: string, requestedConversationId: string, after = 0, limit = 50) {
@@ -200,9 +199,9 @@ export class ConversationService {
           VALUES(?,?,'user',?,?,?,?)`).run(randomUUID(),id,content,now,status,requestId).lastInsertRowid);
       }
       this.db.prepare("UPDATE conversations SET updated_at=? WHERE id=?").run(now,id);
-      if (this.lifecycle) admitContextRecords(this.db,id,requestId);
+      if(this.get(id).channelId===WEB_CHANNEL_ID && this.get(id).scopeId===WEB_SCOPE_ID) admitContextRecords(this.db,id,requestId);
       this.db.exec("COMMIT");
-      if (this.lifecycle) this.wakeContext();
+      this.wakeContext();
       return sequence;
     } catch (error) { this.db.exec("ROLLBACK"); throw error; }
   }
@@ -233,7 +232,7 @@ export class ConversationService {
           webSnapshot = snapshot;
           context = snapshot.messages; selectedEntryIds = snapshot.selectedEntryIds;
         } catch (error) {
-          if (this.lifecycle && error instanceof Error && ["CONTEXT_TOO_LARGE","CONTEXT_FLOW_FAILED: CONTEXT_TOO_LARGE"].includes(error.message)) {
+          if (error instanceof Error && ["CONTEXT_TOO_LARGE","CONTEXT_FLOW_FAILED: CONTEXT_TOO_LARGE"].includes(error.message)) {
             this.saveUserRequest(id,requestId,content,existing[0],"failed");
           }
           throw error;
@@ -260,7 +259,7 @@ export class ConversationService {
       try {
         const key = `${id}/${requestId}`;
         const setActivity = (activity: Omit<ModelActivity, "requestId">) => this.activities.set(key, { requestId, ...activity });
-        const observer=this.lifecycle && webSnapshot?.selection ? this.context.diagnostics.observe(this.lifecycle,id,conversation.channelId,webSnapshot.selection) : undefined;
+        const observer=webSnapshot?.selection ? this.context.libraryDiagnostics.observe(this.library.access,id,conversation.channelId,webSnapshot.selection) : undefined;
         try {
           assertSkills();
           if (execute) reply=await execute(context,setActivity,item=>{if (evidence.size<30 && !evidence.has(item.sequence)) evidence.set(item.sequence,item);},observer);
@@ -287,12 +286,7 @@ export class ConversationService {
         this.db.prepare("UPDATE messages SET status = 'complete' WHERE conversation_id = ? AND request_id = ? AND role = 'user'").run(id, requestId);
         this.db.prepare("INSERT INTO messages (id, conversation_id, role, content, created_at, status, request_id) VALUES (?, ?, 'assistant', ?, ?, 'complete', ?)").run(randomUUID(), id, reply, completed, requestId);
         this.db.prepare("UPDATE conversations SET updated_at = ? WHERE id = ?").run(completed, id);
-        if (this.lifecycle) {
-          admitContextRecords(this.db,id,requestId);
-        } else if (conversation.channelId === WEB_CHANNEL_ID && conversation.scopeId === WEB_SCOPE_ID) {
-          const range = this.db.prepare("SELECT MIN(sequence) AS first, MAX(sequence) AS last FROM messages WHERE conversation_id = ? AND request_id = ? AND status = 'complete'").get(id, requestId);
-          this.globalContext.enqueue(WEB_CONTEXT_OWNER, id, requestId, Number(range?.first), Number(range?.last), completed, evidenceEpoch === this.globalContext.epoch(WEB_CONTEXT_OWNER) ? [...evidence.values()] : []);
-        }
+        if(conversation.channelId===WEB_CHANNEL_ID && conversation.scopeId===WEB_SCOPE_ID) admitContextRecords(this.db,id,requestId);
         this.db.exec("COMMIT");
       } catch (error) {
         this.db.exec("ROLLBACK");
@@ -304,7 +298,7 @@ export class ConversationService {
     } finally { this.running.delete(id); }
   }
   close(): void {
-    this.lifecycle?.stop();
+    this.library?.stop();
     this.globalContext.stop();
     if (this.running.size) throw new Error("CONVERSATION_BUSY");
     this.context.shutdown();

@@ -26,6 +26,8 @@ import { QQToolRuns, type QQToolPolicy, type QQToolStarter } from "./qq-tool-run
 import { AgentOrchestrator } from "./agent-orchestrator.js";
 import type { ConversationService } from "./conversation.js";
 import { WEB_CONTEXT_OWNER } from "./global-context.js";
+import { routeContextLibrary } from "./context-library-api.js";
+import type { StarcoreContextContract } from "./context-library-coordinator.js";
 import { webChatExtension } from "./extensions/web-chat.js";
 import { WebContextFlowError } from "./web-context-flow.js";
 import { builtInWebToolFlow, runWebToolFlow, WebToolFlowError } from "./web-tool-flow.js";
@@ -170,7 +172,7 @@ const staticFiles: Readonly<Record<string, { filename: string; contentType: stri
   "/conversation-ui.js": { filename: "conversation-ui.js", contentType: "text/javascript; charset=utf-8" },
   "/approval-ui.js": { filename: "approval-ui.js", contentType: "text/javascript; charset=utf-8" },
   "/people-ui.js": { filename: "people-ui.js", contentType: "text/javascript; charset=utf-8" },
-  "/global-context-ui.js": { filename: "global-context-ui.js", contentType: "text/javascript; charset=utf-8" },
+  "/context-library-ui.js": { filename: "context-library-ui.js", contentType: "text/javascript; charset=utf-8" },
   "/flow-board.js": { filename: "flow-board.js", contentType: "text/javascript; charset=utf-8" },
   "/flow-project-board.js": { filename: "flow-project-board.js", contentType: "text/javascript; charset=utf-8" },
   "/flow-project.js": { filename: "flow-project.js", contentType: "text/javascript; charset=utf-8" },
@@ -247,6 +249,9 @@ export function createStardustServer(options: AppOptions = {}): Server {
       try { conversations = await conversationOpening; }
       catch (error) { conversationOpening = undefined; throw error; }
     }
+    if (typeof (extensions as { channelContextContracts?: unknown }).channelContextContracts === "function") {
+      conversations.library.registerStarcoreContracts((extensions as { channelContextContracts: () => readonly StarcoreContextContract[] }).channelContextContracts());
+    }
     conversations.startContext();
     if (!contextService) { contextService = conversations.context; contextService.setHistorySearch(scopedHistory); }
     return conversations;
@@ -288,11 +293,10 @@ export function createStardustServer(options: AppOptions = {}): Server {
           handle=contextService!.forQQ(message);
           const snapshot=await handle.prepare(signal);
           contextMessages=snapshot.messages;
-          if (store.lifecycle && snapshot.selection) modelObserver=contextService!.diagnostics.observe(store.lifecycle,qqKeys(message).conversationId,"qq-bot",snapshot.selection);
+          if (store.library && snapshot.selection) modelObserver=contextService!.libraryDiagnostics.observe(store.library.access,qqKeys(message).conversationId,"qq-bot",snapshot.selection);
         }
         catch (error) {
-          if (store.lifecycle) throw new ModelError(error instanceof Error && error.message==="CONTEXT_TOO_LARGE" ? "CONTEXT_TOO_LARGE" : "CONTEXT_UNAVAILABLE", 503);
-          handle=undefined; logs.write("WARN", "history", "QQ 上下文不可用，使用当前消息。", { code:"CONTEXT_UNAVAILABLE" });
+          throw new ModelError(error instanceof Error && error.message==="CONTEXT_TOO_LARGE" ? "CONTEXT_TOO_LARGE" : "CONTEXT_UNAVAILABLE", 503);
         }
       }
       const deliverAndRecord = async (reply:string, deliverySignal:AbortSignal) => {
@@ -555,45 +559,12 @@ export function createStardustServer(options: AppOptions = {}): Server {
         if (!setup.getInitializationState().initialized) { sendJson(response,403,{error:"SETUP_REQUIRED"}); return; }
         if (!trusted(false) || !isSameOrigin(request) || (request.method !== "GET" && !request.headers.origin)) { sendJson(response,403,{error:"INVALID_ORIGIN"}); return; }
         const store = await openConversations();
-        const lifecycle = store.lifecycle;
-        if (!lifecycle) { sendJson(response,404,{error:"NOT_FOUND"}); return; }
-        if (pathname === "/api/v1/context" && request.method === "GET") {
-          const scope = new URL(request.url ?? "/","http://localhost").searchParams.get("conversation") ?? undefined;
-          if (scope && !/^[a-f0-9-]{36,64}$/.test(scope)) { sendJson(response,400,{error:"INVALID_INPUT"}); return; }
-          const data = lifecycle.overview(scope);
-          if (scope && !data.partitions.some(partition=>partition.id===scope)) { sendJson(response,404,{error:"NOT_FOUND"}); return; }
-          sendJson(response,200,{...data,grants:lifecycle.grants(),runs:store.context.diagnostics.list().filter(run=>!scope || run.conversationId===scope)}); return;
+        if(store.library) {
+          const result=await routeContextLibrary({request,pathname,query:new URL(request.url ?? "/","http://localhost").searchParams,
+            library:store.library,readBody:()=>readSetupBody(request),diagnostics:()=>store.context.libraryDiagnostics.list()});
+          if(result)sendJson(response,result.status,result.body);else sendJson(response,404,{error:"NOT_FOUND"});
+          return;
         }
-        const clearConversation = /^\/api\/v1\/context\/conversations\/([a-f0-9-]{36,64})$/.exec(pathname);
-        if (clearConversation && request.method === "DELETE") {
-          lifecycle.clearConversation(clearConversation[1]!); sendJson(response,200,{ok:true}); return;
-        }
-        if (pathname === "/api/v1/context/service/resume" && request.method === "POST") {
-          lifecycle.resumeService(); sendJson(response,200,{ok:true}); return;
-        }
-        if (pathname === "/api/v1/context/grants" && request.method === "POST") {
-          if (!/^application\/json(?:\s*;|\s*$)/i.test(request.headers["content-type"] ?? "")) { sendJson(response,400,{error:"INVALID_INPUT"}); return; }
-          let body: unknown;
-          try { body=await readSetupBody(request); } catch { sendJson(response,400,{error:"INVALID_INPUT"}); return; }
-          const grant=body as {sourceId?:string;targetId?:string};
-          if (!grant || typeof grant.sourceId!=="string" || typeof grant.targetId!=="string" || Object.keys(grant).sort().join(",")!=="sourceId,targetId") {
-            sendJson(response,400,{error:"INVALID_INPUT"}); return;
-          }
-          sendJson(response,201,lifecycle.grant(grant.sourceId,grant.targetId)); return;
-        }
-        const revoke = /^\/api\/v1\/context\/grants\/([a-f0-9-]{36})$/.exec(pathname);
-        if (revoke && request.method==="DELETE") { lifecycle.revokeGrant(revoke[1]!); sendJson(response,200,{ok:true}); return; }
-        if (pathname === "/api/v1/context/settings" && request.method === "PUT") {
-          if (!/^application\/json(?:\s*;|\s*$)/i.test(request.headers["content-type"] ?? "")) { sendJson(response,400,{error:"INVALID_INPUT"}); return; }
-          let body: unknown;
-          try { body = await readSetupBody(request); } catch { sendJson(response,400,{error:"INVALID_INPUT"}); return; }
-          sendJson(response,200,lifecycle.configure(body)); return;
-        }
-        const sources = /^\/api\/v1\/context\/jobs\/([a-f0-9-]{36})\/sources$/.exec(pathname);
-        if (sources && request.method === "GET") { sendJson(response,200,{sources:lifecycle.sources(sources[1]!)}); return; }
-        const retry = /^\/api\/v1\/context\/jobs\/([a-f0-9-]{36})\/retry$/.exec(pathname);
-        if (retry && request.method === "POST") { lifecycle.retry(retry[1]!); sendJson(response,200,{ok:true}); return; }
-        sendJson(response,404,{error:"NOT_FOUND"});
       } catch (error) {
         const code = error instanceof Error ? error.message : "";
         sendJson(response,code==="INVALID_INPUT"?400:code==="NOT_FOUND"?404:code==="GRANT_EXISTS"?409:500,{error:["INVALID_INPUT","NOT_FOUND","GRANT_EXISTS"].includes(code)?code:"CONTEXT_UNAVAILABLE"});
@@ -608,7 +579,7 @@ export function createStardustServer(options: AppOptions = {}): Server {
         if (!isSameOrigin(request) || (request.method !== "GET" && !request.headers.origin)) { sendJson(response, 403, { error: "INVALID_ORIGIN" }); return; }
         const conversations = await openConversations();
         const store = conversations.globalContext;
-        if (conversations.lifecycle && request.method !== "GET") { sendJson(response,405,{error:"LEGACY_CONTEXT_READ_ONLY"}); return; }
+        if (request.method !== "GET") { sendJson(response,405,{error:"LEGACY_CONTEXT_READ_ONLY"}); return; }
         if (pathname === "/api/v1/global-context/scopes" && request.method === "GET") { sendJson(response,200,{scopes:store.qqScopesForAdministration()});return; }
         const owner=new URL(request.url ?? '/', 'http://localhost').searchParams.get('scope') ?? WEB_CONTEXT_OWNER;
         if(owner==='all' && request.method==='GET') {
@@ -619,14 +590,6 @@ export function createStardustServer(options: AppOptions = {}): Server {
         if(owner!==WEB_CONTEXT_OWNER && !store.qqScopesForAdministration().some(scope=>scope.id===owner)) {sendJson(response,404,{error:'NOT_FOUND'});return;}
         if (pathname === "/api/v1/global-context" && request.method === "GET") { sendJson(response, 200, { owner, entries: store.entries(owner), counts: store.counts(owner), lastCompletedAt: store.lastCompletedAt(owner) }); return; }
         if (pathname === "/api/v1/global-context/jobs" && request.method === "GET") { sendJson(response, 200, { jobs: store.jobs(owner), counts: store.counts(owner) }); return; }
-        if (pathname === "/api/v1/global-context" && request.method === "DELETE") { store.clear(owner); sendJson(response, 200, { ok: true }); return; }
-        const retry = /^\/api\/v1\/global-context\/jobs\/(\d{1,15})\/retry$/.exec(pathname);
-        if (retry && request.method === "POST") {
-          if (!/^application\/json(?:\s*;|\s*$)/i.test(request.headers["content-type"] ?? "")) { sendJson(response, 400, { error: "INVALID_INPUT" }); return; }
-          let body: unknown; try { body = await readSetupBody(request); } catch { sendJson(response, 400, { error: "INVALID_INPUT" }); return; }
-          if (!body || typeof body !== "object" || Array.isArray(body) || Object.keys(body).length) { sendJson(response, 400, { error: "INVALID_INPUT" }); return; }
-          store.retry(owner, Number(retry[1])); sendJson(response, 200, { ok: true }); return;
-        }
         sendJson(response, 404, { error: "NOT_FOUND" });
       } catch (error) {
         const code = error instanceof Error && ["INVALID_INPUT", "JOB_NOT_RETRYABLE"].includes(error.message) ? error.message : "GLOBAL_CONTEXT_FAILED";

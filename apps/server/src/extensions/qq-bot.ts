@@ -25,6 +25,7 @@ export function createQQBotExtension(factory: BotFactory = defaultFactory, diagn
   flow: qqInputDeclaration("1.0.0"),
   manifest: {
     id: "qq-bot", name: "QQ 官方机器人", version: "1.0.0", description: "通过 QQ 开放平台接收私聊和群聊 @消息。", type: "channel",
+    context: { channelId: "qq-bot", displayName: "QQ", scopeStrategy: "conversation" },
     fields: [
       { key: "appId", env: "QQBOT_APP_ID", label: "AppID", sensitive: false, required: true },
       { key: "appSecret", env: "QQBOT_APP_SECRET", label: "AppSecret", sensitive: true, required: true },

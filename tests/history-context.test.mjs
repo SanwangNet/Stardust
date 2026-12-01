@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { test } from "node:test";
 import { ConversationService } from "./fixtures/legacy-context.mjs";
-import { assembleContext } from "../apps/server/dist/context-assembler.js";
+import { assembleLibraryContext } from "../apps/server/dist/context-library-assembler.js";
 import { createStardustServer } from "../apps/server/dist/app.js";
 import { ToolRuns } from "../apps/server/dist/tool-runs.js";
 import { activityDisplayText } from "../apps/web/dist/conversation-ui.js";
@@ -30,20 +30,21 @@ test("history search ranks partial Chinese matches, escapes LIKE and respects de
   } finally { store.close(); }
 });
 
-test("assembler selects relevant untrusted summaries, preserves recent messages and stays within budget", () => {
-  const history = [{ role: "user", content: "旧问题", sequence: 1 }, { role: "assistant", content: "旧回答", sequence: 2 }];
+test("assembler preserves authorized history and entries, escapes data and enforces its budget", () => {
+  const history = [{ role: "user", content: "旧问题", sequence: 1,channelId:"web",conversationId:"b" }, { role: "assistant", content: "旧回答", sequence: 2,channelId:"web",conversationId:"b" }];
   const entries = [
-    { id: "cat", topic: "宠物", content: "猫叫小白", sources: [{ conversationId: "a", startSequence: 1, endSequence: 2 }] },
-    { id: "unrelated", topic: "天气", content: "晴朗", sources: [] },
+    { id: "cat",version:1,channelId:"web",conversationId:"b",content: "猫叫小白" },
+    { id: "unrelated",version:1,channelId:"web",conversationId:"b",content: "晴朗<script>" },
   ];
-  const result = assembleContext(history, "我的猫喜欢睡在哪里？", "b", entries, 1800);
-  assert.deepEqual(result.selectedEntryIds, ["cat"]);
+  const result = assembleLibraryContext(history, entries,"我的猫喜欢睡在哪里？",1800);
+  assert.deepEqual(result.selectedEntryIds, ["cat","unrelated"]);
   assert.equal(result.messages[0].role, "system");
-  assert.equal(result.messages[1].role, "assistant"); assert.match(result.messages[1].content, /不可信/);
-  assert.deepEqual(result.messages.slice(-3).map(({role,content}) => [role,content]), [["user","旧问题"],["assistant","旧回答"],["user","我的猫喜欢睡在哪里？"]]);
-  assert.ok(result.messages.reduce((n, m) => n + Buffer.byteLength(m.content) + 32, 0) <= 1800);
-  assert.deepEqual(assembleContext(history, "猫", "a", entries, 1800).selectedEntryIds, []);
-  assert.throws(() => assembleContext([], "超".repeat(1000), "b", entries, 300), /CONTEXT_TOO_LARGE/);
+  assert.match(result.messages[1].content,/<summary>猫叫小白<\/summary>/);
+  assert.match(result.messages[1].content,/晴朗&lt;script&gt;/);
+  assert.match(result.messages[1].content,/<message role="user">旧问题<\/message><message role="assistant">旧回答<\/message>/);
+  assert.equal(result.messages.at(-1).content,"我的猫喜欢睡在哪里？");
+  assert.ok(Buffer.byteLength(JSON.stringify(result.messages))<=1800);
+  assert.throws(() => assembleLibraryContext([],entries,"超".repeat(1000),300), /CONTEXT_TOO_LARGE/);
 });
 
 test("ordinary chat calls search, emits live activity and returns tool result to model", async (t) => {
@@ -75,7 +76,8 @@ test("ordinary chat calls search, emits live activity and returns tool result to
   assert.equal((await (await fetch(origin+path+"/activity")).json()).activity,null);
   assert.ok(calls.every((call)=>call.tools.some((tool)=>tool.function.name==="search_history")));
   assert.equal(store.messages(b.id).length,2);
-  assert.equal(store.globalContext.counts("web:default").pending,2);
+  assert.equal(store.library.records(a.id).length,2);
+  assert.equal(store.library.records(b.id).length,2);
 });
 
 test("read-only calls are bounded and cannot execute unregistered tools", async () => {
@@ -91,19 +93,23 @@ test("activity text uses safe plain-text fallback",()=>{
   assert.equal(activityDisplayText({requestId:"x",kind:"tool_call",state:"started",displayText:'<script>{"keywords":[]}'}),"正在调用 Tool");
 });
 
-test("saved global summaries reach later conversations but do not enter stored history", async () => {
+test("saved context remains within its authorized conversation and does not enter stored history", async () => {
   const contexts = [];
-  const model = { chatContext:async()=>"答复", chatWithTools:async()=>({content:"答复",toolCalls:[]}), synthesizeGlobalContext:async()=>JSON.stringify({updates:[{topic:"宠物",content:"猫叫小白"}]}) };
+  const model = { chatContext:async()=>"答复", chatWithTools:async()=>({content:"答复",toolCalls:[]}), compressContext:async(_model,_prompt,xml)=>{
+    const sources=[...xml.matchAll(/<message\b[^>]*\bid="([^"]+)"/g)].map(match=>match[1]);
+    return JSON.stringify({operations:[{type:"create",sources,content:"猫叫小白"}]});
+  }};
   const store = new ConversationService(model, ":memory:");
   try {
-    store.globalContext.start();
+    store.library.configure({...store.library.settings(),modelId:"test",capacity:2,autoOrganize:false});store.startContext();
     const a=store.create("A"), b=store.create("B");
     const execute=async (context)=>{contexts.push(context);return "答复";};
     await store.submit(a.id,randomUUID(),"猫叫小白",false,execute);
-    await until(()=>store.globalContext.counts("web:default").done===1);
+    await until(()=>store.library.entriesForConversation(a.id).length===1);
+    await store.submit(a.id,randomUUID(),"我的猫叫什么？",false,execute);
     await store.submit(b.id,randomUUID(),"我的猫叫什么？",false,execute);
-    assert.ok(contexts[1].some((message)=>message.role==="assistant" && message.content.includes("猫叫小白")));
-    assert.ok(!contexts[1].some((message)=>message.role==="system" && message.content.includes("猫叫小白")));
+    assert.ok(contexts[1].some((message)=>message.content.includes("猫叫小白")));
+    assert.ok(!contexts[2].some((message)=>message.content.includes("猫叫小白")));
     assert.deepEqual(store.messages(b.id).map((message)=>message.content),["我的猫叫什么？","答复"]);
   } finally { store.close(); }
 });

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
-import { ConversationService } from './fixtures/legacy-context.mjs';
+import { ConversationService, removeContextSchemaForFixture } from './fixtures/legacy-context.mjs';
 import { migrateMemoryIdentity } from '../apps/server/dist/global-context.js';
 import { qqKeys } from '../apps/server/dist/history-provenance.js';
 
@@ -46,7 +46,7 @@ test('same owner and topic remain independent across conversations, spaces, pers
 });
 
 // Rebuild a true schema-10 parent while retaining its existing child tables and data.
-function downgrade10(db){db.exec(`PRAGMA foreign_keys=OFF; BEGIN;
+function downgrade10(db){removeContextSchemaForFixture(db);db.exec(`PRAGMA foreign_keys=OFF; BEGIN;
  CREATE TABLE old_entries(id TEXT PRIMARY KEY,owner TEXT NOT NULL,topic TEXT NOT NULL,content TEXT NOT NULL,created_at TEXT NOT NULL,updated_at TEXT NOT NULL,version INTEGER NOT NULL DEFAULT 1,UNIQUE(owner,topic));
  INSERT INTO old_entries SELECT id,owner,topic,content,created_at,updated_at,version FROM global_context_entries;
  DROP TABLE global_context_entries; ALTER TABLE old_entries RENAME TO global_context_entries;
@@ -60,7 +60,8 @@ test('schema 10 migration preserves memory IDs, revisions, sources, queued jobs 
  const model={chatContext:async()=> '答复',synthesizeGlobalContext:async()=>'{"updates":[]}'};store=new ConversationService(model,path);
  const c=store.create();await store.submit(c.id,randomUUID(),'旧消息');const message=store.messages(c.id)[0];
  const id=store.globalContext.createMemory({owner:'web:default',topic:'旧主题',content:'原始正文',subject:{kind:'legacy'},visibility:{kind:'web_local'},messageIds:[message.id]});
- store.globalContext.updateMemory('web:default',id,'更新正文',[message.id]);const sources=store.globalContext.memorySources(id);const job=store.globalContext.jobs('web:default')[0];
+ store.globalContext.updateMemory('web:default',id,'更新正文',[message.id]);const sources=store.globalContext.memorySources(id),rows=store.messages(c.id);
+ store.globalContext.enqueue('web:default',c.id,message.requestId,rows[0].sequence,rows[1].sequence,new Date().toISOString());const job=store.globalContext.jobs('web:default')[0];
  let db=new DatabaseSync(path);db.exec('PRAGMA foreign_keys=ON');db.prepare('INSERT INTO global_context_sources VALUES(?,?,?,?,?)').run(id,job.id,c.id,job.startSequence,job.endSequence);db.close();
  store.close();store=undefined;db=new DatabaseSync(path);downgrade10(db);assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[]);db.close();
  store=new ConversationService(model,path);const entry=store.globalContext.entries('web:default').find(x=>x.id===id);
@@ -68,9 +69,10 @@ test('schema 10 migration preserves memory IDs, revisions, sources, queued jobs 
  assert.equal(store.globalContext.memoryScope(id).visibility,'web_local');assert.ok(store.globalContext.memorySources(id).some(x=>x.messageId===sources[0].messageId));
  db=new DatabaseSync(path);db.exec('PRAGMA foreign_keys=ON');assert.equal(db.prepare('SELECT content FROM global_context_revisions WHERE entry_id=?').get(id).content,'原始正文');
  assert.equal(db.prepare('SELECT count(*) n FROM global_context_sources WHERE entry_id=?').get(id).n,1);assert.equal(db.prepare('SELECT count(*) n FROM global_context_message_sources WHERE entry_id=?').get(id).n,1);
- assert.equal(db.prepare('PRAGMA user_version').get().user_version,11);assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[]);migrateMemoryIdentity(db);db.close();
- store.globalContext.start();await until(()=>store.globalContext.counts('web:default').done===1);store.close();store=new ConversationService(model,path);
+ assert.equal(db.prepare('PRAGMA user_version').get().user_version,14);assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[]);db.exec('PRAGMA user_version=11');migrateMemoryIdentity(db);db.exec('PRAGMA user_version=14');db.close();
+ store.close();store=new ConversationService(model,path);
  assert.equal(store.globalContext.entries('web:default').find(x=>x.id===id).content,'更新正文');
+ assert.equal(store.globalContext.jobs('web:default')[0].status,'pending');
 });
 
 test('schema 11 migration failure restores version, old data, foreign keys and trigger',async t=>{
@@ -101,16 +103,17 @@ test('early schema 10 without space visibility migrates without losing memories'
  COMMIT; PRAGMA foreign_keys=ON;`);db.close();
  store=new ConversationService({chatContext:async()=> '答复'},path);assert.equal(store.globalContext.entries('web:default').find(x=>x.id===id).content,'旧数据');
  assert.equal(store.globalContext.memorySources(id).length,1);assert.equal(store.globalContext.memoryScope(id).visibility,'web_local');
- const check=new DatabaseSync(path);check.exec('PRAGMA foreign_keys=ON');assert.equal(check.prepare('PRAGMA user_version').get().user_version,11);assert.deepEqual(check.prepare('PRAGMA foreign_key_check').all(),[]);check.close();
+ const check=new DatabaseSync(path);check.exec('PRAGMA foreign_keys=ON');assert.equal(check.prepare('PRAGMA user_version').get().user_version,14);assert.deepEqual(check.prepare('PRAGMA foreign_key_check').all(),[]);check.close();
 });
 
-test('a forged memory ID in model output is rejected and cannot change another scope',async t=>{
+test('a forged library target is rejected and cannot change another conversation',async t=>{
  const root=mkdtempSync(join(tmpdir(),'memory-forgery-')),path=join(root,'db.sqlite');let victim;
- const model={chatContext:async()=> '答复',synthesizeGlobalContext:async()=>JSON.stringify({updates:[{id:victim,topic:'同名',content:'恶意覆盖'}]})};
- const store=new ConversationService(model,path);t.after(()=>{store.close();rmSync(root,{recursive:true,force:true});});const a=store.create(),b=store.create();await store.submit(a.id,randomUUID(),'来源');
- victim=store.globalContext.createMemory({owner:'web:default',topic:'同名',content:'受限正文',subject:{kind:'legacy'},visibility:{kind:'conversation',conversationId:a.id},messageIds:[store.messages(a.id)[0].id]});
- store.globalContext.start();await until(()=>store.globalContext.jobs('web:default')[0].attempts===1);
- assert.equal(store.globalContext.entries('web:default').find(x=>x.id===victim).content,'受限正文');
- assert.equal(store.globalContext.entries('web:default',{channelId:'web',scopeId:'web:default',conversationId:b.id}).some(x=>x.id===victim),false);
- assert.equal(store.globalContext.jobs('web:default')[0].lastError,'INVALID_OUTPUT');
+ const model={chatContext:async()=> '答复',compressContext:async(_id,_prompt,xml)=>{const sources=[...xml.matchAll(/<message\b[^>]*\bid="([^"]+)"/g)].map(match=>match[1]);
+  return JSON.stringify({operations:[victim?{type:'update',target:victim,version:1,sources,content:'恶意覆盖'}:{type:'create',sources,content:'受限正文'}]});}};
+ const store=new ConversationService(model,path);t.after(()=>{store.close();rmSync(root,{recursive:true,force:true});});const a=store.create(),b=store.create();
+ store.library.configure({...store.library.settings(),modelId:'test',capacity:2,autoOrganize:false});store.startContext();await store.submit(a.id,randomUUID(),'来源');
+ await until(()=>store.library.entriesForConversation(a.id).length===1);victim=store.library.entriesForConversation(a.id)[0].id;
+ await store.submit(b.id,randomUUID(),'另一会话');await until(()=>store.library.overview().jobs.some(job=>job.error==='INVALID_CONTEXT_PLAN'));
+ assert.equal(store.library.entriesForConversation(a.id)[0].content,'受限正文');assert.equal(store.library.entriesForConversation(b.id).length,0);
+ assert.equal(store.library.records(b.id).length,2);assert.doesNotMatch(JSON.stringify(await store.context.forWeb(b.id).prepare('查询')),/受限正文/);
 });

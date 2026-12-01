@@ -82,7 +82,7 @@ test("agent prompt, Web prompt, tool settings and channel scope persist across r
   await store.submit(privateWeb.id,randomUUID(),"私人猫秘密");
   assert.throws(()=>store.getWeb(privateWeb.id),/NOT_FOUND/);
   assert.ok(!store.searchHistory({keywords:["秘密"]}).some(item=>item.conversationId===privateWeb.id));
-  assert.equal(store.globalContext.jobs("web:default").length,1);
+  assert.equal(store.library.records(a.id).length,2);
   store.close();store=new ConversationService(fakeModel,path);
   assert.equal(store.agent.settings().agentPrompt,"共同的星尘身份");assert.equal(store.agent.settings().webPrompt,"Web 特定说明");assert.equal(store.agent.toolAllowed("search_history"),false);
   store.agent.update({agentPrompt:null,webPrompt:null,tool:{name:"search_history",enabled:true}},["search_history"]);

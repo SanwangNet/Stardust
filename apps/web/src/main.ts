@@ -3,7 +3,7 @@ import { formatModelError, noModelResponseMessage } from "./model-errors.js";
 import { classifyModelName, isCompactModel } from "./model-classification.js";
 import { initializeConversationUI } from "./conversation-ui.js";
 import { initializePeopleUI } from "./people-ui.js";
-import { initializeGlobalContextUI } from "./global-context-ui.js";
+import { initializeContextLibraryUI } from "./context-library-ui.js";
 import { initializeFlowBoard } from "./flow-board.js";
 import { categoryForNavigation, deferredNavigationOrigin, usesRootPageTransition, waitsForExtensionRoutes } from "./navigation-transition.js";
 import { createNavigationDiagnostics } from "./navigation-diagnostics.js";
@@ -70,7 +70,7 @@ const pageDescriptions: Record<string, string> = {
   "/model/people": "管理 Stardust 已观察到的人物、平台身份及交流空间。",
   "/model/flow": "查看星尘当前的渠道、上下文与工具关系。",
   "/settings/agent": "设置星尘在各渠道共享的主体提示词。",
-  "/model/context": "查看各渠道的短期活跃记录与长期压缩状态。",
+  "/model/context": "查看各渠道的短期上下文、上下文域与长期上下文库状态。",
   "/model/service/config": "连接模型，调整请求方式与访问凭证。",
   "/model/service/test": "确认当前模型配置可以正常响应。",
   "/model/logs": "观察服务、模型与扩展的实时运行记录。",
@@ -1437,7 +1437,7 @@ modelTest.addEventListener("click", () => {
 });
 initializeConversationUI();
 initializePeopleUI();
-initializeGlobalContextUI();
+initializeContextLibraryUI();
 initializeFlowBoard();
 
 type ExtensionFieldView = { key: string; label: string; sensitive: boolean; required: boolean; configured: boolean; value?: string };

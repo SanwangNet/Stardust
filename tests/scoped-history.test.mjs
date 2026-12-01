@@ -60,16 +60,14 @@ test("person reassignment, split, merge and undo never expand the source",async 
 test("real QQ tool run binds search to admitted source and returns it to the same model",async t=>{
  const root=await mkdtemp(join(tmpdir(),"scoped-agent-")), handlers=new Map(), turns=[], sent=[]; let finish;
  const bot={on(n,fn){handlers.set(n,fn)},start(){handlers.get("ready")();return new Promise(r=>finish=r)},stop(){finish?.()},async sendText(target,content){sent.push({target,content});return {id:"sent"}},emit(e){return handlers.get("message")({},e)}};
- const model={async chatContext(){return "普通回复"},async chatWithTools(messages,tools){turns.push(structuredClone({messages,tools})); if(messages.at(-1).role==="tool") return {content:"已查询",toolCalls:[]}; return {content:"",toolCalls:[{id:"lookup",name:"search_history",arguments:JSON.stringify({keywords:["考试"]})}]};},async compressContext(){return '{"decision":"compress","content":"复习安排"}'}};
+ const model={async chatContext(){return "普通回复"},async chatWithTools(messages,tools){turns.push(structuredClone({messages,tools})); if(messages.at(-1).role==="tool") return {content:"已查询",toolCalls:[]}; return {content:"",toolCalls:[{id:"lookup",name:"search_history",arguments:JSON.stringify({keywords:["考试"]})}]};},async compressContext(_id,_prompt,xml){const sources=[...xml.matchAll(/<message\b[^>]*\bid="([^"]+)"/g)].map(match=>match[1]);return JSON.stringify({operations:[{type:"create",sources,content:"复习安排"}]});}};
  const manager=new ExtensionManager(root,model,[createQQBotExtension(async()=>bot)],new LogService(100,()=>{})), store=new ConversationService(model,join(root,"db.sqlite"));
  const a=event("group-a","user-a","old-a","考试 群A内容"), b=event("group-b","user-a","old-b","考试 群B秘密"); a.identityAccountId=b.identityAccountId="123"; store.recordQQ(a);store.recordQQ(b);
  const first=event("group-a","user-a","before","早期讨论");first.identityAccountId="123";store.recordQQ(first);
- const compression={modelId:"compress",prompt:"",threshold:4,maxLevel:2};
- store.lifecycle.registerChannel({channelId:"qq-bot",capacity:2});
- store.lifecycle.configure(compression);store.startContext();
- for(let i=0;i<300&&!store.lifecycle.blocks(qqKeys(a).conversationId).length;i++)await new Promise(r=>setTimeout(r,10));
- assert.equal(store.lifecycle.blocks(qqKeys(a).conversationId).length,1);
- store.lifecycle.configure({...compression,modelId:""});
+ store.library.configure({...store.library.settings(),capacity:2,modelId:"compress",autoOrganize:false});store.startContext();
+ for(let i=0;i<300&&!store.library.entriesForConversation(qqKeys(a).conversationId).length;i++)await new Promise(r=>setTimeout(r,10));
+ assert.equal(store.library.entriesForConversation(qqKeys(a).conversationId).length,1);
+ store.library.configure({...store.library.settings(),modelId:""});
  for(let i=0;i<50;i++){const filler=event("group-a","user-a",`filler-${i}`,`近期消息 ${i}`);filler.identityAccountId="123";store.recordQQ(filler);}
  const server=createStardustServer({setupService:{getInitializationState:()=>({initialized:true})},extensionManager:manager,modelService:model,conversationService:store,qqToolCalling:{enabled:true,policy:{group:["search_history"],groups:["group-a"],groupSenders:["user-a"]}}});
  server.listen(0,"127.0.0.1"); await once(server,"listening"); await manager.install("qq-bot"); await manager.saveConfig("qq-bot",{appId:"123",appSecret:"mock-secret"}); await manager.enable("qq-bot");

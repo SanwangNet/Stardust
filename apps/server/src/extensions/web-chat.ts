@@ -6,6 +6,7 @@ export const webChatExtension: ExtensionPackage = {
   flow: webContextDeclaration("1.0.0"),
   manifest: {
     id: "web-chat", name: "Web 对话", version: "1.0.0", type: "channel", builtin: true,
+    context: { channelId: "web", displayName: "Web" },
     description: "通过 Web 与星尘对话。内置星核，不可卸载。", fields: [],
     managementPages: [
       { pageId: "prompt", pageKind: "web-prompt", title: "提示词", description: "配置 Web 渠道的提示词。" },

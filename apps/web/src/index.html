@@ -32,7 +32,7 @@
             <div class="page-heading-actions">
               <button type="button" id="refresh-button" class="refresh-button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 7v5h-5"/><path d="M4 17v-5h5"/><path d="M6.1 9a7 7 0 0 1 12-1.8L20 12M4 12l1.9 2.8A7 7 0 0 0 18 15"/></svg><span id="refresh-label">刷新状态</span></button>
               <div id="context-header-actions" class="context-header-actions" hidden>
-                <button class="setup-secondary context-header-btn" type="button" data-context-open="context-settings-dialog">压缩设置</button>
+                <button class="setup-secondary context-header-btn" type="button" data-context-open="context-settings-dialog">上下文设置</button>
                 <button id="global-refresh" class="setup-primary context-header-btn" type="button">刷新</button>
               </div>
             </div>
@@ -70,9 +70,9 @@
 
           <section class="nav-page content-section context-page" data-page="/model/context" hidden>
             <div class="global-context-panel" id="global-content">
-              <p id="global-feedback" class="context-feedback" role="status" aria-live="polite">正在读取上下文…</p>
+              <p id="global-feedback" class="context-feedback" role="status" aria-live="polite"></p>
 
-              <section id="context-service-banner" class="context-service-banner" data-tone="warn" aria-label="压缩服务提示" hidden>
+              <section id="context-service-banner" class="context-service-banner" data-tone="warn" aria-label="上下文服务提示" hidden>
                 <div class="context-banner-lead">
                   <svg class="context-banner-icon" viewBox="0 0 24 24" aria-hidden="true">
                     <path d="M12 3.5L21 19.5H3L12 3.5Z"/>
@@ -85,9 +85,9 @@
                   </div>
                 </div>
                 <div class="context-banner-actions">
-                  <button id="context-service-resume" type="button" class="setup-primary" hidden>恢复压缩服务</button>
+                  <button id="context-service-resume" type="button" class="setup-primary" hidden>恢复综合服务</button>
                   <a id="context-banner-model-link" class="setup-secondary" href="#/model/service/config" hidden>检查模型服务</a>
-                  <button id="context-banner-settings" type="button" class="setup-primary" data-context-open="context-settings-dialog">设置压缩模型</button>
+                  <button id="context-banner-settings" type="button" class="setup-primary" data-context-open="context-settings-dialog">设置上下文模型</button>
                 </div>
               </section>
 
@@ -97,7 +97,7 @@
                 <div class="context-section-heading">
                   <div class="context-section-copy">
                     <h2>渠道上下文</h2>
-                    <p>各渠道独立计算短期容量，点击会话可查看当前活跃消息。</p>
+                    <p>按渠道聚合短期容量与长期上下文库；声明细分策略的星核在渠道内独立管理各上下文域。</p>
                   </div>
                 </div>
                 <div id="global-channels" class="context-channels" data-layout="empty"></div>
@@ -107,16 +107,16 @@
                 <div class="context-section-heading">
                   <div class="context-section-copy">
                     <h2>长期上下文</h2>
-                    <p>选择层级查看压缩块与来源。</p>
+                    <p>持续演化的长期经历集合；支持按渠道或上下文域查看正文、人物引用、版本历史并追溯原始来源。</p>
                   </div>
                 </div>
                 <div id="global-entries" class="context-levels"></div>
-                <p id="context-top-note" class="context-top-note" hidden></p>
               </section>
+
               <section class="context-section context-tasks-section" aria-labelledby="context-tasks-title">
                 <div class="context-section-heading">
                   <div class="context-section-copy">
-                    <h2 id="context-tasks-title">压缩任务</h2>
+                    <h2 id="context-tasks-title">综合与整理任务</h2>
                     <p id="context-jobs-summary" class="context-jobs-summary">当前没有进行中或异常的任务</p>
                   </div>
                   <button id="context-show-completed" class="context-text-btn" type="button" hidden>查看已完成任务</button>
@@ -129,7 +129,7 @@
               <dialog id="context-settings-dialog" class="context-dialog" aria-labelledby="context-settings-title">
                 <header class="context-dialog-head">
                   <div>
-                    <h2 id="context-settings-title">压缩设置</h2>
+                    <h2 id="context-settings-title">上下文设置</h2>
                     <p id="context-configured" class="context-note"></p>
                   </div>
                   <button class="setup-secondary" type="button" data-context-close>关闭</button>
@@ -137,34 +137,39 @@
                 <div class="context-dialog-body">
                   <form id="context-settings" class="context-settings-form">
                     <div class="context-form-section">
-                      <h3>压缩模型与提示词</h3>
+                      <h3>上下文模型与提示词</h3>
                       <div class="context-field">
-                        <label for="context-model">压缩模型（留空暂停自动压缩）</label>
+                        <label for="context-model">综合与整理模型（留空暂停自动任务）</label>
                         <div class="context-input-row">
-                          <input id="context-model" list="context-model-list" maxlength="256" placeholder="输入模型名称，留空则暂停压缩">
+                          <input id="context-model" name="modelId" list="context-model-list" maxlength="256" placeholder="输入模型名称，留空则暂停自动综合与整理">
                           <datalist id="context-model-list"></datalist>
                           <button id="context-load-models" class="setup-secondary" type="button">读取可用模型</button>
                         </div>
                       </div>
-                      <label class="model-check context-check-row"><input id="context-stream" type="checkbox"><span>启用流式请求<small>以流式方式接收模型压缩结果，减少长文本等待超时。</small></span></label>
+                      <label class="model-check context-check-row"><input id="context-stream" name="stream" type="checkbox"><span>启用流式请求<small>以流式方式接收综合与整理结果，减少长文本等待超时。</small></span></label>
                       <div class="context-field">
-                        <label for="context-prompt">补充压缩提示词</label>
-                        <textarea id="context-prompt" rows="3" placeholder="可选：补充希望保留的信息重点或术语约定"></textarea>
+                        <label for="context-synthesis-prompt">综合补充提示词</label>
+                        <textarea id="context-synthesis-prompt" name="synthesisPrompt" rows="3" placeholder="可选：补充短期综合希望保留的信息重点或术语约定"></textarea>
+                      </div>
+                      <div class="context-field">
+                        <label for="context-organize-prompt">整理补充提示词</label>
+                        <textarea id="context-organize-prompt" name="organizePrompt" rows="3" placeholder="可选：补充长期整理合并、精简或遗忘时的偏好说明"></textarea>
                       </div>
                     </div>
 
                     <div class="context-form-section">
-                      <h3>层级合并规则</h3>
+                      <h3>默认容量与长期整理</h3>
                       <div class="context-field-grid is-two">
                         <div class="context-field">
-                          <label for="context-threshold">单层合并阈值（2–32 块）</label>
-                          <input id="context-threshold" type="number" min="2" max="32" required>
+                          <label for="context-capacity">默认短期容量（1–200 条）</label>
+                          <input id="context-capacity" name="capacity" type="number" min="1" max="200" required>
                         </div>
                         <div class="context-field">
-                          <label for="context-level">最高压缩层级（L1–L4）</label>
-                          <input id="context-level" type="number" min="1" max="4" required>
+                          <label for="context-organize-threshold">默认长期整理阈值（UTF-8 字节）</label>
+                          <input id="context-organize-threshold" name="organizeThreshold" type="number" min="1" max="10000000" required>
                         </div>
                       </div>
+                      <label class="model-check context-check-row"><input id="context-auto-organize" name="autoOrganize" type="checkbox"><span>自动整理长期上下文<small>当长期上下文体积达到整理阈值时，自动精简、合并或遗忘冗余经历。</small></span></label>
                     </div>
 
                     <details class="context-form-advanced">
@@ -172,27 +177,27 @@
                       <div class="context-field-grid is-three">
                         <div class="context-field">
                           <label for="context-min-records">最少记录数</label>
-                          <input id="context-min-records" type="number" min="2" max="50" required>
+                          <input id="context-min-records" name="minRecords" type="number" min="1" max="200" required>
                         </div>
                         <div class="context-field">
                           <label for="context-max-records">单批最多记录数</label>
-                          <input id="context-max-records" type="number" min="2" max="200" required>
+                          <input id="context-max-records" name="maxRecords" type="number" min="1" max="200" required>
                         </div>
                         <div class="context-field">
                           <label for="context-min-bytes">最少正文字节</label>
-                          <input id="context-min-bytes" type="number" min="0" max="64000" required>
+                          <input id="context-min-bytes" name="minBytes" type="number" min="0" max="200000" required>
                         </div>
                         <div class="context-field">
                           <label for="context-max-input">单批输入上限（字节）</label>
-                          <input id="context-max-input" type="number" min="4096" max="200000" required>
+                          <input id="context-max-input" name="maxInputBytes" type="number" min="4096" max="200000" required>
                         </div>
                         <div class="context-field">
                           <label for="context-max-wait">最长等待（秒）</label>
-                          <input id="context-max-wait" type="number" min="1" step="0.001" max="86400" required>
+                          <input id="context-max-wait" name="maxWaitMs" type="number" min="1" step="0.001" max="86400" required>
                         </div>
                         <div class="context-field">
                           <label for="context-max-gap">分段间隔（秒）</label>
-                          <input id="context-max-gap" type="number" min="1" step="0.001" max="604800" required>
+                          <input id="context-max-gap" name="maxGapMs" type="number" min="1" step="0.001" max="604800" required>
                         </div>
                       </div>
                     </details>

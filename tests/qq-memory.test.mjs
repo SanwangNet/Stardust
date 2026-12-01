@@ -1,77 +1,79 @@
-import assert from 'node:assert/strict';
-import { test } from 'node:test';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
-import { randomUUID } from 'node:crypto';
-import { ConversationService } from './fixtures/legacy-context.mjs';
-import { qqKeys } from '../apps/server/dist/history-provenance.js';
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { randomUUID } from "node:crypto";
+import { ConversationService } from "../apps/server/dist/conversation.js";
+import { qqKeys } from "../apps/server/dist/history-provenance.js";
 
-const event=(id,conversation='group-a',sender='alice',account='bot',type='group')=>({channelId:'qq-bot',identityAccountId:account,conversationType:type,conversationId:conversation,senderId:sender,messageId:id,content:`事实 ${id}`,timestamp:new Date().toISOString()});
-async function until(fn){for(let i=0;i<500;i++){if(fn())return;await new Promise(r=>setTimeout(r,10));}throw Error('timeout');}
+const event=(id,conversation="group-a",sender="alice",account="bot-secret",type="group")=>({channelId:"qq-bot",identityAccountId:account,conversationType:type,conversationId:conversation,senderId:sender,messageId:id,content:`事实 ${id}`,timestamp:new Date().toISOString()});
+const until=async fn=>{for(let i=0;i<500;i++){const value=fn();if(value)return value;await new Promise(r=>setTimeout(r,20));}assert.fail("condition not reached");};
+const plan=xml=>{const sources=[...xml.matchAll(/<message\b[^>]*\bid="([^"]+)"/g)].map(match=>match[1]),target=/<summary id="([^"]+)" version="(\d+)"/.exec(xml);return JSON.stringify({operations:[target?{type:"update",target:target[1],version:Number(target[2]),sources,content:"更新经历"}:{type:"create",sources,content:"原有经历"}]});};
+const configure=store=>{store.library.configure({...store.library.settings(),modelId:"test",capacity:2,autoOrganize:false});store.startContext();};
 
-test('QQ delivered turns are deduplicated, scoped, attributed and revised',async t=>{
- const inputs=[];const model={chatContext:async()=>'',synthesizeGlobalContext:async(_s,input)=>{inputs.push(JSON.parse(input));return JSON.stringify({updates:[{topic:'事实',content:`版本 ${inputs.length}`}]});}};
- const store=new ConversationService(model,':memory:');t.after(()=>store.close());store.globalContext.start();
- const a=event('one'),owner=qqKeys(a).conversationId,h=store.context.forQQ(a);
- await h.prepare();await h.saveReply('答复','pending');assert.equal(store.globalContext.jobs(owner).length,0);
- await h.saveReply('答复','complete');await until(()=>store.globalContext.counts(owner).done===1);
- await h.saveReply('答复','complete');assert.equal(store.globalContext.jobs(owner).length,1);
- const first=store.globalContext.entries(owner)[0];assert.equal(store.globalContext.memoryScope(first.id).visibilityConversationId,owner);
- const b=event('two','group-a','bob');await store.context.forQQ(b).saveReply('答复二','complete');await until(()=>store.globalContext.counts(owner).done===2);
- const updated=store.globalContext.entries(owner)[0];assert.equal(updated.id,first.id);assert.equal(updated.version,2);
- const sources=store.globalContext.memorySources(first.id);assert.deepEqual(sources.map(x=>x.role),['user','assistant','user','assistant']);assert.deepEqual(sources.filter(x=>x.role==='user').map(x=>x.senderKey),['alice','bob']);
- assert.equal(JSON.parse(sources[1].eventKey)[1],'one');assert.match(inputs[1].turn[0].senderKey,/^成员-[0-9a-f]{16}$/);assert.match(inputs[1].priorSources.find(x=>x.role==='user').senderKey,/^成员-[0-9a-f]{16}$/);assert.notEqual(inputs[1].turn[0].senderKey,inputs[1].priorSources.find(x=>x.role==='user').senderKey);
- for(const other of [event('three','group-b'),event('four','group-a','alice','other'),event('five','private-a','alice','bot','private')]) {await store.context.forQQ(other).saveReply('答复','complete');await until(()=>store.globalContext.counts(qqKeys(other).conversationId).done===1);assert.equal(store.globalContext.entries(qqKeys(other).conversationId).length,1);}
- assert.equal(store.globalContext.entries('web:default').length,0);
- for(const status of ['pending','failed','unknown']) {const msg=event(status);await store.context.forQQ(msg).saveReply('不可用',status);}assert.equal(store.globalContext.jobs(owner).length,2);
+test("QQ delivered turns are deduplicated, scoped, attributed and revised",async t=>{
+ const inputs=[],store=new ConversationService({chatContext:async()=>"",compressContext:async(_id,_prompt,xml)=>{inputs.push(xml);return plan(xml);}},":memory:");t.after(()=>store.close());configure(store);
+ const a=event("one"),owner=qqKeys(a).conversationId,h=store.context.forQQ(a);await h.prepare();await h.saveReply("答复","pending");assert.equal(store.library.records(owner).length,1);
+ await h.saveReply("答复","complete");const first=await until(()=>store.library.entriesForConversation(owner)[0]);await h.saveReply("答复","complete");assert.equal(store.library.entriesForConversation(owner).length,1);
+ const b=event("two","group-a","bob");await store.context.forQQ(b).saveReply("答复二","complete");const updated=await until(()=>{const entry=store.library.entriesForConversation(owner)[0];return entry?.version===2&&entry;});
+ assert.equal(updated.id,first.id);const sources=store.library.entrySources(first.id);assert.deepEqual(sources.map(x=>x.role),["user","assistant","user","assistant"]);assert.notEqual(sources[0].sender,sources[2].sender);assert.doesNotMatch(JSON.stringify(inputs),/alice|bob|group-a|bot-secret/);
+ for(const other of [event("three","group-b"),event("four","group-a","alice","other"),event("five","private-a","alice","bot","private")]){await store.context.forQQ(other).saveReply("答复","complete");await until(()=>store.library.entriesForConversation(qqKeys(other).conversationId).length===1);}
+ const web=store.create();assert.doesNotMatch(JSON.stringify(await store.context.forWeb(web.id).prepare("查询")),/原有经历|更新经历/);
+ for(const status of ["pending","failed"]) {const msg=event(status);await store.context.forQQ(msg).saveReply("不可用",status);assert.ok(!store.library.records(owner).some(record=>record.content==="不可用"));}
 });
 
-test('file worker persists jobs before wake, and pending jobs resume after restart',async t=>{
- const dir=mkdtempSync(join(tmpdir(),'qq-memory-')),path=join(dir,'db.sqlite');let store; t.after(()=>{store?.close();rmSync(dir,{recursive:true,force:true});});
- const m=event('restart');store=new ConversationService({chatContext:async()=>''},path);await store.context.forQQ(m).saveReply('答复','complete');const owner=qqKeys(m).conversationId;assert.equal(store.globalContext.counts(owner).pending,1);store.close();
- store=new ConversationService({chatContext:async()=>'',synthesizeGlobalContext:async()=>JSON.stringify({updates:[{topic:'事实',content:'持久'}]})},path);store.globalContext.start();await until(()=>store.globalContext.counts(owner).done===1);assert.equal(store.globalContext.entries(owner)[0].content,'持久');
+test("file-backed raw records are synthesized after restart without loss",async t=>{
+ const dir=mkdtempSync(join(tmpdir(),"qq-context-restart-")),path=join(dir,"db.sqlite");let store;t.after(()=>{store?.close();rmSync(dir,{recursive:true,force:true});});
+ const msg=event("restart");store=new ConversationService({chatContext:async()=>""},path);await store.context.forQQ(msg).saveReply("答复","complete");const owner=qqKeys(msg).conversationId;assert.equal(store.library.records(owner).length,2);store.close();
+ store=new ConversationService({chatContext:async()=>"",compressContext:async(_id,_prompt,xml)=>plan(xml)},path);configure(store);await until(()=>store.library.entriesForConversation(owner).length===1);assert.equal(store.messages(owner).length,2);
 });
 
-test('an older pending reply gains verifiable origin when delivery completes',async t=>{
- const dir=mkdtempSync(join(tmpdir(),'qq-pending-')),path=join(dir,'db.sqlite');
- const store=new ConversationService({chatContext:async()=>'',synthesizeGlobalContext:async()=>JSON.stringify({updates:[{topic:'旧轮次',content:'已送达'}]})},path);t.after(()=>{store.close();rmSync(dir,{recursive:true,force:true});});
- const msg=event('old-pending'),owner=qqKeys(msg).conversationId;await store.context.forQQ(msg).saveReply('答复','pending');
- const db=new DatabaseSync(path);db.prepare("UPDATE message_provenance SET event_key=NULL WHERE author_kind='agent'").run();db.close();
- store.globalContext.start();await store.context.forQQ(msg).saveReply('答复','complete');await until(()=>store.globalContext.counts(owner).done===1);assert.equal(store.globalContext.entries(owner)[0].content,'已送达');
+test("an older pending reply gains verifiable origin when delivery completes",async t=>{
+ const dir=mkdtempSync(join(tmpdir(),"qq-pending-")),path=join(dir,"db.sqlite"),store=new ConversationService({chatContext:async()=>"",compressContext:async(_id,_prompt,xml)=>plan(xml)},path);t.after(()=>{store.close();rmSync(dir,{recursive:true,force:true});});
+ const msg=event("old-pending"),owner=qqKeys(msg).conversationId;await store.context.forQQ(msg).saveReply("答复","pending");const db=new DatabaseSync(path);db.prepare("UPDATE message_provenance SET event_key=NULL WHERE author_kind='agent'").run();db.close();configure(store);
+ await store.context.forQQ(msg).saveReply("答复","complete");await until(()=>store.library.entriesForConversation(owner).length===1);const check=new DatabaseSync(path);const row=check.prepare("SELECT event_key FROM message_provenance WHERE author_kind='agent'").get();assert.equal(JSON.parse(row.event_key)[1],"old-pending");check.close();
 });
 
-test('a failed QQ source does not block another conversation or Web',async t=>{
- const dir=mkdtempSync(join(tmpdir(),'qq-isolation-')),path=join(dir,'db.sqlite'),inputs=[];
- const store=new ConversationService({chatContext:async()=> 'Web答复',synthesizeGlobalContext:async(_s,input)=>{inputs.push(JSON.parse(input));return JSON.stringify({updates:[{topic:'主题',content:'摘要'}]});}},path);
- t.after(()=>{store.close();rmSync(dir,{recursive:true,force:true});});
- const bad=event('bad'),good=event('good','group-b');await store.context.forQQ(bad).saveReply('答复','complete');await store.context.forQQ(good).saveReply('答复','complete');
+test("an invalid QQ source does not expose data or block another conversation or Web",async t=>{
+ const dir=mkdtempSync(join(tmpdir(),"qq-isolation-")),path=join(dir,"db.sqlite"),inputs=[],store=new ConversationService({chatContext:async()=>"Web答复",compressContext:async(_id,_prompt,xml)=>{inputs.push(xml);return plan(xml);}},path);
+ t.after(()=>{store.close();rmSync(dir,{recursive:true,force:true});});const bad=event("bad"),good=event("good","group-b");await store.context.forQQ(bad).saveReply("答复","complete");await store.context.forQQ(good).saveReply("答复","complete");
  const db=new DatabaseSync(path);db.prepare("UPDATE message_provenance SET provenance_kind='unknown' WHERE message_id=(SELECT id FROM messages WHERE conversation_id=? AND role='user')").run(qqKeys(bad).conversationId);db.close();
- const web=store.create();await store.submit(web.id,randomUUID(),'Web独有');store.globalContext.start();
- await until(()=>store.globalContext.counts(qqKeys(bad).conversationId).failed===1 && store.globalContext.counts(qqKeys(good).conversationId).done===1 && store.globalContext.counts('web:default').done===1);
- assert.equal(store.globalContext.entries(qqKeys(bad).conversationId).length,0);assert.equal(store.globalContext.entries(qqKeys(good).conversationId).length,1);assert.equal(store.globalContext.entries('web:default').length,1);
- const qqInput=inputs.find(x=>x.turn.some(m=>m.content==='事实 good'));assert.doesNotMatch(JSON.stringify(qqInput),/Web独有|事实 bad/);
- const webInput=inputs.find(x=>x.turn.some(m=>m.content==='Web独有'));assert.doesNotMatch(JSON.stringify(webInput),/事实 good|事实 bad/);
+ const web=store.create();await store.submit(web.id,randomUUID(),"Web独有");configure(store);await until(()=>store.library.entriesForConversation(qqKeys(good).conversationId).length===1 && store.library.entriesForConversation(web.id).length===1);
+ const badId=qqKeys(bad).conversationId;
+ assert.deepEqual(store.library.records(badId).map(row=>[row.role,row.content]),[["assistant","答复"]]);
+ store.library.configureScope(store.library.access.scopeForConversation(badId),{capacity:1,organizeThreshold:null,autoOrganize:false});
+ await until(()=>store.library.entriesForConversation(badId).length===1);
+ const badEntries=store.library.entriesForConversation(badId);
+ assert.equal(badEntries.length,1);
+ for(const entry of badEntries)assert.deepEqual(store.library.entrySources(entry.id).map(source=>[source.role,source.content]),[["assistant","答复"]]);
+ assert.doesNotMatch(JSON.stringify(inputs),/事实 bad/);assert.equal(store.messages(qqKeys(bad).conversationId).length,2);
+ const qqInput=inputs.find(xml=>xml.includes("事实 good"));assert.doesNotMatch(qqInput,/Web独有|事实 bad/);const webInput=inputs.find(xml=>xml.includes("Web独有"));assert.doesNotMatch(webInput,/事实 good|事实 bad/);
 });
 
-test('model execution does not delay delivery and clearing in flight prevents resurrection',async t=>{
- let release,started=false;const gate=new Promise(r=>release=r);const model={chatContext:async()=>'',synthesizeGlobalContext:async()=>{started=true;await gate;return JSON.stringify({updates:[{topic:'事实',content:'不应恢复'}]});}};
- const store=new ConversationService(model,':memory:');t.after(()=>{release();store.close();});store.globalContext.start();const msg=event('race'),owner=qqKeys(msg).conversationId;
- await store.context.forQQ(msg).saveReply('答复','complete');await until(()=>started);store.globalContext.clear(owner);release();await new Promise(r=>setTimeout(r,30));assert.deepEqual(store.globalContext.entries(owner),[]);assert.equal(store.globalContext.jobs(owner).length,0);
+test("model execution does not delay delivery and clearing in flight prevents resurrection",async t=>{
+ let release,started=false,xml;const model={chatContext:async()=>"",compressContext:async(_id,_prompt,input)=>{xml=input;started=true;return await new Promise(resolve=>release=resolve);}};
+ const store=new ConversationService(model,":memory:");t.after(()=>{release?.(plan(xml));store.close();});configure(store);const msg=event("race"),owner=qqKeys(msg).conversationId;
+ await store.context.forQQ(msg).saveReply("答复","complete");await until(()=>started);store.library.clearConversation(owner);release(plan(xml));await new Promise(r=>setTimeout(r,100));assert.equal(store.library.entriesForConversation(owner).length,0);assert.equal(store.messages(owner).length,2);
 });
 
-for (const change of ['delete-source','narrow-scope','delete-entry','change-version']) test(`in-flight ${change} cannot restore invalidated memory`,async t=>{
- const dir=mkdtempSync(join(tmpdir(),'qq-race-')),path=join(dir,'db.sqlite');let release,started=false,calls=0;
- const model={chatContext:async()=>'',synthesizeGlobalContext:async()=>{if(++calls===2){started=true;await new Promise(r=>release=r);}return JSON.stringify({updates:[{topic:'事实',content:'新正文'}]});}};
- const store=new ConversationService(model,path);t.after(()=>{release?.();store.close();rmSync(dir,{recursive:true,force:true});});store.globalContext.start();
- const a=event('old'),owner=qqKeys(a).conversationId;await store.context.forQQ(a).saveReply('答复','complete');await until(()=>store.globalContext.counts(owner).done===1);
- const entry=store.globalContext.entries(owner)[0],source=store.globalContext.memorySources(entry.id)[0];await store.context.forQQ(event('new')).saveReply('答复','complete');await until(()=>started);
- const db=new DatabaseSync(path);db.exec('PRAGMA foreign_keys=ON');
- if(change==='delete-source') db.prepare('DELETE FROM messages WHERE id=?').run(source.messageId);
- if(change==='narrow-scope') db.prepare("UPDATE global_context_scope SET visibility='none',visibility_conversation_id=NULL WHERE entry_id=?").run(entry.id);
- if(change==='delete-entry') db.prepare('DELETE FROM global_context_entries WHERE id=?').run(entry.id);
- if(change==='change-version') db.prepare("UPDATE global_context_entries SET version=version+1,content='外部更新' WHERE id=?").run(entry.id);
- db.close();release();await until(()=>store.globalContext.counts(owner).failed===1);
- if(change==='delete-entry') assert.equal(store.globalContext.entries(owner).length,0);else if(change==='change-version') assert.equal(store.globalContext.entries(owner)[0].content,'外部更新');else assert.equal(store.globalContext.memoryScope(entry.id).visibility,'none');
+for(const change of ["delete-source","delete-entry","change-version"])test(`in-flight ${change} cannot restore invalidated context`,async t=>{
+ const dir=mkdtempSync(join(tmpdir(),"qq-race-")),path=join(dir,"db.sqlite");let release,started=false,calls=0,held;
+ const model={chatContext:async()=>"",compressContext:async(_id,_prompt,xml)=>{if(++calls===2){started=true;held=xml;return await new Promise(resolve=>release=resolve);}return plan(xml);}};
+ const store=new ConversationService(model,path);t.after(()=>{release?.(plan(held));store.close();rmSync(dir,{recursive:true,force:true});});configure(store);
+ const a=event("old"),owner=qqKeys(a).conversationId;await store.context.forQQ(a).saveReply("答复","complete");const entry=await until(()=>store.library.entriesForConversation(owner)[0]);const source=store.library.entrySources(entry.id)[0];
+ await store.context.forQQ(event("new")).saveReply("答复","complete");await until(()=>started);const db=new DatabaseSync(path);db.exec("PRAGMA foreign_keys=ON");
+ if(change==="delete-source")db.prepare("DELETE FROM messages WHERE id=?").run(source.id);
+ if(change==="delete-entry")db.prepare("DELETE FROM context_library_entries WHERE id=?").run(entry.id);
+ if(change==="change-version")db.prepare("UPDATE context_library_entries SET version=version+1,content='外部更新' WHERE id=?").run(entry.id);
+ db.close();release(plan(held));await until(()=>store.library.overview().jobs.some(job=>job.status==="failed"));
+ if(change==="delete-source" || change==="delete-entry")assert.equal(store.library.entriesForConversation(owner).length,0);
+ else {const check=new DatabaseSync(path);assert.equal(check.prepare("SELECT content FROM context_library_entries WHERE id=?").get(entry.id).content,"外部更新");check.close();}
+ assert.ok(store.library.records(owner).some(record=>record.content.includes("事实 new")));
+});
+
+test("revoking a cross-channel grant prevents an already prepared context from being dispatched",async t=>{
+ const store=new ConversationService({chatContext:async()=>""},":memory:");t.after(()=>store.close());const source=event("source"),owner=qqKeys(source).conversationId;store.recordQQ(source);const web=store.create(),grant=store.library.grant(owner,web.id),snapshot=await store.context.forWeb(web.id).prepare("查询");
+ assert.match(JSON.stringify(snapshot.messages),/事实 source/);const observer=store.context.libraryDiagnostics.observe(store.library.access,web.id,"web",snapshot.selection);store.library.revokeGrant(grant.id);assert.throws(()=>observer(100),/CONTEXT_GRANT_REVOKED/);assert.doesNotMatch(JSON.stringify(await store.context.forWeb(web.id).prepare("查询")),/事实 source/);
 });

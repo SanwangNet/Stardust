@@ -29,7 +29,15 @@ export type ChannelObservation = { kind: "identity"; value: IdentityObservation 
 export type ExtensionStatus = "disconnected" | "connecting" | "connected" | "error";
 export interface ExtensionField { key: string; env: string; label: string; sensitive: boolean; required: boolean }
 export interface ManagementPage { pageId: string; title: string; description: string; pageKind: string }
-export interface ExtensionManifest { id: string; name: string; version: string; description: string; type: "channel" | "tool"; fields: ExtensionField[]; builtin?: boolean; managementPages?: ManagementPage[]; skills?: SkillDeclaration[] }
+export interface ChannelContextDefinition {
+  /** Trusted channel identifier stored on conversations; defaults to manifest.id. */
+  channelId?: string;
+  /** Short channel label for overview cards; defaults to manifest.name. */
+  displayName?: string;
+  /** Scope partitioning strategy owned by this starcore. Omit or "channel" means unsubdivided channel context. */
+  scopeStrategy?: "channel" | "instance" | "conversation";
+}
+export interface ExtensionManifest { id: string; name: string; version: string; description: string; type: "channel" | "tool"; fields: ExtensionField[]; builtin?: boolean; managementPages?: ManagementPage[]; skills?: SkillDeclaration[]; context?: ChannelContextDefinition }
 export interface ChannelHost {
   message(message: ChannelMessage, signal: AbortSignal, deliver?: ChannelDeliver): Promise<ChannelResponse>;
   observeMessage?(message: ChannelMessage, signal: AbortSignal): Promise<void>;

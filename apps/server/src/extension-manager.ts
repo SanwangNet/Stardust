@@ -232,6 +232,19 @@ export class ExtensionManager {
       return { id: manifest.id, name: manifest.name, version: manifest.version, description: manifest.description, type: manifest.type, builtin: manifest.builtin === true || manifest.id === WEB_STARCORE_ID, installed: Boolean(entry), enabled: entry?.enabled ?? false, state: runtime?.state ?? "disconnected", ...(runtime?.error ? { error: runtime.error } : {}), fields, managementPages: manifest.managementPages ?? [], skills, skillWarnings: this.skillWarnings().filter(warning => warning.startsWith(`${manifest.id}:`)), tools };
     });
   }
+  channelContextContracts() {
+    const installed = this.readInstalled();
+    return [...this.packages.values()].filter(({ manifest }) => manifest.type === "channel").map(({ manifest }) => {
+      const entry = installed[manifest.id];
+      return {
+        starcoreId: manifest.id,
+        channelId: manifest.context?.channelId ?? manifest.id,
+        name: manifest.context?.displayName ?? manifest.name,
+        scopeStrategy: manifest.context?.scopeStrategy ?? ("channel" as const),
+        installed: Boolean(manifest.builtin === true || manifest.id === WEB_STARCORE_ID || isInstalled(entry)),
+      };
+    });
+  }
   /** Retains disabled/uninstalled metadata for existing references; never returns an executable adapter. */
   flowCatalog() {
     const state = this.readInstalled();

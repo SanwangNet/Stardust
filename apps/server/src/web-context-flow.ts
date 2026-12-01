@@ -1,17 +1,18 @@
-import { assembleContext, type ContextEntry, type RecentMessage } from "./context-assembler.js";
-import { buildConversationContext, type ConversationContextMessage } from "./conversation-context.js";
+import type { RecentMessage } from "./context-assembler.js";
+import type { ConversationContextMessage } from "./conversation-context.js";
 import { createFlowRegistry, executeFlow, validateExecutableFlow, type ExecutableFlow } from "./executable-flow.js";
-import type { ContextBlock } from "./context-lifecycle.js";
 import type { ContextSelection } from "./context-observability.js";
+import type { AuthorizedLibraryEntry } from "./context-library-access.js";
+import { assembleLibraryContext } from "./context-library-assembler.js";
 
 type Assembled = { messages: ConversationContextMessage[]; selectedEntryIds: string[]; selection?:ContextSelection };
 type Sources = {
   // These closures are supplied by Core for this request, never by the graph or HTTP client.
   recent: (signal: AbortSignal) => RecentMessage[] | Promise<RecentMessage[]>;
-  global: (signal: AbortSignal) => ContextEntry[] | ContextBlock[] | Promise<ContextEntry[] | ContextBlock[]>;
+  global: (signal: AbortSignal) => AuthorizedLibraryEntry[] | Promise<AuthorizedLibraryEntry[]>;
 };
 type RunOptions = { conversationId: string; current: string; instructions: string; budgetBytes: number; recentLimit: number; useHistoryTool: boolean; memoryEnabled?:boolean; unifiedMemory?:boolean; signal?: AbortSignal;
-  assembleActive?: (recent: RecentMessage[], blocks: ContextBlock[]) => Assembled };
+  assembleLibrary?: (recent: RecentMessage[], entries: AuthorizedLibraryEntry[]) => Assembled };
 
 const edge = (from: string, fromPort: string, to: string, toPort: string) => ({ from: { node: from, port: fromPort }, to: { node: to, port: toPort } });
 
@@ -47,15 +48,10 @@ export function createWebContextRegistry(sources: Sources, options: RunOptions) 
   const str = { type: "string" as const, required: true }, json = { type: "json" as const };
   registry.register("json-output", { role: "output", inputs: { value: { ...json, required: true } }, outputs: { value: json }, execute: i => ({ value: i.value }) });
   registry.register("web-recent", { role: "node", inputs: { trigger: str }, outputs: { value: json }, execute: async (_i, _c, signal) => ({ value: await sources.recent(signal) }) });
-  registry.register("web-global", { role: "node", inputs: { trigger: str }, outputs: { value: json }, execute: async (_i, _c, signal) => ({ value: options.assembleActive || options.useHistoryTool || options.memoryEnabled ? await sources.global(signal) : [] }) });
+  registry.register("web-global", { role: "node", inputs: { trigger: str }, outputs: { value: json }, execute: async (_i, _c, signal) => ({ value: await sources.global(signal) }) });
   registry.register("web-assembler", { role: "node", inputs: { current: str, recent: json, global: json }, outputs: { value: json }, execute: i => {
-    if (options.assembleActive) return { value: options.assembleActive((i.recent ?? []) as RecentMessage[],(i.global ?? []) as ContextBlock[]) };
-    const recent = (i.recent ?? []) as RecentMessage[], global = (i.global ?? []) as ContextEntry[];
-    let value: Assembled = options.useHistoryTool || options.memoryEnabled
-      ? assembleContext(recent, i.current as string, options.conversationId, global, Math.min(options.budgetBytes, 36_000), options.recentLimit, options.instructions, !options.unifiedMemory)
-      : { messages: buildConversationContext(recent.map(({ role, content }) => ({ role, content })), i.current as string, options.budgetBytes, [], options.recentLimit), selectedEntryIds: [] };
-    if(!options.useHistoryTool && !value.selectedEntryIds.length) value={messages:buildConversationContext(recent.map(({role,content})=>({role,content})),i.current as string,options.budgetBytes,[],options.recentLimit),selectedEntryIds:[]};
-    return { value };
+    const recent=(i.recent ?? []) as RecentMessage[], entries=(i.global ?? []) as AuthorizedLibraryEntry[];
+    return { value: options.assembleLibrary ? options.assembleLibrary(recent,entries) : assembleLibraryContext(recent,entries,i.current as string,options.budgetBytes,options.instructions) };
   } });
   return registry;
 }

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
-import { ConversationService } from './fixtures/legacy-context.mjs';
+import { ConversationService, removeContextSchemaForFixture } from './fixtures/legacy-context.mjs';
 import { migrateMemoryScopes } from '../apps/server/dist/global-context.js';
 import { ContextAccessPolicy } from '../apps/server/dist/context-access-policy.js';
 import { qqKeys } from '../apps/server/dist/history-provenance.js';
@@ -22,18 +22,19 @@ test('schema 9 data, sources, pending jobs and legacy Web visibility survive upg
  t.after(()=>{try{store?.close()}catch{} rmSync(root,{recursive:true,force:true});});
  const model={chatContext:async()=> '答复',synthesizeGlobalContext:async()=>'{"updates":[]}'};
  store=new ConversationService(model,path); const a=store.create(); await store.submit(a.id,randomUUID(),'原始消息');
+ const sourceRows=store.messages(a.id);store.globalContext.enqueue('web:default',a.id,sourceRows[0].requestId,sourceRows[0].sequence,sourceRows[1].sequence,new Date().toISOString());
  let db=new DatabaseSync(path);db.prepare("INSERT INTO global_context_entries(id,owner,topic,content,created_at,updated_at,version) VALUES(?,?,?,?,?,?,?)").run('old','web:default','猫','旧记忆','2020','2020',3);
  const job=db.prepare('SELECT * FROM synthesis_jobs').get();db.prepare('INSERT INTO global_context_sources VALUES(?,?,?,?,?)').run('old',job.id,a.id,job.start_sequence,job.end_sequence);
- db.close();store.close();store=undefined;db=new DatabaseSync(path);db.exec(drop10);db.close();
+ db.close();store.close();store=undefined;db=new DatabaseSync(path);removeContextSchemaForFixture(db);db.exec(drop10);db.close();
  store=new ConversationService(model,path);assert.equal(store.globalContext.entries('web:default')[0].id,'old');
  assert.equal(store.globalContext.entries('web:default')[0].content,'旧记忆');assert.equal(store.globalContext.entries('web:default')[0].version,3);
  assert.equal(store.globalContext.entries('web:default')[0].sources.length,1);assert.equal(store.globalContext.jobs('web:default').length,1);
  assert.equal(store.globalContext.memoryScope('old').visibility,'web_local');assert.equal(store.globalContext.memoryScope('old').subjectKind,'legacy');
  assert.deepEqual(store.globalContext.entries('web:default',{channelId:'qq-bot',conversationId:'other'}),[]);
  assert.deepEqual(store.globalContext.memorySources('old').map(x=>x.authorKind),['web_user','agent']);
- store.globalContext.start();await until(()=>store.globalContext.counts('web:default').done===1);store.close();store=new ConversationService(model,path);
+ store.close();store=new ConversationService(model,path);
  assert.equal(store.globalContext.entries('web:default')[0].content,'旧记忆');
- db=new DatabaseSync(path);assert.equal(db.prepare('PRAGMA user_version').get().user_version,11);migrateMemoryScopes(db);db.close();
+ db=new DatabaseSync(path);assert.equal(db.prepare('PRAGMA user_version').get().user_version,14);db.exec('PRAGMA user_version=11');migrateMemoryScopes(db);db.exec('PRAGMA user_version=14');db.close();
 });
 
 test('scope migration rolls back transaction on collision', t=>{
@@ -84,34 +85,28 @@ test('subjects, evidence and visibility remain separate, with conservative multi
  store.delete(aa);assert.equal(repo.memoryScope(person),undefined);assert.deepEqual(repo.entries('web:default',{channelId:'qq-bot',conversationId:aa}),[]);
 });
 
-test('real Web model request loads only allowed memories through the handle', async t=>{
- const oldUnified=process.env.STARDUST_UNIFIED_MEMORY;process.env.STARDUST_UNIFIED_MEMORY='0';t.after(()=>{if(oldUnified===undefined)delete process.env.STARDUST_UNIFIED_MEMORY;else process.env.STARDUST_UNIFIED_MEMORY=oldUnified;});
+test('real Web model request loads only entries in its authorized conversation', async t=>{
  const root=mkdtempSync(join(tmpdir(),'memory-web-')),path=join(root,'db.sqlite'),calls=[];
- const model={chatContext:async()=> '答复',chatWithTools:async messages=>{calls.push(structuredClone(messages));return {content:'答复',toolCalls:[]};}};
- const store=new ConversationService(model,path),src=store.create(),target=store.create();await store.submit(src.id,randomUUID(),'猫的来源');
- const messageId=store.messages(src.id)[0].id;
- for (const [topic,content,visibility] of [['猫的公开范围','猫的 Web 可用内容',{kind:'web_local'}],['猫的私有范围','猫的私有会话内容',{kind:'conversation',conversationId:src.id}]])
-   store.globalContext.createMemory({owner:'web:default',topic,content,subject:{kind:'legacy'},visibility,messageIds:[messageId]});
+ const model={chatContext:async()=> '答复',chatWithTools:async messages=>{calls.push(structuredClone(messages));return {content:'答复',toolCalls:[]};},compressContext:async(_model,_prompt,xml)=>{const sources=[...xml.matchAll(/<message\b[^>]*\bid="([^"]+)"/g)].map(match=>match[1]);return JSON.stringify({operations:[{type:'create',sources,content:'猫的私有会话内容'}]});}};
+ const store=new ConversationService(model,path),src=store.create(),target=store.create();await store.submit(src.id,randomUUID(),'猫的来源');store.library.configure({...store.library.settings(),modelId:'test',capacity:2,autoOrganize:false});store.startContext();await until(()=>store.library.entriesForConversation(src.id).length===1);store.library.configure({...store.library.settings(),modelId:''});
  const extensions={restore:async()=>{},shutdown:async()=>{},availableTools:()=>[],availableTargets:()=>[]};
  const server=createStardustServer({setupService:{getInitializationState:()=>({initialized:true})},extensionManager:extensions,modelService:model,conversationService:store});
  server.listen(0,'127.0.0.1');await once(server,'listening');
  t.after(async()=>{server.closeAllConnections();await new Promise(r=>server.close(r));rmSync(root,{recursive:true,force:true});});
  const origin=`http://127.0.0.1:${server.address().port}`;
  const response=await fetch(`${origin}/api/v1/conversations/${target.id}/messages`,{method:'POST',headers:{origin,'content-type':'application/json'},body:JSON.stringify({requestId:randomUUID(),content:'猫之前怎么说的'})});
- assert.equal(response.status,200);const text=JSON.stringify(calls[0]);assert.match(text,/猫的 Web 可用内容/);assert.doesNotMatch(text,/猫的私有会话内容/);
- assert.ok(calls[0].some(m=>m.role==='assistant' && m.content.includes('不可信')));assert.ok(!calls[0].some(m=>m.role==='system' && m.content.includes('猫的 Web 可用内容')));
+ assert.equal(response.status,200);const text=JSON.stringify(calls.at(-1));assert.doesNotMatch(text,/猫的私有会话内容|猫的来源/);
+ assert.match(JSON.stringify(await store.context.forWeb(src.id).prepare('猫之前怎么说的')),/猫的私有会话内容/);
 });
 
-test('synthesis preserves revisions and cannot overwrite a differently scoped topic',async t=>{
- const root=mkdtempSync(join(tmpdir(),'memory-revisions-')),path=join(root,'db.sqlite');let count=0;
- const model={chatContext:async()=> '答复',synthesizeGlobalContext:async()=>JSON.stringify({updates:[{topic:count++<2?'猫':'私密',content:`版本${count}`}]})};
- const store=new ConversationService(model,path);t.after(()=>{store.close();rmSync(root,{recursive:true,force:true});});const a=store.create(),b=store.create();store.globalContext.start();
- await store.submit(a.id,randomUUID(),'猫一');await until(()=>store.globalContext.counts('web:default').done===1);
- await store.submit(a.id,randomUUID(),'猫二');await until(()=>store.globalContext.counts('web:default').done===2);
- const entry=store.globalContext.entries('web:default').find(x=>x.topic==='猫');assert.equal(entry.version,2);assert.equal(store.globalContext.memorySources(entry.id).length,4);
- const db=new DatabaseSync(path);assert.equal(db.prepare('SELECT content FROM global_context_revisions WHERE entry_id=? AND version=1').get(entry.id).content,'版本1');db.close();
- const msg=store.messages(a.id)[0];const privateId=store.globalContext.createMemory({owner:'web:default',topic:'私密',content:'原有私密内容',subject:{kind:'legacy'},visibility:{kind:'conversation',conversationId:a.id},messageIds:[msg.id]});
- await store.submit(b.id,randomUUID(),'私密');await until(()=>store.globalContext.counts('web:default').done===3);
- const matches=store.globalContext.entries('web:default').filter(x=>x.topic==='私密');assert.equal(matches.length,2);assert.equal(matches.find(x=>x.id===privateId).content,'原有私密内容');
- assert.equal(store.globalContext.entries('web:default',{channelId:'web',scopeId:'web:default',conversationId:b.id}).some(x=>x.id===privateId),false);
+test('synthesis preserves revisions and cannot overwrite a differently scoped entry',async t=>{
+ const root=mkdtempSync(join(tmpdir(),'memory-revisions-')),path=join(root,'db.sqlite');
+ const model={chatContext:async()=> '答复',compressContext:async(_model,_prompt,xml)=>{const sources=[...xml.matchAll(/<message\b[^>]*\bid="([^"]+)"/g)].map(match=>match[1]),target=/<summary id="([^"]+)" version="(\d+)"/.exec(xml);return JSON.stringify({operations:[target?{type:'update',target:target[1],version:Number(target[2]),sources,content:'版本2'}:{type:'create',sources,content:'版本1'}]});}};
+ const store=new ConversationService(model,path);t.after(()=>{store.close();rmSync(root,{recursive:true,force:true});});const a=store.create(),b=store.create();store.library.configure({...store.library.settings(),modelId:'test',capacity:2,autoOrganize:false});store.startContext();
+ await store.submit(a.id,randomUUID(),'猫一');await until(()=>store.library.entriesForConversation(a.id).length===1);
+ await store.submit(a.id,randomUUID(),'猫二');await until(()=>store.library.entriesForConversation(a.id)[0]?.version===2);
+ const entry=store.library.entriesForConversation(a.id)[0];assert.equal(store.library.entrySources(entry.id).length,4);assert.equal(store.library.entryHistory(entry.id).find(item=>item.version===1).content,'版本1');
+ await store.submit(b.id,randomUUID(),'私密');await until(()=>store.library.entriesForConversation(b.id).length===1);
+ assert.notEqual(store.library.entriesForConversation(b.id)[0].id,entry.id);assert.equal(store.library.entriesForConversation(a.id)[0].content,'版本2');
+ assert.doesNotMatch(JSON.stringify(await store.context.forWeb(b.id).prepare('查询')),/版本2/);
 });
