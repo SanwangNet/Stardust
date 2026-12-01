@@ -2,20 +2,19 @@ import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { ContextAccessPolicy } from "./context-access-policy.js";
 import { redactContextText, type ContextGrant, type ContextRecord } from "./context-common.js";
+import { ELIGIBLE_CONTEXT_RECORD_SQL, isScopeLongTermPaused, type StarcoreDeclaredDefaults } from "./context-lifecycle.js";
 import { readLibraryEntries, type LibraryEntryView } from "./context-library-reader.js";
 
 type ContextSource={id:string;channelId:string;conversationType:string|null};
 export type LibraryAudience={accountKey:string;conversationType:string;spaceKey:string|null};
 export type AuthorizedLibraryEntry=LibraryEntryView & {channelId:string;conversationType:string|null;firstSequence:number;lastSequence:number;groupname?:string};
 const grantFields="id,source_id AS sourceId,target_id AS targetId,created_at AS createdAt,revoked_at AS revokedAt";
-export const ELIGIBLE_CONTEXT_RECORD=`((c.channel_id='web' AND c.scope_id='web:default' AND p.channel_id='web-chat' AND p.provenance_kind='web_local' AND (m.role='user' OR m.status='complete')) OR
- (c.channel_id='qq-bot' AND c.scope_id=c.id AND p.channel_id='qq-bot' AND p.provider='qq' AND p.provenance_kind='trusted_channel' AND p.account_key IS NOT NULL
-  AND ((m.role='user' AND m.status='complete' AND p.author_kind='platform_user' AND p.sender_key IS NOT NULL) OR (m.role='assistant' AND m.status IN ('complete','unknown') AND p.author_kind='agent'))))`;
+export const ELIGIBLE_CONTEXT_RECORD=ELIGIBLE_CONTEXT_RECORD_SQL;
 const eligible=ELIGIBLE_CONTEXT_RECORD;
 
 /** Lifecycle ownership is separate from the existing conversation-level read policy. */
 export class ContextLibraryAccess {
-  constructor(private readonly db:DatabaseSync) {}
+  constructor(private readonly db:DatabaseSync, private readonly lookupDefaults?:(channelId:string)=>StarcoreDeclaredDefaults|undefined) {}
   private source(id:string):ContextSource|undefined {
     return this.db.prepare(`SELECT c.id,c.channel_id AS channelId,(SELECT p.conversation_type FROM messages m
       JOIN message_provenance p ON p.message_id=m.id WHERE m.conversation_id=c.id AND p.channel_id='qq-bot' AND p.provenance_kind='trusted_channel' LIMIT 1) AS conversationType
@@ -24,6 +23,15 @@ export class ContextLibraryAccess {
   scopeForConversation(conversationId:string):string|undefined {
     const row=this.db.prepare("SELECT scope_id AS scopeId FROM context_scope_conversations WHERE conversation_id=?").get(conversationId);
     return row ? String(row.scopeId) : undefined;
+  }
+  isScopeLongTermPaused(scopeId:string):boolean {
+    const ch=this.db.prepare("SELECT channel_id AS channelId FROM context_scopes WHERE id=?").get(scopeId);
+    const inMemory=ch && typeof ch.channelId==="string" ? this.lookupDefaults?.(ch.channelId) : undefined;
+    return isScopeLongTermPaused(this.db,scopeId,inMemory);
+  }
+  isLongTermPausedForConversation(conversationId:string):boolean {
+    const scopeId=this.scopeForConversation(conversationId);
+    return scopeId ? this.isScopeLongTermPaused(scopeId) : false;
   }
   grants():ContextGrant[] {return this.db.prepare(`SELECT ${grantFields} FROM context_grants ORDER BY rowid DESC`).all() as unknown as ContextGrant[];}
   grant(sourceId:string,targetId:string):ContextGrant {
@@ -92,11 +100,18 @@ export class ContextLibraryAccess {
         firstSequence:Number(sources[0]!.sequence),lastSequence:Number(sources.at(-1)!.sequence)}];
     });
   }
+  /** Main Agent read projection: pauses long-term entries while the owning scope has an active synthesis cycle. */
+  agentEntries(conversationId:string,before?:number,audience?:LibraryAudience):AuthorizedLibraryEntry[] {
+    const scopeId=this.scopeForConversation(conversationId);
+    if(!scopeId || this.isScopeLongTermPaused(scopeId)) return [];
+    return this.entries(conversationId,before,audience);
+  }
   version(conversationId:string):string {
-    // Include mutable content, provenance, status and names, not just the number of records.
+    // Include mutable content, provenance, status, names and synthesis-pause state.
     const raw=this.records(conversationId);
+    const paused=this.isLongTermPausedForConversation(conversationId);
     const entries=this.db.prepare("SELECT id,version FROM context_library_entries WHERE conversation_id=? AND status='active' ORDER BY id").all(conversationId);
-    return createHash("sha256").update(JSON.stringify([raw,entries])).digest("hex");
+    return createHash("sha256").update(JSON.stringify([raw,paused,entries])).digest("hex");
   }
   excludedCounts(conversationIds:string[]):{short:number;long:number} {
     const ids=JSON.stringify(conversationIds);

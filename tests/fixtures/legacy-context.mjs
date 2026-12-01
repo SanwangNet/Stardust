@@ -15,9 +15,9 @@ export function removeContextSchemaForFixture(db) {
     DROP TRIGGER IF EXISTS context_member_name_insert; DROP TRIGGER IF EXISTS context_member_name_update;
     DROP TRIGGER IF EXISTS context_grants_conversation_removed;
     DROP TABLE IF EXISTS context_library_job_records; DROP TABLE IF EXISTS context_library_people; DROP TABLE IF EXISTS context_library_sources;
-    DROP TABLE IF EXISTS context_library_versions; DROP TABLE IF EXISTS context_library_entries; DROP TABLE IF EXISTS context_library_job_failures;
+    DROP TABLE IF EXISTS context_library_versions; DROP TABLE IF EXISTS context_library_entries; DROP TABLE IF EXISTS context_library_attempts; DROP TABLE IF EXISTS context_library_job_failures;
     DROP TABLE IF EXISTS context_library_jobs; DROP TABLE IF EXISTS context_scope_conversations; DROP TABLE IF EXISTS context_scopes;
-    DROP TABLE IF EXISTS context_library_service; DROP TABLE IF EXISTS context_record_timing; DROP TABLE IF EXISTS context_archived_records;
+    DROP TABLE IF EXISTS context_library_service; DROP TABLE IF EXISTS context_record_exits; DROP TABLE IF EXISTS context_record_timing; DROP TABLE IF EXISTS context_archived_records;
     DROP TABLE IF EXISTS context_records; DROP TABLE IF EXISTS context_bootstrap; DROP TABLE IF EXISTS context_message_names;
     DROP TABLE IF EXISTS context_grants; DROP TABLE IF EXISTS identity_name_history;
     DELETE FROM agent_settings WHERE key='context.library.v1'; PRAGMA foreign_keys=ON;`);

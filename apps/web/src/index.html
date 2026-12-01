@@ -158,19 +158,23 @@
                     </div>
 
                     <div class="context-form-section">
-                      <h3>容量与长期整理</h3>
-                      <div class="context-field-grid is-two">
+                      <h3>容量、触发比例与长期整理</h3>
+                      <div class="context-field-grid is-three">
                         <div class="context-field">
                           <label for="context-capacity">默认短期容量（1–200 条）</label>
                           <input id="context-capacity" name="capacity" type="number" min="1" max="200" required>
                         </div>
                         <div class="context-field">
-                          <label for="context-organize-threshold">长期上下文整理阈值（UTF-8 字节）</label>
+                          <label for="context-trigger-ratio">综合触发比例（1–100%）</label>
+                          <input id="context-trigger-ratio" name="triggerRatio" type="number" min="1" max="100" step="1" value="80" required>
+                        </div>
+                        <div class="context-field">
+                          <label for="context-organize-threshold">默认长期容量阈值（字节）</label>
                           <input id="context-organize-threshold" name="organizeThreshold" type="number" min="1" max="10000000" required>
                         </div>
                       </div>
-                      <div id="context-channel-capacities" class="context-field-grid is-two"></div>
-                      <label class="model-check context-check-row"><input id="context-auto-organize" name="autoOrganize" type="checkbox"><span>自动整理长期上下文<small>当长期上下文体积达到整理阈值时，自动精简、合并或遗忘冗余经历。</small></span></label>
+                      <div id="context-channel-capacities" class="context-channel-overrides"></div>
+                      <label class="model-check context-check-row"><input id="context-auto-organize" name="autoOrganize" type="checkbox"><span>自动整理长期上下文<small>当长期上下文序列化大小达到容量阈值时，自动精简、合并或遗忘冗余经历。</small></span></label>
                     </div>
 
                     <details class="context-form-advanced">
@@ -193,7 +197,7 @@
                           <input id="context-max-input" name="maxInputBytes" type="number" min="4096" max="200000" required>
                         </div>
                         <div class="context-field">
-                          <label for="context-max-wait">最长等待（秒）</label>
+                          <label for="context-max-wait">内部调度等待（秒）</label>
                           <input id="context-max-wait" name="maxWaitMs" type="number" min="1" step="0.001" max="86400" required>
                         </div>
                         <div class="context-field">

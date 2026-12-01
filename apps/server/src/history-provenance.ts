@@ -59,7 +59,7 @@ export function qqKeys(message: ChannelMessage) {
  return { conversationId: hash('qq',message.identityAccountId,message.conversationType,message.conversationId), eventKey: hash(message.conversationType,message.conversationId,message.messageId) };
 }
 /** Called only from Core after QQ channel admission. Idempotent, including after restart. */
-export function recordQQ(db: DatabaseSync, message: ChannelMessage, reply?: string, replyStatus: "pending" | "complete" | "failed" | "unknown" = "complete", withinTransaction=false): void {
+export function recordQQ(db: DatabaseSync, message: ChannelMessage, reply?: string, replyStatus: "pending" | "complete" | "failed" | "unknown" = "complete", withinTransaction=false, deferLifecycle=false): void {
  const keys = qqKeys(message), account = message.identityAccountId!, now = new Date().toISOString();
  const timestamp = Number.isFinite(Date.parse(message.timestamp)) ? new Date(Math.min(Date.parse(message.timestamp),Date.now())).toISOString() : now;
  const requestId = keys.eventKey;
@@ -94,7 +94,7 @@ export function recordQQ(db: DatabaseSync, message: ChannelMessage, reply?: stri
    const origin=JSON.stringify([message.conversationId,message.messageId]);
    db.prepare("UPDATE message_provenance SET event_key=? WHERE message_id=(SELECT id FROM messages WHERE conversation_id=? AND request_id=? AND role='assistant') AND channel_id='qq-bot' AND provider='qq' AND provenance_kind='trusted_channel' AND author_kind='agent' AND (event_key IS NULL OR event_key=?)").run(origin,keys.conversationId,requestId,origin);
   }
-  admitContextRecords(db,keys.conversationId,requestId);
+  admitContextRecords(db,keys.conversationId,requestId,deferLifecycle);
   db.prepare('UPDATE conversations SET updated_at=? WHERE id=?').run(now,keys.conversationId);
   if (!withinTransaction) db.exec('COMMIT');
  } catch(error) { if (!withinTransaction) db.exec('ROLLBACK'); throw error; }

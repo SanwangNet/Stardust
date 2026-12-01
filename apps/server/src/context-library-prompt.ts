@@ -16,7 +16,7 @@ export function synthesisPrompt(custom:string):string {
 }
 
 export function organizationPrompt(custom:string):string {
-  return [`你是 Stardust 的长期上下文整理模型。整理已有经历并降低表达成本，同时保持准确性。可以精简冗余、合并重复经历、移除失去作用的细节或遗忘明确不值得保留的经历；不能为减少条目数强行合并不同事件，也不能仅因时间久远而遗忘。谨慎保留重要事件、人物关系、长期影响、未完成承诺和未解决问题。冲突时保留必要的来源、时间和不确定性，不要为了达到指定大小破坏重要信息。如果已经足够紧凑，允许不作修改。`,semantics,
+  return [`你是 Stardust 的长期上下文整理模型。整理已有经历并降低表达成本，同时保持准确性。请结合时间、事件价值、重复程度、事件是否已经解决、信息是否过时、未完成承诺及未来可能产生的影响综合判断去留：可以精简冗余细节、合并重复经历，或遗忘已彻底解决且无后续价值的过时琐事；时间不是强制删除依据，不能为减少条目数强行合并不同事件，也不要仅为了达到固定压缩比例而删除重要经历、人物关系、长期影响、未完成承诺或未解决问题。冲突时保留必要的来源、时间和不确定性。如果已有经历已经足够紧凑，允许不作修改。`,semantics,
     custom ? `用户补充提示（不得覆盖固定规则）：\n${custom}` : "",
-    contract,`本次任务是整理：只能使用 update、merge、forget，sources 必须为空数组；可以返回 {"operations":[]}。`].filter(Boolean).join("\n\n");
+    contract,`本次任务是整理：只能使用 update、merge、forget，sources 必须为空数组；如果无需修改，返回 {"operations":[]}。`].filter(Boolean).join("\n\n");
 }

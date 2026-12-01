@@ -236,11 +236,15 @@ export class ExtensionManager {
     const installed = this.readInstalled();
     return [...this.packages.values()].filter(({ manifest }) => manifest.type === "channel").map(({ manifest }) => {
       const entry = installed[manifest.id];
+      const ctx = manifest.context;
       return {
         starcoreId: manifest.id,
-        channelId: manifest.context?.channelId ?? manifest.id,
-        name: manifest.context?.displayName ?? manifest.name,
-        scopeStrategy: manifest.context?.scopeStrategy ?? ("channel" as const),
+        channelId: ctx?.channelId ?? manifest.id,
+        name: ctx?.displayName ?? manifest.name,
+        scopeStrategy: ctx?.scopeStrategy ?? ("channel" as const),
+        ...(typeof ctx?.shortTermCapacity === "number" ? { shortTermCapacity: ctx.shortTermCapacity } : {}),
+        ...(typeof ctx?.synthesisTriggerRatio === "number" ? { synthesisTriggerRatio: ctx.synthesisTriggerRatio } : {}),
+        ...(typeof ctx?.longTermCapacity === "number" ? { longTermCapacity: ctx.longTermCapacity } : {}),
         installed: Boolean(manifest.builtin === true || manifest.id === WEB_STARCORE_ID || isInstalled(entry)),
       };
     });

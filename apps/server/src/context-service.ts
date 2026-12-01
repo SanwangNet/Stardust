@@ -104,7 +104,7 @@ export class ContextService {
           };
           const readGlobal=()=>{
             check();checkVersion();
-            return access.authorizedSources(id).flatMap(source=>access.entries(source.id)).map(entry=>withGroupName(entry,nameFor)).sort((a,b)=>a.firstSequence-b.firstSequence);
+            return access.authorizedSources(id).flatMap(source=>access.agentEntries(source.id)).map(entry=>withGroupName(entry,nameFor)).sort((a,b)=>a.firstSequence-b.firstSequence);
           };
           const instructions=this.store.agent.instructions(),budgetBytes=config.budgetBytes;
           const assemble=(recent:RecentMessage[],entries:AuthorizedLibraryEntry[])=>{

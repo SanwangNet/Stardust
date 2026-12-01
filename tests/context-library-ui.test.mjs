@@ -457,16 +457,21 @@ test("restored global context UI shares channel capacity for QQ and Web, keeps c
   await until(() => organizes === 1 && detailBody.textContent.includes("小白精简确认里程碑。"));
   detail.close();
 
-  // 6. Centralized Context Settings dialog updates default capacity, per-channel capacity overrides, threshold and auto-organize
+  // 6. Centralized Context Settings dialog updates default capacity, trigger ratio, per-channel overrides, threshold and auto-organize
   fixture.settingsBtn.fire("click");
   const settingsDialog = fixture.ids.get("context-settings-dialog");
   assert.ok(settingsDialog.open);
   const qqCapInput = fixture.ids.get("context-channel-cap-qq-bot");
   const webCapInput = fixture.ids.get("context-channel-cap-web");
-  assert.ok(qqCapInput && webCapInput);
+  const qqRatioInput = fixture.ids.get("context-channel-ratio-qq-bot");
+  const qqThresholdInput = fixture.ids.get("context-channel-threshold-qq-bot");
+  assert.ok(qqCapInput && webCapInput && qqRatioInput && qqThresholdInput);
 
   fixture.ids.get("context-capacity").value = "60";
+  fixture.ids.get("context-trigger-ratio").value = "75";
   qqCapInput.value = "80";
+  qqRatioInput.value = "50";
+  qqThresholdInput.value = "20000";
   webCapInput.value = "35";
   fixture.ids.get("context-organize-threshold").value = "12000";
   fixture.ids.get("context-auto-organize").checked = false;
@@ -478,9 +483,27 @@ test("restored global context UI shares channel capacity for QQ and Web, keeps c
       webCard.querySelector(".context-capacity-max").textContent === "35",
   );
   assert.equal(store.library.settings().capacity, 60);
+  assert.equal(store.library.settings().triggerRatio, 75);
   assert.equal(store.library.settings().organizeThreshold, 12000);
   assert.equal(store.library.settings().autoOrganize, false);
+  const qqOverview = store.library.overview().channels.find((c) => c.channelId === "qq-bot");
+  assert.equal(qqOverview.triggerRatio, 50);
+  assert.equal(qqOverview.organizeThreshold, 20000);
   settingsDialog.close();
+
+  // 6b. Task row distinguishes Task vs Attempt and clicking a Task opens Task & Attempt detail modal
+  fixture.ids.get("context-show-completed").fire("click");
+  const jobsEl = fixture.ids.get("global-jobs");
+  const jobRows = jobsEl.querySelectorAll(".context-job-row");
+  assert.ok(jobRows.length >= 1);
+  assert.match(jobRows[0].textContent, /Attempt ×/);
+  jobRows[0].fire("click");
+  await until(() => detail.open && detailBody.textContent.includes("执行尝试明细"));
+  assert.ok(!detail.classList.contains("is-session-reader"));
+  assert.match(detailBody.textContent, /Task ID：/);
+  assert.match(detailBody.textContent, /Attempt #1/);
+  assert.match(detailBody.textContent, /服务退避状态：/);
+  detail.close();
 
   // 7. Stale cache indicator when refresh fails after data was loaded
   serverAlive = false;

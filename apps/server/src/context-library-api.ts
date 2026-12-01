@@ -54,8 +54,11 @@ export async function routeContextLibrary(input:Input):Promise<Result|null> {
       if(raw!==null && (!/^\d{1,9}$/.test(raw) || !Number.isSafeInteger(version) || version!<1))return bad();
       return {status:200,body:{sources:library.entrySources(entry[1]!,version)}};
     }
-    const retry=/^\/api\/v1\/context\/jobs\/([a-f0-9-]{36})\/retry$/.exec(pathname);
-    if(retry && method==="POST") {library.retry(retry[1]!);return {status:200,body:{ok:true}};}
+    const jobDetail=/^\/api\/v1\/context\/jobs\/([a-f0-9-]{36})(?:\/(retry))?$/.exec(pathname);
+    if(jobDetail) {
+      if(!jobDetail[2] && method==="GET") return {status:200,body:{job:library.jobDetail(jobDetail[1]!)}};
+      if(jobDetail[2]==="retry" && method==="POST") {library.retry(jobDetail[1]!);return {status:200,body:{ok:true}};}
+    }
     if(pathname==="/api/v1/context/grants" && method==="POST") {
       if(!json(request))return bad();
       const value=await input.readBody();

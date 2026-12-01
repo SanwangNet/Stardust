@@ -36,6 +36,12 @@ export interface ChannelContextDefinition {
   displayName?: string;
   /** Scope partitioning strategy owned by this starcore. Omit or "channel" means unsubdivided channel context. */
   scopeStrategy?: "channel" | "instance" | "conversation";
+  /** Default active short-term window capacity (1-200 records) declared by this starcore. */
+  shortTermCapacity?: number;
+  /** Default short-term synthesis trigger ratio percentage (1-100) declared by this starcore. */
+  synthesisTriggerRatio?: number;
+  /** Default long-term context organize threshold (UTF-8 bytes) declared by this starcore. */
+  longTermCapacity?: number;
 }
 export interface ExtensionManifest { id: string; name: string; version: string; description: string; type: "channel" | "tool"; fields: ExtensionField[]; builtin?: boolean; managementPages?: ManagementPage[]; skills?: SkillDeclaration[]; context?: ChannelContextDefinition }
 export interface ChannelHost {

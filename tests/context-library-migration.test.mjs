@@ -33,8 +33,8 @@ test("one-time library migration preserves raw messages, identity data, grants a
   // Build an old-schema fixture only in the temporary database.
   db.exec(`DROP TRIGGER context_library_message_deleted; DROP TRIGGER context_library_message_changed; DROP TRIGGER context_library_provenance_changed;
     DROP TABLE context_library_job_records; DROP TABLE context_library_people; DROP TABLE context_library_sources;
-    DROP TABLE context_library_versions; DROP TABLE context_library_entries; DROP TABLE context_library_job_failures; DROP TABLE context_library_jobs;
-    DROP TABLE context_scope_conversations; DROP TABLE context_scopes; DROP TABLE context_library_service;
+    DROP TABLE context_library_versions; DROP TABLE context_library_entries; DROP TABLE IF EXISTS context_library_attempts; DROP TABLE context_library_job_failures; DROP TABLE context_library_jobs;
+    DROP TABLE context_scope_conversations; DROP TABLE context_scopes; DROP TABLE context_library_service; DROP TABLE IF EXISTS context_record_exits;
     CREATE TABLE context_jobs(id TEXT PRIMARY KEY,conversation_id TEXT,level INTEGER,refs TEXT,status TEXT,created_at TEXT);
     CREATE TABLE context_blocks(id TEXT PRIMARY KEY REFERENCES context_jobs(id) ON DELETE CASCADE,conversation_id TEXT,level INTEGER,content TEXT,first_at TEXT,last_at TEXT,first_sequence INTEGER,last_sequence INTEGER,created_at TEXT,model_id TEXT);
     CREATE TABLE context_person_refs(block_id TEXT REFERENCES context_blocks(id) ON DELETE CASCADE,ref TEXT,message_id TEXT REFERENCES messages(id) ON DELETE CASCADE,PRIMARY KEY(block_id,ref));
@@ -63,7 +63,7 @@ test("one-time library migration preserves raw messages, identity data, grants a
   db.prepare("INSERT INTO context_compression_service(id,state,category,failures,retry_at,updated_at) VALUES(1,'rate_limited','RATE_LIMITED',1,NULL,?)").run(now);
   const counts=Object.fromEntries(["messages","message_provenance","people","identities","memberships","spaces","identity_name_history","context_records","context_grants"].map(table=>[table,db.prepare(`SELECT count(*) AS n FROM ${table}`).get().n]));
   migrateContextLibrary(db);
-  assert.equal(db.prepare("PRAGMA user_version").get().user_version,14);
+  assert.equal(db.prepare("PRAGMA user_version").get().user_version,15);
   for(const [table,count] of Object.entries(counts)) assert.equal(db.prepare(`SELECT count(*) AS n FROM ${table}`).get().n,count,table);
   assert.deepEqual(db.prepare("SELECT key,value FROM agent_settings WHERE key<>'context.library.v1' ORDER BY key").all(),preservedSettings);
   assert.equal(db.prepare("SELECT count(*) AS n FROM agent_settings WHERE key='context.compression.v1'").get().n,0);
@@ -133,13 +133,13 @@ for(const version of [11,12]) test(`schema ${version} migrates atomically withou
   db=new DatabaseSync(path);db.exec(`PRAGMA foreign_keys=ON;
     DROP TRIGGER context_library_message_deleted; DROP TRIGGER context_library_message_changed; DROP TRIGGER context_library_provenance_changed;
     DROP TABLE context_library_job_records; DROP TABLE context_library_people; DROP TABLE context_library_sources;
-    DROP TABLE context_library_versions; DROP TABLE context_library_entries; DROP TABLE context_library_job_failures; DROP TABLE context_library_jobs;
-    DROP TABLE context_scope_conversations; DROP TABLE context_scopes; DROP TABLE context_library_service;
+    DROP TABLE context_library_versions; DROP TABLE context_library_entries; DROP TABLE IF EXISTS context_library_attempts; DROP TABLE context_library_job_failures; DROP TABLE context_library_jobs;
+    DROP TABLE context_scope_conversations; DROP TABLE context_scopes; DROP TABLE context_library_service; DROP TABLE IF EXISTS context_record_exits;
     DELETE FROM agent_settings WHERE key='context.library.v1';`);
   if(version===11)db.exec("DROP TABLE context_record_timing; DROP TABLE context_archived_records; DROP TABLE context_records; DROP TABLE context_bootstrap;");
   else db.exec("CREATE TABLE context_jobs(id TEXT PRIMARY KEY,level INTEGER); CREATE TABLE context_blocks(id TEXT PRIMARY KEY,level INTEGER);");
   db.exec(`PRAGMA user_version=${version}`);migrateContextLibrary(db);
-  assert.equal(db.prepare("PRAGMA user_version").get().user_version,14);
+  assert.equal(db.prepare("PRAGMA user_version").get().user_version,15);
   assert.equal(db.prepare("SELECT count(*) AS n FROM messages WHERE conversation_id=?").get(web.id).n,2);
   assert.equal(db.prepare("SELECT count(*) AS n FROM context_records WHERE conversation_id=? AND active=1").get(web.id).n,2);
   assert.equal(db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name IN ('context_jobs','context_blocks')").get().n,0);

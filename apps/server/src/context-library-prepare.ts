@@ -6,6 +6,7 @@ import { contextAlias, redactContextText } from "./context-common.js";
 import { ContextLibraryAccess } from "./context-library-access.js";
 import { assembleLibraryContext, type LibrarySelection } from "./context-library-assembler.js";
 import { librarySelection } from "./context-library-observability.js";
+import { admitContextRecords } from "./context-lifecycle.js";
 import { qqKeys, recordQQ } from "./history-provenance.js";
 
 /** Builds the QQ snapshot under one database transaction after the trusted event is admitted. */
@@ -13,7 +14,7 @@ export function prepareLibraryQQContext(db:DatabaseSync,message:ChannelMessage,c
   const keys=qqKeys(message),request={conversationId:keys.conversationId,channelId:"qq-bot"};
   db.exec("BEGIN IMMEDIATE");
   try {
-    recordQQ(db,message,undefined,undefined,true);
+    recordQQ(db,message,undefined,undefined,true,true);
     const current=db.prepare(`SELECT m.sequence FROM messages m JOIN conversations c ON c.id=m.conversation_id
       JOIN message_provenance p ON p.message_id=m.id WHERE m.conversation_id=? AND c.channel_id='qq-bot' AND c.scope_id=?
       AND m.request_id=? AND m.role='user' AND p.provenance_kind='trusted_channel' AND p.channel_id='qq-bot' AND p.provider='qq'
@@ -38,12 +39,17 @@ export function prepareLibraryQQContext(db:DatabaseSync,message:ChannelMessage,c
       groupname:groupName(record.conversationId,record.conversationType),
       content:redactContextText(record.safeContent ?? record.content,record.conversationId===keys.conversationId ? secrets : [])}));
     const audience={accountKey:message.identityAccountId!,conversationType:message.conversationType,spaceKey:message.conversationType==="group" ? message.conversationId : null};
-    const entries=[...access.entries(keys.conversationId,boundary,audience),...shared.flatMap(source=>access.entries(source.id,boundary))]
+    const entries=[...access.agentEntries(keys.conversationId,boundary,audience),...shared.flatMap(source=>access.agentEntries(source.id,boundary))]
       .map(entry=>({...entry,groupname:groupName(entry.conversationId,entry.conversationType)})).sort((a,b)=>a.firstSequence-b.firstSequence);
     const selection:LibrarySelection=librarySelection(access,keys.conversationId,[...records,...sharedRecords].map(({id,channelId,conversationId})=>({id,channelId,conversationId})),entries);
     const currentName=typeof message.senderName==="string" && message.senderName.trim() && Buffer.byteLength(message.senderName,"utf8")<=512 && !/[\u0000-\u001f\u007f]/.test(message.senderName)
       ? redactContextText(message.senderName.trim(),secrets) : undefined;
-    const assembled=assembleLibraryContext(recent,entries,message.content,36000,undefined,selection,contextAlias(keys.conversationId,message.senderId),currentName);
+    let assembled:ReturnType<typeof assembleLibraryContext>;
+    try {
+      assembled=assembleLibraryContext(recent,entries,message.content,36000,undefined,selection,contextAlias(keys.conversationId,message.senderId),currentName);
+    } finally {
+      admitContextRecords(db,keys.conversationId,keys.eventKey);
+    }
     db.exec("COMMIT");
     return {...assembled,persisted:true,boundary,recentSequences:records.map(record=>record.sequence),
       scope:selection.grantIds.length ? "AUTHORIZED_CONTEXT" as const : "CURRENT_CONVERSATION" as const,
@@ -71,7 +77,7 @@ export function prepareLibraryWebContext(db:DatabaseSync,conversationId:string,c
     };
     const records=sources.flatMap(item=>access.records(item.id)).filter(record=>record.id!==options.excludeMessageId).sort((a,b)=>a.sequence-b.sequence);
     const recent=records.map(record=>({...sharedContextRecord(record),groupname:groupName(record.conversationId,record.conversationType)}));
-    const entries=sources.flatMap(item=>access.entries(item.id)).map(entry=>({...entry,groupname:groupName(entry.conversationId,entry.conversationType)}))
+    const entries=sources.flatMap(item=>access.agentEntries(item.id)).map(entry=>({...entry,groupname:groupName(entry.conversationId,entry.conversationType)}))
       .sort((a,b)=>a.firstSequence-b.firstSequence);
     const selection=librarySelection(access,conversationId,records.map(({id,channelId,conversationId})=>({id,channelId,conversationId})),entries);
     const result=assembleLibraryContext(recent,entries,current,options.budgetBytes ?? 48000,options.instructions,selection);

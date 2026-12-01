@@ -2140,6 +2140,9 @@ details[open] > summary::before { content: "−"; border-color: var(--sd-accent)
 }
 .context-field-grid.is-two { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .context-field-grid.is-three { grid-template-columns: repeat(3, minmax(0, 1fr)); margin-top: 14px; }
+.context-channel-overrides { display: grid; gap: 12px; }
+.context-channel-override-group { padding-top: 10px; border-top: 1px dashed var(--sd-border-subtle); }
+.context-channel-override-group .context-field-grid.is-three { margin-top: 0; }
 
 #context-settings input:not([type="checkbox"]),
 #context-settings textarea,

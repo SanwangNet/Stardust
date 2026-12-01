@@ -59,7 +59,7 @@ test("a shared channel scope organizes each conversation separately without expo
   await store.submit(a.id,randomUUID(),"第一会话内容");await store.submit(b.id,randomUUID(),"第二会话内容");
   store.close();store=undefined;db=new DatabaseSync(path);db.exec("PRAGMA foreign_keys=ON");migrateContextLibrary(db);
   const settings=JSON.parse(db.prepare("SELECT value FROM agent_settings WHERE key='context.library.v1'").get().value);
-  settings.modelId="mock";settings.capacity=2;settings.autoOrganize=false;settings.organizeThreshold=999999;
+  settings.modelId="mock";settings.capacity=4;settings.triggerRatio=50;settings.autoOrganize=false;settings.organizeThreshold=999999;
   db.prepare("UPDATE agent_settings SET value=? WHERE key='context.library.v1'").run(JSON.stringify(settings));
   const scopeId=db.prepare("SELECT id FROM context_scopes").get().id, inputs=[];
   coordinator=new ContextLibraryCoordinator(db,async(_model,_prompt,xml)=>{
@@ -72,7 +72,9 @@ test("a shared channel scope organizes each conversation separately without expo
   coordinator.start();
   await until(()=>db.prepare("SELECT count(*) AS n FROM context_library_entries WHERE status='active'").get().n===2);
   assert.ok(coordinator.startOrganize(scopeId));
-  await until(()=>db.prepare("SELECT count(*) AS n FROM context_library_jobs WHERE kind='organize' AND status='done'").get().n===2);
+  const organizeJob=await until(()=>db.prepare("SELECT id,attempts FROM context_library_jobs WHERE kind='organize' AND status='done'").get());
+  assert.equal(organizeJob.attempts,2);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM context_library_attempts WHERE job_id=? AND status='done'").get(organizeJob.id).n,2);
   const organized=inputs.filter(xml=>!xml.includes("<short-term>"));
   assert.equal(organized.length,2);
   for(const xml of organized) assert.ok(!(xml.includes("第一会话经历") && xml.includes("第二会话经历")));
@@ -143,7 +145,7 @@ test("an in-flight snapshot conflict leaves the raw window and existing library 
   store.recordQQ(qq(1));store.recordQQ(qq(2));store.close();store=undefined;
   db=new DatabaseSync(path);db.exec("PRAGMA foreign_keys=ON");migrateContextLibrary(db);
   const settings=JSON.parse(db.prepare("SELECT value FROM agent_settings WHERE key='context.library.v1'").get().value);
-  settings.modelId="mock";settings.capacity=2;settings.autoOrganize=false;
+  settings.modelId="mock";settings.capacity=4;settings.triggerRatio=50;settings.autoOrganize=false;
   db.prepare("UPDATE agent_settings SET value=? WHERE key='context.library.v1'").run(JSON.stringify(settings));
   let calls=0;
   coordinator=new ContextLibraryCoordinator(db,async(_model,_prompt,xml)=>{
@@ -162,7 +164,7 @@ test("an in-flight snapshot conflict leaves the raw window and existing library 
   assert.equal(db.prepare("SELECT count(*) AS n FROM messages").get().n,3);
   coordinator.retry(failed.id);
   await until(()=>db.prepare("SELECT 1 FROM context_library_jobs WHERE status='done' AND kind='synthesize'").get());
-  assert.equal(db.prepare("SELECT status FROM context_library_jobs WHERE id=?").get(failed.id).status,"cancelled");
+  assert.equal(db.prepare("SELECT status FROM context_library_jobs WHERE id=?").get(failed.id).status,"done");
   assert.equal(db.prepare("SELECT count(*) AS n FROM context_library_entries WHERE status='active'").get().n,1);
   assert.equal(db.prepare("SELECT count(*) AS n FROM messages").get().n,3);
 });
@@ -211,7 +213,8 @@ test("invalidated records in a shared scope do not inflate counts or starve elig
   store.db.prepare("UPDATE message_provenance SET provenance_kind='unknown' WHERE message_id=?").run(badUser.id);
   assert.equal(store.library.overview().scopes[0].shortCount,1);
   await store.submit(second.id,randomUUID(),"第二会话有效消息");
-  store.library.configure({...store.library.settings(),modelId:"mock",capacity:2,autoOrganize:false});
+  const cur=store.library.settings();
+  store.library.configure({...cur,modelId:"mock",capacity:4,triggerRatio:25,autoOrganize:false,planning:{...cur.planning,minRecords:1,minBytes:0}});
   store.startContext();
   await until(()=>store.library.entriesForConversation(first.id).length===1 && store.library.entriesForConversation(second.id).length===1);
   assert.equal(store.library.overview().scopes[0].shortCount,0);
@@ -229,7 +232,7 @@ test("QQ groups and private chats share channel short-term capacity without cros
   }},":memory:");
   t.after(()=>store.close());
   store.library.configure({...store.library.settings(),modelId:"mock",capacity:2,autoOrganize:false});
-  const groupMsg={channelId:"qq-bot",identityAccountId:"bot",conversationType:"group",conversationId:"room-a",senderId:"u1",messageId:"gm1",timestamp:"2026-01-01T00:00:00Z",content:"研发群消息"};
+  const groupMsg={channelId:"qq-bot",identityAccountId:"bot",conversationType:"group",conversationId:"room-a",senderId:"u1",messageId:"gm1",timestamp:"2026-01-01T00:00:00Z",content:`研发群消息：${"详细里程碑与接口联调方案说明。".repeat(8)}`};
   const privMsg={channelId:"qq-bot",identityAccountId:"bot",conversationType:"private",conversationId:"user-b",senderId:"u2",messageId:"pm1",timestamp:"2026-01-01T00:00:01Z",content:"私聊消息"};
   store.recordQQ(groupMsg);
   store.recordQQ(privMsg);

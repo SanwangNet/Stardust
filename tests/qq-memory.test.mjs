@@ -42,7 +42,9 @@ test("an invalid QQ source does not expose data or block another conversation or
  const db=new DatabaseSync(path);db.prepare("UPDATE message_provenance SET provenance_kind='unknown' WHERE message_id=(SELECT id FROM messages WHERE conversation_id=? AND role='user')").run(qqKeys(bad).conversationId);db.close();
  const badId=qqKeys(bad).conversationId;
  assert.deepEqual(store.library.records(badId).map(row=>[row.role,row.content]),[["assistant","答复"]]);
- const web=store.create();await store.submit(web.id,randomUUID(),"Web独有");configure(store);
+ const web=store.create();await store.submit(web.id,randomUUID(),"Web独有");
+ const cur=store.library.settings();
+ store.library.configure({...cur,modelId:"test",capacity:4,triggerRatio:25,autoOrganize:false,planning:{...cur.planning,minRecords:1,minBytes:0}});store.startContext();
  await until(()=>store.library.entriesForConversation(qqKeys(good).conversationId).length===1 && store.library.entriesForConversation(badId).length===1 && store.library.entriesForConversation(web.id).length===1);
  const badEntries=store.library.entriesForConversation(badId);
  assert.equal(badEntries.length,1);

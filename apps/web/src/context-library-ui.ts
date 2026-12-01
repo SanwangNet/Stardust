@@ -13,6 +13,7 @@ type Settings = {
   organizePrompt: string;
   stream: boolean;
   capacity: number;
+  triggerRatio?: number;
   organizeThreshold: number;
   autoOrganize: boolean;
   planning: Planning;
@@ -21,7 +22,12 @@ type Settings = {
 type ChannelSettingItem = {
   channelId: string;
   name: string;
+  defaultCapacity?: number;
+  defaultTriggerRatio?: number;
+  defaultOrganizeThreshold?: number;
   capacityOverride: number | null;
+  triggerRatioOverride?: number | null;
+  organizeThresholdOverride?: number | null;
 };
 
 type ConversationSummary = {
@@ -32,6 +38,7 @@ type ConversationSummary = {
   conversationType: string | null;
   shortCount: number;
   archived: number;
+  evictedCount?: number;
   totalMessages: number;
 };
 
@@ -40,6 +47,8 @@ type TaskSummary = {
   kind: "synthesize" | "organize" | string;
   status: string;
   error: string | null;
+  organizeOutcome?: string | null;
+  attempts?: number;
   createdAt: string;
   finishedAt: string | null;
   beforeBytes: number | null;
@@ -52,11 +61,17 @@ type ChannelSummary = {
   name: string;
   shortCount: number;
   archived: number;
+  evictedCount?: number;
   capacity: number;
+  triggerRatio?: number;
+  triggerCount?: number;
   excess: number;
   entryCount: number;
   archivedEntryCount: number;
   longBytes: number;
+  longTermPaused?: boolean;
+  longTermPressure?: boolean;
+  organizeConverged?: boolean;
   conversationCount: number;
   processing: number;
   queued: number;
@@ -65,8 +80,27 @@ type ChannelSummary = {
   lastOrganizedAt: string | null;
   lastOrganizeBefore: number | null;
   lastOrganizeAfter: number | null;
+  lastOrganizeOutcome?: string | null;
   task: TaskSummary | null;
   conversations: ConversationSummary[];
+};
+
+type AttemptView = {
+  id: string;
+  attemptNumber: number;
+  conversationId: string | null;
+  conversationTitle: string | null;
+  status: string;
+  recordCount: number;
+  entryCount: number;
+  inputBytes: number | null;
+  outputBytes: number | null;
+  beforeBytes: number | null;
+  afterBytes: number | null;
+  outcome: string | null;
+  error: string | null;
+  startedAt: string;
+  finishedAt: string | null;
 };
 
 type JobView = {
@@ -75,10 +109,14 @@ type JobView = {
   channelId: string | null;
   scopeTitle: string;
   conversationId: string | null;
+  conversationTitle?: string | null;
+  sourceConversations?: string[];
   kind: "synthesize" | "organize" | string;
   status: string;
   attempts: number;
   error: string | null;
+  organizeOutcome?: string | null;
+  proposedBytes?: number | null;
   createdAt: string;
   finishedAt: string | null;
   inputBytes: number | null;
@@ -87,6 +125,7 @@ type JobView = {
   afterBytes: number | null;
   recordCount: number;
   entryCount: number;
+  attemptHistory?: AttemptView[];
 };
 
 type Overview = {
@@ -165,6 +204,8 @@ type ConversationRecordView = {
   activeShortTerm: boolean;
   archived: boolean;
   recordState: "short_term" | "archived" | "history";
+  exitReason?: string | null;
+  exitedAt?: string | null;
   synthesisOutcome: "retained" | "omitted" | null;
   linkedEntries: LinkedEntryRef[];
 };
@@ -179,6 +220,14 @@ const statusLabels: Record<string, string> = {
   forgotten: "已遗忘",
   merged: "已合并",
   invalid: "来源已变更",
+};
+
+const organizeOutcomeLabels: Record<string, string> = {
+  improved: "有收益",
+  no_gain: "无收益（已紧凑）",
+  negative_rejected: "负收益（保留原经历）",
+  synthesized: "已更新经历",
+  omitted: "已省略冗余记录",
 };
 
 const messageStatusLabels: Record<string, string> = {
@@ -205,7 +254,7 @@ const failureLabels: Record<string, string> = {
   UPSTREAM_ERROR: "模型服务返回上游错误",
   UPSTREAM_FORBIDDEN: "模型服务拒绝访问",
   UPSTREAM_PAYLOAD_TOO_LARGE: "请求内容超出模型上限",
-  CONTEXT_INPUT_TOO_LARGE: "单批上下文超出输入预算，原始记录已保留",
+  CONTEXT_INPUT_TOO_LARGE: "单批上下文超出输入预算，原始记录与长期经历均已保留",
   INVALID_CONTEXT_PLAN: "模型返回的操作计划格式无效，原始记录已保留",
   CONTEXT_VERSION_CONFLICT: "并发版本变化，已保护现有上下文并等待重规划",
   CONTEXT_SOURCE_CHANGED: "原始来源消息发生变更，已保护现有记录",
@@ -306,6 +355,7 @@ export function initializeContextLibraryUI(): void {
   const synthesisPromptInput = el<HTMLTextAreaElement>("context-synthesis-prompt");
   const organizePromptInput = el<HTMLTextAreaElement>("context-organize-prompt");
   const capacityInput = el<HTMLInputElement>("context-capacity");
+  const triggerRatioInput = el<HTMLInputElement>("context-trigger-ratio");
   const thresholdInput = el<HTMLInputElement>("context-organize-threshold");
   const autoOrganizeInput = el<HTMLInputElement>("context-auto-organize");
   const channelCapacitiesBox = el("context-channel-capacities");
@@ -326,6 +376,21 @@ export function initializeContextLibraryUI(): void {
   let detailGeneration = 0;
 
   const resolvedPersonNames = new Map<string, string>();
+
+  const serviceBackoffDescription = (): string => {
+    if (!data) return "未知";
+    const s = data.service;
+    if (s.state === "ready") return "正常就绪（无服务级退避）";
+    if (s.state === "not_configured") {
+      return data.settings.modelId ? "模型连接未就绪（暂缓派发）" : "未配置上下文模型（自动任务已暂停）";
+    }
+    const untilText = s.retryAt ? `，预计 ${new Date(s.retryAt).toLocaleString()} 自动重试` : "，需手动恢复或更新配置";
+    if (s.state === "rate_limited") return `限流退避中${untilText}`;
+    if (s.state === "auth_failed") return `鉴权异常已暂停${untilText}`;
+    if (s.state === "config_error") return `模型配置异常已暂停${untilText}`;
+    if (s.state === "recovery_paused") return `连续故障后已暂停自动恢复${untilText}`;
+    return `服务暂不可用退避中${untilText}`;
+  };
 
   const tell = (message: string, tone: "info" | "ok" | "error" = "info") => {
     const openDialogs = Array.from(root.querySelectorAll<HTMLDialogElement>("dialog[open]"));
@@ -499,11 +564,14 @@ export function initializeContextLibraryUI(): void {
         summary.append(
           node(
             "strong",
-            `有效长期经历 ${res.entries.length.toLocaleString()} 条 · 实际大小 ${bytes(latestChannel.longBytes)}`,
+            `有效长期经历 ${res.entries.length.toLocaleString()} 条 · 序列化大小 ${bytes(latestChannel.longBytes)}`,
           ),
         );
 
         const statusParts: string[] = [];
+        if (latestChannel.longTermPaused) {
+          statusParts.push("当前处于短期综合周期，主 Agent 暂时仅读取短期上下文（综合模型仍可读取与更新已有经历）");
+        }
         if (latestChannel.task?.status === "processing" && latestChannel.task.kind === "organize") {
           statusParts.push("正在执行长期整理…");
         } else if (latestChannel.task?.status === "pending" && latestChannel.task.kind === "organize") {
@@ -513,17 +581,23 @@ export function initializeContextLibraryUI(): void {
             latestChannel.lastOrganizeBefore !== null && latestChannel.lastOrganizeAfter !== null
               ? ` · ${bytes(latestChannel.lastOrganizeBefore)} → ${bytes(latestChannel.lastOrganizeAfter)}`
               : "";
-          statusParts.push(`最近整理：${stamp(latestChannel.lastOrganizedAt)}${delta}`);
+          const outcomeNote = latestChannel.lastOrganizeOutcome
+            ? `（${organizeOutcomeLabels[latestChannel.lastOrganizeOutcome] ?? latestChannel.lastOrganizeOutcome}）`
+            : "";
+          statusParts.push(`最近整理：${stamp(latestChannel.lastOrganizedAt)}${delta}${outcomeNote}`);
         } else if (!res.entries.length) {
           statusParts.push("当前暂无可整理的长期经历");
         } else {
-          statusParts.push("支持手动整理以合并、精简或遗忘已有经历");
+          statusParts.push("支持手动整理以合并、精简或遗忘冗余经历");
+        }
+        if (latestChannel.organizeConverged) {
+          statusParts.push("当前大小仍高于目标容量，本版本经历已无更多安全压缩空间");
         }
         summary.append(node("p", statusParts.join(" · "), "context-note"));
 
-        const busy = Boolean(latestChannel.processing || latestChannel.queued);
+        const busy = Boolean(latestChannel.processing || latestChannel.queued || latestChannel.failed);
         const orgBtn = button(
-          busy ? "整理进行中…" : "开始整理",
+          latestChannel.processing || latestChannel.queued ? "任务进行中…" : "开始整理",
           () => {
             orgBtn.disabled = true;
             orgBtn.textContent = "正在启动…";
@@ -540,7 +614,7 @@ export function initializeContextLibraryUI(): void {
               .catch(() => {
                 orgBtn.disabled = false;
                 orgBtn.textContent = "开始整理";
-                tell("当前没有可整理的长期经历，或已有任务正在执行。", "error");
+                tell("当前没有可整理的长期经历，或已有未完成任务。", "error");
               });
           },
           "setup-primary",
@@ -654,7 +728,7 @@ export function initializeContextLibraryUI(): void {
             new Option(`活跃短期 (${shortCount})`, "short_term"),
           );
           if (archivedCount > 0) select.append(new Option(`无损归档 (${archivedCount})`, "archived"));
-          if (historyCount > 0) select.append(new Option(`已综合历史 (${historyCount})`, "history"));
+          if (historyCount > 0) select.append(new Option(`历史记录 (${historyCount})`, "history"));
           select.addEventListener("change", () => {
             filter = select.value as typeof filter;
             renderRecords();
@@ -831,6 +905,11 @@ export function initializeContextLibraryUI(): void {
               const noteRow = node("div", "", "context-record-note");
               if (record.recordState !== "short_term") {
                 noteRow.append(node("span", stateLabel));
+                if (record.exitReason === "WINDOW_EVICTED") {
+                  noteRow.append(node("span", "已滚动退出短期窗口"));
+                } else if (record.exitReason === "ARCHIVE_OVER_BUDGET") {
+                  noteRow.append(node("span", "已退出常驻归档窗口"));
+                }
               }
               if (record.status !== "complete") {
                 noteRow.append(node("span", messageStatusLabels[record.status] ?? record.status));
@@ -886,45 +965,92 @@ export function initializeContextLibraryUI(): void {
   }
 
   function jobDetails(job: JobView): void {
-    const kindLabel = job.kind === "organize" ? "长期整理" : "短期综合";
+    const kindLabel = job.kind === "organize" ? "长期整理周期（Task）" : "短期综合周期（Task）";
     const summary = node("div", "", "context-detail-item");
+    const sourcesText = job.sourceConversations?.length
+      ? job.sourceConversations.join("、")
+      : job.conversationTitle ?? job.scopeTitle;
+    const outcomeNote = job.organizeOutcome
+      ? ` · 收益状态：${organizeOutcomeLabels[job.organizeOutcome] ?? job.organizeOutcome}`
+      : "";
+    const proposedNote =
+      job.organizeOutcome === "negative_rejected" && typeof job.proposedBytes === "number"
+        ? `（模型提案 ${bytes(job.proposedBytes)}，已保留原有经历）`
+        : "";
     const volumeChange =
       job.beforeBytes !== null && job.afterBytes !== null
-        ? `长期体积 ${bytes(job.beforeBytes)} → ${bytes(job.afterBytes)}`
+        ? `${bytes(job.beforeBytes)} → ${bytes(job.afterBytes)}${outcomeNote}${proposedNote}`
         : `输入 ${bytes(job.inputBytes)} → 输出 ${bytes(job.outputBytes)}`;
+
     summary.append(
       node("strong", job.scopeTitle),
+      node("p", `来源会话：${sourcesText}`),
       node(
         "p",
-        `${kindLabel} · ${job.kind === "organize" ? `处理经历 ${job.entryCount} 条` : `处理记录 ${job.recordCount} 条`} · ${volumeChange} · 已尝试 ${job.attempts} 次`,
+        `尝试次数：已执行 ${job.attempts} 次尝试（Attempt） · 本次输入记录：${job.recordCount} 条（携带长期经历 ${job.entryCount} 条）`,
       ),
+      node("p", `前后大小：${volumeChange}`),
+      node("p", `服务退避状态：${serviceBackoffDescription()}`, "context-note"),
     );
 
     if (job.error) {
       const errBox = node("div", "", "context-detail-alert");
-      errBox.append(node("strong", failureText(job.error)));
+      errBox.append(node("strong", `最近失败原因：${failureText(job.error)}`));
       summary.append(errBox);
+    }
+
+    const blocks: HTMLElement[] = [summary];
+
+    const attempts = job.attemptHistory ?? [];
+    if (attempts.length) {
+      const attemptSection = node("div", "", "context-detail-item");
+      attemptSection.append(node("strong", `执行尝试明细（共 ${attempts.length} 条记录）`));
+      const tree = node("div", "", "context-source-tree");
+      for (const att of attempts) {
+        const item = node("div", "", "context-source-item");
+        const attStatus = statusLabels[att.status] ?? att.status;
+        const attOutcome = att.outcome ? ` · ${organizeOutcomeLabels[att.outcome] ?? att.outcome}` : "";
+        const attConv = att.conversationTitle ? ` · ${att.conversationTitle}` : "";
+        item.append(
+          node(
+            "strong",
+            `Attempt #${att.attemptNumber}${attConv} · ${attStatus}${attOutcome}`,
+          ),
+          node(
+            "p",
+            `输入记录 ${att.recordCount} 条 / 长期经历 ${att.entryCount} 条 · 输入 ${bytes(att.inputBytes)}${att.beforeBytes !== null && att.afterBytes !== null ? ` · 体积 ${bytes(att.beforeBytes)} → ${bytes(att.afterBytes)}` : ""} · ${stamp(att.startedAt)}${att.finishedAt ? ` → ${stamp(att.finishedAt)}` : ""}`,
+            "context-note",
+          ),
+        );
+        if (att.error) {
+          item.append(node("p", `失败原因：${failureText(att.error)}（${att.error}）`, "context-error"));
+        }
+        tree.append(item);
+      }
+      attemptSection.append(tree);
+      blocks.push(attemptSection);
     }
 
     const tech = node("details", "", "context-tech-disclosure");
     tech.append(node("summary", "技术诊断参数"));
     const techBody = node("div", "", "context-tech-body");
     techBody.append(
-      node("p", `任务 ID：${job.id}`),
-      node("p", `创建时间：${stamp(job.createdAt)}${job.finishedAt ? ` · 完成时间：${stamp(job.finishedAt)}` : ""}`),
-      node("p", `XML 输入：${bytes(job.inputBytes)} · 模型输出：${bytes(job.outputBytes)}`),
+      node("p", `Task ID：${job.id}`),
+      node("p", `创建时间：${stamp(job.createdAt)}${job.finishedAt ? ` · 结束时间：${stamp(job.finishedAt)}` : ""}`),
+      node("p", `最新快照 XML 输入：${bytes(job.inputBytes)} · 模型输出：${bytes(job.outputBytes)}`),
     );
     if (job.beforeBytes !== null && job.afterBytes !== null) {
       const delta = job.afterBytes - job.beforeBytes;
       techBody.append(
         node(
           "p",
-          `体积变化：${bytes(job.beforeBytes)} → ${bytes(job.afterBytes)}（${delta > 0 ? `+${delta.toLocaleString()}` : delta.toLocaleString()} B）`,
+          `长期体积变化：${bytes(job.beforeBytes)} → ${bytes(job.afterBytes)}（${delta > 0 ? `+${delta.toLocaleString()}` : delta.toLocaleString()} B）`,
         ),
       );
     }
-    if (job.error) techBody.append(node("p", `内部状态码：${job.error}`));
+    if (job.error) techBody.append(node("p", `最近状态码：${job.error}`));
     tech.append(techBody);
+    blocks.push(tech);
 
     const actions = node("div", "", "context-detail-actions");
     const ownerChannel = job.channelId ? data?.channels.find((c) => c.channelId === job.channelId) : undefined;
@@ -939,7 +1065,7 @@ export function initializeContextLibraryUI(): void {
           void request(`/api/v1/context/jobs/${encodeURIComponent(job.id)}/retry`, "POST")
             .then(() => {
               detail?.close();
-              tell("已重新提交任务。", "ok");
+              tell("已在原任务周期下重新提交尝试。", "ok");
               return refresh();
             })
             .catch(() => {
@@ -951,10 +1077,11 @@ export function initializeContextLibraryUI(): void {
       );
       actions.append(retry);
     }
+    blocks.push(actions);
 
     const jobStateText =
-      job.status === "pending" && job.attempts > 0 ? "等待重试" : statusLabels[job.status] ?? job.status;
-    showDetail(`${kindLabel} · ${jobStateText}`, [summary, tech, actions]);
+      job.status === "pending" && job.attempts > 0 ? "等待下次尝试" : statusLabels[job.status] ?? job.status;
+    showDetail(`${kindLabel} · ${jobStateText}`, blocks);
   }
 
   function renderServiceBanner(): void {
@@ -985,7 +1112,7 @@ export function initializeContextLibraryUI(): void {
     if (state.state === "not_configured" && !data.settings.modelId) {
       banner.dataset.tone = "warn";
       title.textContent = "注意：尚未设置上下文模型";
-      statusText.textContent = "将保留完整的活跃短期记录，暂不自动综合与整理。";
+      statusText.textContent = "短期窗口将在容量上限内滚动保留最新记录，暂不自动综合与整理。";
       modelLink.hidden = true;
       settingsBtn.hidden = false;
       settingsBtn.textContent = "设置上下文模型";
@@ -996,7 +1123,7 @@ export function initializeContextLibraryUI(): void {
     if (state.state === "not_configured") {
       banner.dataset.tone = "warn";
       title.textContent = "注意：模型服务连接未就绪";
-      statusText.textContent = `后台任务暂缓执行，继续保留完整的活跃短期记录（已指定模型：${data.settings.modelId}）`;
+      statusText.textContent = `后台任务暂缓执行，短期窗口按容量上限滚动保留（已指定模型：${data.settings.modelId}）`;
       modelLink.hidden = false;
       modelLink.className = "setup-primary";
       settingsBtn.hidden = false;
@@ -1013,7 +1140,7 @@ export function initializeContextLibraryUI(): void {
           : state.state === "config_error"
             ? "上下文服务已中断：模型配置有误"
             : "上下文服务已暂停自动恢复";
-      statusText.textContent = "当前继续使用完整的活跃短期记录，请检查配置或手动恢复。";
+      statusText.textContent = "短期窗口继续在容量预算内滚动保留，请检查配置或手动恢复。";
       modelLink.hidden = state.state === "recovery_paused";
       modelLink.className = "setup-secondary";
       resumeBtn.className = "setup-primary";
@@ -1026,8 +1153,8 @@ export function initializeContextLibraryUI(): void {
     if (state.state !== "ready") {
       banner.dataset.tone = "warn";
       title.textContent =
-        state.state === "rate_limited" ? "上下文服务限流等待中" : "上下文服务暂不可用";
-      statusText.textContent = `${retryNote}期间继续保留完整的活跃短期记录。`;
+        state.state === "rate_limited" ? "上下文服务限流退避中" : "上下文服务暂不可用";
+      statusText.textContent = `${retryNote}新消息不会绕过退避限制，短期窗口按容量滚动保留。`;
       modelLink.hidden = true;
       resumeBtn.className = "setup-primary";
       settingsBtn.hidden = false;
@@ -1038,7 +1165,7 @@ export function initializeContextLibraryUI(): void {
 
     banner.dataset.tone = "error";
     title.textContent = `存在 ${failedJobs} 项异常任务待处理`;
-    statusText.textContent = "原始记录与现有长期经历已完整保留，请在下方任务列表中查看原因或重试。";
+    statusText.textContent = "原始历史与现有长期经历均已完整保留，收到新消息或手动重试时将在原任务周期下重新规划。";
     modelLink.hidden = true;
     settingsBtn.hidden = true;
   }
@@ -1056,6 +1183,7 @@ export function initializeContextLibraryUI(): void {
     const convTotal = data.channels.reduce((sum, c) => sum + c.conversationCount, 0);
     const entryTotal = data.channels.reduce((sum, c) => sum + c.entryCount, 0);
     const longBytesTotal = data.channels.reduce((sum, c) => sum + c.longBytes, 0);
+    const pausedChannels = data.channels.filter((c) => c.longTermPaused).length;
     const runningJobs = data.jobs.filter((j) => j.status === "pending" || j.status === "processing").length;
     const failedJobs = data.jobs.filter((j) => j.status === "failed").length;
 
@@ -1067,10 +1195,16 @@ export function initializeContextLibraryUI(): void {
     const capParts: string[] = [];
     if (capacityTotal) {
       capParts.push(`已占用 ${Math.round((shortTotal / capacityTotal) * 100)}%`);
+      capParts.push(`触发比例 ${data.settings.triggerRatio ?? 80}%`);
       if (excessTotal) capParts.push(`超出 ${excessTotal} 条`);
     } else {
       capParts.push("随活跃渠道自动计算");
     }
+
+    const longParts: string[] = [];
+    if (entryTotal) longParts.push(`共 ${bytes(longBytesTotal)}`);
+    else longParts.push("暂无有效长期经历");
+    if (pausedChannels) longParts.push(`${pausedChannels} 个渠道综合期暂缓读取`);
 
     const jobParts: string[] = [];
     if (runningJobs) jobParts.push(`${runningJobs} 项排队或执行中`);
@@ -1091,7 +1225,7 @@ export function initializeContextLibraryUI(): void {
       {
         label: "长期上下文",
         value: entryTotal.toLocaleString(),
-        note: entryTotal ? `共 ${bytes(longBytesTotal)}` : "暂无有效长期经历",
+        note: longParts.join(" · "),
       },
       {
         label: "综合与整理任务",
@@ -1314,10 +1448,14 @@ export function initializeContextLibraryUI(): void {
 
       const stats = node("span", "", "context-level-stats");
       stats.append(node("span", bytes(channel.longBytes), "context-level-volume"));
-      if (channel.failed) {
+      if (channel.longTermPaused) {
+        stats.append(node("span", "综合期暂缓读取", channel.failed ? "context-level-work is-error" : "context-level-work"));
+      } else if (channel.failed) {
         stats.append(node("span", "有异常", "context-level-work is-error"));
       } else if (channel.processing || channel.queued) {
         stats.append(node("span", "排队或执行中", "context-level-work"));
+      } else if (channel.organizeConverged) {
+        stats.append(node("span", "容量偏高", "context-level-work"));
       }
       item.append(stats, node("span", "查看长期上下文 →", "context-level-action"));
 
@@ -1358,7 +1496,7 @@ export function initializeContextLibraryUI(): void {
     if (showCompletedJobs) {
       bar.dataset.state = "history";
       summary.textContent = completedList.length
-        ? `已完成任务 · 共 ${completedList.length} 项`
+        ? `已完成任务周期 · 共 ${completedList.length} 项`
         : "暂无已完成任务";
     } else if (!activeList.length) {
       bar.dataset.state = "idle";
@@ -1371,7 +1509,7 @@ export function initializeContextLibraryUI(): void {
         : `${failedCount} 项异常待处理`;
     } else {
       bar.dataset.state = "active";
-      summary.textContent = `${activeList.length} 项排队或执行中`;
+      summary.textContent = `${activeList.length} 项任务周期排队或执行中`;
     }
 
     const list = showCompletedJobs ? completedList : activeList;
@@ -1381,26 +1519,34 @@ export function initializeContextLibraryUI(): void {
       return;
     }
 
+    const backoffActive = data.service.state !== "ready" && data.service.state !== "not_configured";
     jobs.hidden = false;
     for (const job of list) {
       const row = node("button", "", "context-job-row");
       row.type = "button";
+      row.dataset.jobId = job.id;
       if (job.status === "failed") row.dataset.tone = "error";
 
       const main = node("span", "", "context-job-main");
       const top = node("span", "", "context-job-top");
-      const stageLabel = job.kind === "organize" ? "长期整理" : "短期综合";
+      const stageLabel = job.kind === "organize" ? "长期整理任务" : "短期综合任务";
       top.append(node("span", stageLabel, "context-job-stage"), node("strong", job.scopeTitle));
 
       const meta: string[] = [
-        job.kind === "organize" ? `${job.entryCount} 条经历` : `${job.recordCount} 条记录`,
+        job.kind === "organize" ? `输入 ${job.entryCount} 条经历` : `输入 ${job.recordCount} 条记录`,
       ];
       if (job.beforeBytes !== null && job.afterBytes !== null) {
         meta.push(`${bytes(job.beforeBytes)} → ${bytes(job.afterBytes)}`);
       } else if (job.inputBytes !== null) {
         meta.push(`输入 ${bytes(job.inputBytes)}`);
       }
-      if (job.attempts) meta.push(`尝试 ${job.attempts} 次`);
+      if (job.organizeOutcome && organizeOutcomeLabels[job.organizeOutcome]) {
+        meta.push(organizeOutcomeLabels[job.organizeOutcome]!);
+      }
+      meta.push(job.attempts > 0 ? `Attempt ×${job.attempts}` : "待首次尝试");
+      if (job.status === "pending" && backoffActive) {
+        meta.push("服务退避中");
+      }
 
       main.append(top, node("span", meta.join(" · "), "context-job-meta"));
       if (job.error) {
@@ -1408,7 +1554,7 @@ export function initializeContextLibraryUI(): void {
       }
 
       const stateText =
-        job.status === "pending" && job.attempts > 0 ? "等待重试" : statusLabels[job.status] ?? job.status;
+        job.status === "pending" && job.attempts > 0 ? "等待下次尝试" : statusLabels[job.status] ?? job.status;
       const stateCls = job.status === "failed" ? "context-job-state is-error" : "context-job-state";
       row.append(main, node("span", stateText, stateCls));
       row.addEventListener("click", () => jobDetails(job));
@@ -1418,25 +1564,79 @@ export function initializeContextLibraryUI(): void {
 
   function renderChannelCapacityFields(): void {
     if (!data || !channelCapacitiesBox) return;
+    const defaultCap = data.settings.capacity;
+    const defaultRatio = data.settings.triggerRatio ?? 80;
+    const defaultThresh = data.settings.organizeThreshold;
     const items: ChannelSettingItem[] =
       data.channelSettings ??
-      data.channels.map((c) => ({ channelId: c.channelId, name: c.name, capacityOverride: null }));
+      data.channels.map((c) => ({
+        channelId: c.channelId,
+        name: c.name,
+        defaultCapacity: defaultCap,
+        defaultTriggerRatio: defaultRatio,
+        defaultOrganizeThreshold: defaultThresh,
+        capacityOverride: null,
+        triggerRatioOverride: null,
+        organizeThresholdOverride: null,
+      }));
     channelCapacitiesBox.replaceChildren();
     for (const item of items) {
-      const field = node("div", "", "context-field");
-      const inputId = `context-channel-cap-${item.channelId}`;
-      const label = node("label", `${item.name} 渠道容量覆盖（条）`);
-      label.setAttribute("for", inputId);
-      const input = node("input");
-      input.id = inputId;
-      input.type = "number";
-      input.min = "1";
-      input.max = "200";
-      input.dataset.channelCapacity = item.channelId;
-      input.placeholder = `默认 ${data.settings.capacity}（留空使用默认）`;
-      input.value = item.capacityOverride === null ? "" : String(item.capacityOverride);
-      field.append(label, input);
-      channelCapacitiesBox.append(field);
+      const group = node("div", "", "context-channel-override-group");
+      const grid = node("div", "", "context-field-grid is-three");
+
+      const capField = node("div", "", "context-field");
+      const capId = `context-channel-cap-${item.channelId}`;
+      const capLabel = node("label", `${item.name} 短期容量覆盖（条）`);
+      capLabel.setAttribute("for", capId);
+      const capInput = node("input", "", "context-channel-override-input");
+      capInput.id = capId;
+      capInput.type = "number";
+      capInput.min = "1";
+      capInput.max = "200";
+      capInput.dataset.channelCapacity = item.channelId;
+      capInput.dataset.channelId = item.channelId;
+      capInput.dataset.overrideField = "capacity";
+      capInput.placeholder = `默认 ${item.defaultCapacity ?? defaultCap}（留空默认）`;
+      capInput.value = item.capacityOverride === null || item.capacityOverride === undefined ? "" : String(item.capacityOverride);
+      capField.append(capLabel, capInput);
+
+      const ratioField = node("div", "", "context-field");
+      const ratioId = `context-channel-ratio-${item.channelId}`;
+      const ratioLabel = node("label", `${item.name} 触发比例覆盖（%）`);
+      ratioLabel.setAttribute("for", ratioId);
+      const ratioInput = node("input", "", "context-channel-override-input");
+      ratioInput.id = ratioId;
+      ratioInput.type = "number";
+      ratioInput.min = "1";
+      ratioInput.max = "100";
+      ratioInput.step = "1";
+      ratioInput.dataset.channelId = item.channelId;
+      ratioInput.dataset.overrideField = "triggerRatio";
+      ratioInput.placeholder = `默认 ${item.defaultTriggerRatio ?? defaultRatio}%（留空默认）`;
+      ratioInput.value = item.triggerRatioOverride === null || item.triggerRatioOverride === undefined ? "" : String(item.triggerRatioOverride);
+      ratioField.append(ratioLabel, ratioInput);
+
+      const threshField = node("div", "", "context-field");
+      const threshId = `context-channel-threshold-${item.channelId}`;
+      const threshLabel = node("label", `${item.name} 长期阈值覆盖（字节）`);
+      threshLabel.setAttribute("for", threshId);
+      const threshInput = node("input", "", "context-channel-override-input");
+      threshInput.id = threshId;
+      threshInput.type = "number";
+      threshInput.min = "1";
+      threshInput.max = "10000000";
+      threshInput.dataset.channelId = item.channelId;
+      threshInput.dataset.overrideField = "organizeThreshold";
+      threshInput.placeholder = `默认 ${item.defaultOrganizeThreshold ?? defaultThresh}（留空默认）`;
+      threshInput.value =
+        item.organizeThresholdOverride === null || item.organizeThresholdOverride === undefined
+          ? ""
+          : String(item.organizeThresholdOverride);
+      threshField.append(threshLabel, threshInput);
+
+      grid.append(capField, ratioField, threshField);
+      group.append(grid);
+      channelCapacitiesBox.append(group);
     }
   }
 
@@ -1451,8 +1651,8 @@ export function initializeContextLibraryUI(): void {
       configuredNote.textContent = data.configured
         ? `当前正常使用 ${data.settings.modelId} 执行后台综合与整理。`
         : data.settings.modelId
-          ? "主模型服务尚未就绪，后台任务暂缓执行；原始记录正常保留。"
-          : "尚未设置上下文模型，自动综合与整理已暂停；原始记录正常保留。";
+          ? "主模型服务尚未就绪，后台任务暂缓执行；短期窗口按容量上限滚动保留。"
+          : "尚未设置上下文模型，自动综合与整理已暂停；短期窗口按容量上限滚动保留。";
     }
 
     if (
@@ -1477,6 +1677,7 @@ export function initializeContextLibraryUI(): void {
       synthesisPromptInput.value = s.synthesisPrompt;
       organizePromptInput.value = s.organizePrompt;
       capacityInput.value = String(s.capacity);
+      if (triggerRatioInput) triggerRatioInput.value = String(s.triggerRatio ?? 80);
       thresholdInput.value = String(s.organizeThreshold);
       autoOrganizeInput.checked = s.autoOrganize;
       minRecordsInput.value = String(s.planning.minRecords);
@@ -1545,12 +1746,26 @@ export function initializeContextLibraryUI(): void {
     }
     const num = (input: HTMLInputElement) => Number(input.value);
     const channelCapacities: Record<string, number | null> = {};
+    const channelOverrides: Record<
+      string,
+      { capacity?: number | null; triggerRatio?: number | null; organizeThreshold?: number | null }
+    > = {};
     if (channelCapacitiesBox) {
-      for (const input of Array.from(channelCapacitiesBox.querySelectorAll<HTMLInputElement>("input[data-channel-capacity]"))) {
-        const cid = input.dataset.channelCapacity;
-        if (!cid) continue;
+      for (const input of Array.from(channelCapacitiesBox.querySelectorAll<HTMLInputElement>(".context-channel-override-input"))) {
+        const cid = input.dataset.channelId ?? input.dataset.channelCapacity;
+        const field = input.dataset.overrideField ?? (input.dataset.channelCapacity ? "capacity" : "");
+        if (!cid || !field) continue;
         const rawVal = String(input.value ?? "").trim();
-        channelCapacities[cid] = rawVal ? Number(rawVal) : null;
+        const parsed = rawVal ? Number(rawVal) : null;
+        channelOverrides[cid] ??= {};
+        if (field === "capacity") {
+          channelCapacities[cid] = parsed;
+          channelOverrides[cid]!.capacity = parsed;
+        } else if (field === "triggerRatio") {
+          channelOverrides[cid]!.triggerRatio = parsed;
+        } else if (field === "organizeThreshold") {
+          channelOverrides[cid]!.organizeThreshold = parsed;
+        }
       }
     }
     void request("/api/v1/context/settings", "PUT", {
@@ -1559,9 +1774,11 @@ export function initializeContextLibraryUI(): void {
       synthesisPrompt: synthesisPromptInput.value,
       organizePrompt: organizePromptInput.value,
       capacity: num(capacityInput),
+      triggerRatio: triggerRatioInput ? num(triggerRatioInput) : (data?.settings.triggerRatio ?? 80),
       organizeThreshold: num(thresholdInput),
       autoOrganize: autoOrganizeInput.checked,
       channelCapacities,
+      channelOverrides,
       planning: {
         minRecords: num(minRecordsInput),
         maxRecords: num(maxRecordsInput),

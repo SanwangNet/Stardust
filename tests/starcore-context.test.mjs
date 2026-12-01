@@ -40,7 +40,7 @@ test("QQ adapter delivers both model modes using the same authorized compressed 
  const id=app.store.library.overview().scopes.find(row=>row.channelId==="qq-bot").conversations[0].id;
  for(let n=0;n<300 && !app.store.library.entriesForConversation(id).length;n++)await new Promise(r=>setTimeout(r,15));
  assert.equal(app.store.library.entriesForConversation(id).length,1);
- app.store.library.configure({...app.store.library.settings(),modelId:""});
+ app.store.library.configure({...app.store.library.settings(),modelId:"",capacity:50});
  await app.bot.emit(input("active-next","当前消息"));
  assert.ok(!app.calls.at(-1).some((message,index,all)=>message.role==="system" && all.slice(0,index).some(previous=>previous.role!=="system")));
  const background=app.calls.at(-1).find(message=>message.content.includes("新长期上下文"));
@@ -79,7 +79,7 @@ test("explicit directional grants reach actual Web and QQ model calls and are re
  for(let i=0;i<300 && !app.store.library.entriesForConversation(qqId).length;i++)await new Promise(r=>setTimeout(r,10));
  const sharedBlock=app.store.library.entriesForConversation(qqId)[0];
  assert.ok(sharedBlock);
- app.store.library.configure({...app.store.library.settings(),modelId:""});
+ app.store.library.configure({...app.store.library.settings(),modelId:"",capacity:50});
  app.store.recordQQ(allowed);app.store.recordQQ(hidden);
  const send=(route,body,origin=app.origin)=>fetch(app.origin+route,{method:"POST",headers:{origin,"content-type":"application/json"},body:JSON.stringify(body)});
  const authorize=(sourceId,targetId)=>send("/api/v1/context/grants",{sourceId,targetId});
@@ -173,7 +173,7 @@ test("model-only and tool calling receive the same scoped long-term background",
  app.store.library.configure({...app.store.library.settings(),modelId:"compress",capacity:2,autoOrganize:false});
  app.store.recordQQ(old,'收到');const owner=qqKeys(old).conversationId;
  for(let i=0;i<300&&!app.store.library.entriesForConversation(owner).length;i++)await new Promise(r=>setTimeout(r,10));assert.equal(app.store.library.entriesForConversation(owner).length,1);
- app.store.library.configure({...app.store.library.settings(),modelId:""});
+ app.store.library.configure({...app.store.library.settings(),modelId:"",capacity:50});
  await app.bot.emit(input('memory-model','猫喜欢什么'));const first=app.calls[0].find(m=>m.content.includes('<long-term>'));assert.ok(first);assert.match(first.content,/晒太阳/);
  await app.close();app=undefined;app=await launch(root,path,true);await app.bot.emit(input('memory-tool','猫喜欢什么'));
  for(let i=0;i<400&&!app.tools.length;i++)await new Promise(r=>setTimeout(r,10));const second=app.tools[0].messages.find(m=>m.content.includes('<long-term>'));assert.match(second.content,/<long-term><summary>猫喜欢鱼也喜欢晒太阳<\/summary><\/long-term>/);
