@@ -145,3 +145,63 @@ for(const version of [11,12]) test(`schema ${version} migrates atomically withou
   assert.equal(db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name IN ('context_jobs','context_blocks')").get().n,0);
   assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(),[]);
 });
+
+test("existing schema 14 conversation-level QQ scopes safely fold into channel scope while retaining entries, versions, sources, people and read isolation",async t=>{
+  const dir=mkdtempSync(join(tmpdir(),"context-scope-consolidate-")),path=join(dir,"data.sqlite");
+  let store=new ConversationService({chatContext:async()=>"答复"},path),db;
+  t.after(()=>{try{db?.close();store?.close();}catch{}rmSync(dir,{recursive:true,force:true,maxRetries:10,retryDelay:100});});
+  const meta={observedAt:"2026-01-01T00:00:00Z",source:"test"};
+  store.people.observeSpaceMember({space:{providerId:"qq",accountId:"bot-a",spaceType:"group",externalId:"room-a",displayName:"星尘研发群",...meta},identity:{identityType:"qq_group_member",scopeKind:"space",externalId:"sender-bai",displayName:"小白",...meta},membership:{displayName:"小白",...meta}});
+  store.people.observeIdentity({providerId:"qq",accountId:"bot-a",identityType:"qq_c2c_user",scope:{kind:"account"},externalId:"user-lin",displayName:"小林",...meta});
+  const groupA={channelId:"qq-bot",identityAccountId:"bot-a",conversationType:"group",conversationId:"room-a",senderId:"sender-bai",senderName:"小白",messageId:"m-ga",timestamp:"2026-01-01T00:00:00Z",content:"群聊A原始记录"};
+  const privB={channelId:"qq-bot",identityAccountId:"bot-a",conversationType:"private",conversationId:"user-lin",senderId:"user-lin",senderName:"小林",messageId:"m-pb",timestamp:"2026-01-01T00:00:01Z",content:"私聊B原始记录"};
+  store.recordQQ(groupA,"群聊回复");
+  store.recordQQ(privB,"私聊回复");
+  const groupConvId=qqKeys(groupA).conversationId,privConvId=qqKeys(privB).conversationId;
+  store.close();store=undefined;
+
+  // Simulate prior Schema 14 database where QQ conversations were split into conversation-level scopes with active entries, person refs and open jobs.
+  db=new DatabaseSync(path);db.exec("PRAGMA foreign_keys=ON");
+  const now=new Date().toISOString();
+  db.exec("DELETE FROM context_scope_conversations WHERE scope_id IN (SELECT id FROM context_scopes WHERE channel_id='qq-bot'); DELETE FROM context_scopes WHERE channel_id='qq-bot';");
+  db.prepare("INSERT INTO context_scopes(id,mode,channel_id,starcore_id,instance_key,revision) VALUES('scope-aaaa','conversation','qq-bot','qq-bot','inst-a',2)").run();
+  db.prepare("INSERT INTO context_scopes(id,mode,channel_id,starcore_id,instance_key,revision) VALUES('scope-bbbb','conversation','qq-bot','qq-bot','inst-a',1)").run();
+  db.prepare("INSERT INTO context_scope_conversations(scope_id,conversation_id) VALUES('scope-aaaa',?)").run(groupConvId);
+  db.prepare("INSERT INTO context_scope_conversations(scope_id,conversation_id) VALUES('scope-bbbb',?)").run(privConvId);
+
+  const gaMsgId=db.prepare("SELECT id FROM messages WHERE conversation_id=? AND role='user'").get(groupConvId).id;
+  const pbMsgId=db.prepare("SELECT id FROM messages WHERE conversation_id=? AND role='user'").get(privConvId).id;
+  const gaCaptured=captureLibraryRecord(db,"scope-aaaa",gaMsgId,groupConvId),gaRef=gaCaptured.personRefs[0];
+  const pbCaptured=captureLibraryRecord(db,"scope-bbbb",pbMsgId,privConvId),pbRef=pbCaptured.personRefs[0];
+
+  db.prepare("INSERT INTO context_library_jobs(id,scope_id,kind,status,snapshot,created_at) VALUES('job-ga-1','scope-aaaa','synthesize','processing',?,?)").run(JSON.stringify({kind:"synthesize",records:[gaCaptured],entries:[],scopeRevision:2}),now);
+  commitContextLibraryPlan(db,"job-ga-1",{operations:[{type:"create",sources:[gaMsgId],content:`[[person:${gaRef}]]提出群聊方案。`}]});
+  db.prepare("INSERT INTO context_library_jobs(id,scope_id,kind,status,snapshot,created_at) VALUES('job-pb-1','scope-bbbb','synthesize','processing',?,?)").run(JSON.stringify({kind:"synthesize",records:[pbCaptured],entries:[],scopeRevision:1}),now);
+  commitContextLibraryPlan(db,"job-pb-1",{operations:[{type:"create",sources:[pbMsgId],content:`[[person:${pbRef}]]确认私聊事项。`}]});
+  // Add open pending jobs on both conversation scopes to verify unique partial index safety during consolidation.
+  db.prepare("INSERT INTO context_library_jobs(id,scope_id,kind,status,snapshot,created_at) VALUES('open-ga','scope-aaaa','organize','pending',?,?)").run(JSON.stringify({kind:"organize",conversationId:groupConvId}),now);
+  db.prepare("INSERT INTO context_library_jobs(id,scope_id,kind,status,snapshot,created_at) VALUES('open-pb','scope-bbbb','synthesize','pending',?,?)").run(JSON.stringify({kind:"synthesize",conversationId:privConvId}),now);
+  db.close();db=undefined;
+
+  store=new ConversationService({chatContext:async()=>"答复"},path);
+  const qqScopes=store.library.overview().scopes.filter(s=>s.channelId==="qq-bot");
+  assert.equal(qqScopes.length,1);
+  assert.equal(qqScopes[0].mode,"channel");
+  assert.equal(qqScopes[0].capacity,50);
+  assert.equal(qqScopes[0].conversations.length,2);
+
+  const gaEntries=store.library.entriesForConversation(groupConvId);
+  const pbEntries=store.library.entriesForConversation(privConvId);
+  assert.equal(gaEntries.length,1);
+  assert.equal(gaEntries[0].persons[gaRef],"小白");
+  assert.equal(pbEntries.length,1);
+  assert.equal(pbEntries[0].persons[pbRef],"小林");
+  assert.equal(store.library.entrySources(gaEntries[0].id).length,1);
+  assert.equal(store.library.entrySources(pbEntries[0].id).length,1);
+
+  const snapshot=await store.context.forQQ({...groupA,messageId:"m-ga-next",content:"继续讨论"}).prepare();
+  const xml=snapshot.messages.find(m=>m.content.startsWith("<context>")).content;
+  assert.match(xml,/小白/);
+  assert.match(xml,/提出群聊方案/);
+  assert.doesNotMatch(xml,/小林|确认私聊事项|私聊B原始记录|bot-a|room-a|sender-bai/);
+});

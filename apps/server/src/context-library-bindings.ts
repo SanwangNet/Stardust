@@ -16,8 +16,8 @@ export function bindLibraryConversation(db:DatabaseSync,source:TrustedContextSou
 }
 
 const defaultStrategies:Readonly<Record<string,{starcoreId:string;strategy:ContextScopeMode}>>={
-  web:{starcoreId:"web",strategy:"channel"},
-  "qq-bot":{starcoreId:"qq-bot",strategy:"conversation"},
+  web:{starcoreId:"web-chat",strategy:"channel"},
+  "qq-bot":{starcoreId:"qq-bot",strategy:"channel"},
 };
 
 /** Derive channel scope bindings from the starcore's declared strategy and trusted provenance. */
@@ -27,7 +27,18 @@ export function bindBuiltInLibraryConversation(db:DatabaseSync,conversationId:st
   const channelId=String(row.channelId),starcoreId=String(row.starcoreId);
   const strategy=declaredStrategy ?? defaultStrategies[channelId]?.strategy;
   if(!strategy) throw new Error("INVALID_CONTEXT_SCOPE");
-  if(channelId==="web" && row.scopeId!=="web:default") throw new Error("INVALID_CONTEXT_SCOPE");
+  if(channelId==="web") {
+    if(row.scopeId!=="web:default") throw new Error("INVALID_CONTEXT_SCOPE");
+    return bindLibraryConversation(db,{channelId,starcoreId,conversationId},"channel");
+  }
+  if(channelId==="qq-bot") {
+    if(row.scopeId!==conversationId) throw new Error("INVALID_CONTEXT_SCOPE");
+    const accounts=db.prepare(`SELECT DISTINCT p.account_key AS accountKey FROM messages m JOIN message_provenance p ON p.message_id=m.id
+      WHERE m.conversation_id=? AND p.channel_id='qq-bot' AND p.provenance_kind='trusted_channel' AND p.account_key IS NOT NULL LIMIT 2`).all(conversationId);
+    if(accounts.length!==1 || typeof accounts[0]?.accountKey!=="string") throw new Error("INVALID_CONTEXT_SCOPE");
+    if(strategy==="channel") return bindLibraryConversation(db,{channelId,starcoreId,conversationId},"channel");
+    return bindLibraryConversation(db,{channelId,starcoreId,conversationId,instanceId:accounts[0].accountKey},strategy);
+  }
   if(strategy==="channel") return bindLibraryConversation(db,{channelId,starcoreId,conversationId},"channel");
   if(row.scopeId!==conversationId) throw new Error("INVALID_CONTEXT_SCOPE");
   const accounts=db.prepare(`SELECT DISTINCT p.account_key AS accountKey FROM messages m JOIN message_provenance p ON p.message_id=m.id

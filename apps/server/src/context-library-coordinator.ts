@@ -3,7 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { ContextLibraryAccess, ELIGIBLE_CONTEXT_RECORD, type LibraryAudience } from "./context-library-access.js";
 import { sharedContextRecord } from "./context-assembler.js";
 import { captureLibraryRecord, commitContextLibraryPlan } from "./context-library.js";
-import { CONTEXT_LIBRARY_SETTINGS_KEY } from "./context-library-migration.js";
+import { CONTEXT_LIBRARY_SETTINGS_KEY, consolidateChannelScopes } from "./context-library-migration.js";
 import { readLibraryEntries, readLibraryVersion, type LibraryEntryView } from "./context-library-reader.js";
 import { contextScopeId, type ContextScopeMode, type TrustedContextSource } from "./context-scope.js";
 import { bindLibraryConversation } from "./context-library-bindings.js";
@@ -14,9 +14,10 @@ import { contextAlias, redactContextText } from "./context-common.js";
 
 export type StarcoreContextContract={starcoreId:string;channelId:string;name:string;scopeStrategy:ContextScopeMode;installed?:boolean};
 const builtInContracts:readonly StarcoreContextContract[]=[
-  {starcoreId:"web",channelId:"web",name:"Web",scopeStrategy:"channel",installed:true},
-  {starcoreId:"qq-bot",channelId:"qq-bot",name:"QQ",scopeStrategy:"conversation",installed:false},
+  {starcoreId:"qq-bot",channelId:"qq-bot",name:"QQ",scopeStrategy:"channel",installed:false},
+  {starcoreId:"web-chat",channelId:"web",name:"Web",scopeStrategy:"channel",installed:true},
 ];
+const channelRank=(channelId:string)=>channelId==="qq-bot" ? 0 : channelId==="web" ? 1 : 2;
 
 type Settings={modelId:string;synthesisPrompt:string;organizePrompt:string;stream:boolean;capacity:number;organizeThreshold:number;autoOrganize:boolean;planning:{minRecords:number;minBytes:number;maxWaitMs:number;maxRecords:number;maxInputBytes:number;maxGapMs:number}};
 type Compressor=(modelId:string,prompt:string,input:string,signal:AbortSignal,context?:{taskId:string;stream?:boolean;privateTexts?:string[];maxOutputTokens?:number})=>Promise<string>;
@@ -49,9 +50,19 @@ export class ContextLibraryCoordinator {
   }
 
   registerStarcoreContracts(contracts:readonly StarcoreContextContract[]):void {
+    const channelManaged:string[]=[];
     for(const item of contracts) {
       if(!item.channelId || !item.starcoreId || !["channel","instance","conversation"].includes(item.scopeStrategy)) continue;
       this.contracts.set(item.channelId,{...item,installed:item.installed ?? true});
+      if(item.scopeStrategy==="channel") channelManaged.push(item.channelId);
+    }
+    if(channelManaged.length) {
+      const needsConsolidation=channelManaged.filter(id=>!!this.db.prepare("SELECT 1 FROM context_scopes WHERE channel_id=? AND mode<>'channel' LIMIT 1").get(id));
+      if(needsConsolidation.length) {
+        this.db.exec("BEGIN IMMEDIATE");
+        try { consolidateChannelScopes(this.db,needsConsolidation); this.db.exec("COMMIT"); }
+        catch(error) { this.db.exec("ROLLBACK"); throw error; }
+      }
     }
   }
   starcoreContract(channelId:string):StarcoreContextContract {
@@ -87,26 +98,57 @@ export class ContextLibraryCoordinator {
 
   configure(input:unknown):Settings {
     if(!input || typeof input!=="object" || Array.isArray(input)) throw new Error("INVALID_INPUT");
-    const value=input as Settings;
-    if(Object.keys(value).sort().join(",")!=="autoOrganize,capacity,modelId,organizePrompt,organizeThreshold,planning,stream,synthesisPrompt"
-      || typeof value.modelId!=="string" || value.modelId.length>256 || /[\x00-\x1f\x7f]/.test(value.modelId)
-      || typeof value.synthesisPrompt!=="string" || Buffer.byteLength(value.synthesisPrompt)>8000
-      || typeof value.organizePrompt!=="string" || Buffer.byteLength(value.organizePrompt)>8000
-      || typeof value.stream!=="boolean" || typeof value.autoOrganize!=="boolean"
-      || !Number.isInteger(value.capacity) || value.capacity<1 || value.capacity>200
-      || !Number.isSafeInteger(value.organizeThreshold) || value.organizeThreshold<1 || value.organizeThreshold>10000000
-      || !value.planning || typeof value.planning!=="object" || Array.isArray(value.planning)
-      || Object.keys(value.planning).sort().join(",")!=="maxGapMs,maxInputBytes,maxRecords,maxWaitMs,minBytes,minRecords"
-      || !Number.isInteger(value.planning.minRecords) || value.planning.minRecords<1 || value.planning.minRecords>200
-      || !Number.isInteger(value.planning.maxRecords) || value.planning.maxRecords<value.planning.minRecords || value.planning.maxRecords>200
-      || !Number.isInteger(value.planning.minBytes) || value.planning.minBytes<0 || value.planning.minBytes>200000
-      || !Number.isInteger(value.planning.maxInputBytes) || value.planning.maxInputBytes<4096 || value.planning.maxInputBytes>200000
-      || !Number.isInteger(value.planning.maxWaitMs) || value.planning.maxWaitMs<1000 || value.planning.maxWaitMs>86400000
-      || !Number.isInteger(value.planning.maxGapMs) || value.planning.maxGapMs<1000 || value.planning.maxGapMs>604800000) throw new Error("INVALID_INPUT");
-    const settings={...value,modelId:value.modelId.trim(),synthesisPrompt:value.synthesisPrompt.trim(),organizePrompt:value.organizePrompt.trim()};
+    const raw=input as Settings & {channelCapacities?:unknown};
+    const keys=Object.keys(raw).filter(k=>k!=="channelCapacities").sort().join(",");
+    if(keys!=="autoOrganize,capacity,modelId,organizePrompt,organizeThreshold,planning,stream,synthesisPrompt"
+      || typeof raw.modelId!=="string" || raw.modelId.length>256 || /[\x00-\x1f\x7f]/.test(raw.modelId)
+      || typeof raw.synthesisPrompt!=="string" || Buffer.byteLength(raw.synthesisPrompt)>8000
+      || typeof raw.organizePrompt!=="string" || Buffer.byteLength(raw.organizePrompt)>8000
+      || typeof raw.stream!=="boolean" || typeof raw.autoOrganize!=="boolean"
+      || !Number.isInteger(raw.capacity) || raw.capacity<1 || raw.capacity>200
+      || !Number.isSafeInteger(raw.organizeThreshold) || raw.organizeThreshold<1 || raw.organizeThreshold>10000000
+      || !raw.planning || typeof raw.planning!=="object" || Array.isArray(raw.planning)
+      || Object.keys(raw.planning).sort().join(",")!=="maxGapMs,maxInputBytes,maxRecords,maxWaitMs,minBytes,minRecords"
+      || !Number.isInteger(raw.planning.minRecords) || raw.planning.minRecords<1 || raw.planning.minRecords>200
+      || !Number.isInteger(raw.planning.maxRecords) || raw.planning.maxRecords<raw.planning.minRecords || raw.planning.maxRecords>200
+      || !Number.isInteger(raw.planning.minBytes) || raw.planning.minBytes<0 || raw.planning.minBytes>200000
+      || !Number.isInteger(raw.planning.maxInputBytes) || raw.planning.maxInputBytes<4096 || raw.planning.maxInputBytes>200000
+      || !Number.isInteger(raw.planning.maxWaitMs) || raw.planning.maxWaitMs<1000 || raw.planning.maxWaitMs>86400000
+      || !Number.isInteger(raw.planning.maxGapMs) || raw.planning.maxGapMs<1000 || raw.planning.maxGapMs>604800000) throw new Error("INVALID_INPUT");
+    let channelCapacities:Record<string,number|null>|undefined;
+    if(raw.channelCapacities!==undefined) {
+      if(!raw.channelCapacities || typeof raw.channelCapacities!=="object" || Array.isArray(raw.channelCapacities)) throw new Error("INVALID_INPUT");
+      channelCapacities={};
+      for(const [channelId,cap] of Object.entries(raw.channelCapacities as Record<string,unknown>)) {
+        if(!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(channelId)) throw new Error("INVALID_INPUT");
+        if(this.starcoreContract(channelId).scopeStrategy!=="channel") throw new Error("SCOPE_SUBDIVIDED");
+        if(cap!==null && (!Number.isInteger(cap) || Number(cap)<1 || Number(cap)>200)) throw new Error("INVALID_INPUT");
+        channelCapacities[channelId]=cap as number|null;
+      }
+    }
+    const settings:Settings={
+      modelId:raw.modelId.trim(),
+      synthesisPrompt:raw.synthesisPrompt.trim(),
+      organizePrompt:raw.organizePrompt.trim(),
+      stream:raw.stream,
+      capacity:raw.capacity,
+      organizeThreshold:raw.organizeThreshold,
+      autoOrganize:raw.autoOrganize,
+      planning:raw.planning,
+    };
     this.db.exec("BEGIN IMMEDIATE");
     try {
       this.db.prepare("INSERT INTO agent_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(CONTEXT_LIBRARY_SETTINGS_KEY,JSON.stringify(settings));
+      if(channelCapacities) {
+        for(const [channelId,cap] of Object.entries(channelCapacities)) {
+          if(cap===null) {
+            this.db.prepare("UPDATE context_scopes SET capacity=NULL WHERE channel_id=? AND mode='channel'").run(channelId);
+          } else {
+            const scopeId=this.ensureChannelScope(channelId);
+            this.db.prepare("UPDATE context_scopes SET capacity=? WHERE id=?").run(cap,scopeId);
+          }
+        }
+      }
       this.db.prepare("DELETE FROM context_library_service WHERE id=1").run();
       this.db.exec("COMMIT");
     } catch(error) {this.db.exec("ROLLBACK");throw error;}
@@ -281,11 +323,12 @@ export class ContextLibraryCoordinator {
   }
 
   startChannelOrganize(channelId:string):string|null {
-    const contract=this.starcoreContract(channelId);
-    if(contract.scopeStrategy!=="channel") throw new Error("SCOPE_SUBDIVIDED");
-    const existing=this.db.prepare("SELECT id FROM context_scopes WHERE channel_id=? AND mode='channel' LIMIT 1").get(channelId);
-    if(!existing) return null;
-    return this.startOrganize(String(existing.id));
+    const scopeRows=this.db.prepare("SELECT id FROM context_scopes WHERE channel_id=? ORDER BY CASE WHEN mode='channel' THEN 0 ELSE 1 END, id").all(channelId);
+    for(const row of scopeRows) {
+      const jobId=this.startOrganize(String(row.id));
+      if(jobId) return jobId;
+    }
+    return null;
   }
 
   /** Administrative projection: raw job snapshots and platform keys never leave Core. */
@@ -342,8 +385,9 @@ export class ContextLibraryCoordinator {
     const channelOrder=new Set<string>();
     for(const contract of this.contracts.values()) if(contract.installed || scopes.some(s=>s.channelId===contract.channelId)) channelOrder.add(contract.channelId);
     for(const scope of scopes) channelOrder.add(scope.channelId);
+    const sortedChannelIds=[...channelOrder].sort((a,b)=>channelRank(a)-channelRank(b) || a.localeCompare(b));
 
-    const channels=[...channelOrder].map(channelId=>{
+    const channels=sortedChannelIds.map(channelId=>{
       const contract=this.starcoreContract(channelId);
       const subdivided=contract.scopeStrategy!=="channel";
       const memberScopes=scopes.filter(item=>item.channelId===channelId);
@@ -379,6 +423,20 @@ export class ContextLibraryCoordinator {
       };
     });
 
+    const configurableChannelIds=new Set<string>([...this.contracts.keys(),...sortedChannelIds]);
+    const channelSettings=[...configurableChannelIds]
+      .sort((a,b)=>channelRank(a)-channelRank(b) || a.localeCompare(b))
+      .filter(channelId=>this.starcoreContract(channelId).scopeStrategy==="channel")
+      .map(channelId=>{
+        const contract=this.starcoreContract(channelId);
+        const channelScope=scopes.find(item=>item.channelId===channelId && item.mode==="channel");
+        return {
+          channelId,
+          name:contract.name,
+          capacityOverride:channelScope?.overrides.capacity ?? null,
+        };
+      });
+
     const service=this.db.prepare("SELECT state,category,retry_at AS retryAt FROM context_library_service WHERE id=1").get()
       ?? (!settings.modelId || !this.compress || !this.providerReady() ? {state:"not_configured",category:"MODEL_NOT_CONFIGURED",retryAt:null} : {state:"ready",category:null,retryAt:null});
     const jobs=this.db.prepare(`SELECT id,scope_id AS scopeId,kind,status,attempts,error,created_at AS createdAt,finished_at AS finishedAt,
@@ -395,7 +453,7 @@ export class ContextLibraryCoordinator {
       return {...job,channelId:scope?.channelId ?? null,scopeTitle,conversationId:convId,
         recordCount:Number(job.recordCount ?? 0),entryCount:Number(job.entryCount ?? 0)};
     });
-    return {settings,configured,service,channels,scopes,jobs};
+    return {settings,channelSettings,configured,service,channels,scopes,jobs};
   }
 
   entries(scopeId:string) {

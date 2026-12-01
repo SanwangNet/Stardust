@@ -97,7 +97,7 @@
                 <div class="context-section-heading">
                   <div class="context-section-copy">
                     <h2>渠道上下文</h2>
-                    <p>按渠道聚合短期容量与长期上下文库；声明细分策略的星核在渠道内独立管理各上下文域。</p>
+                    <p>各渠道独立计算短期容量，点击会话可查看上下文记录。</p>
                   </div>
                 </div>
                 <div id="global-channels" class="context-channels" data-layout="empty"></div>
@@ -107,7 +107,7 @@
                 <div class="context-section-heading">
                   <div class="context-section-copy">
                     <h2>长期上下文</h2>
-                    <p>持续演化的长期经历集合；支持按渠道或上下文域查看正文、人物引用、版本历史并追溯原始来源。</p>
+                    <p>选择渠道查看有效长期经历、追溯来源或手动整理。</p>
                   </div>
                 </div>
                 <div id="global-entries" class="context-levels"></div>
@@ -158,17 +158,18 @@
                     </div>
 
                     <div class="context-form-section">
-                      <h3>默认容量与长期整理</h3>
+                      <h3>容量与长期整理</h3>
                       <div class="context-field-grid is-two">
                         <div class="context-field">
                           <label for="context-capacity">默认短期容量（1–200 条）</label>
                           <input id="context-capacity" name="capacity" type="number" min="1" max="200" required>
                         </div>
                         <div class="context-field">
-                          <label for="context-organize-threshold">默认长期整理阈值（UTF-8 字节）</label>
+                          <label for="context-organize-threshold">长期上下文整理阈值（UTF-8 字节）</label>
                           <input id="context-organize-threshold" name="organizeThreshold" type="number" min="1" max="10000000" required>
                         </div>
                       </div>
+                      <div id="context-channel-capacities" class="context-field-grid is-two"></div>
                       <label class="model-check context-check-row"><input id="context-auto-organize" name="autoOrganize" type="checkbox"><span>自动整理长期上下文<small>当长期上下文体积达到整理阈值时，自动精简、合并或遗忘冗余经历。</small></span></label>
                     </div>
 

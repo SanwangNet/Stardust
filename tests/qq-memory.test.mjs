@@ -40,11 +40,10 @@ test("an invalid QQ source does not expose data or block another conversation or
  const dir=mkdtempSync(join(tmpdir(),"qq-isolation-")),path=join(dir,"db.sqlite"),inputs=[],store=new ConversationService({chatContext:async()=>"Web答复",compressContext:async(_id,_prompt,xml)=>{inputs.push(xml);return plan(xml);}},path);
  t.after(()=>{store.close();rmSync(dir,{recursive:true,force:true});});const bad=event("bad"),good=event("good","group-b");await store.context.forQQ(bad).saveReply("答复","complete");await store.context.forQQ(good).saveReply("答复","complete");
  const db=new DatabaseSync(path);db.prepare("UPDATE message_provenance SET provenance_kind='unknown' WHERE message_id=(SELECT id FROM messages WHERE conversation_id=? AND role='user')").run(qqKeys(bad).conversationId);db.close();
- const web=store.create();await store.submit(web.id,randomUUID(),"Web独有");configure(store);await until(()=>store.library.entriesForConversation(qqKeys(good).conversationId).length===1 && store.library.entriesForConversation(web.id).length===1);
  const badId=qqKeys(bad).conversationId;
  assert.deepEqual(store.library.records(badId).map(row=>[row.role,row.content]),[["assistant","答复"]]);
- store.library.configureScope(store.library.access.scopeForConversation(badId),{capacity:1,organizeThreshold:null,autoOrganize:false});
- await until(()=>store.library.entriesForConversation(badId).length===1);
+ const web=store.create();await store.submit(web.id,randomUUID(),"Web独有");configure(store);
+ await until(()=>store.library.entriesForConversation(qqKeys(good).conversationId).length===1 && store.library.entriesForConversation(badId).length===1 && store.library.entriesForConversation(web.id).length===1);
  const badEntries=store.library.entriesForConversation(badId);
  assert.equal(badEntries.length,1);
  for(const entry of badEntries)assert.deepEqual(store.library.entrySources(entry.id).map(source=>[source.role,source.content]),[["assistant","答复"]]);

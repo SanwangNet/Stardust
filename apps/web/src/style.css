@@ -2334,8 +2334,8 @@ details[open] > summary::before { content: "−"; border-color: var(--sd-accent)
   min-width: 0;
 }
 .context-channel-icon {
-  width: 18px;
-  height: 18px;
+  width: 17px;
+  height: 17px;
   flex: none;
   fill: none;
   stroke: var(--sd-accent);
@@ -2343,148 +2343,52 @@ details[open] > summary::before { content: "−"; border-color: var(--sd-accent)
   stroke-linecap: round;
   stroke-linejoin: round;
 }
-.context-channel-actions {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px 14px;
-  padding: 0 0 12px;
-}
-.context-scope-section {
-  border-top: 1px solid var(--line);
-  padding-top: 10px;
-  display: grid;
-  gap: 8px;
-}
-.context-scope-head {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 8px;
-  color: var(--sd-ink-muted);
-  font-size: 12.5px;
-  font-weight: 560;
-}
-.context-scope-list {
-  display: grid;
-}
-.context-scope-item {
-  display: grid;
-  gap: 5px;
-  padding: 11px 0;
-  border-bottom: 1px solid var(--line);
-  min-width: 0;
-}
-.context-scope-item:last-child {
-  border-bottom: 0;
-}
-.context-scope-top {
-  display: flex;
-  justify-content: space-between;
-  align-items: baseline;
-  gap: 10px;
-  min-width: 0;
-}
-.context-scope-title {
-  display: inline-flex;
-  align-items: baseline;
-  gap: 6px;
-  min-width: 0;
-}
-.context-scope-title strong {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 14px;
-  font-weight: 580;
-  color: var(--sd-ink-primary);
-}
-.context-scope-badge {
+.context-level-icon {
+  width: 24px;
+  height: 24px;
   flex: none;
-  color: var(--sd-ink-muted);
-  font-size: 12px;
+  fill: none;
+  stroke: var(--sd-accent);
+  stroke-width: 1.65;
+  stroke-linecap: round;
+  stroke-linejoin: round;
 }
-.context-scope-meta {
-  color: var(--sd-ink-secondary);
-  font-size: 12.5px;
-  line-height: 1.5;
-  font-variant-numeric: tabular-nums;
-}
-.context-scope-actions {
+.context-longterm-head {
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px 12px;
-}
-.context-scope-actions .context-text-btn {
-  padding: 2px 0;
-  font-size: 12.5px;
-}
-.context-reader-controls {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
   justify-content: space-between;
-  gap: 10px 16px;
-  padding-bottom: 14px;
-  margin-bottom: 16px;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px 20px;
+  padding-bottom: 16px;
+  margin-bottom: 4px;
   border-bottom: 1px solid var(--sd-border-subtle);
 }
-.context-filter-bar {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-.context-filter-pill {
-  min-height: 30px;
-  padding: 0 11px;
-  border: 1px solid var(--sd-border-subtle);
-  background: transparent;
-  color: var(--sd-ink-secondary);
-  font-size: 12.5px;
-  cursor: pointer;
-}
-.context-filter-pill[aria-pressed="true"] {
-  border-color: var(--sd-accent);
-  background: color-mix(in srgb, var(--sd-accent) 12%, var(--sd-surface-l3));
-  color: var(--sd-ink-primary);
-  font-weight: 580;
+.context-longterm-summary {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
 }
 .context-reader-select {
   min-height: 30px;
-  max-width: 260px;
+  max-width: 200px;
   padding: 0 10px;
   border: 1px solid var(--sd-border-strong);
   background: var(--sd-surface-inset);
   color: var(--sd-ink-primary);
   font-size: 13px;
 }
-.context-record-tags {
+.context-record-note {
   grid-column: 3;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 6px 10px;
-  margin-top: 4px;
+  margin-top: 2px;
   font-size: 12px;
   color: var(--sd-ink-muted);
 }
-.context-record-state {
-  padding: 1px 6px;
-  border: 1px solid var(--sd-border-subtle);
-  font-size: 11.5px;
-  color: var(--sd-ink-secondary);
-}
-.context-record-state[data-state="short_term"] {
-  border-color: color-mix(in srgb, var(--sd-accent) 45%, var(--sd-border-subtle));
-  color: var(--sd-accent);
-}
-.context-record-state[data-state="archived"] {
-  border-color: var(--sd-status-warn-line);
-  color: var(--sd-status-warn);
-}
 @media (max-width: 600px) {
-  .context-record-tags { grid-column: 2; }
+  .context-record-note { grid-column: 2; }
 }
 
 /* Responsive Breakpoints */

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { test } from "node:test";
@@ -9,14 +10,14 @@ import { ExtensionManager } from "../apps/server/dist/extension-manager.js";
 import { webChatExtension } from "../apps/server/dist/extensions/web-chat.js";
 import { createQQBotExtension } from "../apps/server/dist/extensions/qq-bot.js";
 
-// Lightweight DOM harness verifying real component rendering and interactions over real HTTP.
+// Lightweight DOM harness parsing real apps/web/src/index.html context markup and testing over real HTTP.
 function documentFixture() {
   const ids = new Map();
   class Element {
     constructor(tag = "div") {
       this.tagName = tag.toUpperCase();
       this.className = "";
-      this.id = "";
+      this._id = "";
       this.children = [];
       this.parent = null;
       this.listeners = new Map();
@@ -29,6 +30,7 @@ function documentFixture() {
       this.value = "";
       this.checked = false;
       this._text = "";
+      this.scrollTop = 0;
       this.classList = {
         add: (...names) => {
           const set = new Set(this.className.split(/\s+/).filter(Boolean));
@@ -43,6 +45,13 @@ function documentFixture() {
         contains: (name) => this.className.split(/\s+/).filter(Boolean).includes(name),
       };
       this.elements = { items: new Map(), namedItem: (name) => this.elements.items.get(name) ?? null };
+    }
+    get id() {
+      return this._id;
+    }
+    set id(value) {
+      this._id = String(value ?? "");
+      if (this._id) ids.set(this._id, this);
     }
     get childNodes() {
       return this.children;
@@ -61,45 +70,16 @@ function documentFixture() {
         ids.set(this.id, this);
       }
       if (k === "class") this.className = String(v);
+      if (k.startsWith("data-")) {
+        const camel = k.slice(5).replace(/-([a-z])/g, (_m, c) => c.toUpperCase());
+        this.dataset[camel] = String(v);
+      }
     }
     getAttribute(k) {
       return this.attributes.get(k) ?? null;
     }
     removeAttribute(k) {
       this.attributes.delete(k);
-    }
-    set innerHTML(html) {
-      this._html = html;
-      this._text = "";
-      this.children = [];
-      const created = [];
-      for (const match of html.matchAll(/<([a-z0-9]+)\b([^>]*)>/gi)) {
-        const el = new Element(match[1]);
-        const attrs = match[2] ?? "";
-        const idMatch = /\bid="([^"]+)"/i.exec(attrs);
-        const classMatch = /\bclass="([^"]+)"/i.exec(attrs);
-        const nameMatch = /\bname="([^"]+)"/i.exec(attrs);
-        const openMatch = /\bdata-context-open="([^"]+)"/i.exec(attrs);
-        const roleMatch = /\brole="([^"]+)"/i.exec(attrs);
-        const closeMatch = /\bdata-context-close\b/i.exec(attrs);
-        if (classMatch) el.className = classMatch[1];
-        if (idMatch) {
-          el.id = idMatch[1];
-          ids.set(el.id, el);
-        }
-        if (openMatch) el.dataset.contextOpen = openMatch[1];
-        if (roleMatch) el.setAttribute("role", roleMatch[1]);
-        if (closeMatch) el.dataset.contextClose = "";
-        if (nameMatch) {
-          el.name = nameMatch[1];
-          if (this.tagName === "FORM") this.elements.items.set(nameMatch[1], el);
-          const settingsForm = ids.get("context-settings");
-          if (settingsForm) settingsForm.elements.items.set(nameMatch[1], el);
-        }
-        el.parent = this;
-        created.push(el);
-      }
-      this.children = created;
     }
     append(...items) {
       for (const item of items) {
@@ -141,11 +121,15 @@ function documentFixture() {
     }
     matches(selector) {
       if (selector === "dialog[open]") return this.tagName === "DIALOG" && this.open;
-      if (selector === "[data-context-open]") return Boolean(this.dataset.contextOpen !== undefined);
-      if (selector === "[data-context-close]") return Boolean(this.dataset.contextClose !== undefined);
+      if (selector === "[data-context-open]") return this.dataset.contextOpen !== undefined;
+      if (selector === "[data-context-close]") return this.dataset.contextClose !== undefined;
+      if (selector === "input[data-channel-capacity]") {
+        return this.tagName === "INPUT" && this.dataset.channelCapacity !== undefined;
+      }
       if (selector === "[role=status]") return this.getAttribute("role") === "status";
-      if (selector === "p") return this.tagName === "P";
-      if (selector === ".context-channel-heading h3") return this.tagName === "H3" && this.parent?.parent?.classList?.contains("context-channel-heading");
+      if (selector === ".context-channel-heading h3") {
+        return this.tagName === "H3" && Boolean(this.closest(".context-channel-heading"));
+      }
       if (selector.startsWith("#")) return this.id === selector.slice(1);
       if (selector.startsWith(".")) return this.classList.contains(selector.slice(1));
       return this.tagName === selector.toUpperCase();
@@ -184,18 +168,52 @@ function documentFixture() {
       this.open = false;
     }
   }
+
+  function parseHtmlInto(html, rootContainer) {
+    const voidTags = new Set(["input", "br", "hr", "img", "meta", "link", "path"]);
+    const stack = [rootContainer];
+    const tokenRe = /<!--[\s\S]*?-->|<\/([a-z0-9]+)>|<([a-z0-9]+)\b([^>]*?)(\/?)>|([^<]+)/gi;
+    for (const m of html.matchAll(tokenRe)) {
+      if (m[0].startsWith("<!--")) continue;
+      if (m[1]) {
+        const closeTag = m[1].toUpperCase();
+        while (stack.length > 1 && stack.at(-1).tagName !== closeTag) stack.pop();
+        if (stack.length > 1) stack.pop();
+      } else if (m[2]) {
+        const tag = m[2].toLowerCase();
+        const attrs = m[3] ?? "";
+        const selfClose = Boolean(m[4]) || voidTags.has(tag);
+        const el = new Element(tag);
+        for (const attr of attrs.matchAll(/([a-z0-9_-]+)(?:="([^"]*)")?/gi)) {
+          const k = attr[1];
+          const v = attr[2] ?? "";
+          el.setAttribute(k, v);
+          if (k === "hidden") el.hidden = true;
+          if (k === "name") el.name = v;
+        }
+        stack.at(-1).append(el);
+        if (!selfClose) stack.push(el);
+      } else if (m[5]) {
+        const text = m[5];
+        if (text.trim()) stack.at(-1)._text += text;
+      }
+    }
+  }
+
+  const indexHtml = readFileSync(new URL("../apps/web/src/index.html", import.meta.url), "utf8");
+  const headerSlice = /<div id="context-header-actions"[\s\S]*?<\/div>/.exec(indexHtml)?.[0];
+  const pageSlice = /<section class="nav-page content-section context-page"[\s\S]*?<\/section>\s*(?=<section class="nav-page content-section people-page")/.exec(
+    indexHtml,
+  )?.[0];
+  assert.ok(headerSlice && pageSlice, "context markup must exist in index.html");
+
   const docRoot = new Element("body");
-  const header = new Element("div");
-  header.setAttribute("id", "context-header-actions");
-  const settingsBtn = new Element("button");
-  settingsBtn.dataset.contextOpen = "context-settings-dialog";
-  const refreshBtn = new Element("button");
-  refreshBtn.setAttribute("id", "global-refresh");
-  header.append(settingsBtn, refreshBtn);
-  const root = new Element("div");
-  root.setAttribute("id", "global-content");
-  root.className = "global-context-panel";
-  docRoot.append(header, root);
+  parseHtmlInto(headerSlice + pageSlice, docRoot);
+
+  const root = ids.get("global-content");
+  const settingsBtn = docRoot.querySelector("[data-context-open]");
+  const refreshBtn = ids.get("global-refresh");
+  assert.ok(root && settingsBtn && refreshBtn);
 
   return {
     root,
@@ -206,6 +224,7 @@ function documentFixture() {
       hidden: false,
       getElementById: (id) => ids.get(id) ?? null,
       createElement: (tag) => new Element(tag),
+      createElementNS: (_ns, tag) => new Element(tag),
       querySelectorAll: (selector) => docRoot.querySelectorAll(selector),
     },
   };
@@ -229,7 +248,7 @@ const until = async (fn, debug = () => "") => {
   assert.fail(`condition not reached: ${debug()}`);
 };
 
-test("channel context UI aggregates scopes, keeps Web unsubdivided, renders named QQ scopes, inspects records and flags stale cache", async (t) => {
+test("restored global context UI shares channel capacity for QQ and Web, keeps clean layout without redundant buttons, and supports session reader, long-term organize and centralized settings", async (t) => {
   let organizes = 0;
   const model = {
     chatContext: async () => "Web助手回复",
@@ -288,36 +307,27 @@ test("channel context UI aggregates scopes, keeps Web unsubdivided, renders name
     ...meta,
   });
 
-  store.library.configure({ ...store.library.settings(), modelId: "test-model", capacity: 2, organizeThreshold: 20000, autoOrganize: true });
+  store.library.configure({ ...store.library.settings(), modelId: "test-model", capacity: 2, organizeThreshold: 20000, autoOrganize: false });
   store.startContext();
 
-  // Web default scope contains multiple conversations without exposing a scope list
+  // Synthesize initial long-term entries in both Web and QQ
   const webA = store.create("架构讨论");
   const webB = store.create("接口联调");
-  await store.submit(webA.id, randomUUID(), "确定新的渠道与上下文域关系");
+  await store.submit(webA.id, randomUUID(), "确定恢复渠道上下文原有简洁设计");
   await until(() => store.library.entriesForConversation(webA.id).length === 1);
-  store.library.configure({ ...store.library.settings(), modelId: "test-model", capacity: 10, organizeThreshold: 20000, autoOrganize: true });
-  await store.submit(webB.id, randomUUID(), "补充联调记录");
 
-  // QQ scopes: Group A (synthesized), Group B (short-term active), Private C2C (short-term active), Unnamed group fallback
-  store.library.configureScope(
-    store.library.bindConversation({ channelId: "qq-bot", starcoreId: "qq-bot", instanceId: "bot-secret", conversationId: (() => {
-      store.recordQQ({ channelId: "qq-bot", identityAccountId: "bot-secret", conversationType: "group", conversationId: "group-a-secret", senderId: "sender-secret", senderName: "小白", messageId: "ga-1", timestamp: new Date().toISOString(), content: "研发群计划消息" }, "收到计划");
-      return store.library.overview().scopes.find((s) => s.channelId === "qq-bot").conversations[0].id;
-    })() }, "conversation"),
-    { capacity: 2, organizeThreshold: 18000, autoOrganize: false },
+  store.recordQQ(
+    { channelId: "qq-bot", identityAccountId: "bot-secret", conversationType: "group", conversationId: "group-a-secret", senderId: "sender-secret", senderName: "小白", messageId: "ga-1", timestamp: new Date().toISOString(), content: "研发群计划消息" },
+    "收到计划",
   );
-  await until(() => store.library.overview().scopes.some((s) => s.channelId === "qq-bot" && s.entryCount === 1));
+  await until(() => store.library.overview().channels.find((c) => c.channelId === "qq-bot")?.entryCount === 1);
 
+  // Restore default 50 capacity and add active short-term records across multiple QQ & Web sessions
+  store.library.configure({ ...store.library.settings(), modelId: "test-model", capacity: 50, organizeThreshold: 16000, autoOrganize: true });
+  await store.submit(webB.id, randomUUID(), "补充联调记录");
   store.recordQQ({ channelId: "qq-bot", identityAccountId: "bot-secret", conversationType: "group", conversationId: "group-b-secret", senderId: "sender-b-secret", senderName: "阿青", messageId: "gb-1", timestamp: new Date().toISOString(), content: "协作群待处理消息" });
   store.recordQQ({ channelId: "qq-bot", identityAccountId: "bot-secret", conversationType: "private", conversationId: "c2c-secret", senderId: "c2c-secret", senderName: "小林", messageId: "p-1", timestamp: new Date().toISOString(), content: "私聊进度确认" });
   store.recordQQ({ channelId: "qq-bot", identityAccountId: "bot-secret", conversationType: "group", conversationId: "unnamed-group-secret", senderId: "sender-u", messageId: "gu-1", timestamp: new Date().toISOString(), content: "未命名群消息" });
-  store.recordQQ({ channelId: "qq-bot", identityAccountId: "bot-secret", conversationType: "group", conversationId: "extra-group-secret", senderId: "sender-e", messageId: "ge-1", timestamp: new Date().toISOString(), content: "第五个群消息" });
-
-  // Verify custom Starcore contracts: unsubdivided vs subdivided
-  store.library.registerStarcoreContracts([
-    { starcoreId: "custom-flat", channelId: "custom-flat", name: "自定义直管渠道", scopeStrategy: "channel", installed: true },
-  ]);
 
   const extensions = new ExtensionManager(process.cwd(), model, [webChatExtension, createQQBotExtension()]);
   const server = createStardustServer({
@@ -326,10 +336,8 @@ test("channel context UI aggregates scopes, keeps Web unsubdivided, renders name
       restore: async () => {},
       shutdown: async () => {},
       availableTools: () => [],
-      channelContextContracts: () => [
-        ...extensions.channelContextContracts(),
-        { starcoreId: "custom-flat", channelId: "custom-flat", name: "自定义直管渠道", scopeStrategy: "channel", installed: true },
-      ],
+      channelContextContracts: () =>
+        extensions.channelContextContracts().map((item) => (item.channelId === "qq-bot" ? { ...item, installed: true } : item)),
     },
     modelService: model,
     conversationService: store,
@@ -375,98 +383,104 @@ test("channel context UI aggregates scopes, keeps Web unsubdivided, renders name
   initializeContextLibraryUI();
 
   const channelsEl = fixture.ids.get("global-channels");
-  await until(() => channelsEl.children.length === 3);
+  const entriesEl = fixture.ids.get("global-entries");
+  await until(() => channelsEl.children.length === 2 && entriesEl.children.length === 2);
 
-  // 1. Channel-first hierarchy & no L0-L4 or "默认上下文域" / "QQ · 会话域"
-  const fullText = fixture.root.textContent;
-  assert.doesNotMatch(fullText, /L[0-4]|压缩等级|最高压缩层级|默认上下文域|渠道域|QQ · 会话域/);
+  // 1. Order: QQ first, Web second in both Channel Context and Long-Term Context
+  assert.deepEqual(
+    channelsEl.children.map((c) => c.dataset.channel),
+    ["qq-bot", "web"],
+  );
+  assert.deepEqual(
+    entriesEl.children.map((c) => c.dataset.channel),
+    ["qq-bot", "web"],
+  );
 
-  const webCard = channelsEl.children.find((c) => c.dataset.channel === "web");
-  const qqCard = channelsEl.children.find((c) => c.dataset.channel === "qq-bot");
-  const flatCard = channelsEl.children.find((c) => c.dataset.channel === "custom-flat");
-  assert.ok(webCard && qqCard && flatCard);
+  // 2. Main page contains ZERO scope labels, ZERO L0-L4, ZERO redundant buttons or config status spam
+  const visiblePageText =
+    fixture.ids.get("global-overview").textContent +
+    channelsEl.textContent +
+    entriesEl.textContent +
+    fixture.ids.get("context-jobs-bar").textContent;
+  assert.doesNotMatch(
+    visiblePageText,
+    /L[0-4]|压缩等级|最高压缩层级|上下文域|渠道域|会话域|自动整理已开启|自动整理已关闭|整理阈值|域设置|渠道设置|开始整理|上下文记录/,
+  );
 
-  // 2. Web channel: unsubdivided, holds both conversations, direct channel controls
-  assert.equal(webCard.querySelectorAll(".context-scope-item").length, 0);
-  assert.match(webCard.textContent, /架构讨论/);
-  assert.match(webCard.textContent, /接口联调/);
-  assert.ok(findButton(webCard, "渠道设置"));
-  assert.ok(findButton(webCard, "开始整理"));
+  const qqCard = channelsEl.children[0];
+  const webCard = channelsEl.children[1];
 
-  // 3. QQ channel: aggregated totals match sum of its 5 independent scopes, folds >4 scopes with expand button, displays real group/private names + fallback
-  const apiOverview = await (await nativeFetch(`${origin}/api/v1/context`)).json();
-  const qqApi = apiOverview.channels.find((c) => c.channelId === "qq-bot");
-  assert.equal(qqApi.subdivided, true);
-  assert.equal(qqApi.scopes.length, 5);
-  assert.equal(qqApi.shortCount, qqApi.scopes.reduce((s, item) => s + item.shortCount, 0));
-  assert.equal(qqApi.capacity, qqApi.scopes.reduce((s, item) => s + item.capacity, 0));
-  assert.equal(qqApi.longBytes, qqApi.scopes.reduce((s, item) => s + item.longBytes, 0));
+  // 3. Both QQ and Web share 50 channel capacity by default; QQ sessions show real names + safe fallback, NO per-session action buttons
+  assert.equal(qqCard.querySelector(".context-capacity-current").textContent, "3");
+  assert.equal(qqCard.querySelector(".context-capacity-max").textContent, "50");
+  assert.equal(webCard.querySelector(".context-capacity-current").textContent, "2");
+  assert.equal(webCard.querySelector(".context-capacity-max").textContent, "50");
 
-  assert.equal(qqCard.querySelectorAll(".context-scope-item").length, 4);
-  const expandBtn = findButton(qqCard, "展开全部 (5)");
-  assert.ok(expandBtn);
-  assert.ok(findButton(qqCard, "全部域面板"));
-  expandBtn.fire("click");
-  assert.equal(qqCard.querySelectorAll(".context-scope-item").length, 5);
+  assert.equal(qqCard.querySelectorAll(".context-session").length, 4);
   assert.match(qqCard.textContent, /星尘研发群/);
   assert.match(qqCard.textContent, /测试协作群/);
   assert.match(qqCard.textContent, /小林/);
   assert.match(qqCard.textContent, /群聊 · [0-9a-f]{8}/);
-  assert.doesNotMatch(qqCard.textContent, /group-a-secret|group-b-secret|c2c-secret|unnamed-group-secret|extra-group-secret|bot-secret/);
-  assert.equal(findButton(qqCard.querySelector(".context-channel-actions"), "渠道设置"), null);
+  assert.doesNotMatch(qqCard.textContent, /group-a-secret|group-b-secret|c2c-secret|unnamed-group-secret|bot-secret/);
+  assert.equal(findButton(qqCard, "开始整理"), null);
+  assert.equal(findButton(qqCard, "长期上下文"), null);
+  assert.equal(findButton(webCard, "开始整理"), null);
+  assert.equal(findButton(webCard, "渠道设置"), null);
 
-  // 4. Direct Web channel settings update over PUT /api/v1/context/channels/web/settings
-  findButton(webCard, "渠道设置").fire("click");
+  // 4. Clicking a session row opens the Context Records reader dialog directly
   const detail = fixture.ids.get("context-detail-dialog");
   const detailBody = fixture.ids.get("context-detail-content");
-  const webForm = detailBody.children[0];
-  webForm.elements.namedItem("capacity").value = "25";
-  webForm.elements.namedItem("organizeThreshold").value = "28000";
-  webForm.elements.namedItem("autoOrganize").value = "off";
-  webForm.fire("submit");
-  await until(
-    () => !detail.open && webCard.textContent.includes("28,000 B") && webCard.textContent.includes("自动整理已关闭"),
-    () => JSON.stringify({ open: detail.open, status: webForm.querySelector("[role=status]")?.textContent, webText: webCard.textContent }),
-  );
-  assert.equal(webCard.querySelector(".context-capacity-max").textContent, "25");
-
-  // 5. Targeted manual organize & independent threshold on actual QQ group scope ("星尘研发群")
-  const groupARow = qqCard.querySelectorAll(".context-scope-item").find((r) => r.textContent.includes("星尘研发群"));
-  findButton(groupARow, "域设置").fire("click");
-  const scopeForm = detailBody.children[0];
-  scopeForm.elements.namedItem("capacity").value = "15";
-  scopeForm.elements.namedItem("organizeThreshold").value = "9000";
-  scopeForm.elements.namedItem("autoOrganize").value = "on";
-  scopeForm.fire("submit");
-  await until(() => !detail.open && qqCard.textContent.includes("9,000 B"));
-
-  const refreshedGroupARow = qqCard.querySelectorAll(".context-scope-item").find((r) => r.textContent.includes("星尘研发群"));
-  findButton(refreshedGroupARow, "开始整理").fire("click");
-  await until(() => organizes === 1 && store.library.overview().jobs.some((j) => j.kind === "organize" && j.status === "done"));
-  fixture.refreshBtn.fire("click");
-  await until(() => qqCard.textContent.includes("最近整理："));
-
-  // 6. Context Records reader: distinguishes active short-term vs raw history + linked long-term entry, and switches conversations
-  findButton(webCard, "上下文记录").fire("click");
-  await until(() => detailBody.textContent.includes("补充联调记录"));
-  assert.match(detailBody.textContent, /活跃短期上下文/);
-  const convSelect = detailBody.querySelector("select");
-  assert.ok(convSelect);
-  convSelect.value = webA.id;
-  convSelect.fire("change");
-  await until(() => detailBody.textContent.includes("确定新的渠道与上下文域关系"));
+  const webARow = webCard.querySelectorAll(".context-session").find((r) => r.textContent.includes("架构讨论"));
+  assert.ok(webARow);
+  webARow.fire("click");
+  await until(() => detail.open && detailBody.textContent.includes("确定恢复渠道上下文原有简洁设计"));
+  assert.ok(detail.classList.contains("is-session-reader"));
   assert.match(detailBody.textContent, /原始历史记录/);
-  assert.match(detailBody.textContent, /已综合 → 长期条目 v1/);
+  assert.match(detailBody.textContent, /已综合 → 长期经历 v1/);
   detail.close();
 
-  // Open Group A long-term context & verify resolved person name and provenance trace
-  const latestGroupARow = qqCard.querySelectorAll(".context-scope-item").find((r) => r.textContent.includes("星尘研发群"));
-  findButton(latestGroupARow, "长期上下文").fire("click");
-  await until(() => detailBody.textContent.includes("小白精简确认里程碑。"));
+  // 5. Clicking QQ in the standalone Long-Term Context section shows entries, person refs, provenance trace, and manual organize
+  const qqLongTile = entriesEl.children[0];
+  assert.match(qqLongTile.textContent, /QQ/);
+  assert.match(qqLongTile.textContent, /1 条/);
+  qqLongTile.fire("click");
+  await until(() => detail.open && detailBody.textContent.includes("小白讨论项目里程碑与联调细节安排。"));
   assert.doesNotMatch(detailBody.textContent, /\[\[person:|sender-secret/);
+  assert.match(detailBody.textContent, /人物引用/);
+
   findButton(detailBody, "追溯来源").fire("click");
   await until(() => detailBody.textContent.includes("研发群计划消息") && detailBody.textContent.includes("收到计划"));
+
+  const orgBtn = findButton(detailBody, "开始整理");
+  assert.ok(orgBtn);
+  orgBtn.fire("click");
+  await until(() => organizes === 1 && detailBody.textContent.includes("小白精简确认里程碑。"));
   detail.close();
+
+  // 6. Centralized Context Settings dialog updates default capacity, per-channel capacity overrides, threshold and auto-organize
+  fixture.settingsBtn.fire("click");
+  const settingsDialog = fixture.ids.get("context-settings-dialog");
+  assert.ok(settingsDialog.open);
+  const qqCapInput = fixture.ids.get("context-channel-cap-qq-bot");
+  const webCapInput = fixture.ids.get("context-channel-cap-web");
+  assert.ok(qqCapInput && webCapInput);
+
+  fixture.ids.get("context-capacity").value = "60";
+  qqCapInput.value = "80";
+  webCapInput.value = "35";
+  fixture.ids.get("context-organize-threshold").value = "12000";
+  fixture.ids.get("context-auto-organize").checked = false;
+  fixture.ids.get("context-settings").fire("submit");
+
+  await until(
+    () =>
+      qqCard.querySelector(".context-capacity-max").textContent === "80" &&
+      webCard.querySelector(".context-capacity-max").textContent === "35",
+  );
+  assert.equal(store.library.settings().capacity, 60);
+  assert.equal(store.library.settings().organizeThreshold, 12000);
+  assert.equal(store.library.settings().autoOrganize, false);
+  settingsDialog.close();
 
   // 7. Stale cache indicator when refresh fails after data was loaded
   serverAlive = false;
