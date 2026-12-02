@@ -10,6 +10,8 @@ function fixture(t, respond) {
     attributes = new Map();
     children = [];
     dataset = {};
+    style = {};
+    classList = { add: () => {} };
     hidden = false;
     value = "";
     #text = "";
@@ -40,7 +42,7 @@ function fixture(t, respond) {
     focus() { document.activeElement = this; }
     click() { if (!this.disabled && !this.hidden) this.dispatchEvent(new Event("click")); }
     showModal() { this.open = true; }
-    close() { this.open = false; }
+    close() { this.open = false; this.dispatchEvent(new Event("close")); }
   }
   class Textarea extends Element { constructor() { super("textarea"); } }
   const body = new Element("body"), page = new Element("section"), dialog = new Element("dialog");
@@ -79,6 +81,7 @@ function fixture(t, respond) {
   const previous = Object.fromEntries(Object.keys(overrides).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
   for (const [key, value] of Object.entries(overrides)) Object.defineProperty(globalThis, key, { value, configurable: true });
   t.after(() => {
+    if (dialog.open) dialog.close();
     for (const [key, descriptor] of Object.entries(previous)) {
       if (descriptor) Object.defineProperty(globalThis, key, descriptor);
       else delete globalThis[key];

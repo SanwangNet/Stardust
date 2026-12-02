@@ -175,6 +175,7 @@ const staticFiles: Readonly<Record<string, { filename: string; contentType: stri
   "/approval-ui.js": { filename: "approval-ui.js", contentType: "text/javascript; charset=utf-8" },
   "/people-ui.js": { filename: "people-ui.js", contentType: "text/javascript; charset=utf-8" },
   "/context-library-ui.js": { filename: "context-library-ui.js", contentType: "text/javascript; charset=utf-8" },
+  "/modal-ui.js": { filename: "modal-ui.js", contentType: "text/javascript; charset=utf-8" },
   "/memory-ui.js": { filename: "memory-ui.js", contentType: "text/javascript; charset=utf-8" },
   "/flow-board.js": { filename: "flow-board.js", contentType: "text/javascript; charset=utf-8" },
   "/flow-project-board.js": { filename: "flow-project-board.js", contentType: "text/javascript; charset=utf-8" },

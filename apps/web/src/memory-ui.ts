@@ -1,3 +1,4 @@
+import { closeModal, inlineNotice, modalNotice, openModal } from "./modal-ui.js";
 import { classifyModelName, isCompactModel } from "./model-classification.js";
 
 type MemorySettings = {
@@ -220,7 +221,7 @@ export function initializeMemoryUI(): void {
   const settingsDialog = document.getElementById("memory-settings-dialog") as HTMLDialogElement;
   const settingsForm = document.getElementById("memory-settings-form") as HTMLFormElement;
   const settingsNote = document.getElementById("memory-configured-note")!;
-  const settingsFeedback = settingsDialog.querySelector<HTMLElement>(".context-dialog-feedback")!;
+  const settingsFeedback = modalNotice(settingsDialog, settingsDialog.querySelector<HTMLElement>(".context-dialog-feedback")!);
   const intervalPreset = document.getElementById("memory-interval-preset") as HTMLSelectElement;
   const intervalHoursInput = document.getElementById("memory-interval-hours") as HTMLInputElement;
   const intervalCustomWrap = document.getElementById("memory-interval-custom-wrap")!;
@@ -231,7 +232,28 @@ export function initializeMemoryUI(): void {
   const detailDialog = document.getElementById("memory-detail-dialog") as HTMLDialogElement;
   const detailTitle = document.getElementById("memory-detail-title")!;
   const detailSubtitle = document.getElementById("memory-detail-subtitle")!;
-  const detailFeedback = detailDialog.querySelector<HTMLElement>(".context-dialog-feedback")!;
+  const detailFeedback = modalNotice(detailDialog, detailDialog.querySelector<HTMLElement>(".context-dialog-feedback")!);
+  const pageFeedback = inlineNotice(feedback);
+  let detailGeneration = 0;
+
+  function beginDetail(title: string, message: string, generation?: number) {
+    if (generation === undefined) {
+      generation = ++detailGeneration;
+      openModal(detailDialog, { onClose: () => { detailGeneration++; } });
+      detailTitle.textContent = title;
+      detailSubtitle.hidden = true;
+      detailFeedback.reset();
+      detailFeedback.show(message);
+      detailContent.replaceChildren();
+    }
+    const notice = detailFeedback.capture();
+    const active = () => notice.active() && generation === detailGeneration;
+    return {
+      generation,
+      active,
+      show: (...args: Parameters<typeof notice.show>) => { if (active()) notice.show(...args); },
+    };
+  }
   const detailContent = document.getElementById("memory-detail-content")!;
 
   const reflectNowBtn = document.getElementById("memory-reflect-now") as HTMLButtonElement | null;
@@ -258,8 +280,7 @@ export function initializeMemoryUI(): void {
   }
 
   function setFeedback(text: string, isError = false): void {
-    feedback.textContent = text;
-    feedback.dataset.error = isError ? "true" : "false";
+    pageFeedback.show(text, isError ? "error" : "ok");
   }
 
   function syncIntervalControls(hours: number): void {
@@ -548,16 +569,12 @@ export function initializeMemoryUI(): void {
     }
   }
 
-  async function openEntryDetail(entryId: string): Promise<void> {
-    detailTitle.textContent = "记忆详情";
-    detailSubtitle.hidden = true;
-    detailFeedback.textContent = "正在读取详情…";
-    detailContent.replaceChildren();
-    if (!detailDialog.open) detailDialog.showModal();
-
+  async function openEntryDetail(entryId: string, generation?: number): Promise<void> {
+    const target = beginDetail("记忆详情", "正在读取详情…", generation);
     try {
       const detail = await api<EntryDetailPayload>(`/api/v1/memory/entries/${encodeURIComponent(entryId)}`);
-      detailFeedback.textContent = "";
+      if (!target.active()) return;
+      if (generation === undefined) target.show("");
       const { entry, versions, sources } = detail;
       detailSubtitle.textContent = `版本 v${entry.version} · ${statusLabel(entry.status)} · 更新于 ${fmtTime(entry.updatedAt)}`;
       detailSubtitle.hidden = false;
@@ -571,7 +588,7 @@ export function initializeMemoryUI(): void {
         for (const p of entry.people) {
           const link = el("a", `${p.displayName}（前往人物与群组）`, "text-link");
           link.href = "#/model/people";
-          link.addEventListener("click", () => detailDialog.close());
+          link.addEventListener("click", () => closeModal(detailDialog));
           peopleRow.append(link);
         }
         bodyCard.append(peopleRow);
@@ -597,7 +614,7 @@ export function initializeMemoryUI(): void {
         saveEditBtn.addEventListener("click", async () => {
           const nextText = textarea.value.trim();
           if (!nextText) {
-            detailFeedback.textContent = "记忆正文不能为空。";
+            target.show("记忆正文不能为空。", "error");
             return;
           }
           saveEditBtn.disabled = true;
@@ -607,10 +624,12 @@ export function initializeMemoryUI(): void {
               expectedVersion: entry.version,
             });
             await refresh(true);
-            await openEntryDetail(entry.id);
-            detailFeedback.textContent = "已保存人工纠正，后续反思不会在无新证据时覆盖此内容。";
+            if (target.active()) {
+              target.show("已保存人工纠正，后续反思不会在无新证据时覆盖此内容。", "ok");
+              await openEntryDetail(entry.id, target.generation);
+            }
           } catch (err) {
-            detailFeedback.textContent = err instanceof Error ? err.message : "保存纠正失败";
+            target.show(err instanceof Error ? err.message : "保存纠正失败", "error");
           } finally {
             saveEditBtn.disabled = false;
           }
@@ -638,10 +657,13 @@ export function initializeMemoryUI(): void {
               expectedVersion: entry.version,
             });
             await refresh(true);
-            detailDialog.close();
-            setFeedback("已将该条记忆标记为逻辑遗忘（原始聊天历史未删除）。");
+            if (target.active()) {
+              actionWrap.remove();
+              target.show("已将该条记忆标记为逻辑遗忘（原始聊天历史未删除）。", "ok");
+              await openEntryDetail(entry.id, target.generation);
+            }
           } catch (err) {
-            detailFeedback.textContent = err instanceof Error ? err.message : "逻辑遗忘失败";
+            target.show(err instanceof Error ? err.message : "逻辑遗忘失败", "error");
           } finally {
             forgetBtn.disabled = false;
           }
@@ -696,20 +718,16 @@ export function initializeMemoryUI(): void {
 
       detailContent.replaceChildren(bodyCard, sourcesSec, historySec);
     } catch (err) {
-      detailFeedback.textContent = err instanceof Error ? err.message : "读取记忆详情失败";
+      target.show(err instanceof Error ? err.message : "读取记忆详情失败", "error");
     }
   }
 
-  async function openCycleDetail(cycleId: string): Promise<void> {
-    detailTitle.textContent = "反思周期与模型调用诊断";
-    detailSubtitle.hidden = true;
-    detailFeedback.textContent = "正在读取诊断…";
-    detailContent.replaceChildren();
-    if (!detailDialog.open) detailDialog.showModal();
-
+  async function openCycleDetail(cycleId: string, generation?: number): Promise<void> {
+    const target = beginDetail("反思周期与模型调用诊断", "正在读取诊断…", generation);
     try {
       const { cycle, attempts } = await api<CycleDetailPayload>(`/api/v1/memory/cycles/${encodeURIComponent(cycleId)}`);
-      detailFeedback.textContent = "";
+      if (!target.active()) return;
+      if (generation === undefined) target.show("");
       detailSubtitle.textContent = `${triggerLabel(cycle.triggerKind)} · ${statusLabel(cycle.status)} · 游标 #${cycle.startCursor} → #${cycle.currentCursor}（目标 #${cycle.targetSequence}）`;
       detailSubtitle.hidden = false;
 
@@ -731,11 +749,14 @@ export function initializeMemoryUI(): void {
           retryBtn.disabled = true;
           try {
             await api(`/api/v1/memory/cycles/${encodeURIComponent(cycle.id)}/retry`, "POST");
-            detailDialog.close();
-            setFeedback("已重新加入反思队列。");
             void refresh(true);
+            if (target.active()) {
+              retryBtn.remove();
+              target.show("已重新加入反思队列。", "ok");
+              await openCycleDetail(cycle.id, target.generation);
+            }
           } catch (err) {
-            detailFeedback.textContent = err instanceof Error ? err.message : "重试失败";
+            target.show(err instanceof Error ? err.message : "重试失败", "error");
           } finally {
             retryBtn.disabled = false;
           }
@@ -791,7 +812,7 @@ export function initializeMemoryUI(): void {
 
       detailContent.replaceChildren(headSec, attemptsSec);
     } catch (err) {
-      detailFeedback.textContent = err instanceof Error ? err.message : "读取周期诊断失败";
+      target.show(err instanceof Error ? err.message : "读取周期诊断失败", "error");
     }
   }
 
@@ -815,21 +836,22 @@ export function initializeMemoryUI(): void {
     if (openTrigger) {
       const dialogId = openTrigger.dataset.memoryOpen;
       if (dialogId === "memory-settings-dialog") {
-        settingsFeedback.textContent = "";
         if (currentData) populateSettingsForm(currentData);
-        if (!settingsDialog.open) settingsDialog.showModal();
+        openModal(settingsDialog);
       }
       return;
     }
     const closeTrigger = target.closest<HTMLElement>("[data-memory-close]");
     if (closeTrigger) {
-      closeTrigger.closest("dialog")?.close();
+      const dialog = closeTrigger.closest("dialog");
+      if (dialog) closeModal(dialog);
     }
   });
 
   loadModelsBtn.addEventListener("click", async () => {
     loadModelsBtn.disabled = true;
-    settingsFeedback.textContent = "正在扫描模型列表…";
+    const target = settingsFeedback.capture();
+    target.show("正在扫描模型列表…");
     try {
       const data = await api<{ models: string[]; categories?: Record<string, "chat" | "other"> }>(
         "/api/v1/model/list",
@@ -849,9 +871,9 @@ export function initializeMemoryUI(): void {
           return opt;
         }),
       );
-      settingsFeedback.textContent = `已加载 ${sorted.length} 个可用模型。`;
+      target.show(`已加载 ${sorted.length} 个可用模型。`, "ok");
     } catch (err) {
-      settingsFeedback.textContent = err instanceof Error ? err.message : "读取模型列表失败";
+      target.show(err instanceof Error ? err.message : "读取模型列表失败", "error");
     } finally {
       loadModelsBtn.disabled = false;
     }
@@ -871,14 +893,15 @@ export function initializeMemoryUI(): void {
       maxOutputTokens: Number((document.getElementById("memory-output-tokens") as HTMLInputElement).value),
       loadBudgetBytes: Number((document.getElementById("memory-load-budget") as HTMLInputElement).value),
     };
-    settingsFeedback.textContent = "正在保存…";
+    const target = settingsFeedback.capture();
+    target.show("正在保存…");
     try {
       await api("/api/v1/memory/settings", "PUT", payload);
-      settingsFeedback.textContent = "记忆设置已保存。";
+      target.show("记忆设置已保存。", "ok");
       await refresh(true);
-      if (currentData) populateSettingsForm(currentData);
+      if (target.active() && currentData) populateSettingsForm(currentData);
     } catch (err) {
-      settingsFeedback.textContent = err instanceof Error ? err.message : "保存失败，请检查数值范围。";
+      target.show(err instanceof Error ? err.message : "保存失败，请检查数值范围。", "error");
     }
   });
 

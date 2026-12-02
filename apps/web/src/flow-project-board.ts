@@ -1,3 +1,4 @@
+import { closeModal, modalNotice, openModal } from "./modal-ui.js";
 import {
   type Board, type DesignNode, type EdgeSemantic, type FlowDesignProject, type LineStyle, type PathStyle, type PortKind, type PortSide, type Viewport,
   DEFAULT_EDGE_APPEARANCE, EDGE_SEMANTICS, LINE_STYLES, MAX_BOARDS, MAX_FILE_SIZE, MAX_NODES_PER_BOARD,
@@ -67,35 +68,57 @@ export function initializeProjectBoard(root: HTMLElement): void {
   const dialog = document.createElement("dialog");
   dialog.className = "flow-project-dialog";
   dialog.setAttribute("aria-labelledby", "flow-project-dialog-message");
-  dialog.innerHTML = `<form method="dialog"><p id="flow-project-dialog-message"></p><input maxlength="120" aria-label="名称"><ul class="flow-project-reference-list" hidden></ul><div><button value="confirm">确定</button><button value="cancel" formnovalidate>取消</button></div></form>`;
+  dialog.innerHTML = `<form method="dialog"><p id="flow-project-dialog-message"></p><p class="flow-dialog-feedback"></p><input maxlength="120" aria-label="名称"><ul class="flow-project-reference-list" hidden></ul><div><button value="confirm">确定</button><button value="cancel" formnovalidate>取消</button></div></form>`;
   const picker = document.createElement("dialog");
   picker.className = "flow-project-dialog flow-project-picker";
   picker.setAttribute("aria-labelledby", "flow-project-picker-title");
-  picker.innerHTML = `<form method="dialog"><h3 id="flow-project-picker-title">关联已有画板</h3><p></p><input type="search" placeholder="搜索画板名称" aria-label="搜索画板名称" autofocus><select aria-label="目标画板" size="6"></select><p class="flow-project-picker-empty" role="status" hidden></p><div><button value="confirm" disabled>确认关联</button><button value="cancel">取消</button></div></form>`;
+  picker.innerHTML = `<form method="dialog"><h3 id="flow-project-picker-title">关联已有画板</h3><p></p><p class="flow-dialog-feedback"></p><input type="search" placeholder="搜索画板名称" aria-label="搜索画板名称" autofocus><select aria-label="目标画板" size="6"></select><p class="flow-project-picker-empty" role="status" hidden></p><div><button value="confirm" disabled>确认关联</button><button value="cancel">取消</button></div></form>`;
   root.append(dialog, picker);
 
-  function showDialog(modal: HTMLDialogElement): Promise<boolean> {
-    return new Promise(resolve => {
-      const listeners = new AbortController();
-      function finish(confirmed: boolean): void {
-        listeners.abort();
-        modal.close();
-        resolve(confirmed);
+  type OperationResult = { message: string; saved: boolean };
+  const dialogFeedback = modalNotice(dialog, dialog.querySelector<HTMLElement>(".flow-dialog-feedback")!);
+  const pickerFeedback = modalNotice(picker, picker.querySelector<HTMLElement>(".flow-dialog-feedback")!);
+
+  function showDialog(
+    modal: HTMLDialogElement,
+    feedback: typeof dialogFeedback,
+    perform: () => OperationResult | undefined,
+  ): void {
+    const listeners = new AbortController();
+    const confirm = modal.querySelector<HTMLButtonElement>('[value="confirm"]')!;
+    const cancel = modal.querySelector<HTMLButtonElement>('[value="cancel"]')!;
+    let completed = false;
+    openModal(modal, { onClose: () => listeners.abort() });
+    modal.addEventListener("submit", event => {
+      event.preventDefault();
+      if (completed || event.submitter !== confirm) {
+        closeModal(modal);
+        return;
       }
-      modal.addEventListener("submit", event => {
-        event.preventDefault();
-        finish(event.submitter?.getAttribute("value") === "confirm");
-      }, { signal: listeners.signal });
-      modal.addEventListener("cancel", event => {
-        event.preventDefault();
-        finish(false);
-      }, { signal: listeners.signal });
-      modal.showModal();
-    });
+      try {
+        const result = perform();
+        if (!result) {
+          closeModal(modal);
+          return;
+        }
+        completed = true;
+        feedback.show(result.message, result.saved ? "ok" : "error");
+        confirm.hidden = true;
+        cancel.hidden = false;
+        cancel.textContent = "关闭";
+        cancel.focus({ preventScroll: true });
+      } catch (error) {
+        feedback.show(error instanceof Error ? error.message : "未能完成操作。", "error");
+      }
+    }, { signal: listeners.signal });
   }
 
-  async function ask(message: string, { initial, details }: { initial?: string; details?: string[] } = {}): Promise<string | null> {
-    if (dialog.open || picker.open) return null;
+  function ask(
+    message: string,
+    { initial, details }: { initial?: string; details?: string[] },
+    perform?: (value: string) => OperationResult,
+  ): void {
+    if (dialog.open || picker.open) return;
     const input = dialog.querySelector<HTMLInputElement>("input")!;
     const list = dialog.querySelector<HTMLUListElement>("ul")!;
     dialog.querySelector("p")!.textContent = message;
@@ -103,25 +126,32 @@ export function initializeProjectBoard(root: HTMLElement): void {
     input.required = initial !== undefined;
     input.value = initial ?? "";
     list.hidden = !details;
-    const items = document.createDocumentFragment();
-    for (const detail of details ?? []) {
+    list.replaceChildren(...(details ?? []).map(detail => {
       const item = document.createElement("li");
       item.textContent = detail;
-      items.append(item);
-    }
-    list.replaceChildren(items);
-    dialog.querySelector<HTMLButtonElement>('[value="cancel"]')!.hidden = !!details;
-    dialog.querySelector<HTMLButtonElement>('[value="confirm"]')!.textContent = details ? "关闭" : "确定";
-    const confirmed = showDialog(dialog);
+      return item;
+    }));
+    const cancel = dialog.querySelector<HTMLButtonElement>('[value="cancel"]')!;
+    const confirm = dialog.querySelector<HTMLButtonElement>('[value="confirm"]')!;
+    cancel.hidden = !!details;
+    cancel.textContent = "取消";
+    confirm.hidden = false;
+    confirm.textContent = details ? "关闭" : "确定";
+    showDialog(dialog, dialogFeedback, () => {
+      const value = input.value.trim();
+      if (initial !== undefined && !value) throw new Error("请输入画板名称。");
+      const result = perform?.(value);
+      if (result) input.readOnly = true;
+      return result;
+    });
+    input.readOnly = false;
     if (initial !== undefined) {
       input.focus();
       input.select();
     }
-    if (!await confirmed) return null;
-    return initial === undefined ? "yes" : input.value.trim();
   }
 
-  async function chooseBoard(source: Board, node: DesignNode): Promise<string | undefined> {
+  function chooseBoard(source: Board, node: DesignNode): void {
     if (dialog.open || picker.open) return;
     const previous = project.boards.find(candidate => candidate.id === node.childBoardId);
     const candidates = referenceTargets(project, source).filter(candidate => candidate !== previous);
@@ -133,6 +163,9 @@ export function initializeProjectBoard(root: HTMLElement): void {
       ? `确认后将替换当前关联「${previous.name}」，原画板会保留。`
       : "选择要关联的画板。此节点会与其他入口共享画板内容。";
     confirm.textContent = previous ? "替换关联" : "确认关联";
+    confirm.hidden = false;
+    picker.querySelector<HTMLButtonElement>('[value="cancel"]')!.textContent = "取消";
+    search.disabled = choices.disabled = false;
     const names = new Map<string, number>();
     for (const candidate of candidates) names.set(candidate.name, (names.get(candidate.name) ?? 0) + 1);
 
@@ -157,34 +190,35 @@ export function initializeProjectBoard(root: HTMLElement): void {
     filterChoices();
     search.oninput = filterChoices;
     choices.onchange = () => { confirm.disabled = !choices.value; };
-    const confirmed = await showDialog(picker);
-    search.oninput = null;
-    choices.onchange = null;
-    return confirmed ? choices.value : undefined;
+    showDialog(picker, pickerFeedback, () => {
+      if (!choices.value) throw new Error("请选择目标画板。");
+      linkBoard(project, source, node, choices.value);
+      search.disabled = choices.disabled = true;
+      const result = persist(false, "画板关联已保存。");
+      showEditor(node.id);
+      return result;
+    });
   }
 
   const board = () => project.boards.find(b => b.id === current)!;
   const boardCamera = (): Viewport => ({ ...(board().viewport ?? { x: 40, y: 50, scale: 1 }) });
   let camera = boardCamera();
-  function save(replace = false): boolean {
-    if (protectStorage) {
-      status.textContent = readError;
-      return false;
-    }
+  function persist(replace = false, success = "设计工程已保存到当前浏览器"): OperationResult {
+    if (protectStorage) return { message: readError, saved: false };
     try {
       if (!replace && localStorage.getItem(key) !== lastSaved) {
-        status.textContent = "已保存的工程在此页面之外发生了变化。请先导出当前改动，再刷新页面。";
-        return false;
+        return { message: "已保存的工程在此页面之外发生了变化。请先导出当前改动，再刷新页面。", saved: false };
       }
       const serialized = JSON.stringify(project);
       localStorage.setItem(key, serialized);
       lastSaved = serialized;
-      status.textContent = "设计工程已保存到当前浏览器";
-      return true;
+      return { message: success, saved: true };
     } catch {
-      status.textContent = "无法保存工程，请导出 JSON 备份。";
-      return false;
+      return { message: "无法保存工程，请导出 JSON 备份。", saved: false };
     }
+  }
+  function save(): void {
+    status.textContent = persist().message;
   }
   function saveCamera(): void {
     board().viewport = { ...camera };
@@ -368,17 +402,7 @@ export function initializeProjectBoard(root: HTMLElement): void {
         }
       });
     }
-    action("关联已有画板", async () => {
-      const targetId = await chooseBoard(source, node);
-      if (!targetId) return;
-      try {
-        linkBoard(project, source, node, targetId);
-        save();
-        showEditor(node.id);
-      } catch (error) {
-        showError(error);
-      }
-    });
+    action("关联已有画板", () => chooseBoard(source, node));
     if (target) {
       action("解除节点组关联", () => {
         delete node.childBoardId;
@@ -713,14 +737,11 @@ export function initializeProjectBoard(root: HTMLElement): void {
       inspector.classList.remove("is-open");
     }
   });
-  function replaceProject(next: FlowDesignProject): boolean {
-    if (protectStorage) {
-      status.textContent = readError;
-      return false;
-    }
+  function replaceProject(next: FlowDesignProject, success?: string): OperationResult {
+    if (protectStorage) return { message: readError, saved: false };
     project = next;
     switchBoard(project.rootBoardId, [project.rootBoardId]);
-    return save(true);
+    return persist(true, success);
   }
   file.addEventListener("change", async () => {
     const chosen = file.files?.[0];
@@ -729,29 +750,30 @@ export function initializeProjectBoard(root: HTMLElement): void {
     try {
       if (chosen.size > MAX_FILE_SIZE) throw new Error("工程文件不能超过 5 MB。");
       const imported = parseProject(JSON.parse(await chosen.text()));
-      if (!await ask("导入将替换当前设计工程。请先导出需要保留的内容。继续吗？")) return;
-      if (replaceProject(imported)) status.textContent = "工程导入成功，已保存在当前浏览器。";
+      ask("导入将替换当前设计工程。请先导出需要保留的内容。继续吗？", {},
+        () => replaceProject(imported, "工程导入成功，已保存在当前浏览器。"));
     } catch (error) {
       const message = error instanceof SyntaxError ? "JSON 格式无效。" : error instanceof Error ? error.message : "导入失败。";
       status.textContent = `${message} 当前工程未改变。`;
     }
   });
-  async function deleteBoard(): Promise<void> {
+  function deleteBoard(): void {
     const id = current;
     if (id === project.rootBoardId) throw new Error("不能删除根画板。");
     const references = boardReferences(project, id);
     if (references.length) {
       const locations = references.map(({ board, node }) => `「${board.name}」 → 「${node.title}」`);
-      await ask(`请先解除以下 ${references.length} 个节点的关联，再删除「${board().name}」。`, { details: locations });
+      ask(`请先解除以下 ${references.length} 个节点的关联，再删除「${board().name}」。`, { details: locations });
       return;
     }
-    if (!await ask(`删除「${board().name}」及其内部卡片和连线？它引用的其他画板会保留。`)) return;
-    removeBoard(project, id);
-    switchBoard(project.rootBoardId, [project.rootBoardId]);
-    save();
+    ask(`删除「${board().name}」及其内部卡片和连线？它引用的其他画板会保留。`, {}, () => {
+      removeBoard(project, id);
+      switchBoard(project.rootBoardId, [project.rootBoardId]);
+      return persist(false, "画板已删除。");
+    });
   }
 
-  root.addEventListener("click", async e => {
+  root.addEventListener("click", e => {
     const target = (e.target as Element).closest<HTMLElement>("[data-action], [data-trail]");
     if (!target) return;
     menu.hidden = true;
@@ -763,28 +785,29 @@ export function initializeProjectBoard(root: HTMLElement): void {
     const action = target.dataset.action;
     try {
       if (action === "new-project") {
-        if (!await ask("新建工程将替换当前工程。请先导出需要保留的内容。继续吗？")) return;
-        const b = newBoard("主画板");
-        replaceProject({ schemaVersion: 1, projectId: newId(), projectName: "新设计工程", rootBoardId: b.id, boards: [b] });
+        ask("新建工程将替换当前工程。请先导出需要保留的内容。继续吗？", {}, () => {
+          const b = newBoard("主画板");
+          return replaceProject({ schemaVersion: 1, projectId: newId(), projectName: "新设计工程", rootBoardId: b.id, boards: [b] });
+        });
       } else if (action === "add-board") {
-        const name = await ask("画板名称", { initial: "新画板" });
-        if (!name) return;
-        const b = appendBoard(name);
-        switchBoard(b.id, [b.id]);
-        save();
+        ask("画板名称", { initial: "新画板" }, name => {
+          const b = appendBoard(name);
+          switchBoard(b.id, [b.id]);
+          return persist(false, "画板已新增。");
+        });
       } else if (action === "rename-board") {
         const source = board();
-        const name = await ask("画板名称", { initial: source.name });
-        if (!name) return;
-        source.name = name;
-        save();
-        render();
+        ask("画板名称", { initial: source.name }, name => {
+          source.name = name;
+          render();
+          return persist(false, "画板名称已保存。");
+        });
       } else if (action === "root-board") {
         project.rootBoardId = current;
         save();
         render();
       } else if (action === "delete-board") {
-        await deleteBoard();
+        deleteBoard();
       } else if (action === "add-node" || action === "add-group") {
         addNode(action === "add-group");
       } else if (action === "duplicate") {

@@ -9,6 +9,10 @@ import { initializeFlowBoard } from "./flow-board.js";
 import { categoryForNavigation, deferredNavigationOrigin, usesRootPageTransition, waitsForExtensionRoutes } from "./navigation-transition.js";
 import { createNavigationDiagnostics } from "./navigation-diagnostics.js";
 
+import { closeModal, closeRouteModals, initializeModalUI, modalNotice, openModal } from "./modal-ui.js";
+
+initializeModalUI();
+
 interface HealthResponse {
   status: "ok";
   service: string;
@@ -853,6 +857,7 @@ function renderNavigation(origin: "click" | "history" | "programmatic" | "initia
     return;
   }
 
+  closeRouteModals();
   const previousPath = currentPath;
   const previousTitle = currentTitle;
   const categoryChanged = activeCategory !== category;
@@ -1227,7 +1232,7 @@ async function refreshSetupState(): Promise<void> {
     if (state.initialized) {
       setupFinished = true;
       if (typeof state.webTitle === "string") setWebTitle(state.webTitle);
-      if (setupDialog.open) setupDialog.close();
+      if (setupDialog.open) closeModal(setupDialog);
       if (setupLoaded) goToOverview();
       showModel();
     } else if (!setupLoaded && state.config) {
@@ -1235,7 +1240,7 @@ async function refreshSetupState(): Promise<void> {
       setupTitle.value = state.config.web.title;
       setupLoaded = true;
       showSetupStep(0);
-      setupDialog.showModal();
+      openModal(setupDialog, { keepOnRouteChange: true });
     } else if (!setupLoaded) throw new Error("状态不可用");
   } catch {
     if (!setupLoaded) setupStateError.hidden = false;
@@ -1270,7 +1275,7 @@ setupForm.addEventListener("submit", (event) => {
       }
       setupFinished = true;
       setWebTitle(setupTitle.value);
-      setupDialog.close();
+      closeModal(setupDialog);
       goToOverview();
       showModel();
     } catch (error) {
@@ -1492,13 +1497,13 @@ async function extensionRequest(path: string, body?: unknown): Promise<unknown> 
 function extensionButton(label: string): HTMLButtonElement {
   const button = document.createElement("button"); button.type = "button"; button.className = "setup-secondary"; button.textContent = label; return button;
 }
-async function validateLocalPngSelection(input: HTMLInputElement): Promise<File[] | undefined> {
+async function validateLocalPngSelection(input: HTMLInputElement, report = true): Promise<File[] | undefined> {
   input.setCustomValidity("");
   const files = Array.from(input.files ?? []);
   const signature = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
   if (files.length !== 2) input.setCustomValidity("请恰好选择两张 PNG 图片。");
   else if (files.some((file) => file.type.toLowerCase() !== "image/png" || !file.name.toLowerCase().endsWith(".png") || file.size < 8 || file.size > 10 * 1024 * 1024)) input.setCustomValidity("两张图片都必须是 PNG，且单张不超过 10 MB。");
-  if (input.validationMessage) { input.reportValidity(); return undefined; }
+  if (input.validationMessage) { if (report) input.reportValidity(); return undefined; }
   const [first, second] = files;
   const [firstHeader, secondHeader, firstDigest, secondDigest] = await Promise.all([
     first!.slice(0, 8).arrayBuffer(), second!.slice(0, 8).arrayBuffer(),
@@ -1506,7 +1511,7 @@ async function validateLocalPngSelection(input: HTMLInputElement): Promise<File[
   ]);
   if (!new Uint8Array(firstHeader).every((byte, index) => byte === signature[index]) || !new Uint8Array(secondHeader).every((byte, index) => byte === signature[index])) input.setCustomValidity("文件内容不是有效 PNG 文件。");
   else if (new Uint8Array(firstDigest).every((byte, index) => byte === new Uint8Array(secondDigest)[index])) input.setCustomValidity("请选择内容不同的两张 PNG 图片。");
-  if (input.validationMessage) { input.reportValidity(); return undefined; }
+  if (input.validationMessage) { if (report) input.reportValidity(); return undefined; }
   return files;
 }
 function buildQQCapabilityTests(id: string): HTMLElement {
@@ -1666,10 +1671,13 @@ function buildQQCapabilityTests(id: string): HTMLElement {
     const confirmation = document.createElement("p");
     const confirmActions = document.createElement("div"); confirmActions.className = "extension-actions";
     const cancel = extensionButton("取消"); const confirm = extensionButton("确认发送");
-    confirmActions.append(cancel, confirm); dialog.append(confirmation, confirmActions);
+    const feedback = document.createElement("p");
+    feedback.className = "capability-confirm-feedback";
+    confirmActions.append(cancel, confirm); dialog.append(confirmation, feedback, confirmActions);
+    const notice = modalNotice(dialog, feedback);
     let pendingTarget: Target | undefined;
     let pendingLocalFiles: File[] | undefined;
-    cancel.addEventListener("click", () => dialog.close());
+    cancel.addEventListener("click", () => closeModal(dialog));
     const test = { kind, scope, mode: mode as "active" | "passive", media, button, result, streamSupported, ...(streamToggle ? { streamToggle } : {}), ...(streamNotice ? { streamNotice } : {}), ...(scopeSelect ? { scopeSelect } : {}), ...(experiment ? { experiment } : {}), ...(observation ? { observation } : {}), ...(imageUrl1 ? { imageUrl1 } : {}), ...(imageUrl2 ? { imageUrl2 } : {}), ...(imageFiles ? { imageFiles } : {}) };
     tests.push(test);
     scopeSelect?.addEventListener("change", () => { scope = scopeSelect!.value as Target["scope"]; test.scope = scope; updateTargets(); });
@@ -1685,17 +1693,25 @@ function buildQQCapabilityTests(id: string): HTMLElement {
       const localFiles = selectedFiles ?? [];
       const parameters = experiment === "direct" ? "请求摘要：POST /files，file_type=1、srv_send_msg=true，不带 msg_id；只调用一次。" : experiment === "empty-content" ? "请求摘要：POST /files 获取 file_info，再 POST /messages，msg_type=7、content=空字符串，使用真实入站 msg_id。" : experiment === "markdown" ? `请求摘要：POST /messages，msg_type=2，使用真实入站 msg_id 和新序号。\n图片 1：${imageUrl1!.value}\n图片 2：${imageUrl2!.value}\n将把这两个图片 URL 提交给 QQ 平台。` : experiment === "markdown-local" ? `请求摘要：上传两张 PNG 到 QQ 图片素材库（prepare → 预签名 PUT → complete），随后 POST /messages，msg_type=2，使用真实入站 msg_id 和新序号。\n图片 1：${(localFiles[0]!.size / 1024 / 1024).toFixed(2)} MB\n图片 2：${(localFiles[1]!.size / 1024 / 1024).toFixed(2)} MB\n每张图片将传给 QQ 官方平台。` : "";
       confirmation.textContent = `确认向${targetLabel}执行“${title}”？${parameters}这会向 QQ 平台提交真实请求。${warning}`;
-      dialog.showModal(); cancel.focus();
+      if (!dialog.isConnected || row.closest("[hidden]")) return;
+      confirm.hidden = false;
+      cancel.textContent = "取消";
+      openModal(dialog, { onClose: () => { pendingTarget = undefined; pendingLocalFiles = undefined; } }); cancel.focus();
     });
     confirm.addEventListener("click", async () => {
       const target = pendingTarget;
-      if (!target || busy) return;
+      if (!dialog.open || !target || busy) return;
+      const dialogFeedback = notice.capture();
       if (test.experiment === "markdown-local") {
-        const selectedFiles = await validateLocalPngSelection(test.imageFiles!);
-        if (!selectedFiles) return;
+        const selectedFiles = await validateLocalPngSelection(test.imageFiles!, false);
+        if (!dialogFeedback.active() || pendingTarget !== target || busy) return;
+        if (!selectedFiles) {
+          dialogFeedback.show(test.imageFiles!.validationMessage || "无法读取选中的图片。", "error");
+          return;
+        }
         pendingLocalFiles = selectedFiles;
       }
-      pendingTarget = undefined; dialog.close();
+      pendingTarget = undefined;
       busy = true; updateTargets(); result.dataset.state = "testing"; resultTitle.textContent = "测试中…";
       const streaming = streamToggle?.checked ?? false;
       const requestScope = test.scope;
@@ -1705,9 +1721,14 @@ function buildQQCapabilityTests(id: string): HTMLElement {
         const form = new FormData(); form.set("targetId", target.id); form.set("kind", requestKind); form.set("mode", mode); form.set("requestId", crypto.randomUUID());
         form.set("image1", pendingLocalFiles![0]!); form.set("image2", pendingLocalFiles![1]!); requestBody = form; pendingLocalFiles = undefined;
       }
+      confirm.hidden = true;
+      cancel.textContent = "关闭";
+      cancel.focus({ preventScroll: true });
+      dialogFeedback.show("测试中…");
       void extensionRequest(`/api/v1/extensions/${encodeURIComponent(id)}/capability-test`, requestBody).then((data) => {
         const value = (data as { result: Result }).result;
         const states: Record<Result["state"], string> = { success: streaming ? "成功完成流式协议" : "请求成功", partial_success: "部分帧成功", rejected: value.httpStatus === 404 && streaming && requestScope === "group" ? "候选接口返回 404" : "平台拒绝", network_failure: "网络失败", unknown_outcome: "请求结果未知", unavailable: "未执行" };
+        dialogFeedback.show(states[value.state], value.state === "success" ? "ok" : "error");
         result.dataset.state = value.state;
         result.replaceChildren();
         const heading = document.createElement("strong"); heading.className = "capability-result-title"; heading.textContent = states[value.state]; result.append(heading);
@@ -1747,6 +1768,7 @@ function buildQQCapabilityTests(id: string): HTMLElement {
         }
       }).catch((error: unknown) => {
         const message = error instanceof Error ? error.message : "请求失败";
+        dialogFeedback.show(message, "error");
         result.dataset.state = "network_failure";
         resultTitle.textContent = message === "无法连接 Stardust 服务端。" ? "请求结果未知" : "不可执行";
         const detail = document.createElement("p"); detail.className = "capability-result-summary"; detail.textContent = message === "无法连接 Stardust 服务端。" ? `${message}发送状态未知，请先检查 QQ 客户端。` : message; result.replaceChildren(resultTitle, detail);

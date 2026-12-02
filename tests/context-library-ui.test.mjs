@@ -9,6 +9,7 @@ import { createStardustServer } from "../apps/server/dist/app.js";
 import { ExtensionManager } from "../apps/server/dist/extension-manager.js";
 import { webChatExtension } from "../apps/server/dist/extensions/web-chat.js";
 import { createQQBotExtension } from "../apps/server/dist/extensions/qq-bot.js";
+import { closeModal, closeRouteModals, modalNotice, openModal } from "../apps/web/dist/modal-ui.js";
 
 // Lightweight DOM harness parsing real apps/web/src/index.html context markup and testing over real HTTP.
 function documentFixture() {
@@ -166,6 +167,7 @@ function documentFixture() {
     }
     close() {
       this.open = false;
+      this.fire("close");
     }
   }
 
@@ -247,6 +249,46 @@ const until = async (fn, debug = () => "") => {
   }
   assert.fail(`condition not reached: ${debug()}`);
 };
+
+test("modal notices restart their timer, preserve errors and ignore results from an old opening", t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const fixture = documentFixture();
+  const detail = fixture.ids.get("context-detail-dialog");
+  const settings = fixture.ids.get("context-settings-dialog");
+  const host = detail.querySelector(".context-dialog-feedback");
+  const settingsHost = settings.querySelector(".context-dialog-feedback");
+  host.ownerDocument = settingsHost.ownerDocument = fixture.document;
+  const feedback = modalNotice(detail, host);
+  const otherFeedback = modalNotice(settings, settingsHost);
+  t.after(closeRouteModals);
+
+  openModal(detail);
+  const firstOpening = feedback.capture();
+  firstOpening.show("第一次保存", "ok");
+  t.mock.timers.tick(9_000);
+  assert.match(host.textContent, /第一次保存/);
+  firstOpening.show("再次保存", "ok");
+  openModal(settings);
+  otherFeedback.capture().show("需要修改设置", "error");
+  t.mock.timers.tick(9_999);
+  assert.match(host.textContent, /再次保存/);
+  assert.doesNotMatch(settingsHost.textContent, /再次保存/);
+  t.mock.timers.tick(1);
+  assert.doesNotMatch(host.textContent, /再次保存/);
+  assert.match(settingsHost.textContent, /需要修改设置/);
+
+  firstOpening.show("即将关闭", "ok");
+  closeModal(detail);
+  openModal(detail);
+  firstOpening.show("过期结果", "ok");
+  assert.doesNotMatch(host.textContent, /即将关闭|过期结果/);
+  feedback.capture().show("新弹窗结果", "ok");
+  closeRouteModals();
+  assert.equal(detail.open, false);
+  assert.equal(settings.open, false);
+  assert.doesNotMatch(host.textContent, /新弹窗结果/);
+  assert.doesNotMatch(settingsHost.textContent, /需要修改设置/);
+});
 
 test("restored global context UI shares channel capacity for QQ and Web, keeps clean layout without redundant buttons, and supports session reader, long-term organize and centralized settings", async (t) => {
   let organizes = 0;
@@ -451,13 +493,18 @@ test("restored global context UI shares channel capacity for QQ and Web, keeps c
   assert.doesNotMatch(detailBody.textContent, /\[\[person:|sender-secret/);
   assert.match(detailBody.textContent, /人物引用/);
 
-  findButton(detailBody, "追溯来源").fire("click");
-  await until(() => detailBody.textContent.includes("研发群计划消息") && detailBody.textContent.includes("收到计划"));
+  assert.equal(findButton(detailBody, "追溯来源"), null);
+  assert.ok(findButton(detailBody, "清除此上下文"));
 
   const orgBtn = findButton(detailBody, "开始整理");
   assert.ok(orgBtn);
   orgBtn.fire("click");
   await until(() => organizes === 1 && detailBody.textContent.includes("小白精简确认里程碑。"));
+  const detailFeedback = detail.querySelector(".context-dialog-feedback");
+  assert.match(detailFeedback.textContent, /长期整理任务已启动/);
+  assert.doesNotMatch(fixture.ids.get("global-feedback").textContent, /长期整理任务已启动/);
+  findButton(detailFeedback, "×").fire("click");
+  assert.doesNotMatch(detailFeedback.textContent, /长期整理任务已启动/);
   detail.close();
 
   // 6. Centralized Context Settings dialog updates default capacity, trigger ratio, per-channel overrides, threshold and auto-organize
@@ -492,7 +539,11 @@ test("restored global context UI shares channel capacity for QQ and Web, keeps c
   const qqOverview = store.library.overview().channels.find((c) => c.channelId === "qq-bot");
   assert.equal(qqOverview.triggerRatio, 50);
   assert.equal(qqOverview.organizeThreshold, 20000);
+  const settingsFeedback = settingsDialog.querySelector(".context-dialog-feedback");
+  await until(() => settingsFeedback.textContent.includes("设置已保存"));
+  assert.doesNotMatch(fixture.ids.get("global-feedback").textContent, /设置已保存/);
   settingsDialog.close();
+  assert.doesNotMatch(settingsFeedback.textContent, /设置已保存/);
 
   // 6b. Task row distinguishes Task vs Attempt and clicking a Task opens Task & Attempt detail modal with collapsible diagnostics
   const webScopeId = store.library.overview().scopes.find((s) => s.channelId === "web").id;

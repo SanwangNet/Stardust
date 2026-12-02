@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { DatabaseSync } from "node:sqlite";
+import { ContextLibraryCoordinator } from "../apps/server/dist/context-library-coordinator.js";
 import { installContextLibraryTables, commitContextLibraryPlan, captureLibraryRecord } from "../apps/server/dist/context-library.js";
 
 function fixture(t) {
@@ -76,4 +77,27 @@ test("invalidating a multi-source entry restores surviving raw sources",t=>{
   db.prepare("DELETE FROM messages WHERE id='m1'").run();
   assert.equal(db.prepare("SELECT active FROM context_records WHERE message_id='m2'").get().active,1);
   assert.equal(db.prepare("SELECT status FROM context_library_entries").get().status,"invalid");
+});
+
+
+test("single-entry clearing preserves neighbors and rejects in-flight snapshots", t => {
+  const {db,message,job}=fixture(t), m1=message("m1"),m2=message("m2"),m3=message("m3");
+  job("initial","synthesize",[m1,m2],[],0);
+  commitContextLibraryPlan(db,"initial",{operations:[{type:"create",sources:["m1"],content:"第一件事。"},{type:"create",sources:["m2"],content:"第二件事。"}]});
+  const entries=db.prepare("SELECT id,version FROM context_library_entries ORDER BY content").all();
+  const target=entries[0], neighbor=entries[1];
+  const revision=db.prepare("SELECT revision FROM context_scopes WHERE id='scope'").get().revision;
+  job("stale","synthesize",[m3],entries.map(e=>({id:e.id,version:e.version,conversationId:"conv",personRefs:[]})),revision);
+  const coordinator=Object.assign(Object.create(ContextLibraryCoordinator.prototype), {db, wake() {}});
+  coordinator.clearEntry(target.id);
+  assert.equal(db.prepare("SELECT status FROM context_library_entries WHERE id=?").get(target.id).status,"forgotten");
+  assert.equal(db.prepare("SELECT status FROM context_library_entries WHERE id=?").get(neighbor.id).status,"active");
+  assert.equal(db.prepare("SELECT count(*) AS n FROM context_library_versions WHERE entry_id=?").get(target.id).n,2);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM context_library_sources WHERE entry_id=? AND version=2").get(target.id).n,1);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM messages").get().n,3);
+  assert.equal(db.prepare("SELECT active FROM context_records WHERE message_id='m3'").get().active,1);
+  assert.throws(()=>commitContextLibraryPlan(db,"stale",{operations:[{type:"create",sources:["m3"],content:"旧结果。"}]}),/CONTEXT_VERSION_CONFLICT/);
+  coordinator.clearEntry(target.id);
+  assert.throws(()=>coordinator.clearEntry("missing"),/NOT_FOUND/);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM context_library_entries WHERE status='active'").get().n,1);
 });

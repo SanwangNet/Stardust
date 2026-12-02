@@ -306,6 +306,7 @@ export class ContextLibraryCoordinator {
   private timer?: ReturnType<typeof setTimeout>;
   private controller?: AbortController;
   private processingScopeId?: string;
+  private replanAfterEntryClear = false;
   private readonly contracts = new Map<string, StarcoreContextContract>();
   readonly access: ContextLibraryAccess;
 
@@ -1094,6 +1095,35 @@ export class ContextLibraryCoordinator {
 
   resumeService(): void {
     this.db.prepare("DELETE FROM context_library_service WHERE id=1").run();
+    this.wake();
+  }
+
+  /** Forget exactly one active episode while preserving its provenance and version history. */
+  clearEntry(entryId: string): void {
+    let changedScopeId: string | undefined;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const entry = this.db.prepare("SELECT id,scope_id AS scopeId,conversation_id AS conversationId,version,content,status FROM context_library_entries WHERE id=?").get(entryId);
+      if (!entry) throw new Error("NOT_FOUND");
+      if (entry.status === "active") {
+        const now = new Date().toISOString(), jobId = randomUUID();
+        const prior = Number(entry.version), next = prior + 1;
+        this.db.prepare("INSERT INTO context_library_jobs(id,scope_id,kind,status,snapshot,created_at,finished_at) VALUES(?,?,'organize','done','{}',?,?)").run(jobId, String(entry.scopeId), now, now);
+        if (!this.db.prepare("UPDATE context_library_entries SET version=?,status='forgotten',updated_at=? WHERE id=? AND version=? AND status='active'").run(next, now, entryId, prior).changes) throw new Error("CONTEXT_VERSION_CONFLICT");
+        this.db.prepare("INSERT INTO context_library_versions(entry_id,version,content,status,job_id,created_at) VALUES(?,?,?,'forgotten',?,?)").run(entryId, next, String(entry.content), jobId, now);
+        this.db.prepare("INSERT INTO context_library_sources(entry_id,version,message_id) SELECT ?,?,message_id FROM context_library_sources WHERE entry_id=? AND version=?").run(entryId, next, entryId, prior);
+        this.db.prepare("INSERT INTO context_library_people(entry_id,version,ref,message_id) SELECT ?,?,ref,message_id FROM context_library_people WHERE entry_id=? AND version=?").run(entryId, next, entryId, prior);
+        // Invalidates snapshots already held by synthesis or organization attempts.
+        this.db.prepare("UPDATE context_scopes SET revision=revision+1 WHERE id=?").run(String(entry.scopeId));
+        this.db.prepare("UPDATE context_scope_conversations SET library_revision=library_revision+1,organize_cursor=NULL,organize_batch_revision=NULL WHERE scope_id=? AND conversation_id=?").run(String(entry.scopeId), String(entry.conversationId));
+        changedScopeId = String(entry.scopeId);
+      }
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+    if (changedScopeId && changedScopeId === this.processingScopeId) this.replanAfterEntryClear = true;
     this.wake();
   }
 
@@ -2772,6 +2802,7 @@ export class ContextLibraryCoordinator {
         .run(verifiedModel ?? null, actualOutputBytes, sanitizedOut.text, sanitizedOut.clipped ? 1 : 0, finishReason, outputTruncated, attemptId);
       this.db.prepare("UPDATE context_library_jobs SET output_bytes=? WHERE id=?").run(actualOutputBytes, jobId);
 
+      if (this.replanAfterEntryClear) throw new Error("CONTEXT_VERSION_CONFLICT");
       const parsed = parseRawContextPlanOutput(response, 24_000);
 
       commitContextLibraryPlan(this.db, jobId, parsed, {
@@ -2871,6 +2902,22 @@ export class ContextLibraryCoordinator {
               ].includes(diagnostic.category)));
 
         const planDiagnostic = error instanceof ContextPlanValidationError ? error.diagnostic : null;
+        if (this.replanAfterEntryClear && category === "CONTEXT_VERSION_CONFLICT" && attemptId) {
+          this.db.exec("BEGIN IMMEDIATE");
+          try {
+            this.db.prepare("UPDATE context_library_attempts SET status='cancelled',error=?,finished_at=? WHERE id=? AND status='processing'")
+              .run(category, now, attemptId);
+            this.db.prepare("UPDATE context_library_jobs SET status='pending',error=NULL WHERE id=? AND status='processing'")
+              .run(jobId);
+            this.db.exec("COMMIT");
+          } catch (txErr) {
+            this.db.exec("ROLLBACK");
+            throw txErr;
+          }
+          // A library edit invalidated this input. Replan under the same task without charging a conversation failure.
+          nextDelay = 0;
+          return;
+        }
         if (attemptId) {
           this.db
             .prepare(`UPDATE context_library_attempts
@@ -2973,6 +3020,7 @@ export class ContextLibraryCoordinator {
     } finally {
       this.controller = undefined;
       this.processingScopeId = undefined;
+      this.replanAfterEntryClear = false;
       this.running = false;
       this.wake(nextDelay);
     }

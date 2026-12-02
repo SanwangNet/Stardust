@@ -72,6 +72,11 @@ export async function routeContextLibrary(input: Input): Promise<Result | null> 
       library.clearConversation(conversation[1]!);
       return { status: 200, body: { ok: true } };
     }
+    const singleEntry = /^\/api\/v1\/context\/entries\/([a-f0-9-]{36})$/.exec(pathname);
+    if (singleEntry && method === "DELETE") {
+      library.clearEntry(singleEntry[1]!);
+      return { status: 200, body: { ok: true } };
+    }
     const entry = /^\/api\/v1\/context\/entries\/([a-f0-9-]{36})\/(history|sources)$/.exec(pathname);
     if (entry && method === "GET") {
       if (entry[2] === "history") return { status: 200, body: { versions: library.entryHistory(entry[1]!) } };

@@ -170,6 +170,63 @@ test("an in-flight snapshot conflict leaves the raw window and existing library 
   assert.equal(db.prepare("SELECT count(*) AS n FROM messages").get().n,3);
 });
 
+test("clearing an episode replans an in-flight synthesis under the same task", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "context-clear-in-flight-"));
+  const path = join(dir, "data.sqlite");
+  const store = new ConversationService({ chatContext: async () => "ok" }, path);
+  store.recordQQ(qq(1));
+  store.recordQQ(qq(2));
+  store.close();
+  const db = new DatabaseSync(path);
+  db.exec("PRAGMA foreign_keys=ON");
+  migrateContextLibrary(db);
+  const settings = JSON.parse(db.prepare("SELECT value FROM agent_settings WHERE key='context.library.v1'").get().value);
+  Object.assign(settings, { modelId: "mock", capacity: 2, autoOrganize: false });
+  db.prepare("UPDATE agent_settings SET value=? WHERE key='context.library.v1'").run(JSON.stringify(settings));
+
+  const inputs = [];
+  let release;
+  const coordinator = new ContextLibraryCoordinator(db, async (_model, _prompt, xml) => {
+    inputs.push(xml);
+    const sources = [...xml.matchAll(/<message\b[^>]*\bid="([^"]+)"/g)].map(match => match[1]);
+    if (inputs.length === 2) {
+      const target = /<summary id="([^"]+)" version="(\d+)"/.exec(xml);
+      assert.ok(target);
+      await new Promise(resolve => { release = resolve; });
+      return JSON.stringify({ operations: [{ type: "update", target: target[1], version: Number(target[2]), sources, content: "旧快照不应写入。" }] });
+    }
+    const content = inputs.length === 1 ? "即将清除的长期经历。" : "根据新消息重新规划。";
+    return JSON.stringify({ operations: [{ type: "create", sources, content }] });
+  });
+  t.after(() => {
+    release?.();
+    coordinator.stop();
+    db.close();
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  });
+  coordinator.start();
+  const entry = await until(() => db.prepare("SELECT id FROM context_library_entries WHERE status='active'").get());
+  recordQQ(db, qq(3));
+  recordQQ(db, qq(4));
+  coordinator.wake();
+  await until(() => release);
+  const task = db.prepare("SELECT id FROM context_library_jobs WHERE kind='synthesize' AND status='processing'").get();
+  coordinator.clearEntry(entry.id);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM context_records WHERE active=1").get().n, 2);
+  release();
+  await until(() => db.prepare("SELECT status FROM context_library_jobs WHERE id=?").get(task.id)?.status === "done");
+
+  assert.equal(inputs.length, 3);
+  assert.ok(inputs[1].includes(entry.id));
+  assert.ok(!inputs[2].includes(entry.id));
+  assert.ok(!inputs[2].includes("即将清除的长期经历"));
+  assert.deepEqual(db.prepare("SELECT status,error FROM context_library_attempts WHERE job_id=? ORDER BY attempt_number").all(task.id)
+    .map(row => [row.status, row.error]), [["cancelled", "CONTEXT_VERSION_CONFLICT"], ["done", null]]);
+  assert.deepEqual(db.prepare("SELECT content FROM context_library_entries WHERE status='active'").all().map(row => row.content), ["根据新消息重新规划。"]);
+  assert.equal(db.prepare("SELECT status FROM context_library_entries WHERE id=?").get(entry.id).status, "forgotten");
+  assert.equal(db.prepare("SELECT count(*) AS n FROM context_library_job_failures WHERE job_id=?").get(task.id).n, 0);
+});
+
 test("large manual organization processes every entry in bounded batches without looping",async t=>{
   const dir=mkdtempSync(join(tmpdir(),"context-organize-batches-")),path=join(dir,"data.sqlite");
   let store=new ConversationService({chatContext:async()=>"ok"},path),db,coordinator;

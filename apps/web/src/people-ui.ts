@@ -1,3 +1,4 @@
+import { closeModal, modalNotice, openModal } from "./modal-ui.js";
 type PersonImpressionView = {
   status: "active" | "stale" | "empty";
   content: string | null;
@@ -107,7 +108,7 @@ export function initializePeopleUI(): void {
   const dialog = el<HTMLDialogElement>("people-dialog"), heading = el("people-dialog-title");
   const summary = el("people-dialog-summary"), portrait = el("people-dialog-avatar");
   const nav = el("people-dialog-nav"), actions = el("people-dialog-actions"), content = el("people-dialog-content");
-  const feedback = el("people-dialog-status"), discard = el("people-dialog-discard"), close = el<HTMLButtonElement>("people-dialog-close");
+  const feedback = modalNotice(dialog, el("people-dialog-status")), discard = el("people-dialog-discard"), close = el<HTMLButtonElement>("people-dialog-close");
 
   let kind: Kind = "people", search = "", offset = 0, listRequest: AbortController | undefined;
   let controlToken = "";
@@ -213,7 +214,7 @@ export function initializePeopleUI(): void {
     const controller = viewRequest = new AbortController();
     dirty = false;
     hideDiscard();
-    feedback.textContent = "";
+    feedback.reset();
     content.replaceChildren();
     content.scrollTop = 0;
     return { signal: controller.signal, active: () => dialog.open && !controller.signal.aborted };
@@ -221,7 +222,7 @@ export function initializePeopleUI(): void {
   function openDetail(next: Detail, push = false): void {
     if (push && current) history.push(current);
     current = next;
-    if (!dialog.open) dialog.showModal();
+    openModal(dialog, { onClose: resetDialog });
     const view = beginView();
     nav.hidden = true;
     content.removeAttribute("role");
@@ -244,7 +245,7 @@ export function initializePeopleUI(): void {
     } catch (error) {
       if (!view.active()) return;
       summary.textContent = "";
-      feedback.textContent = errorText(error);
+      feedback.show(errorText(error), "error");
       content.append(button("重新加载", () => openDetail(item)));
     }
   }
@@ -258,7 +259,7 @@ export function initializePeopleUI(): void {
     portrait.textContent = avatar(row, isSpace);
     summary.textContent = isSpace ? `${spacePlatform(row)} · 已观察成员 ${row.memberCount} 人`
       : row.mergedIntoId ? "已合并" : item.summary ? counts(item.summary) : personStatus(row);
-    feedback.textContent = message;
+    if (message) feedback.show(message, "ok");
     nav.hidden = false;
     const tabs: Tab[] = isSpace ? ["overview", "members"] : ["profile", "identities", "groups", "history"];
     nav.replaceChildren(...tabs.map((value, index) => {
@@ -552,7 +553,8 @@ export function initializePeopleUI(): void {
     close.disabled = true;
     actions.inert = nav.inert = content.inert = true;
     hideDiscard();
-    feedback.textContent = "正在提交…";
+    const target = feedback.capture();
+    target.show("正在提交…");
     heading.focus({ preventScroll: true });
     const item = current!;
     let saved = false;
@@ -561,16 +563,18 @@ export function initializePeopleUI(): void {
       saved = true;
       needsRefresh = true;
       dirty = false;
-      if (page.hidden) return;
+      if (!target.active() || page.hidden) return;
       item.summary = undefined;
       const updated = method === "PATCH" ? result.result : (await request<{ person: Row }>(`/api/v1/people/${item.id}`)).person;
+      if (!target.active()) return;
       if (updated) item.row = updated;
       showTab(item.tab, false, success);
     } catch (error) {
       const code = error instanceof Error ? error.message : "";
       const uncertain = !["AUTH", "NOT_FOUND", "CONFLICT", "INVALID_INPUT", "BATCH_LIMIT"].includes(code);
-      feedback.textContent = saved ? "操作已完成，详情刷新失败。请重新加载详情。"
-        : uncertain ? "暂时无法确认提交结果，请重新加载详情。" : errorText(error);
+      if (!target.active()) return;
+      target.show(saved ? "操作已完成，详情刷新失败。请重新加载详情。"
+        : uncertain ? "暂时无法确认提交结果，请重新加载详情。" : errorText(error), "error");
       if (uncertain || code === "CONFLICT") {
         trigger.disabled = true;
         actions.replaceChildren(button("重新加载详情", () => navigate(() => openDetail(item))));
@@ -578,9 +582,11 @@ export function initializePeopleUI(): void {
     } finally {
       submitting = close.disabled = actions.inert = nav.inert = content.inert = false;
       if (page.hidden) dismiss();
-      else if (trigger.isConnected && !trigger.disabled) trigger.focus({ preventScroll: true });
-      else if (saved && !nav.hidden) el(`people-tab-${item.tab}`).focus({ preventScroll: true });
-      else if (!content.contains(document.activeElement)) (actions.querySelector("button") ?? heading).focus({ preventScroll: true });
+      else if (target.active()) {
+        if (trigger.isConnected && !trigger.disabled) trigger.focus({ preventScroll: true });
+        else if (saved && !nav.hidden) el(`people-tab-${item.tab}`).focus({ preventScroll: true });
+        else if (!content.contains(document.activeElement)) (actions.querySelector("button") ?? heading).focus({ preventScroll: true });
+      }
     }
   }
   function editProfile(item: Detail, row: Row, holder: HTMLElement): void {
@@ -590,7 +596,7 @@ export function initializePeopleUI(): void {
     note.addEventListener("input", track);
     const submit = button("保存", () => {
       const manualName = name.value.trim() || null, memo = note.value.trim() || null, bytes = new TextEncoder();
-      if (bytes.encode(manualName ?? "").length > 512 || bytes.encode(memo ?? "").length > 4000) { feedback.textContent = "名称或备注过长。"; return; }
+      if (bytes.encode(manualName ?? "").length > 512 || bytes.encode(memo ?? "").length > 4000) { feedback.show("名称或备注过长。", "error"); return; }
       void save(submit, `/api/v1/people/${item.id}`, "PATCH", { manualName, note: memo, version: row.version }, "资料已保存。");
     }, true);
     holder.append(labelled("人工名称", name), labelled("备注", note), node("p", "清除人工名称后将显示观察名称。", "people-muted"),
@@ -603,7 +609,7 @@ export function initializePeopleUI(): void {
     const submit = button(confirm, () => {
       const value = reason.value.trim();
       if (!value || new TextEncoder().encode(value).length > 1000) {
-        feedback.textContent = "请输入有效的操作原因（最多 1000 字节）。";
+        feedback.show("请输入有效的操作原因（最多 1000 字节）。", "error");
         reason.focus();
         return;
       }
@@ -755,7 +761,7 @@ export function initializePeopleUI(): void {
       return { select, custom };
     }
     async function preview(): Promise<void> {
-      if (destination === undefined || (!merging && !selected.size)) { feedback.textContent = "请选择身份和目标。"; return; }
+      if (destination === undefined || (!merging && !selected.size)) { feedback.show("请选择身份和目标。", "error"); return; }
       const ticket = ++selectionVersion;
       const values = { sourceId: item.id, targetId: destination?.id ?? null, ...(merging ? { options: readOptions() } : { identities: [...selected].sort() }) };
       review.textContent = "正在生成预览…";
@@ -772,14 +778,14 @@ export function initializePeopleUI(): void {
         moved.append(...result.identities.map(entry => node("li", `${entry.displayName || "未知昵称"} · ${identity(entry.identityType)} · ${short(entry.id)}`)));
         review.append(moved, node("p", merging ? "来源人物会标记为已合并，原资料和成员观察保留。" : "仅移动所选身份，来源人物和成员观察保留。", "people-note"));
         reasonAction(review, `${label}原因`, `确认${label}`, `/api/v1/people/${mode}`, { ...values, fingerprint: result.fingerprint }, `${label}已完成。`);
-        feedback.textContent = "请核对预览，填写原因后确认。";
+        feedback.show("请核对预览，填写原因后确认。");
       } catch (error) { if (view.active() && ticket === selectionVersion) readFailure(review, error); }
     }
   }
 
-  function dismiss(): void {
+  function dismiss(): void { closeModal(dialog); }
+  function resetDialog(): void {
     viewRequest?.abort();
-    dialog.close();
     current = undefined;
     history.length = 0;
     content.replaceChildren();

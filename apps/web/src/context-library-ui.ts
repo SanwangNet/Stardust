@@ -1,3 +1,4 @@
+import { closeModal, inlineNotice, modalNotice, openModal } from "./modal-ui.js";
 type Planning = {
   minRecords: number;
   minBytes: number;
@@ -245,17 +246,6 @@ type EntryVersionView = {
   sourceAvailable: boolean;
 };
 
-type SourceMessageView = {
-  id: string;
-  sequence: number;
-  role: string;
-  status: string;
-  createdAt: string;
-  name: string | null;
-  sender: string | null;
-  content: string;
-};
-
 type LinkedEntryRef = {
   id: string;
   version: number;
@@ -495,23 +485,24 @@ export function initializeContextLibraryUI(): void {
     return `服务暂不可用退避中${untilText}`;
   };
 
-  const tell = (message: string, tone: "info" | "ok" | "error" = "info") => {
-    const openDialogs = Array.from(root.querySelectorAll<HTMLDialogElement>("dialog[open]"));
-    if (openDialogs.length) {
-      for (const dlg of openDialogs) {
-        const msg = dlg.querySelector<HTMLElement>(".context-dialog-feedback");
-        if (msg) {
-          msg.textContent = message;
-          msg.dataset.tone = tone;
-        }
-      }
-      return;
-    }
-    if (feedback) {
-      feedback.textContent = message;
-      feedback.dataset.tone = tone;
-    }
-  };
+  const settingsDialog = el<HTMLDialogElement>("context-settings-dialog");
+  const detailRegion = detail?.querySelector<HTMLElement>(".context-dialog-feedback");
+  const settingsRegion = settingsDialog?.querySelector<HTMLElement>(".context-dialog-feedback");
+  const detailNotice = detail && detailRegion ? modalNotice(detail, detailRegion) : undefined;
+  const settingsNotice = settingsDialog && settingsRegion ? modalNotice(settingsDialog, settingsRegion) : undefined;
+  const pageNotice = feedback ? inlineNotice(feedback) : undefined;
+  const tell = (message: string, tone: "info" | "ok" | "error" = "info") => pageNotice?.show(message, tone);
+
+  function detailFeedback(generation: number) {
+    const target = detailNotice?.capture();
+    const active = () => detail?.open && generation === detailGeneration && (target?.active() ?? true);
+    return {
+      active,
+      show(message: string, tone: "ok" | "error") {
+        if (active()) target?.show(message, tone);
+      },
+    };
+  }
 
   function showDetail(title: string, children: HTMLElement[], subtitleText = ""): number {
     if (!detail || !detailContent) return ++detailGeneration;
@@ -527,86 +518,34 @@ export function initializeContextLibraryUI(): void {
       if (subtitleText) detail.setAttribute("aria-describedby", subtitle.id);
       else detail.removeAttribute("aria-describedby");
     }
-    for (const msg of Array.from(detail.querySelectorAll<HTMLElement>(".context-dialog-feedback"))) {
-      msg.textContent = "";
-    }
+    detailNotice?.reset();
     detailContent.replaceChildren(...children);
-    if (!detail.open) detail.showModal();
+    openModal(detail, { onClose: () => { detailGeneration++; } });
     return generation;
   }
 
-  function clearContextButton(conversationId: string, labelTitle: string, container?: HTMLElement): HTMLButtonElement {
+  function clearContextButton(conv: ConversationSummary, channel: ChannelSummary): HTMLButtonElement {
     const clear = button("清空此上下文", () => {
       const generation = detailGeneration;
-      if (!window.confirm(`确定清空“${labelTitle}”的短期上下文与长期经历？原始聊天记录会保留。`)) return;
+      const target = detailFeedback(generation);
+      if (!window.confirm(`确定清空“${conv.title || channel.name}”的短期上下文与长期经历？原始聊天记录会保留。`)) return;
       clear.disabled = true;
       clear.textContent = "正在清空…";
-      void request(`/api/v1/context/conversations/${encodeURIComponent(conversationId)}`, "DELETE")
-        .then(async () => {
-          if (detail?.open && generation === detailGeneration) detail.close();
-          await refresh();
-          tell("此来源的上下文已清空。", "ok");
+      void request(`/api/v1/context/conversations/${encodeURIComponent(conv.id)}`, "DELETE")
+        .then(() => {
+          if (target.active()) {
+            openSessionRecords(conv, channel, generation);
+            target.show("此来源的上下文已清空。", "ok");
+          }
+          void refresh();
         })
         .catch(() => {
           clear.disabled = false;
           clear.textContent = "清空此上下文";
-          if (container && detail?.open && generation === detailGeneration) {
-            let err = container.querySelector<HTMLElement>(".context-error");
-            if (!err) {
-              err = node("span", "", "context-error");
-              err.setAttribute("role", "alert");
-              container.append(err);
-            }
-            err.textContent = "清空失败，请重试。";
-          } else {
-            tell("清空上下文失败，请重试。", "error");
-          }
+          target.show("清空失败，请重试。", "error");
         });
     });
     return clear;
-  }
-
-  function buildSourceButton(entryId: string, version: number): HTMLElement {
-    const container = node("div", "", "context-source");
-    const openSources = () => {
-      container.replaceChildren(node("p", "正在读取来源…", "context-note"));
-      void request<{ sources: SourceMessageView[] }>(
-        `/api/v1/context/entries/${encodeURIComponent(entryId)}/sources?version=${version}`,
-      )
-        .then((res) => {
-          container.replaceChildren();
-          if (!res.sources.length) {
-            container.append(node("p", "没有可用的原始来源记录。", "context-note"));
-            return;
-          }
-          const head = button("收起来源", () => {
-            container.replaceChildren(button("追溯来源", openSources));
-          });
-          const tree = node("div", "", "context-source-tree");
-          for (const src of res.sources) {
-            const item = node("div", "", "context-source-item");
-            const speaker =
-              src.name && src.sender
-                ? `${src.name}（${src.sender}）`
-                : src.name ?? src.sender ?? (src.role === "assistant" ? "助手" : "用户");
-            item.append(
-              node(
-                "p",
-                `消息 #${src.sequence} · ${speaker} · ${stamp(src.createdAt)} · ${messageStatusLabels[src.status] ?? src.status}`,
-                "context-note",
-              ),
-              node("p", src.content, "global-context-text"),
-            );
-            tree.append(item);
-          }
-          container.append(head, tree);
-        })
-        .catch(() => {
-          container.replaceChildren(node("p", "无法读取原始来源。", "context-error"));
-        });
-    };
-    container.append(button("追溯来源", openSources));
-    return container;
   }
 
   function buildVersionButton(entryId: string): HTMLElement {
@@ -649,8 +588,8 @@ export function initializeContextLibraryUI(): void {
     return container;
   }
 
-  function openChannelLongTerm(channel: ChannelSummary): void {
-    const generation = showDetail(`${channel.name} · 长期上下文`, [
+  function openChannelLongTerm(channel: ChannelSummary, currentGeneration?: number): void {
+    const generation = currentGeneration ?? showDetail(`${channel.name} · 长期上下文`, [
       node("p", "正在读取长期上下文…", "context-note"),
     ]);
 
@@ -702,6 +641,7 @@ export function initializeContextLibraryUI(): void {
         const orgBtn = button(
           latestChannel.processing || latestChannel.queued ? "任务进行中…" : "开始整理",
           () => {
+            const target = detailFeedback(generation);
             orgBtn.disabled = true;
             orgBtn.textContent = "正在启动…";
             void request<{ jobId: string }>(
@@ -710,14 +650,15 @@ export function initializeContextLibraryUI(): void {
             )
               .then(async () => {
                 await refresh();
-                tell("长期整理任务已启动。", "ok");
+                if (!target.active()) return;
                 const updated = data?.channels.find((c) => c.channelId === channel.channelId) ?? latestChannel;
-                if (detail?.open && generation === detailGeneration) openChannelLongTerm(updated);
+                openChannelLongTerm(updated, generation);
+                target.show("长期整理任务已启动。", "ok");
               })
               .catch(() => {
                 orgBtn.disabled = false;
                 orgBtn.textContent = "开始整理";
-                tell("当前没有可整理的长期经历，或已有未完成任务。", "error");
+                target.show("当前没有可整理的长期经历，或已有未完成任务。", "error");
               });
           },
           "setup-primary",
@@ -749,15 +690,26 @@ export function initializeContextLibraryUI(): void {
               card.append(refs);
             }
 
-            card.append(buildSourceButton(entry.id, entry.version));
             if (entry.version > 1) {
               card.append(buildVersionButton(entry.id));
             }
 
             const actions = node("div", "", "context-detail-actions");
-            actions.append(
-              clearContextButton(entry.conversationId, entry.conversationTitle || channel.name, actions),
-            );
+            const clear = button("清除此上下文", () => {
+              if (!window.confirm("确定清除此条长期经历？原始聊天记录和其他上下文会保留。")) return;
+              const target = detailFeedback(generation);
+              clear.disabled = true;
+              void request(`/api/v1/context/entries/${encodeURIComponent(entry.id)}`, "DELETE")
+                .then(() => {
+                  void refresh();
+                  if (!target.active()) return;
+                  card.remove();
+                  summary.querySelector("strong")!.textContent = `有效长期经历 ${detailContent.querySelectorAll(".context-detail-item").length.toLocaleString()} 条`;
+                  target.show("此条长期经历已清除。", "ok");
+                })
+                .catch(() => { clear.disabled = false; target.show("清除失败，请重试。", "error"); });
+            });
+            actions.append(clear);
             card.append(actions);
             rows.push(card);
           }
@@ -791,8 +743,8 @@ export function initializeContextLibraryUI(): void {
       });
   }
 
-  function openSessionRecords(conv: ConversationSummary, channel: ChannelSummary): void {
-    const generation = showDetail(conv.title || channel.name, [
+  function openSessionRecords(conv: ConversationSummary, channel: ChannelSummary, currentGeneration?: number): void {
+    const generation = currentGeneration ?? showDetail(conv.title || channel.name, [
       node("p", "正在读取上下文记录…", "context-note"),
     ]);
 
@@ -847,7 +799,8 @@ export function initializeContextLibraryUI(): void {
         });
         rawBtn.setAttribute("aria-pressed", "false");
         rawBtn.title = "原始视图展示保存的记录正文、状态与会话内成员标识。";
-        toolbar.append(rawBtn, clearContextButton(conv.id, conv.title || channel.name, toolbar));
+        toolbar.append(rawBtn, clearContextButton(conv, channel));
+        detail.querySelector(".context-reader-toolbar")?.remove();
         detail.querySelector(".context-dialog-head")?.append(toolbar);
 
         const list = node("div", "", "context-reader-list");
@@ -1342,16 +1295,21 @@ export function initializeContextLibraryUI(): void {
       const retry = button(
         "重试此任务",
         () => {
+          const generation = detailGeneration;
+          const target = detailFeedback(generation);
           retry.disabled = true;
           void request(`/api/v1/context/jobs/${encodeURIComponent(job.id)}/retry`, "POST")
             .then(() => {
-              detail?.close();
-              tell("已在原任务周期下重新提交尝试。", "ok");
+              if (target.active()) {
+                retry.remove();
+                jobDetails(job, generation);
+                target.show("已在原任务周期下重新提交尝试。", "ok");
+              }
               return refresh();
             })
             .catch(() => {
               retry.disabled = false;
-              tell("任务重试失败。", "error");
+              target.show("任务重试失败。", "error");
             });
         },
         "setup-primary",
@@ -1362,14 +1320,16 @@ export function initializeContextLibraryUI(): void {
     return blocks;
   }
 
-  function jobDetails(job: JobView): void {
+  function jobDetails(job: JobView, currentGeneration?: number): void {
     const kindLabel = job.kind === "organize" ? "长期整理周期（Task）" : "短期综合周期（Task）";
     const jobStateText =
       job.status === "pending" && job.attempts > 0 ? "等待下次尝试" : statusLabels[job.status] ?? job.status;
-    const generation = showDetail(`${kindLabel} · ${jobStateText}`, buildJobDetailBlocks(job, false));
+    const generation = currentGeneration ?? showDetail(`${kindLabel} · ${jobStateText}`, buildJobDetailBlocks(job, false));
     void request<{ job: JobView }>(`/api/v1/context/jobs/${encodeURIComponent(job.id)}`)
       .then((res) => {
         if (!detail?.open || generation !== detailGeneration || !detailContent) return;
+        const title = el("context-detail-title");
+        if (title) title.textContent = `${kindLabel} · ${statusLabels[res.job.status] ?? res.job.status}`;
         detailContent.replaceChildren(...buildJobDetailBlocks(res.job, true));
       })
       .catch(() => {
@@ -2177,7 +2137,7 @@ export function initializeContextLibraryUI(): void {
     if (assemblyBudgetInput) assemblyBudgetInput.value = "48000";
     pendingGlobalReset = true;
     dirty = true;
-    tell("已填入默认容量、触发策略与组装预算，点击“保存设置”生效。", "info");
+    settingsNotice?.show("已填入默认容量、触发策略与组装预算，点击“保存设置”生效。", "info", true);
   });
 
   form?.addEventListener("input", (ev) => {
@@ -2210,6 +2170,7 @@ export function initializeContextLibraryUI(): void {
     ) {
       return;
     }
+    const target = settingsNotice?.capture();
     const num = (input: HTMLInputElement) => Number(input.value);
     const channelCapacities: Record<string, number | null> = {};
     const channelOverrides: Record<
@@ -2235,7 +2196,7 @@ export function initializeContextLibraryUI(): void {
           const selectedMode = modeByChannel.get(cid) ?? "inherit";
           if (parsed === null) {
             if (selectedMode !== "inherit") {
-              tell("填写自定义触发方式时请同时输入触发值，或切换回“继承默认”。", "error");
+              target?.show("填写自定义触发方式时请同时输入触发值，或切换回“继承默认”。", "error");
               return;
             }
             channelOverrides[cid]!.trigger = null;
@@ -2281,23 +2242,24 @@ export function initializeContextLibraryUI(): void {
         if (typeof window.dispatchEvent === "function" && typeof CustomEvent === "function") {
           window.dispatchEvent(new CustomEvent("stardust-context-updated"));
         }
-        tell("设置已保存。", "ok");
+        target?.show("设置已保存。", "ok");
       })
       .catch((err: unknown) => {
         const msg = err instanceof Error && err.message && err.message !== "REQUEST_FAILED"
           ? err.message
           : "无法保存设置，请检查各项数值范围。";
-        tell(msg, "error");
+        target?.show(msg, "error");
       });
   });
 
   el("context-load-models")?.addEventListener("click", () => {
+    const target = settingsNotice?.capture();
     void request<{ models: string[] }>("/api/v1/model/list", "POST", {})
       .then((res) => {
         el("context-model-list")?.replaceChildren(...res.models.map((id) => new Option(id, id)));
-        tell(`已读取 ${res.models.length} 个可用模型。`, "ok");
+        target?.show(`已读取 ${res.models.length} 个可用模型。`, "ok");
       })
-      .catch(() => tell("无法读取模型列表，可直接输入模型名称。", "error"));
+      .catch(() => target?.show("无法读取模型列表，可直接输入模型名称。", "error"));
   });
 
   document.querySelectorAll<HTMLButtonElement>("[data-context-open]").forEach((btn) =>
@@ -2306,19 +2268,19 @@ export function initializeContextLibraryUI(): void {
       if (!targetId) return;
       const dlg = el<HTMLDialogElement>(targetId);
       if (!dlg) return;
-      for (const msg of Array.from(dlg.querySelectorAll<HTMLElement>(".context-dialog-feedback"))) {
-        msg.textContent = "";
-      }
-      dlg.showModal();
+      openModal(dlg);
     }),
   );
 
   root.querySelectorAll<HTMLButtonElement>("[data-context-close]").forEach((btn) =>
-    btn.addEventListener("click", () => btn.closest("dialog")?.close()),
+    btn.addEventListener("click", () => {
+      const dialog = btn.closest("dialog");
+      if (dialog) closeModal(dialog);
+    }),
   );
 
   el("global-refresh")?.addEventListener("click", () => {
-    if (feedback) feedback.dataset.tone = "info";
+    pageNotice?.show("");
     void refresh();
   });
 

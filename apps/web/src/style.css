@@ -624,7 +624,6 @@ input::placeholder, textarea::placeholder { color: var(--muted); opacity: .85; f
 .people-badge { flex: none; padding: 3px 6px; border-radius: 5px; background: var(--surface); color: var(--muted); font-size: 10px; }
 .people-pagination { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; color: var(--muted); font-size: 12px; }
 .people-pagination:not([hidden]) { margin-block: 6px; }
-:root:has(.people-dialog[open]) { overflow: hidden; scrollbar-gutter: stable; }
 .people-dialog { width: min(760px, calc(100% - 32px)); max-width: none; max-height: calc(100dvh - 32px); padding: 0; overflow: hidden; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); color: var(--text); }
 .people-dialog::backdrop { background: rgb(13 11 19 / 48%); }
 .people-dialog-layout { display: flex; flex-direction: column; max-height: calc(100dvh - 34px); }
@@ -634,7 +633,8 @@ input::placeholder, textarea::placeholder { color: var(--muted); opacity: .85; f
 .people-dialog-heading p { margin: 3px 0 0; }
 .people-dialog-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 .people-dialog .people-tabs { padding-inline: 12px; }
-.people-dialog-status { margin: 0; padding: 8px 20px; border-bottom: 1px solid var(--line); }
+.people-dialog-status { margin: 0; }
+.people-dialog-status .inline-notice-content { padding: 8px 20px; border-bottom: 1px solid var(--line); }
 .people-discard { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 8px 20px; background: var(--accent-soft); font-size: 12px; }
 .people-discard p { margin: 0; }
 .people-dialog-content { display: grid; align-content: start; gap: 12px; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 16px 20px; }
@@ -686,7 +686,7 @@ input::placeholder, textarea::placeholder { color: var(--muted); opacity: .85; f
   .people-search input { max-width: none; flex-basis: 100%; }
   .people-dialog { width: 100%; max-height: 100dvh; margin: 0; border-radius: 0; }
   .people-dialog-layout { height: 100dvh; max-height: 100dvh; }
-  .people-dialog-header, .people-dialog-content, .people-dialog-status, .people-discard { padding-inline: 14px; }
+  .people-dialog-header, .people-dialog-content, .people-dialog-status .inline-notice-content, .people-discard { padding-inline: 14px; }
   .people-dialog-content { flex: 1; padding-bottom: max(16px, env(safe-area-inset-bottom)); }
 }
 .conversation-main { display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; }
@@ -737,6 +737,8 @@ input::placeholder, textarea::placeholder { color: var(--muted); opacity: .85; f
 .flow-project-dialog { max-width: min(420px, 90vw); padding: 20px; border: 1px solid var(--line); background: var(--panel); color: var(--text); box-shadow: var(--card-shadow); }
 .flow-project-dialog::backdrop { background: rgb(0 0 0 / 35%); }
 .flow-project-dialog p { margin: 0 0 16px; line-height: 1.6; }
+.flow-project-dialog .flow-dialog-feedback { margin: 0; }
+.flow-dialog-feedback .inline-notice-content { padding-bottom: 12px; }
 .flow-project-dialog input { width: 100%; padding: 8px; border: 1px solid var(--line); background: var(--surface); color: var(--text); }
 .flow-project-dialog input[hidden] { display: none; }
 .flow-project-dialog div { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
@@ -1447,20 +1449,22 @@ details[open] > summary::before { content: "−"; border-color: var(--sd-accent)
 /* Transient Feedback */
 .context-feedback {
   margin: 0;
-  padding: 11px 16px;
-  border: 1px solid var(--ctx-border);
-  background: var(--ctx-inset);
   color: var(--sd-ink-primary);
   font-size: 14px;
   line-height: 1.5;
 }
-.context-feedback:empty { display: none; }
-.context-feedback[data-tone="ok"] {
+.context-feedback:not([data-tone]) { display: none; }
+.context-feedback .inline-notice-content {
+  padding: 11px 16px;
+  border: 1px solid var(--ctx-border);
+  background: var(--ctx-inset);
+}
+.context-feedback[data-tone="ok"] .inline-notice-content {
   border-color: var(--sd-status-ok-line);
   background: var(--sd-status-ok-bg);
   color: var(--sd-status-ok);
 }
-.context-feedback[data-tone="error"] {
+.context-feedback[data-tone="error"] .inline-notice-content {
   border-color: var(--sd-status-err-line);
   background: var(--sd-status-err-bg);
   color: var(--sd-status-err);
@@ -2226,6 +2230,8 @@ button.context-scope-row:focus-visible {
   color: var(--sd-ink-primary);
   box-shadow: var(--sd-shadow-overlay);
 }
+.context-dialog[open] { display: flex; flex-direction: column; overflow: hidden; }
+.context-dialog-head { flex: none; }
 .context-dialog::backdrop {
   background: rgb(12 10 18 / 52%);
 }
@@ -2243,7 +2249,7 @@ button.context-scope-row:focus-visible {
   font-weight: 650;
 }
 .context-dialog-body {
-  max-height: calc(100dvh - 140px);
+  min-height: 0;
   overflow-y: auto;
   padding: 22px 28px 26px;
 }
@@ -2358,7 +2364,7 @@ button.context-scope-row:focus-visible {
   font-size: 14px;
 }
 .context-dialog-feedback {
-  margin: 0 0 12px;
+  margin: 0;
   color: var(--sd-ink-secondary);
   font-size: 13.5px;
 }
@@ -2880,4 +2886,46 @@ button.context-scope-row:focus-visible {
 }
 .people-impression {
   white-space: pre-line;
+}
+
+/* Keep the viewport gutter and prevent scroll chaining out of a native modal. */
+html { scrollbar-gutter: stable; }
+html:has(dialog:modal) { overflow: hidden; overscroll-behavior: none; }
+dialog:modal { overscroll-behavior: contain; }
+
+.inline-notice {
+  height: 0;
+  min-height: 0;
+  flex: none;
+  overflow: clip;
+  opacity: 0;
+  overflow-anchor: none;
+}
+.inline-notice-content {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  overflow-wrap: anywhere;
+}
+dialog .inline-notice-content {
+  max-block-size: 24dvh;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.inline-notice-close {
+  flex: none;
+  padding: 2px 6px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.context-dialog-feedback .inline-notice-content { padding: 10px 28px 0; }
+.capability-confirm .capability-confirm-feedback { margin: 0; }
+.capability-confirm-feedback .inline-notice-content { padding-bottom: 12px; }
+.context-dialog-body:has(> .context-detail-list) { overflow-anchor: none; }
+@media (max-width: 600px) {
+  .context-dialog-feedback .inline-notice-content { padding-inline: 16px; }
 }
