@@ -83,7 +83,8 @@ for (const flow of [false, true]) test(`Web invokes the real QQ Tool through Cor
   assert.ok(waiting.calls[0].expiresAt);
   assert.ok(turns[0].tools.some(item => item.function.name === "send_message"));
   assert.match(JSON.stringify(turns[0].messages), new RegExp(target));
-  assert.doesNotMatch(JSON.stringify(turns[0].messages), /mock-openid|mock-sender|QQ 私有历史/);
+  assert.doesNotMatch(JSON.stringify(turns[0].messages), /mock-openid|mock-sender/);
+  assert.match(JSON.stringify(turns[0].messages), /QQ 私有历史/);
   assert.equal((await decide(success.path, true, { content: "替换" })).status, 400);
   const approvals = async conversation => (await (await fetch(`${origin}/api/v1/approvals?conversationId=${conversation}`, { headers: { "x-stardust-control-token": session } })).json()).items;
   const safe = (await approvals(id)).find(item => item.requestId === success.requestId);

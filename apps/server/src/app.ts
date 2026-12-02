@@ -19,7 +19,8 @@ import { ToolRuns } from "./tool-runs.js";
 import { ScopedHistorySearch } from "./scoped-history-search.js";
 import { ContextService, deliveryStatus } from "./context-service.js";
 import { qqKeys } from "./history-provenance.js";
-import type { ContextModelObserver } from "./context-observability.js";
+import { ContextCapacityError, formatContextBudgetExceededMessage, type ContextModelObserver } from "./context-observability.js";
+import { LibraryCapacityError } from "./context-library-assembler.js";
 import { PeopleObserver } from "./people-observer.js";
 import { PeopleManagementReader, type ManagementQuery, type ManagementMutation } from "./people-management.js";
 import { QQToolRuns, type QQToolPolicy, type QQToolStarter } from "./qq-tool-runs.js";
@@ -303,16 +304,26 @@ export function createStardustServer(options: AppOptions = {}): Server {
       let contextMessages: import("./conversation-context.js").ConversationContextMessage[] = [{ role:"user", content:message.content }];
       let handle: import("./context-service.js").StarcoreContextHandle | undefined;
       let modelObserver:ContextModelObserver | undefined;
-      if (identityInput) {
-        try {
+      const conversationId = createHash("sha256").update(JSON.stringify([message.channelId, message.conversationType, message.conversationId])).digest("hex");
+      const channelBudgetBytes = store.library ? store.library.assemblyBudgetBytes() : 48_000;
+      try {
+        if (identityInput) {
           handle=contextService!.forQQ(message);
           const snapshot=await handle.prepare(signal);
           contextMessages=snapshot.messages;
-          if (store.library && snapshot.selection) modelObserver=contextService!.libraryDiagnostics.observe(store.library.access,qqKeys(message).conversationId,"qq-bot",snapshot.selection);
+          if (store.library && snapshot.selection) modelObserver=contextService!.libraryDiagnostics.observe(store.library.access,qqKeys(message).conversationId,"qq-bot",snapshot.selection,snapshot.budget?.maxBytes ?? channelBudgetBytes);
+        } else if (contextService && store.library) {
+          const snapshot=contextService.prepareForChannel(message);
+          contextMessages=snapshot.messages;
+          if (snapshot.selection) modelObserver=contextService.libraryDiagnostics.observe(store.library.access,conversationId,message.channelId,snapshot.selection,snapshot.budget?.maxBytes ?? channelBudgetBytes);
         }
-        catch (error) {
-          throw new ModelError(error instanceof Error && error.message==="CONTEXT_TOO_LARGE" ? "CONTEXT_TOO_LARGE" : "CONTEXT_UNAVAILABLE", 503);
+      }
+      catch (error) {
+        if (error instanceof ContextCapacityError || error instanceof LibraryCapacityError) {
+          logs.write("WARN", "context", "主 Agent 全局上下文超出组装安全预算。", { code: "CONTEXT_TOO_LARGE", message: error.userMessage });
+          throw new ModelError("CONTEXT_TOO_LARGE", 503, { source: "stardust", category: "CONTEXT_TOO_LARGE", code: "CONTEXT_TOO_LARGE", message: error.userMessage });
         }
+        throw new ModelError(error instanceof Error && error.message==="CONTEXT_TOO_LARGE" ? "CONTEXT_TOO_LARGE" : "CONTEXT_UNAVAILABLE", 503);
       }
       const deliverAndRecord = async (reply:string, deliverySignal:AbortSignal) => {
         const text=Array.from(reply).slice(0,1500).join("");
@@ -329,12 +340,11 @@ export function createStardustServer(options: AppOptions = {}): Server {
       }
       // ExtensionManager verifies the channel against the running extension; QQ has
       // already validated the reply target and scope before calling the host.
-      const conversationId = createHash("sha256").update(JSON.stringify([message.channelId, message.conversationType, message.conversationId])).digest("hex");
       const result = await agent.execute({
         source: { starcoreId: message.channelId, channelId: message.channelId, conversationId },
         current: message.content,
         messages: [{ role: "system", content: [core.instructions(message.channelId),...contextMessages.filter(item=>item.role==="system").map(item=>item.content)].join("\n") }, ...(personContext ? [personContext] : []), ...contextMessages.filter(item=>item.role!=="system")],
-        signal, modelContext: { eventId: message.eventId }, modelObserver,
+        signal, modelContext: { eventId: message.eventId }, modelObserver, maxBytes: channelBudgetBytes + 48_000,
       }, { mode: "model-only" });
       if (message.channelId === "qq-bot" && deliver) { await deliverAndRecord(result.content,signal); return {kind:"deferred" as const}; }
       return result.content;
@@ -713,9 +723,10 @@ export function createStardustServer(options: AppOptions = {}): Server {
             const webResolution = await identityResolver.resolve(store.databasePath, store.people, webIdentity);
             const webPersonContext = scopedPersonContext(webIdentity, webResolution);
             const scopedContext = webPersonContext ? [...context.slice(0, -1), webPersonContext, ...context.slice(-1)] : context;
+            const webMaxStepBytes = store.webContextSettings().budgetBytes + 48_000;
             const result = await agent.execute({
               source: { starcoreId: conversation.starcoreId, channelId: conversation.channelId, conversationId: conversation.id },
-              current: content, messages: scopedContext, signal: controller.signal, modelObserver,
+              current: content, messages: scopedContext, signal: controller.signal, modelObserver, maxBytes: webMaxStepBytes,
             }, async request => {
               const coreAllows = (name: string) => webChannelAvailable() && store.agent.toolAllowed(name);
               const capabilitySnapshot = typeof extensions.requestCapabilities === "function" ? extensions.requestCapabilities({ channel: "web", allowTool: coreAllows, allowSkill: () => false }) : undefined;
@@ -724,7 +735,7 @@ export function createStardustServer(options: AppOptions = {}): Server {
               assertSkills();
               if (controller.signal.aborted) throw new ModelError("REQUEST_CANCELLED", 499);
               const runId = toolRuns.start(conversationOwner(id), request.current, request.messages, {
-                searchHistory: input => webContext.search(input, evidence), activity,modelObserver:request.modelObserver,
+                searchHistory: input => webContext.search(input, evidence), activity,modelObserver:request.modelObserver, maxStepBytes: webMaxStepBytes,
                 allowTool: name => (!selected || selected.has(name)) && coreAllows(name) && (name === "search_history" || !capabilitySnapshot || (!!visibleTools?.has(name) && capabilitySnapshot.isEligible(visibleTools.get(name)!))),
                 ...(skillBudget === undefined ? {} : { maxPromptBytes: skillBudget }),
                 ...(executionEnabled ? { executionFlow: options.toolExecutionFlow?.definition ?? builtInWebToolExecutionFlow() } : {}),
@@ -755,11 +766,39 @@ export function createStardustServer(options: AppOptions = {}): Server {
         sendJson(response, 400, { error: "INVALID_INPUT" });
       } catch (error) {
         if (response.destroyed) return;
-        if (error instanceof WebContextFlowError) { sendJson(response, error.code === "CONTEXT_FLOW_CANCELLED" ? 499 : error.reason === "CONTEXT_TOO_LARGE" ? 400 : 500, { error: error.code, reason: error.reason }); return; }
+        if (error instanceof WebContextFlowError) {
+          const isBudget = error.reason === "CONTEXT_TOO_LARGE";
+          sendJson(response, error.code === "CONTEXT_FLOW_CANCELLED" ? 499 : isBudget ? 400 : 500, {
+            error: error.code,
+            reason: error.reason,
+            ...(isBudget && typeof error.bytes === "number" && typeof error.budgetBytes === "number"
+              ? {
+                  bytes: error.bytes,
+                  budgetBytes: error.budgetBytes,
+                  message: formatContextBudgetExceededMessage(error.bytes, error.budgetBytes),
+                }
+              : {}),
+          });
+          return;
+        }
+        if (error instanceof ContextCapacityError || error instanceof LibraryCapacityError) {
+          sendJson(response, 400, {
+            error: "CONTEXT_TOO_LARGE",
+            bytes: error.bytes,
+            budgetBytes: error.budgetBytes,
+            message: error.userMessage,
+          });
+          return;
+        }
         if (error instanceof WebToolFlowError) { sendJson(response, error.code === "TOOL_FLOW_CANCELLED" ? 499 : 500, { error: error.code }); return; }
         if (error instanceof SkillFlowError) { sendJson(response, error.code === "SKILL_FLOW_CANCELLED" ? 499 : 500, { error: error.code }); return; }
         const code = error instanceof Error && ["NOT_FOUND", "INVALID_INPUT", "CONTEXT_TOO_LARGE", "CONVERSATION_BUSY", "REQUEST_ID_CONFLICT", "RETRY_OUTDATED", "APPROVAL_UNAVAILABLE"].includes(error.message) ? error.message : "CONVERSATION_FAILED";
-        sendJson(response, code === "NOT_FOUND" ? 404 : code === "INVALID_INPUT" || code === "CONTEXT_TOO_LARGE" ? 400 : ["CONVERSATION_BUSY", "REQUEST_ID_CONFLICT", "RETRY_OUTDATED", "APPROVAL_UNAVAILABLE"].includes(code) ? 409 : 500, { error: code });
+        sendJson(response, code === "NOT_FOUND" ? 404 : code === "INVALID_INPUT" || code === "CONTEXT_TOO_LARGE" ? 400 : ["CONVERSATION_BUSY", "REQUEST_ID_CONFLICT", "RETRY_OUTDATED", "APPROVAL_UNAVAILABLE"].includes(code) ? 409 : 500, {
+          error: code,
+          ...(code === "CONTEXT_TOO_LARGE" && error instanceof ModelError && error.diagnostic.message
+            ? { message: error.diagnostic.message }
+            : {}),
+        });
       }
       return;
     }

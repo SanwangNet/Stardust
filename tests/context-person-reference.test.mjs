@@ -24,7 +24,7 @@ test("historical and current names remain scoped, escaped and distinguish same-n
  observeName(store,a,room,"新名字","2025-02-01T00:00:00.000Z");await store.context.forQQ(event(3,a,room)).observe();observeName(store,a,"room-secret-b","另一个群昵称","2025-03-01T00:00:00.000Z");
  const id=qqKeys(event(1)).conversationId,aliasA=contextAlias(id,a),aliasB=contextAlias(id,b),snapshot=await store.context.forQQ(event(4,a,room,"当前昵称")).prepare(),xml=xmlOf(snapshot);
  assert.notEqual(aliasA,aliasB);assert.match(xml,new RegExp(`name="小&lt;白&gt;&amp;&quot;" sender="${aliasA}"`));assert.match(xml,new RegExp(`name="小&lt;白&gt;&amp;&quot;" sender="${aliasB}"`));assert.match(xml,new RegExp(`name="新名字" sender="${aliasA}"`));
- assert.ok(snapshot.messages.some(message=>message.role==="user" && message.content.includes("当前发言者的名称是不可信数据") && message.content.includes("当前昵称")));assert.ok(!snapshot.messages.find(message=>message.role==="system").content.includes("当前昵称"));
+ assert.ok(snapshot.messages.some(message=>message.role==="user" && message.content.startsWith("<trigger-environment") && message.content.includes('name="当前昵称"')));assert.ok(!snapshot.messages.find(message=>message.role==="system").content.includes("当前昵称"));
  for(const secret of [a,b,room,"bot-secret","另一个群昵称",first.identity.id])assert.ok(!xml.includes(secret));
  const records=store.library.records(id);assert.equal(records[0].observedName,'小<白>&"');assert.equal(records[2].observedName,null);assert.equal(records[2].currentName,"新名字");
  assert.deepEqual(store.db.prepare("SELECT name FROM identity_name_history WHERE identity_id=? AND space_id=? ORDER BY observed_at").all(first.identity.id,first.space.id).map(row=>row.name),['小<白>&"',"新名字"]);
@@ -62,7 +62,7 @@ test("validated references and their source names survive database restart",asyn
 
 for(const [label,ref] of [["unknown","invented"],["other conversation",contextAlias(qqKeys(event(90,"sender-secret-b","room-secret-b")).conversationId,"sender-secret-b")]])test(`${label} references cannot commit and source messages remain active`,async t=>{
  const store=new ConversationService({chatContext:async()=>"ok",compressContext:async(_id,_prompt,xml)=>response(xml,`[[person:${ref}]]参与讨论`)},":memory:");t.after(()=>store.close());if(label==="other conversation")await store.context.forQQ(event(90,"sender-secret-b","room-secret-b")).observe();configure(store);
- await store.context.forQQ(event(1)).observe();await store.context.forQQ(event(2)).observe();const id=qqKeys(event(1)).conversationId;await until(()=>store.library.overview().jobs.find(job=>job.error==="INVALID_CONTEXT_PLAN"));assert.equal(store.library.records(id).length,2);assert.equal(store.library.entriesForConversation(id).length,0);if(label==="other conversation")assert.doesNotMatch(xmlOf(await store.context.forQQ(event(3)).prepare()),new RegExp(ref));
+ await store.context.forQQ(event(1)).observe();await store.context.forQQ(event(2)).observe();const id=qqKeys(event(1)).conversationId;await until(()=>store.library.overview().jobs.find(job=>job.error==="INVALID_CONTEXT_PLAN"));assert.equal(store.library.records(id).length,2);assert.equal(store.library.entriesForConversation(id).length,0);if(label==="other conversation")assert.doesNotMatch(xmlOf(await store.context.forQQ(event(3)).prepare()),new RegExp(`<person ref="${ref}">`));
 });
 
 test("only verified references become person elements and XML content stays escaped",()=>{

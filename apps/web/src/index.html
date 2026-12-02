@@ -182,6 +182,10 @@
                           <label id="context-trigger-ratio-label" for="context-trigger-ratio">综合触发值（1–100%）</label>
                           <input id="context-trigger-ratio" name="triggerRatio" type="number" min="1" max="200" step="1" value="80" required>
                         </div>
+                        <div class="context-field">
+                          <label for="context-assembly-budget">主 Agent 组装安全预算（4,096–1,000,000 B）</label>
+                          <input id="context-assembly-budget" name="assemblyBudgetBytes" type="number" min="4096" max="1000000" step="1" value="48000" required>
+                        </div>
                       </div>
                       <div id="context-channel-capacities" class="context-channel-overrides"></div>
                       <label class="model-check context-check-row"><input id="context-auto-organize" name="autoOrganize" type="checkbox"><span>自动整理长期上下文<small>当长期上下文序列化大小达到容量阈值时，自动精简、合并或遗忘冗余经历。</small></span></label>

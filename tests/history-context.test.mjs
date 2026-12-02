@@ -106,10 +106,11 @@ test("saved context remains within its authorized conversation and does not ente
     const execute=async (context)=>{contexts.push(context);return "答复";};
     await store.submit(a.id,randomUUID(),"猫叫小白",false,execute);
     await until(()=>store.library.entriesForConversation(a.id).length===1);
+    store.library.configure({...store.library.settings(),modelId:"",capacity:50});
     await store.submit(a.id,randomUUID(),"我的猫叫什么？",false,execute);
     await store.submit(b.id,randomUUID(),"我的猫叫什么？",false,execute);
     assert.ok(contexts[1].some((message)=>message.content.includes("猫叫小白")));
-    assert.ok(!contexts[2].some((message)=>message.content.includes("猫叫小白")));
+    assert.ok(contexts[2].some((message)=>message.content.includes("猫叫小白")));
     assert.deepEqual(store.messages(b.id).map((message)=>message.content),["我的猫叫什么？","答复"]);
   } finally { store.close(); }
 });

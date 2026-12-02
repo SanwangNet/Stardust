@@ -21,6 +21,7 @@ type Settings = {
   trigger?: TriggerPolicy;
   triggerRatio?: number;
   organizeThreshold: number;
+  assemblyBudgetBytes?: number;
   autoOrganize: boolean;
   globalOverrides?: {
     capacity: boolean;
@@ -192,11 +193,25 @@ type JobView = {
   attemptHistory?: AttemptView[];
 };
 
+type AgentContextSummary = {
+  activeShortRecords: number;
+  activeLongEntries: number;
+  activeLongBytes: number;
+  pausedLongEntries: number;
+  pausedLongBytes: number;
+  pausedScopeCount: number;
+  xmlBytes: number;
+  estimatedInputBytes: number;
+  assemblyBudgetBytes: number;
+  overBudget: boolean;
+};
+
 type Overview = {
   settings: Settings;
   channelSettings?: ChannelSettingItem[];
   configured: boolean;
   service: { state: string; category: string | null; retryAt: number | null };
+  agentContext?: AgentContextSummary;
   channels: ChannelSummary[];
   jobs: JobView[];
 };
@@ -428,6 +443,7 @@ export function initializeContextLibraryUI(): void {
   const triggerRatioInput = el<HTMLInputElement>("context-trigger-ratio");
   const resetGlobalDefaultsBtn = el<HTMLButtonElement>("context-reset-global-defaults");
   const thresholdInput = el<HTMLInputElement>("context-organize-threshold");
+  const assemblyBudgetInput = el<HTMLInputElement>("context-assembly-budget");
   const autoOrganizeInput = el<HTMLInputElement>("context-auto-organize");
   const channelCapacitiesBox = el("context-channel-capacities");
   const minRecordsInput = el<HTMLInputElement>("context-min-records");
@@ -1374,13 +1390,27 @@ export function initializeContextLibraryUI(): void {
 
     const state = data.service;
     const failedJobs = data.jobs.filter((j) => j.status === "failed").length;
+    const overBudget = Boolean(data.agentContext?.overBudget);
     const canResume = state.state !== "ready" && state.state !== "not_configured";
     resumeBtn.hidden = !canResume;
 
-    if (state.state === "ready" && data.configured && failedJobs === 0) {
+    if (state.state === "ready" && data.configured && failedJobs === 0 && !overBudget) {
       banner.hidden = true;
       banner.dataset.tone = "ready";
       statusText.textContent = "";
+      return;
+    }
+
+    if (overBudget && state.state === "ready" && failedJobs === 0) {
+      const ac = data.agentContext!;
+      banner.hidden = false;
+      banner.dataset.tone = "error";
+      title.textContent = "全局有效上下文超出主 Agent 组装安全预算";
+      statusText.textContent = `当前预计组装输入 ${bytes(ac.estimatedInputBytes)}（全局 XML ${bytes(ac.xmlBytes)}）超出安全预算 ${bytes(ac.assemblyBudgetBytes)}；系统不会静默截断任何渠道，请调低上下文域容量或提高组装安全预算。`;
+      modelLink.hidden = true;
+      settingsBtn.hidden = false;
+      settingsBtn.textContent = "调整容量与预算";
+      settingsBtn.className = "setup-primary";
       return;
     }
 
@@ -1468,32 +1498,43 @@ export function initializeContextLibraryUI(): void {
     const scopeTotal = data.channels.reduce((sum, c) => sum + Math.max(c.scopeCount ?? 0, c.subdivided ? 0 : 1), 0);
     const entryTotal = data.channels.reduce((sum, c) => sum + c.entryCount, 0);
     const longBytesTotal = data.channels.reduce((sum, c) => sum + c.longBytes, 0);
-    const pausedChannels = data.channels.filter((c) => c.longTermPaused).length;
+    const ac = data.agentContext;
+    const activeLongEntries = ac ? ac.activeLongEntries : entryTotal;
+    const activeLongBytes = ac ? ac.activeLongBytes : longBytesTotal;
+    const pausedLongEntries = ac ? ac.pausedLongEntries : 0;
+    const pausedLongBytes = ac ? ac.pausedLongBytes : 0;
+    const pausedScopeCount = ac ? ac.pausedScopeCount : data.channels.filter((c) => c.longTermPaused).length;
+    const budgetBytes = ac?.assemblyBudgetBytes ?? data.settings.assemblyBudgetBytes ?? 48000;
+    const estimatedInputBytes = ac?.estimatedInputBytes ?? longBytesTotal;
+    const overBudget = Boolean(ac?.overBudget);
     const runningJobs = data.jobs.filter((j) => j.status === "pending" || j.status === "processing").length;
     const failedJobs = data.jobs.filter((j) => j.status === "failed").length;
 
     const shortParts: string[] = [];
     if (data.channels.length) shortParts.push(`${data.channels.length} 个渠道 · ${convTotal} 个会话`);
     else shortParts.push("暂无活跃会话");
+    if (capacityTotal) {
+      shortParts.push(`累计容量 ${capacityTotal.toLocaleString()} 条`);
+      if (scopeTotal > data.channels.length) shortParts.push(`${scopeTotal} 个域`);
+      if (excessTotal) shortParts.push(`超出 ${excessTotal} 条`);
+    }
     if (archivedTotal) shortParts.push(`无损归档 ${archivedTotal} 条`);
 
-    const capParts: string[] = [];
-    if (capacityTotal) {
-      capParts.push(`已占用 ${Math.round((shortTotal / capacityTotal) * 100)}%`);
-      if (scopeTotal > data.channels.length) capParts.push(`累计 ${scopeTotal} 个域`);
-      const gTrig = data.settings.trigger;
-      capParts.push(
-        gTrig?.type === "count" ? `默认触发 ${gTrig.value} 条` : `默认触发 ${gTrig?.value ?? data.settings.triggerRatio ?? 80}%`,
-      );
-      if (excessTotal) capParts.push(`超出 ${excessTotal} 条`);
-    } else {
-      capParts.push("随活跃渠道自动计算");
-    }
+    const budgetParts: string[] = [];
+    const budgetPct = budgetBytes > 0 ? Math.round((estimatedInputBytes / budgetBytes) * 100) : 0;
+    budgetParts.push(`安全预算 ${bytes(budgetBytes)}（已用 ${budgetPct}%）`);
+    if (ac) budgetParts.push(`全局 XML ${bytes(ac.xmlBytes)}`);
+    if (overBudget) budgetParts.push("超出预算，请调整容量或预算");
 
     const longParts: string[] = [];
-    if (entryTotal) longParts.push(`共 ${bytes(longBytesTotal)}`);
-    else longParts.push("暂无有效长期经历");
-    if (pausedChannels) longParts.push(`${pausedChannels} 个渠道综合期暂缓读取`);
+    if (pausedScopeCount > 0) {
+      longParts.push(`可加载 ${bytes(activeLongBytes)}`);
+      longParts.push(`暂缓读取 ${pausedLongEntries} 条（${bytes(pausedLongBytes)}，${pausedScopeCount} 个域综合中）`);
+    } else if (entryTotal) {
+      longParts.push(`可加载 ${bytes(activeLongBytes)}`);
+    } else {
+      longParts.push("暂无有效长期经历");
+    }
 
     const jobParts: string[] = [];
     if (runningJobs) jobParts.push(`${runningJobs} 项排队或执行中`);
@@ -1507,13 +1548,14 @@ export function initializeContextLibraryUI(): void {
         note: shortParts.join(" · "),
       },
       {
-        label: "累计短期容量",
-        value: capacityTotal.toLocaleString(),
-        note: capParts.join(" · "),
+        label: "主 Agent 有效上下文",
+        value: bytes(estimatedInputBytes),
+        note: budgetParts.join(" · "),
+        alert: overBudget,
       },
       {
         label: "长期上下文",
-        value: entryTotal.toLocaleString(),
+        value: pausedScopeCount > 0 ? `${activeLongEntries.toLocaleString()} / ${entryTotal.toLocaleString()}` : entryTotal.toLocaleString(),
         note: longParts.join(" · "),
       },
       {
@@ -2083,6 +2125,7 @@ export function initializeContextLibraryUI(): void {
       syncGlobalTriggerFieldUI();
       if (triggerRatioInput) triggerRatioInput.value = String(gTrig.value);
       thresholdInput.value = String(s.organizeThreshold);
+      if (assemblyBudgetInput) assemblyBudgetInput.value = String(s.assemblyBudgetBytes ?? 48000);
       autoOrganizeInput.checked = s.autoOrganize;
       minRecordsInput.value = String(s.planning.minRecords);
       maxRecordsInput.value = String(s.planning.maxRecords);
@@ -2131,9 +2174,10 @@ export function initializeContextLibraryUI(): void {
     syncGlobalTriggerFieldUI();
     if (triggerRatioInput) triggerRatioInput.value = "80";
     if (thresholdInput) thresholdInput.value = "16000";
+    if (assemblyBudgetInput) assemblyBudgetInput.value = "48000";
     pendingGlobalReset = true;
     dirty = true;
-    tell("已填入默认容量与触发策略，点击“保存设置”生效。", "info");
+    tell("已填入默认容量、触发策略与组装预算，点击“保存设置”生效。", "info");
   });
 
   form?.addEventListener("input", (ev) => {
@@ -2214,6 +2258,7 @@ export function initializeContextLibraryUI(): void {
       capacity: num(capacityInput),
       trigger: { type: gMode, value: gVal },
       organizeThreshold: num(thresholdInput),
+      ...(assemblyBudgetInput ? { assemblyBudgetBytes: num(assemblyBudgetInput) } : {}),
       autoOrganize: autoOrganizeInput.checked,
       ...(pendingGlobalReset
         ? { globalOverrides: { capacity: false, trigger: false, organizeThreshold: false } }

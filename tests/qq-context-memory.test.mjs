@@ -22,9 +22,9 @@ for(const mode of ["memory","file"])test(`QQ context remains source-scoped and h
  const result=await store.context.forQQ(event("current","猫喜欢什么")).prepare(),text=JSON.stringify(result.messages);
  assert.deepEqual(result.selectedEntryIds,[entry.id]);assert.match(text,/猫喜欢吃鱼/);assert.match(text,/\[已隐藏\]/);assert.doesNotMatch(text,/sender-alice|bot-secret|group-secret/);assert.equal(result.messages.at(-1).content,"猫喜欢什么");
  for(const other of [event("other","猫","other-group"),event("other","猫","group-secret","sender-alice","other-bot"),event("other","猫","private-secret","sender-alice","bot-secret","private")]){
-   const snapshot=await store.context.forQQ(other).prepare();assert.deepEqual(snapshot.selectedEntryIds,[]);assert.doesNotMatch(JSON.stringify(snapshot.messages),/猫喜欢吃鱼/);
+   const snapshot=await store.context.forQQ(other).prepare();assert.deepEqual(snapshot.selectedEntryIds,[entry.id]);assert.match(JSON.stringify(snapshot.messages),/猫喜欢吃鱼/);assert.doesNotMatch(JSON.stringify(snapshot.messages),/sender-alice|bot-secret|group-secret|other-group|other-bot|private-secret/);
  }
- const web=store.create();assert.doesNotMatch(JSON.stringify(await store.context.forWeb(web.id).prepare("猫")),/猫喜欢吃鱼/);
+ const web=store.create();const webPrepared=await store.context.forWeb(web.id).prepare("猫");assert.match(JSON.stringify(webPrepared),/猫喜欢吃鱼/);assert.doesNotMatch(JSON.stringify(webPrepared),/sender-alice|bot-secret|group-secret/);
 });
 
 test("invalidated source data cannot be injected as a trusted long-term entry",async t=>{
@@ -34,18 +34,18 @@ test("invalidated source data cannot be injected as a trusted long-term entry",a
  const snapshot=await store.context.forQQ(event("new","继续")).prepare();assert.deepEqual(snapshot.selectedEntryIds,[]);assert.doesNotMatch(JSON.stringify(snapshot.messages),/猫喜欢吃鱼/);assert.match(JSON.stringify(snapshot.messages),/修改后的原文/);
 });
 
-test("person associations do not grant access to a different conversation",async t=>{
+test("person associations keep conversation-scoped aliases while sharing global context",async t=>{
  const store=new ConversationService(model,":memory:");t.after(()=>store.close());const meta={observedAt:"2026-01-01T00:00:00Z",source:"test"};
  const observe=(room,sender)=>store.people.observeSpaceMember({space:{providerId:"qq",accountId:"bot-secret",spaceType:"group",externalId:room,...meta},identity:{identityType:"qq_group_member",scopeKind:"space",externalId:sender,...meta},membership:meta});
  const a=observe("group-secret","sender-alice"),b=observe("other-group","sender-alice");store.people.reassignIdentity(b.identity.id,a.identity.personId,0,"确认身份");
  configure(store);store.recordQQ(event("a","猫原始消息"),"收到");await until(()=>store.library.entriesForConversation(qqKeys(event("a")).conversationId).length);
- const snapshot=await store.context.forQQ(event("other","猫","other-group")).prepare();assert.deepEqual(snapshot.selectedEntryIds,[]);assert.doesNotMatch(JSON.stringify(snapshot.messages),/猫喜欢吃鱼/);
+ const snapshot=await store.context.forQQ(event("other","猫","other-group")).prepare();assert.equal(snapshot.selectedEntryIds.length,1);assert.match(JSON.stringify(snapshot.messages),/猫喜欢吃鱼/);assert.doesNotMatch(JSON.stringify(snapshot.messages),new RegExp(`sender-alice|group-secret|other-group|bot-secret|${a.identity.personId}`));
 });
 
-test("administration lists scoped entries without granting model access",async t=>{
+test("administration lists scoped entries and blocks cross-origin requests",async t=>{
  const store=new ConversationService(model,":memory:");configure(store);const msg=event("admin"),owner=qqKeys(msg).conversationId;store.recordQQ(msg,"收到");await until(()=>store.library.entriesForConversation(owner).length);
  const app=createStardustServer({setupService:{getInitializationState:()=>({initialized:true})},extensionManager:{restore:async()=>{},shutdown:async()=>{},availableTools:()=>[]},modelService:model,conversationService:store});app.listen(0,"127.0.0.1");await once(app,"listening");
  t.after(async()=>{app.closeAllConnections();await new Promise(resolve=>app.close(resolve));});const origin=`http://127.0.0.1:${app.address().port}`,data=await (await fetch(`${origin}/api/v1/context`)).json();
  const scope=data.scopes.find(item=>item.conversations.some(conversation=>conversation.id===owner));assert.ok(scope);const entries=await (await fetch(`${origin}/api/v1/context/scopes/${scope.id}/entries`)).json();assert.match(entries.entries[0].content,/猫喜欢吃鱼/);assert.doesNotMatch(JSON.stringify(entries),/sender-alice|bot-secret|group-secret/);
- assert.equal((await fetch(`${origin}/api/v1/context`,{headers:{origin:"https://evil.test"}})).status,403);const web=store.create();assert.doesNotMatch(JSON.stringify(await store.context.forWeb(web.id).prepare("猫")),/猫喜欢吃鱼/);
+ assert.equal((await fetch(`${origin}/api/v1/context`,{headers:{origin:"https://evil.test"}})).status,403);const web=store.create();assert.match(JSON.stringify(await store.context.forWeb(web.id).prepare("猫")),/猫喜欢吃鱼/);
 });

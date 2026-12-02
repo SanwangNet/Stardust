@@ -27,14 +27,14 @@ test("one-time library migration preserves raw messages, identity data, grants a
   store.people.observeSpaceMember({space:{providerId:"qq",accountId:"bot-secret",spaceType:"group",externalId:"group-secret",observedAt:qq.timestamp,source:"test"},identity:{identityType:"qq_group_member",scopeKind:"space",externalId:"sender-secret",displayName:"小白",observedAt:qq.timestamp,source:"test"},membership:{displayName:"小白",observedAt:qq.timestamp,source:"test"}});
   store.recordQQ(qq);
   const qqId=qqKeys(qq).conversationId;
-  store.library.grant(qqId,web.id);
   store.close();store=undefined;
   db=new DatabaseSync(path);db.exec("PRAGMA foreign_keys=ON");
-  // Build an old-schema fixture only in the temporary database.
+  // Build an old-schema fixture only in the temporary database, including legacy context_grants table to verify cleanup.
   db.exec(`DROP TRIGGER context_library_message_deleted; DROP TRIGGER context_library_message_changed; DROP TRIGGER context_library_provenance_changed;
     DROP TABLE context_library_job_records; DROP TABLE context_library_people; DROP TABLE context_library_sources;
     DROP TABLE context_library_versions; DROP TABLE context_library_entries; DROP TABLE IF EXISTS context_library_attempts; DROP TABLE context_library_job_failures; DROP TABLE context_library_jobs;
     DROP TABLE context_scope_conversations; DROP TABLE context_scopes; DROP TABLE context_library_service; DROP TABLE IF EXISTS context_record_exits;
+    CREATE TABLE IF NOT EXISTS context_grants(id TEXT PRIMARY KEY,source_id TEXT NOT NULL,target_id TEXT NOT NULL,created_at TEXT NOT NULL,revoked_at TEXT);
     CREATE TABLE context_jobs(id TEXT PRIMARY KEY,conversation_id TEXT,level INTEGER,refs TEXT,status TEXT,created_at TEXT);
     CREATE TABLE context_blocks(id TEXT PRIMARY KEY REFERENCES context_jobs(id) ON DELETE CASCADE,conversation_id TEXT,level INTEGER,content TEXT,first_at TEXT,last_at TEXT,first_sequence INTEGER,last_sequence INTEGER,created_at TEXT,model_id TEXT);
     CREATE TABLE context_person_refs(block_id TEXT REFERENCES context_blocks(id) ON DELETE CASCADE,ref TEXT,message_id TEXT REFERENCES messages(id) ON DELETE CASCADE,PRIMARY KEY(block_id,ref));
@@ -44,6 +44,7 @@ test("one-time library migration preserves raw messages, identity data, grants a
     CREATE TABLE context_job_failures(job_id TEXT PRIMARY KEY REFERENCES context_jobs(id) ON DELETE CASCADE,task_failures INTEGER);
     CREATE TABLE context_compression_service(id INTEGER PRIMARY KEY CHECK(id=1),state TEXT,category TEXT,failures INTEGER,retry_at INTEGER,updated_at TEXT);
     DELETE FROM agent_settings WHERE key='context.library.v1'; PRAGMA user_version=13;`);
+  db.prepare("INSERT INTO context_grants(id,source_id,target_id,created_at) VALUES('legacy-grant',?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now'))").run(qqId,web.id);
   db.prepare("INSERT INTO agent_settings(key,value) VALUES('context.compression.v1',?)").run(JSON.stringify({modelId:"my-model",prompt:"保留偏好",stream:true,threshold:2,maxLevel:4}));
   db.prepare("INSERT INTO agent_settings(key,value) VALUES('starcore.example.configuration',?)").run('{"enabled":true,"model":"independent"}');
   db.prepare("INSERT INTO agent_settings(key,value) VALUES('business.custom.v1',?)").run('{"retained":true}');
@@ -61,10 +62,11 @@ test("one-time library migration preserves raw messages, identity data, grants a
   db.prepare("INSERT INTO context_job_metrics(job_id,xml_input_bytes,request_bytes,output_budget_tokens) VALUES(?,100,200,512)").run(oldJob);
   db.prepare("INSERT INTO context_job_failures(job_id,task_failures) VALUES(?,1)").run(oldJob);
   db.prepare("INSERT INTO context_compression_service(id,state,category,failures,retry_at,updated_at) VALUES(1,'rate_limited','RATE_LIMITED',1,NULL,?)").run(now);
-  const counts=Object.fromEntries(["messages","message_provenance","people","identities","memberships","spaces","identity_name_history","context_records","context_grants"].map(table=>[table,db.prepare(`SELECT count(*) AS n FROM ${table}`).get().n]));
+  const counts=Object.fromEntries(["messages","message_provenance","people","identities","memberships","spaces","identity_name_history","context_records"].map(table=>[table,db.prepare(`SELECT count(*) AS n FROM ${table}`).get().n]));
   migrateContextLibrary(db);
-  assert.equal(db.prepare("PRAGMA user_version").get().user_version,16);
+  assert.equal(db.prepare("PRAGMA user_version").get().user_version,17);
   for(const [table,count] of Object.entries(counts)) assert.equal(db.prepare(`SELECT count(*) AS n FROM ${table}`).get().n,count,table);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name IN ('context_grants','context_grants_active','context_grants_conversation_removed')").get().n,0);
   assert.deepEqual(db.prepare("SELECT key,value FROM agent_settings WHERE key<>'context.library.v1' ORDER BY key").all(),preservedSettings);
   assert.equal(db.prepare("SELECT count(*) AS n FROM agent_settings WHERE key='context.compression.v1'").get().n,0);
   assert.deepEqual(db.prepare("SELECT message_id,name FROM context_message_names ORDER BY message_id").all(),preservedNames);
@@ -91,18 +93,16 @@ test("one-time library migration preserves raw messages, identity data, grants a
   assert.equal(access.entries(qqId,sequence).length,0);
   assert.equal(access.entries(qqId,sequence+1,{accountKey:"bot-secret",spaceKey:"group-secret",conversationType:"group"}).length,1);
   assert.equal(access.entries(qqId,sequence+1,{accountKey:"other-bot",spaceKey:"group-secret",conversationType:"group"}).length,0);
-  assert.ok(access.authorizedSources(web.id).some(source=>source.id===qqId));
-  assert.ok(!access.authorizedSources(web.id).some(source=>source.id===web2.id));
+  assert.ok(access.sources().some(source=>source.id===qqId));
+  assert.ok(access.sources().some(source=>source.id===web2.id));
   let webSnapshot=prepareLibraryWebContext(db,web.id,"当前请求");
   assert.match(webSnapshot.messages[1].content,/<person ref=/);
-  assert.doesNotMatch(webSnapshot.messages[1].content,/另一会话秘密|sender-secret|group-secret|level=/);
+  assert.match(webSnapshot.messages[1].content,/另一会话秘密/);
+  assert.doesNotMatch(webSnapshot.messages[1].content,/sender-secret|group-secret|level=/);
   assert.equal(webSnapshot.messages.at(-1).content,"当前请求");
   const selected=librarySelection(access,web.id,[],access.entries(qqId));
-  assert.equal(selected.grantIds.length,1);
-  access.revokeGrant(selected.grantIds[0]);
-  assert.throws(()=>new LibraryDiagnostics().observe(access,web.id,"web",selected)(100),/CONTEXT_GRANT_REVOKED/);
-  webSnapshot=prepareLibraryWebContext(db,web.id,"当前请求");
-  assert.doesNotMatch(webSnapshot.messages[1].content,/<person ref=/);
+  assert.equal(selected.long.length,1);
+  assert.doesNotThrow(()=>new LibraryDiagnostics().observe(access,web.id,"web",selected)(100));
   const later="2026-02-01T00:00:00Z";
   new PeopleRepository(db).observeSpaceMember({space:{providerId:"qq",accountId:"bot-secret",spaceType:"group",externalId:"group-secret",observedAt:later,source:"test"},identity:{identityType:"qq_group_member",scopeKind:"space",externalId:"sender-secret",displayName:"新名字",observedAt:later,source:"test"},membership:{displayName:"新名字",observedAt:later,source:"test"}});
   active=readLibraryEntries(db,qqScope,qqId);assert.equal(active[0].persons[ref],"新名字");
@@ -139,7 +139,7 @@ for(const version of [11,12]) test(`schema ${version} migrates atomically withou
   if(version===11)db.exec("DROP TABLE context_record_timing; DROP TABLE context_archived_records; DROP TABLE context_records; DROP TABLE context_bootstrap;");
   else db.exec("CREATE TABLE context_jobs(id TEXT PRIMARY KEY,level INTEGER); CREATE TABLE context_blocks(id TEXT PRIMARY KEY,level INTEGER);");
   db.exec(`PRAGMA user_version=${version}`);migrateContextLibrary(db);
-  assert.equal(db.prepare("PRAGMA user_version").get().user_version,16);
+  assert.equal(db.prepare("PRAGMA user_version").get().user_version,17);
   assert.equal(db.prepare("SELECT count(*) AS n FROM messages WHERE conversation_id=?").get(web.id).n,2);
   assert.equal(db.prepare("SELECT count(*) AS n FROM context_records WHERE conversation_id=? AND active=1").get(web.id).n,2);
   assert.equal(db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name IN ('context_jobs','context_blocks')").get().n,0);
@@ -209,5 +209,7 @@ test("existing schema 14 and schema 15 QQ scopes migrate group chats to determin
   const xml=snapshot.messages.find(m=>m.content.startsWith("<context>")).content;
   assert.match(xml,/小白/);
   assert.match(xml,/提出群聊方案/);
-  assert.doesNotMatch(xml,/小林|确认私聊事项|私聊B原始记录|bot-a|room-a|sender-bai/);
+  assert.match(xml,/小林/);
+  assert.match(xml,/确认私聊事项/);
+  assert.doesNotMatch(xml,/bot-a|room-a|sender-bai/);
 });

@@ -56,5 +56,5 @@ test("formal application creates, updates, organizes and recovers context across
   assert.equal(qqScopes.filter(item=>item.kind==="group").length,2);
   assert.equal(qqScopes.reduce((sum,item)=>sum+item.conversations.length,0),3);
   const db=new DatabaseSync(join(root,"data","conversations.sqlite"));
-  try {assert.equal(db.prepare("PRAGMA user_version").get().user_version,16);assert.equal(db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name IN ('context_jobs','context_blocks')").get().n,0);assert.ok(db.prepare("SELECT count(*) AS n FROM messages").get().n>=8);}finally{db.close();}
+  try {assert.equal(db.prepare("PRAGMA user_version").get().user_version,17);assert.equal(db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name IN ('context_jobs','context_blocks','context_grants')").get().n,0);assert.ok(db.prepare("SELECT count(*) AS n FROM messages").get().n>=8);}finally{db.close();}
 });

@@ -284,11 +284,12 @@ test("Items 4, 5, 6, 7, 8, 9, 10: QQ group scopes, rename stability, multi-bot i
   assert.notEqual(sGrp1Bot1, sPriv1);
   assert.equal(sPriv1, sPriv2);
 
-  // Private chats sharing QQ default scope still enforce strict conversation-level read isolation!
+  // Private chats sharing QQ default scope are globally perceived as distinct conversations while redacting platform keys!
   const priv2Snap = await store.context.forQQ(
     makeQQMsg(6, { identityAccountId: "bot-1", conversationType: "private", conversationId: "priv-u2", senderId: "priv-u2", content: "私聊2当前问题" }),
   ).prepare();
-  assert.doesNotMatch(JSON.stringify(priv2Snap.messages), /第 4 条测试消息|priv-u1/);
+  assert.match(JSON.stringify(priv2Snap.messages), /第 4 条测试消息/);
+  assert.doesNotMatch(JSON.stringify(priv2Snap.messages), /priv-u1|priv-u2|bot-1/);
 
   // Item 5: Group rename updates display title ONLY and NEVER creates a new scope or changes scopeId
   store.people.upsertSpace({
@@ -487,13 +488,15 @@ test("Items 12, 13, 14: Per-scope window eviction isolation, synthesis-failure l
   );
   assert.equal(failedJobA.attempts, 3);
 
-  // Group A's <long-term> IS paused while its synthesis cycle is failed:
+  // Group A's <long-term> IS paused while its synthesis cycle is failed, while Group B & Private C <long-term> remain intact:
   const snapAWhileFailed = prepareLibraryQQContext(
     store.db,
     makeQQMsg(14, { conversationType: "group", conversationId: "grp-a", content: "群聊A提问" }),
     4,
   );
-  assert.doesNotMatch(JSON.stringify(snapAWhileFailed.messages), /<long-term>/);
+  assert.doesNotMatch(JSON.stringify(snapAWhileFailed.messages), /群聊A长期经历/);
+  assert.match(JSON.stringify(snapAWhileFailed.messages), /<long-term><summary>群聊B长期经历v1<\/summary><\/long-term>/);
+  assert.match(JSON.stringify(snapAWhileFailed.messages), /<long-term><summary>私聊默认域长期经历v1<\/summary><\/long-term>/);
 
   // Group B and QQ Default Scope are NOT paused and CONTINUE reading their <long-term> normally!
   const snapBWhileAFailed = prepareLibraryQQContext(
@@ -562,7 +565,6 @@ test("Items 15, 16, 17, 18, 19, 20: Schema 15 -> 16 migration fidelity, inactive
   const cBeta = qqKeys(makeQQMsg(6, { identityAccountId: "bot-x", conversationType: "group", conversationId: "g-beta" })).conversationId;
   const cPriv = qqKeys(makeQQMsg(7, { identityAccountId: "bot-x", conversationType: "private", conversationId: "p-user", senderId: "p-user" })).conversationId;
 
-  const grant = store.library.grant(cAlpha, webConv.id);
   store.close();
   store = undefined;
 
@@ -627,13 +629,16 @@ test("Items 15, 16, 17, 18, 19, 20: Schema 15 -> 16 migration fidelity, inactive
      VALUES('att-diag-15', 'open-synth-15', 1, ?, 'legacy-model', 'failed', '{}', 3, '{"broken":', 'INVALID_CONTEXT_PLAN', ?, ?)`,
   ).run(cAlpha, now, now);
 
+  db.exec("CREATE TABLE IF NOT EXISTS context_grants(id TEXT PRIMARY KEY,source_id TEXT NOT NULL,target_id TEXT NOT NULL,created_at TEXT NOT NULL,revoked_at TEXT);");
+  db.prepare("INSERT INTO context_grants(id,source_id,target_id,created_at) VALUES('legacy-grant-15',?,?,'2026-02-01T00:00:00Z')").run(cAlpha, webConv.id);
   db.exec("PRAGMA user_version=15;");
   const preMsgCount = db.prepare("SELECT count(*) AS n FROM messages").get().n;
 
-  // Run Schema 15 -> 16 migration + idempotent repeat!
+  // Run Schema 15 -> 17 migration + idempotent repeat!
   migrateContextLibrary(db);
   migrateContextLibrary(db);
-  assert.equal(Number(db.prepare("PRAGMA user_version").get().user_version), 16);
+  assert.equal(Number(db.prepare("PRAGMA user_version").get().user_version), 17);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name='context_grants'").get().n, 0);
   assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
   db.close();
 
@@ -664,9 +669,8 @@ test("Items 15, 16, 17, 18, 19, 20: Schema 15 -> 16 migration fidelity, inactive
   assert.equal(migratedEntries[0].persons[pRef], "林工");
   assert.equal(store.library.entrySources(savedEntryId, 1).length, 1);
   assert.equal(store.db.prepare("SELECT count(*) AS n FROM messages").get().n, preMsgCount);
-  assert.ok(store.library.grants().some((g) => g.id === grant.id && !g.revokedAt));
 
-  const webSnap = prepareLibraryWebContext(store.db, webConv.id, "查询授权的群聊经历");
+  const webSnap = prepareLibraryWebContext(store.db, webConv.id, "查询全局群聊经历");
   assert.match(JSON.stringify(webSnap.messages), /林工/);
   assert.match(JSON.stringify(webSnap.messages), /在旧共享域沉淀的重要架构决议/);
 

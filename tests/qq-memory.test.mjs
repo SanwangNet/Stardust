@@ -20,7 +20,7 @@ test("QQ delivered turns are deduplicated, scoped, attributed and revised",async
  const b=event("two","group-a","bob");await store.context.forQQ(b).saveReply("答复二","complete");const updated=await until(()=>{const entry=store.library.entriesForConversation(owner)[0];return entry?.version===2&&entry;});
  assert.equal(updated.id,first.id);const sources=store.library.entrySources(first.id);assert.deepEqual(sources.map(x=>x.role),["user","assistant","user","assistant"]);assert.notEqual(sources[0].sender,sources[2].sender);assert.doesNotMatch(JSON.stringify(inputs),/alice|bob|group-a|bot-secret/);
  for(const other of [event("three","group-b"),event("four","group-a","alice","other"),event("five","private-a","alice","bot","private")]){await store.context.forQQ(other).saveReply("答复","complete");await until(()=>store.library.entriesForConversation(qqKeys(other).conversationId).length===1);}
- const web=store.create();assert.doesNotMatch(JSON.stringify(await store.context.forWeb(web.id).prepare("查询")),/原有经历|更新经历/);
+ const web=store.create();assert.match(JSON.stringify(await store.context.forWeb(web.id).prepare("查询")),/更新经历/);
  for(const status of ["pending","failed"]) {const msg=event(status);await store.context.forQQ(msg).saveReply("不可用",status);assert.ok(!store.library.records(owner).some(record=>record.content==="不可用"));}
 });
 
@@ -74,7 +74,7 @@ for(const change of ["delete-source","delete-entry","change-version"])test(`in-f
  assert.ok(store.library.records(owner).some(record=>record.content.includes("事实 new")));
 });
 
-test("revoking a cross-channel grant prevents an already prepared context from being dispatched",async t=>{
- const store=new ConversationService({chatContext:async()=>""},":memory:");t.after(()=>store.close());const source=event("source"),owner=qqKeys(source).conversationId;store.recordQQ(source);const web=store.create(),grant=store.library.grant(owner,web.id),snapshot=await store.context.forWeb(web.id).prepare("查询");
- assert.match(JSON.stringify(snapshot.messages),/事实 source/);const observer=store.context.libraryDiagnostics.observe(store.library.access,web.id,"web",snapshot.selection);store.library.revokeGrant(grant.id);assert.throws(()=>observer(100),/CONTEXT_GRANT_REVOKED/);assert.doesNotMatch(JSON.stringify(await store.context.forWeb(web.id).prepare("查询")),/事实 source/);
+test("Web reads QQ short-term context globally without requiring any grant",async t=>{
+ const store=new ConversationService({chatContext:async()=>""},":memory:");t.after(()=>store.close());const source=event("source"),owner=qqKeys(source).conversationId;store.recordQQ(source);const web=store.create(),snapshot=await store.context.forWeb(web.id).prepare("查询");
+ assert.match(JSON.stringify(snapshot.messages),/事实 source/);const observer=store.context.libraryDiagnostics.observe(store.library.access,web.id,"web",snapshot.selection);assert.doesNotThrow(()=>observer(100));assert.equal(store.library.records(owner).length,1);
 });

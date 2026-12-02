@@ -122,7 +122,8 @@ test("later source batches update the same episode, QQ conversations share chann
   assert.notEqual(extScope1,extScope2);
   const current=qq(6),snapshot=prepareLibraryQQContext(db,current,2),history=snapshot.messages[1].content;
   assert.match(history,/<long-term><summary><person ref=/);
-  assert.doesNotMatch(history,/level=|other-bot|第 5 次活动/);
+  assert.match(history,/第 5 次活动/);
+  assert.doesNotMatch(history,/level=|other-bot/);
   assert.equal(snapshot.messages.at(-1).content,current.content);
   assert.deepEqual(snapshot.selectedEntryIds,[first.id]);
   coordinator.clearConversation(conversationId);
@@ -249,5 +250,6 @@ test("QQ groups get independent scopes while private chats use QQ default scope 
   assert.equal(store.library.records(privConvId).length,1);
   const groupPrepared=await store.context.forQQ({...groupMsg,messageId:"gm2",content:"后续提问"}).prepare();
   assert.match(JSON.stringify(groupPrepared.messages),/研发群经历/);
-  assert.doesNotMatch(JSON.stringify(groupPrepared.messages),/私聊消息|私聊经历/);
+  assert.match(JSON.stringify(groupPrepared.messages),/私聊消息/);
+  assert.doesNotMatch(JSON.stringify(groupPrepared.messages),/room-a|user-b|u1|u2/);
 });

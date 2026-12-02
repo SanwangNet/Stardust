@@ -90,7 +90,7 @@ test("conversation tool calls need one user confirmation and retain the conversa
     await new Promise((resolve) => setTimeout(resolve, 5));
   }
   assert.equal(secondRun?.status, "waiting");
-  assert.match(f.calls[2].messages.at(-2).content,/<message role="user"[^>]*>发送消息<\/message><message role="assistant"[^>]*>最终回答<\/message>/);
+  assert.match(f.calls[2].messages.find((m) => m.content.startsWith("<context>")).content,/<message role="user"[^>]*>发送消息<\/message><message role="assistant"[^>]*>最终回答<\/message>/);
   assert.deepEqual(f.calls[2].messages.at(-1),{role:"user",content:"继续"});
   assert.equal((await post(secondTool + "/decision", { toolCallId: "call_1", approved: false })).status, 200);
   assert.equal((await second).status, 200);

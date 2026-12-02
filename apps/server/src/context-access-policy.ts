@@ -3,13 +3,8 @@ import type { IdentityInput, IdentityResult } from "./identity-resolver.js";
 import type { ConversationContextMessage } from "./conversation-context.js";
 
 export type ContextCategory = "current_identity" | "other_space" | "history" | "manual_name" | "note" | "audit" | "identities" | "global_context";
-/** Same person is never itself an authorization to access another source. */
+/** History search, memory visibility and channel identity verification remain strictly bounded. */
 export class ContextAccessPolicy {
-  /** Cross-channel reads require a current directional grant to the exact run conversation. */
-  evaluateContextRead(target: {id:string;channelId:string}, source: {id:string;channelId:string}, grant?: {sourceId:string;targetId:string;revokedAt:string|null}): boolean {
-    return target.id===source.id && target.channelId===source.channelId ||
-      target.channelId!==source.channelId && !!grant && grant.revokedAt===null && grant.sourceId===source.id && grant.targetId===target.id;
-  }
   /** Subject describes content; visibility alone constrains where it may be used. */
   evaluateMemory(request: { channelId?: string; scopeId?: string; conversationId?: string }, memory: { visibility: string; visibilityConversationId?: string | null; visibilityChannelId?: string | null; subjectStatus?: string }): "allow" | "deny" {
     if (memory.subjectStatus === "needs_review") return "deny";

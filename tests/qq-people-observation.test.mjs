@@ -145,8 +145,11 @@ test("accepted QQ messages deliver only current scoped identity to the real orch
   for (const secret of ["群乙秘密", "openid-secret", first.identity.personId, "group-a"]) assert.ok(!promptA.includes(secret));
   await f.bot.emit(message("group", "ctx-b", "openid-secret", "group-b"));
   await until(() => f.model.calls.length === 2);
-  const promptB = JSON.stringify(f.model.calls[1]);
-  assert.match(promptB, /群乙秘密/); assert.ok(!promptB.includes("群甲名称"));
+  const callsB = f.model.calls[1], triggerB = callsB.find(m => m.content.startsWith("<trigger-environment")).content, contextB = callsB.find(m => m.content.startsWith("<context>")).content, promptB = JSON.stringify(callsB);
+  assert.match(triggerB, /群乙秘密/); assert.ok(!triggerB.includes("群甲名称"));
+  assert.match(callsB[1].content, /群乙秘密/); assert.ok(!callsB[1].content.includes("群甲名称"));
+  assert.match(contextB, /群甲名称/);
+  for (const secret of ["openid-secret", first.identity.personId, "group-a", "group-b"]) assert.ok(!promptB.includes(secret));
 });
 
 

@@ -40,7 +40,7 @@ test("the formal library service synthesizes Web context and supports control-pl
   assert.match(JSON.stringify(snapshot.messages),/讨论了项目计划/);
   assert.doesNotMatch(JSON.stringify(snapshot.messages),/level=/);
   assert.equal(snapshot.messages.at(-1).content,"下一步是什么？");
-  assert.doesNotMatch(JSON.stringify((await store.context.forWeb(b.id).prepare("你好")).messages),/讨论了项目计划/);
+  assert.match(JSON.stringify((await store.context.forWeb(b.id).prepare("你好")).messages),/讨论了项目计划/);
   const overview=await (await fetch(origin+"/api/v1/context")).json();
   assert.equal(overview.scopes.length,1);
   const scope=overview.scopes[0].id;
@@ -67,7 +67,8 @@ test("QQ worker reads the library without leaking another bot or exposing platfo
   const current=message(3),snapshot=await store.context.forQQ(current).prepare();
   assert.match(JSON.stringify(snapshot.messages),/小白/);
   assert.match(JSON.stringify(snapshot.messages),/项目进度 1/);
-  assert.doesNotMatch(JSON.stringify(snapshot.messages),/bot-secret|group-secret|person-secret|other-secret|项目进度 2|level=/);
+  assert.match(JSON.stringify(snapshot.messages),/项目进度 2/);
+  assert.doesNotMatch(JSON.stringify(snapshot.messages),/bot-secret|group-secret|person-secret|other-secret|level=/);
   assert.equal(snapshot.messages.at(-1).content,current.content);
   assert.notEqual(store.library.access.scopeForConversation(qqKeys(message(1)).conversationId),store.library.access.scopeForConversation(qqKeys(message(2,"other-secret")).conversationId));
 });
@@ -92,22 +93,21 @@ test("closing during synthesis safely recovers the fixed task after restart",asy
   assert.equal(store.messages(conversation.id).length,2);
 });
 
-test("a revoked cross-channel grant blocks Web model dispatch after context preparation",async t=>{
-  const model={chatContext:async()=>assert.fail("revoked data must not be sent")};
+test("Web perceives QQ context globally without grants while redacting platform keys",async t=>{
+  const seen=[];
+  const model={chatContext:async messages=>{seen.push(messages);return "全局答复";}};
   const store=new ConversationService(model,":memory:",48000,50);
   t.after(()=>store.close());
   const web=store.create();
-  const message={channelId:"qq-bot",identityAccountId:"bot-private",conversationType:"group",conversationId:"group-private",senderId:"person-private",senderName:"小白",messageId:"one",timestamp:"2026-01-01T00:00:00Z",content:"已授权的来源内容"};
+  const message={channelId:"qq-bot",identityAccountId:"bot-private",conversationType:"group",conversationId:"group-private",senderId:"person-private",senderName:"小白",messageId:"one",timestamp:"2026-01-01T00:00:00Z",content:"跨渠道直接可见的来源内容"};
   await store.context.forQQ(message).observe();
-  const source=qqKeys(message).conversationId,grant=store.library.grant(source,web.id);
   const prepared=await store.context.forWeb(web.id).prepare("提问");
-  assert.match(JSON.stringify(prepared.messages),/已授权的来源内容/);
+  assert.match(JSON.stringify(prepared.messages),/跨渠道直接可见的来源内容/);
   assert.doesNotMatch(JSON.stringify(prepared.messages),/bot-private|group-private|person-private/);
-  await assert.rejects(store.submit(web.id,randomUUID(),"提问",false,async(_context,_activity,_evidence,observer)=>{
-    store.library.revokeGrant(grant.id);observer(100);assert.fail("revoked dispatch must fail");
-  }),error=>error.code==="CONTEXT_GRANT_REVOKED");
-  assert.equal(store.messages(web.id).length,1);
-  assert.doesNotMatch(JSON.stringify((await store.context.forWeb(web.id).prepare("再次提问")).messages),/已授权的来源内容/);
+  await store.submit(web.id,randomUUID(),"提问");
+  assert.equal(seen.length,1);
+  assert.match(JSON.stringify(seen[0]),/跨渠道直接可见的来源内容/);
+  assert.equal(store.messages(web.id).length,2);
 });
 
 test("the Web snapshot revision changes when an active record is edited in place",async t=>{

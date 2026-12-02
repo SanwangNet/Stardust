@@ -566,15 +566,23 @@ test("Items 11 & 12: Low-activity sessions avoid micro-tasks & unbounded archive
     4,
   );
 
-  // Item 12: Verify strict read isolation across QQ group, QQ private, and Web conversation
+  // Item 12: Verify global context perception across QQ group, QQ private, and Web conversation while hiding raw platform IDs
   const privateMsg = qqMsg(100, { conversationType: "private", conversationId: "private-u1", senderId: "u1", content: "私聊保密内容" });
   const preparedPrivate = prepareLibraryQQContext(db, privateMsg, 6);
   const privateDump = JSON.stringify(preparedPrivate.messages);
-  assert.doesNotMatch(privateDump, /单条长消息独立综合成果|收到1|Web 专属私密讨论/);
+  assert.match(privateDump, /单条长消息独立综合成果/);
+  assert.match(privateDump, /收到1/);
+  assert.match(privateDump, /Web 专属私密讨论/);
+  assert.doesNotMatch(preparedPrivate.messages[1].content, /私聊保密内容/);
+  assert.doesNotMatch(privateDump, /private-u1|rich-priv|low-priv-1/);
 
   const preparedWeb = prepareLibraryWebContext(db, webConv.id, "继续Web讨论");
   const webDump = JSON.stringify(preparedWeb.messages);
-  assert.doesNotMatch(webDump, /单条长消息独立综合成果|私聊保密内容|收到1/);
+  assert.match(webDump, /单条长消息独立综合成果/);
+  assert.match(webDump, /收到1/);
+  assert.match(webDump, /私聊保密内容/);
+  assert.match(webDump, /Web 专属私密讨论/);
+  assert.doesNotMatch(webDump, /private-u1|rich-priv|low-priv-1/);
 });
 
 test("Items 13, 14, 15: Main Agent pauses <long-term> during synthesis trigger/execution/failure, synthesis model still reads & updates <long-term>, and Main Agent resumes after completion", async t => {
@@ -665,28 +673,31 @@ test("Items 13, 14, 15: Main Agent pauses <long-term> during synthesis trigger/e
   recordQQ(db, qqMsg(5));
   assert.equal(db.prepare("SELECT status FROM context_library_jobs WHERE kind='synthesize' ORDER BY rowid DESC LIMIT 1").get().status, "pending");
 
-  // Triggered state (pending): QQ Main Agent pauses <long-term> while keeping <short-term>; Web Main Agent STILL reads its <long-term>!
+  // Triggered state (pending): QQ scope pauses its <long-term> while keeping <short-term> and Web's unpaused <long-term>!
   const triggeredQQSnap = prepareLibraryQQContext(db, qqMsg(6), 6);
   const triggeredQQText = JSON.stringify(triggeredQQSnap.messages);
-  assert.doesNotMatch(triggeredQQText, /<long-term>/);
+  assert.doesNotMatch(triggeredQQText, /QQ群长期经历/);
+  assert.match(triggeredQQText, /Web长期经历v1/);
   assert.match(triggeredQQText, /<short-term>/);
 
   const unaffectedWebSnap = prepareLibraryWebContext(db, webConv.id, "检查Web未受QQ综合暂停影响");
   assert.match(JSON.stringify(unaffectedWebSnap.messages), /<long-term><summary>Web长期经历v1<\/summary><\/long-term>/);
+  assert.doesNotMatch(JSON.stringify(unaffectedWebSnap.messages), /QQ群长期经历/);
 
-  // Failed state (3 consecutive invalid plans -> Task enters status='failed'): Main Agent keeps <long-term> paused!
+  // Failed state (3 consecutive invalid plans -> Task enters status='failed'): Main Agent keeps QQ scope <long-term> paused!
   phase = "fail_cycle";
   coordinator.start();
   const synthTask = await until(() => db.prepare("SELECT id, status FROM context_library_jobs WHERE kind='synthesize' AND status='failed'").get(), 8000);
   assert.ok(synthTask?.id);
 
   const failedQQSnap = prepareLibraryQQContext(db, qqMsg(7), 6);
-  assert.doesNotMatch(JSON.stringify(failedQQSnap.messages), /<long-term>/);
+  assert.doesNotMatch(JSON.stringify(failedQQSnap.messages), /QQ群长期经历/);
+  assert.match(JSON.stringify(failedQQSnap.messages), /Web长期经历v1/);
   assert.match(JSON.stringify(failedQQSnap.messages), /<short-term>/);
 
   //Note: qqMsg(7) arrived after failure -> automatically re-queued the SAME Task ID!
   // Let's hold in 'processing' state and verify:
-  //   (Item 13) Main Agent still omits <long-term> while processing
+  //   (Item 13) Main Agent still omits QQ scope <long-term> while processing
   //   (Item 14) Synthesis model DOES receive <long-term> ("QQ群长期经历v1") and updates it to v2!
   holdProcessing = false;
   phase = "hold_and_update";
@@ -694,7 +705,8 @@ test("Items 13, 14, 15: Main Agent pauses <long-term> during synthesis trigger/e
   await until(() => holdProcessing);
 
   const processingQQSnap = prepareLibraryQQContext(db, qqMsg(8), 6); // 1 new record in window while processing
-  assert.doesNotMatch(JSON.stringify(processingQQSnap.messages), /<long-term>/);
+  assert.doesNotMatch(JSON.stringify(processingQQSnap.messages), /QQ群长期经历/);
+  assert.match(JSON.stringify(processingQQSnap.messages), /Web长期经历v1/);
   assert.equal(synthSawLongTerm, true);
 
   releaseProcessing();
@@ -878,14 +890,15 @@ test("Item 17: Schema 14 -> 15 migration converges lossless archives safely with
     store.recordQQ(qqMsg(i, { conversationType: "private", conversationId: "u-mig", senderId: "u-mig", senderName: "老张" }));
   }
   const qqConvId = qqKeys(qqMsg(1, { conversationType: "private", conversationId: "u-mig", senderId: "u-mig" })).conversationId;
-  const grant = store.library.grant(qqConvId, w.id);
   store.close();
   store = undefined;
 
-  // Downgrade temp DB to simulated Schema 14 shape with capacity=4 and 3 context_archived_records (total 6 active in QQ -> 2 over budget!)
+  // Downgrade temp DB to simulated Schema 14 shape with capacity=4, 3 context_archived_records, and legacy context_grants table
   const db = new DatabaseSync(path);
   db.exec("PRAGMA foreign_keys=ON");
   onCleanup(() => db.close());
+  db.exec("CREATE TABLE IF NOT EXISTS context_grants(id TEXT PRIMARY KEY,source_id TEXT NOT NULL,target_id TEXT NOT NULL,created_at TEXT NOT NULL,revoked_at TEXT);");
+  db.prepare("INSERT INTO context_grants(id,source_id,target_id,created_at) VALUES('g-14',?,?,'2026-01-01T00:00:00Z')").run(qqConvId, w.id);
 
   const rawSettings = JSON.parse(db.prepare("SELECT value FROM agent_settings WHERE key='context.library.v1'").get().value);
   rawSettings.capacity = 4;
@@ -906,9 +919,9 @@ test("Item 17: Schema 14 -> 15 migration converges lossless archives safely with
   const beforeMsgCount = db.prepare("SELECT count(*) AS n FROM messages").get().n;
   const beforePeopleCount = db.prepare("SELECT count(*) AS n FROM people").get().n;
 
-  // Run Schema 14 -> 16 migration!
+  // Run Schema 14 -> 17 migration!
   migrateContextLibrary(db);
-  assert.equal(Number(db.prepare("PRAGMA user_version").get().user_version), 16);
+  assert.equal(Number(db.prepare("PRAGMA user_version").get().user_version), 17);
 
   // 1) context_archived_records converged to 0
   assert.equal(db.prepare("SELECT count(*) AS n FROM context_archived_records").get().n, 0);
@@ -919,10 +932,10 @@ test("Item 17: Schema 14 -> 15 migration converges lossless archives safely with
   assert.ok(exits.every(e => e.reason === "ARCHIVE_OVER_BUDGET"));
   assert.equal(db.prepare("SELECT active FROM context_records WHERE message_id=?").get(qqRecs[2].message_id).active, 1);
 
-  // 3) Zero loss of raw history, people, grants, settings
+  // 3) Zero loss of raw history, people, settings; obsolete context_grants table cleanly dropped
   assert.equal(db.prepare("SELECT count(*) AS n FROM messages").get().n, beforeMsgCount);
   assert.equal(db.prepare("SELECT count(*) AS n FROM people").get().n, beforePeopleCount);
-  assert.equal(db.prepare("SELECT id FROM context_grants WHERE revoked_at IS NULL").get().id, grant.id);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name='context_grants'").get().n, 0);
 
   // 4) Re-running migration repeatedly is a clean no-op
   migrateContextLibrary(db);

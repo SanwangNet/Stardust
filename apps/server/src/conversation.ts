@@ -57,7 +57,10 @@ export class ConversationService {
   contextFlowConfiguration(): { enabled?: boolean; definition?: ExecutableFlow; historyToolSupported: boolean } {
     return { enabled: this.options.contextFlow?.enabled, definition: this.options.contextFlow?.definition && structuredClone(this.options.contextFlow.definition), historyToolSupported: typeof this.model.chatWithTools === "function" };
   }
-  webContextSettings() { return { flowEnabled:this.options.contextFlow?.enabled, flowDefinition:this.options.contextFlow?.definition, historyToolSupported:typeof this.model.chatWithTools === "function", budgetBytes:this.budgetBytes, recentMessageLimit:this.recentMessageLimit }; }
+  webContextSettings() {
+    const effectiveBudget = this.library ? this.library.assemblyBudgetBytes(this.budgetBytes) : this.budgetBytes;
+    return { flowEnabled:this.options.contextFlow?.enabled, flowDefinition:this.options.contextFlow?.definition, historyToolSupported:typeof this.model.chatWithTools === "function", budgetBytes:effectiveBudget, recentMessageLimit:this.recentMessageLimit };
+  }
 
   constructor(private readonly model: ConversationModel, path = join(projectConfigRoot, "data", "conversations.sqlite"), private readonly budgetBytes = 48_000, private readonly recentMessageLimit = 50, private readonly options: ConversationOptions = {}) {
     this.databasePath = path;
@@ -152,7 +155,7 @@ export class ConversationService {
   }
   recordQQ(message: ChannelMessage, reply?: string, status?: "pending" | "complete" | "failed" | "unknown"): void { recordQQ(this.db, message, reply, status); this.wakeContext(); }
   prepareQQContext(message: ChannelMessage) {
-    try {return prepareLibraryQQContext(this.db,message,this.library.capacityForConversation(qqKeys(message).conversationId));} finally {this.wakeContext();}
+    try {return prepareLibraryQQContext(this.db,message,this.library.capacityForConversation(qqKeys(message).conversationId),this.library.assemblyBudgetBytes(this.budgetBytes));} finally {this.wakeContext();}
   }
   /** Restricted to the caller's current conversation. Other dimensions require future policy. */
   historyProvenance(currentConversationId: string, requestedConversationId: string, after = 0, limit = 50) {
@@ -242,10 +245,11 @@ export class ConversationService {
         context = buildConversationContext(history.map(({ role, content: text }) => ({ role, content: text })), content, this.budgetBytes, [], this.recentMessageLimit);
       }
       let assertSkills = () => {};
+      const activeBudgetBytes = this.webContextSettings().budgetBytes;
       if (options.prepareSkills && conversation.channelId === WEB_CHANNEL_ID && conversation.scopeId === WEB_SCOPE_ID) {
         const hasSystem = context.some(message => message.role === "system");
         const withInstructions: ConversationContextMessage[] = hasSystem ? context : [{ role: "system", content: this.agent.instructions() }, ...context];
-        const skills = await options.prepareSkills(withInstructions, this.budgetBytes);
+        const skills = await options.prepareSkills(withInstructions, activeBudgetBytes);
         assertSkills = skills.assertAvailable;
         if (skills.message) context = [...withInstructions.slice(0, -1), skills.message, ...withInstructions.slice(-1)];
         assertSkills();
@@ -259,7 +263,7 @@ export class ConversationService {
       try {
         const key = `${id}/${requestId}`;
         const setActivity = (activity: Omit<ModelActivity, "requestId">) => this.activities.set(key, { requestId, ...activity });
-        const observer=webSnapshot?.selection ? this.context.libraryDiagnostics.observe(this.library.access,id,conversation.channelId,webSnapshot.selection) : undefined;
+        const observer=webSnapshot?.selection ? this.context.libraryDiagnostics.observe(this.library.access,id,conversation.channelId,webSnapshot.selection,activeBudgetBytes) : undefined;
         try {
           assertSkills();
           if (execute) reply=await execute(context,setActivity,item=>{if (evidence.size<30 && !evidence.has(item.sequence)) evidence.set(item.sequence,item);},observer);

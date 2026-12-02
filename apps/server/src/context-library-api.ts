@@ -19,7 +19,7 @@ export async function routeContextLibrary(input: Input): Promise<Result | null> 
     method = request.method;
   try {
     if (pathname === "/api/v1/context" && method === "GET") {
-      return { status: 200, body: { ...library.overview(), grants: library.grants(), runs: input.diagnostics?.() ?? [] } };
+      return { status: 200, body: { ...library.overview(), runs: input.diagnostics?.() ?? [] } };
     }
     if (pathname === "/api/v1/context/settings" && method === "PUT") {
       if (!json(request)) return bad();
@@ -88,19 +88,6 @@ export async function routeContextLibrary(input: Input): Promise<Result | null> 
         return { status: 200, body: { ok: true } };
       }
     }
-    if (pathname === "/api/v1/context/grants" && method === "POST") {
-      if (!json(request)) return bad();
-      const value = await input.readBody();
-      if (!value || typeof value !== "object" || Array.isArray(value) || Object.keys(value).sort().join(",") !== "sourceId,targetId") return bad();
-      const { sourceId, targetId } = value as { sourceId: unknown; targetId: unknown };
-      if (typeof sourceId !== "string" || typeof targetId !== "string") return bad();
-      return { status: 201, body: library.grant(sourceId, targetId) };
-    }
-    const revoke = /^\/api\/v1\/context\/grants\/([a-f0-9-]{36})$/.exec(pathname);
-    if (revoke && method === "DELETE") {
-      library.revokeGrant(revoke[1]!);
-      return { status: 200, body: { ok: true } };
-    }
     return null;
   } catch (error) {
     const code = error instanceof Error ? error.message : "";
@@ -115,7 +102,7 @@ export async function routeContextLibrary(input: Input): Promise<Result | null> 
         },
       };
     }
-    if (["GRANT_EXISTS", "CONTEXT_SCOPE_CONFLICT", "SCOPE_SUBDIVIDED"].includes(code)) return { status: 409, body: { error: code } };
+    if (["CONTEXT_SCOPE_CONFLICT", "SCOPE_SUBDIVIDED"].includes(code)) return { status: 409, body: { error: code } };
     return { status: 500, body: { error: "CONTEXT_UNAVAILABLE" } };
   }
 }

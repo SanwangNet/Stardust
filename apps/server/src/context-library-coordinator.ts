@@ -90,6 +90,7 @@ type Settings = {
   trigger: ContextTriggerPolicy;
   triggerRatio: number;
   organizeThreshold: number;
+  assemblyBudgetBytes: number;
   autoOrganize: boolean;
   planning: Planning;
 };
@@ -134,6 +135,7 @@ const defaults: Settings = {
   trigger: { type: "ratio", value: 80 },
   triggerRatio: 80,
   organizeThreshold: 16000,
+  assemblyBudgetBytes: 48000,
   autoOrganize: true,
   planning: { minRecords: 4, minBytes: 256, maxWaitMs: 900000, maxRecords: 50, maxInputBytes: 64000, maxGapMs: 1800000 },
 };
@@ -562,26 +564,19 @@ export class ContextLibraryCoordinator {
   groupName(conversationId: string) {
     return this.access.groupName(conversationId);
   }
-  grants() {
-    return this.access.grants();
-  }
-  grant(sourceId: string, targetId: string) {
-    return this.access.grant(sourceId, targetId);
-  }
-  revokeGrant(id: string): void {
-    this.access.revokeGrant(id);
-  }
-  authorizedSources(targetId: string) {
-    return this.access.authorizedSources(targetId);
-  }
-  assertGrants(targetId: string, grantIds: string[]): void {
-    this.access.assertGrants(targetId, grantIds);
-  }
-  excludedCounts(conversationIds: string[]) {
-    return this.access.excludedCounts(conversationIds);
-  }
   version(conversationId: string) {
     return this.access.version(conversationId);
+  }
+  assemblyBudgetBytes(fallback = defaults.assemblyBudgetBytes): number {
+    const data = this.rawStoredSettings();
+    if (
+      typeof data.assemblyBudgetBytes === "number" &&
+      Number.isSafeInteger(data.assemblyBudgetBytes) &&
+      data.assemblyBudgetBytes >= 1
+    ) {
+      return data.assemblyBudgetBytes;
+    }
+    return fallback;
   }
 
   capacityForConversation(conversationId: string): number {
@@ -617,6 +612,10 @@ export class ContextLibraryCoordinator {
           ? { type: "ratio", value: data.triggerRatio }
           : defaults.trigger;
     const thresh = typeof data.organizeThreshold === "number" ? data.organizeThreshold : defaults.organizeThreshold;
+    const assemblyBudgetBytes =
+      typeof data.assemblyBudgetBytes === "number" && Number.isSafeInteger(data.assemblyBudgetBytes) && data.assemblyBudgetBytes >= 4096
+        ? data.assemblyBudgetBytes
+        : defaults.assemblyBudgetBytes;
     return {
       modelId: typeof data.modelId === "string" ? data.modelId : defaults.modelId,
       synthesisPrompt: typeof data.synthesisPrompt === "string" ? data.synthesisPrompt : defaults.synthesisPrompt,
@@ -626,6 +625,7 @@ export class ContextLibraryCoordinator {
       trigger,
       triggerRatio: effectiveTriggerRatioEquivalent(cap, trigger),
       organizeThreshold: thresh,
+      assemblyBudgetBytes,
       autoOrganize: typeof data.autoOrganize === "boolean" ? data.autoOrganize : defaults.autoOrganize,
       planning: { ...defaults.planning, ...(data.planning ?? {}) },
     };
@@ -702,6 +702,7 @@ export class ContextLibraryCoordinator {
     const raw = input as Settings & {
       trigger?: unknown;
       triggerRatio?: unknown;
+      assemblyBudgetBytes?: unknown;
       channelCapacities?: unknown;
       channelOverrides?: unknown;
       starcoreOverrides?: unknown;
@@ -710,6 +711,7 @@ export class ContextLibraryCoordinator {
     const optionalKeys = new Set([
       "trigger",
       "triggerRatio",
+      "assemblyBudgetBytes",
       "channelCapacities",
       "channelOverrides",
       "starcoreOverrides",
@@ -757,6 +759,10 @@ export class ContextLibraryCoordinator {
       !Number.isSafeInteger(raw.organizeThreshold) ||
       raw.organizeThreshold < 1 ||
       raw.organizeThreshold > 10000000 ||
+      (raw.assemblyBudgetBytes !== undefined &&
+        (!Number.isSafeInteger(raw.assemblyBudgetBytes) ||
+          Number(raw.assemblyBudgetBytes) < 4096 ||
+          Number(raw.assemblyBudgetBytes) > 1000000)) ||
       !raw.planning ||
       typeof raw.planning !== "object" ||
       Array.isArray(raw.planning) ||
@@ -867,6 +873,8 @@ export class ContextLibraryCoordinator {
     const storedThreshold = globalOverrides.organizeThreshold ? raw.organizeThreshold : defaults.organizeThreshold;
     assertTriggerFitsCapacity(storedCapacity, storedTrigger);
 
+    const nextAssemblyBudgetBytes =
+      raw.assemblyBudgetBytes !== undefined ? Number(raw.assemblyBudgetBytes) : current.assemblyBudgetBytes;
     const toStore: StoredSettings = {
       modelId: raw.modelId.trim(),
       synthesisPrompt: raw.synthesisPrompt.trim(),
@@ -876,6 +884,7 @@ export class ContextLibraryCoordinator {
       trigger: storedTrigger,
       triggerRatio: effectiveTriggerRatioEquivalent(storedCapacity, storedTrigger),
       organizeThreshold: storedThreshold,
+      assemblyBudgetBytes: nextAssemblyBudgetBytes,
       autoOrganize: raw.autoOrganize,
       globalOverrides: {
         capacity: globalOverrides.capacity,
@@ -1848,7 +1857,67 @@ export class ContextLibraryCoordinator {
       .all()
       .map(job => this.formatJobView(job, scopeById, 20));
 
-    return { settings, channelSettings, starcoreSettings: channelSettings, configured, service, channels, scopes, jobs };
+    const globalGroupNames = new Map<string, string | undefined>();
+    const globalGroupName = (cid: string, ctype: string | null | undefined) => {
+      if (ctype !== "group") return undefined;
+      if (!globalGroupNames.has(cid)) globalGroupNames.set(cid, this.access.groupName(cid));
+      return globalGroupNames.get(cid);
+    };
+    const allSources = this.access.sources();
+    const globalRecent = allSources
+      .flatMap(source => this.access.records(source.id))
+      .sort((a, b) => a.sequence - b.sequence)
+      .map(record => {
+        const mapped = sharedContextRecord(record);
+        return {
+          id: mapped.id ?? "",
+          sequence: mapped.sequence,
+          channelId: mapped.channelId!,
+          conversationId: mapped.conversationId!,
+          conversationType: mapped.conversationType,
+          groupname: globalGroupName(record.conversationId, record.conversationType),
+          role: mapped.role,
+          name: mapped.name,
+          nameSource: mapped.nameSource,
+          sender: mapped.sender,
+          time: mapped.time,
+          status: mapped.status,
+          content: mapped.content,
+        };
+      });
+    const globalLoadableEntries = allSources
+      .flatMap(source => this.access.agentEntries(source.id))
+      .map(entry => ({ ...entry, groupname: globalGroupName(entry.conversationId, entry.conversationType) }))
+      .sort((a, b) => a.firstSequence - b.firstSequence);
+    const xml = serializeLibraryXml(globalRecent, globalLoadableEntries);
+    const xmlBytes = Buffer.byteLength(xml, "utf8");
+    const estimatedInputBytes = Buffer.byteLength(
+      JSON.stringify([
+        { role: "system", content: "context safety" },
+        { role: "user", content: xml },
+        { role: "user", content: "<trigger-environment channel=\"web\" conversation=\"000000000000000000000000\" type=\"web\"/>" },
+        { role: "user", content: "" },
+      ]),
+      "utf8",
+    );
+    const activeLongBytes = scopes.filter(s => !s.longTermPaused).reduce((sum, s) => sum + s.longBytes, 0);
+    const pausedScopes = scopes.filter(s => s.longTermPaused);
+    const pausedLongEntries = pausedScopes.reduce((sum, s) => sum + s.entryCount, 0);
+    const pausedLongBytes = pausedScopes.reduce((sum, s) => sum + s.longBytes, 0);
+    const agentContext = {
+      activeShortRecords: globalRecent.length,
+      activeLongEntries: globalLoadableEntries.length,
+      activeLongBytes,
+      pausedLongEntries,
+      pausedLongBytes,
+      pausedScopeCount: pausedScopes.length,
+      xmlBytes,
+      estimatedInputBytes,
+      assemblyBudgetBytes: settings.assemblyBudgetBytes,
+      overBudget: estimatedInputBytes > settings.assemblyBudgetBytes,
+    };
+
+    return { settings, channelSettings, starcoreSettings: channelSettings, configured, service, agentContext, channels, scopes, jobs };
   }
 
   entries(scopeId: string) {
@@ -1904,7 +1973,7 @@ export class ContextLibraryCoordinator {
   }
 
   conversationRecords(conversationId: string) {
-    if (!this.access.authorizedSources(conversationId).some(source => source.id === conversationId)) throw new Error("NOT_FOUND");
+    if (!this.access.hasSource(conversationId)) throw new Error("NOT_FOUND");
     const conv = this.db.prepare("SELECT id,title,channel_id AS channelId,starcore_id AS starcoreId FROM conversations WHERE id=?").get(conversationId);
     if (!conv) throw new Error("NOT_FOUND");
     const channelId = String(conv.channelId),

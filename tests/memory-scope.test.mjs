@@ -34,7 +34,7 @@ test('schema 9 data, sources, pending jobs and legacy Web visibility survive upg
  assert.deepEqual(store.globalContext.memorySources('old').map(x=>x.authorKind),['web_user','agent']);
  store.close();store=new ConversationService(model,path);
  assert.equal(store.globalContext.entries('web:default')[0].content,'旧记忆');
- db=new DatabaseSync(path);assert.equal(db.prepare('PRAGMA user_version').get().user_version,16);db.exec('PRAGMA user_version=11');migrateMemoryScopes(db);db.exec('PRAGMA user_version=16');db.close();
+ db=new DatabaseSync(path);assert.equal(db.prepare('PRAGMA user_version').get().user_version,17);db.exec('PRAGMA user_version=11');migrateMemoryScopes(db);db.exec('PRAGMA user_version=17');db.close();
 });
 
 test('scope migration rolls back transaction on collision', t=>{
@@ -95,7 +95,7 @@ test('real Web model request loads only entries in its authorized conversation',
  t.after(async()=>{server.closeAllConnections();await new Promise(r=>server.close(r));rmSync(root,{recursive:true,force:true});});
  const origin=`http://127.0.0.1:${server.address().port}`;
  const response=await fetch(`${origin}/api/v1/conversations/${target.id}/messages`,{method:'POST',headers:{origin,'content-type':'application/json'},body:JSON.stringify({requestId:randomUUID(),content:'猫之前怎么说的'})});
- assert.equal(response.status,200);const text=JSON.stringify(calls.at(-1));assert.doesNotMatch(text,/猫的私有会话内容|猫的来源/);
+ assert.equal(response.status,200);const text=JSON.stringify(calls.at(-1));assert.match(text,/猫的私有会话内容/);assert.doesNotMatch(text,/猫的来源/);
  assert.match(JSON.stringify(await store.context.forWeb(src.id).prepare('猫之前怎么说的')),/猫的私有会话内容/);
 });
 
@@ -108,5 +108,5 @@ test('synthesis preserves revisions and cannot overwrite a differently scoped en
  const entry=store.library.entriesForConversation(a.id)[0];assert.equal(store.library.entrySources(entry.id).length,4);assert.equal(store.library.entryHistory(entry.id).find(item=>item.version===1).content,'版本1');
  await store.submit(b.id,randomUUID(),'私密');await until(()=>store.library.entriesForConversation(b.id).length===1);
  assert.notEqual(store.library.entriesForConversation(b.id)[0].id,entry.id);assert.equal(store.library.entriesForConversation(a.id)[0].content,'版本2');
- assert.doesNotMatch(JSON.stringify(await store.context.forWeb(b.id).prepare('查询')),/版本2/);
+ assert.match(JSON.stringify(await store.context.forWeb(b.id).prepare('查询')),/版本2/);
 });

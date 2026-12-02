@@ -162,7 +162,8 @@ test("empty Skill graph and switch-off preserve the same Web model request", asy
   server.listen(0, "127.0.0.1"); await once(server, "listening");
   t.after(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); await manager.shutdown(); rmSync(root, { recursive: true, force: true }); });
   const origin = `http://127.0.0.1:${server.address().port}`, post = (path, body) => fetch(origin + path, { method: "POST", headers: { origin, "content-type": "application/json" }, body: JSON.stringify(body) });
-  const send = async () => { const id = (await (await post("/api/v1/conversations", {})).json()).conversation.id; return post(`/api/v1/conversations/${id}/messages`, { requestId: randomUUID(), content: "same message" }); };
-  assert.equal((await send()).status, 200); option.enabled = false; assert.equal((await send()).status, 200);
+  const id = (await (await post("/api/v1/conversations", {})).json()).conversation.id;
+  const send = () => post(`/api/v1/conversations/${id}/messages`, { requestId: randomUUID(), content: "same message" });
+  assert.equal((await send()).status, 200); store.db.exec("DELETE FROM messages"); option.enabled = false; assert.equal((await send()).status, 200);
   assert.deepEqual(messages[0], messages[1]);
 });

@@ -42,7 +42,7 @@ test("actual Web flow respects scoped sources, forged scope rejection and graph 
  const origin=`http://127.0.0.1:${server.address().port}`,post=(path,body)=>fetch(origin+path,{method:"POST",headers:{origin,"content-type":"application/json"},body:JSON.stringify(body)});
  const a=(await (await post("/api/v1/conversations",{title:"A"})).json()).conversation.id,b=(await (await post("/api/v1/conversations",{title:"B"})).json()).conversation.id;
  const send=async(id,content)=>{const result=await post(`/api/v1/conversations/${id}/messages`,{requestId:randomUUID(),content});assert.equal(result.status,200);};
- await send(a,"A 私人内容");await send(b,"B 私人内容");await send(a,"A 下一轮");assert.match(JSON.stringify(calls.at(-1)),/A 私人内容/);assert.doesNotMatch(JSON.stringify(calls.at(-1)),/B 私人内容/);
+ await send(a,"A 私人内容");await send(b,"B 私人内容");await send(a,"A 下一轮");assert.match(JSON.stringify(calls.at(-1)),/A 私人内容/);assert.match(JSON.stringify(calls.at(-1)),/B 私人内容/);
  detach(flow,"recent");await send(a,"A 无近期");assert.doesNotMatch(JSON.stringify(calls.at(-1)),/A 私人内容|B 私人内容/);
  const before=calls.length,forged=await post(`/api/v1/conversations/${a}/messages`,{requestId:randomUUID(),content:"猫",scope:"unbound:qq"});assert.equal(forged.status,400);assert.equal(calls.length,before);
  detach(flow,"current");const bad=await post(`/api/v1/conversations/${a}/messages`,{requestId:randomUUID(),content:"猫错误"});assert.equal(bad.status,500);assert.deepEqual(await bad.json(),{error:"CONTEXT_FLOW_INVALID",reason:"MISSING_REQUIRED_INPUT: assembler.current"});assert.equal(calls.length,before);

@@ -7,7 +7,6 @@ export type ContextRecord = {
   identityId:string|null; personId:string|null; spaceId:string|null;
   conversationType:string|null; admittedStatus:string; observedName?:string|null; currentName?:string|null; safeContent?:string;
 };
-export type ContextGrant={id:string;sourceId:string;targetId:string;createdAt:string;revokedAt:string|null};
 export const contextAlias=(conversationId:string,sender:string)=>`成员-${createHash("sha256").update(JSON.stringify([conversationId,sender])).digest("hex").slice(0,16)}`;
 
 export function redactContextText(content:string,secrets:(string|null|undefined)[]):string {

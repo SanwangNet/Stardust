@@ -10,7 +10,7 @@ import type { ExecutableFlow } from "./executable-flow.js";
 import { AgentOrchestrator, type AgentSource } from "./agent-orchestrator.js";
 import type { ContextModelObserver } from "./context-observability.js";
 
-type InternalTools = { searchHistory: (input: unknown, signal: AbortSignal) => HistoryResult[] | Promise<unknown>; scopedHistory?: boolean; activity: (event: Omit<ModelActivity, "requestId">) => void; allowTool?: (name: string) => boolean; allowInput?: (name: string, input: Readonly<ToolInput>) => boolean; targetRef?: string; executionFlow?: ExecutableFlow; maxPromptBytes?: number; modelObserver?:ContextModelObserver };
+type InternalTools = { searchHistory: (input: unknown, signal: AbortSignal) => HistoryResult[] | Promise<unknown>; scopedHistory?: boolean; activity: (event: Omit<ModelActivity, "requestId">) => void; allowTool?: (name: string) => boolean; allowInput?: (name: string, input: Readonly<ToolInput>) => boolean; targetRef?: string; executionFlow?: ExecutableFlow; maxPromptBytes?: number; maxStepBytes?: number; modelObserver?:ContextModelObserver };
 
 type CallView = { id: string; name: string; status: string; input?: ToolInput; approval?: ToolApproval; approvalStatus?: "pending" | "approved" | "denied" | "feedback" | "expired" | "cancelled" | "unavailable"; createdAt?: string; expiresAt?: string; result?: unknown };
 type Run = {
@@ -246,6 +246,7 @@ export class ToolRuns {
         limits: run.limits,
         signal: run.controller.signal,
         isWorking: () => run.status === "working",
+        maxBytes: run.internal?.maxStepBytes,
         modelObserver:run.internal?.modelObserver ? (bytes,error)=>run.internal!.modelObserver!(bytes,error,run.id) : undefined,
       }, {
         process: call => this.processTool(run, call),

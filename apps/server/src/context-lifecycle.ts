@@ -3,11 +3,31 @@ import type { DatabaseSync } from "node:sqlite";
 import type { ContextTriggerPolicy } from "./channel.js";
 import { bindBuiltInLibraryConversation } from "./context-library-bindings.js";
 
-export const CONTEXT_LIBRARY_SCHEMA = 16;
+export const CONTEXT_LIBRARY_SCHEMA = 17;
 export const CONTEXT_LIBRARY_SETTINGS_KEY = "context.library.v1";
 export const CONTEXT_STARCORE_DEFAULTS_KEY = "context.starcores.v1";
 export const CONTEXT_STARCORE_OVERRIDES_KEY = "context.starcore_overrides.v1";
+export const CORE_DEFAULT_ASSEMBLY_BUDGET_BYTES = 48_000;
 export const supportedContextSchema = (version: number) => version === CONTEXT_LIBRARY_SCHEMA;
+
+export function resolveAssemblyBudgetBytesFromDb(db: DatabaseSync, fallback = CORE_DEFAULT_ASSEMBLY_BUDGET_BYTES): number {
+  try {
+    const row = db.prepare("SELECT value FROM agent_settings WHERE key=?").get(CONTEXT_LIBRARY_SETTINGS_KEY);
+    if (row && typeof row.value === "string") {
+      const parsed = JSON.parse(row.value) as { assemblyBudgetBytes?: unknown };
+      if (
+        typeof parsed.assemblyBudgetBytes === "number" &&
+        Number.isSafeInteger(parsed.assemblyBudgetBytes) &&
+        parsed.assemblyBudgetBytes >= 1
+      ) {
+        return parsed.assemblyBudgetBytes;
+      }
+    }
+  } catch {
+    /* Fall back to Core default budget. */
+  }
+  return fallback;
+}
 
 export const ELIGIBLE_CONTEXT_RECORD_SQL = `((c.channel_id='web' AND c.scope_id='web:default' AND p.channel_id='web-chat' AND p.provenance_kind='web_local'
   AND (m.role='user' OR m.status='complete'))
@@ -824,9 +844,6 @@ export function installContextInfrastructure(db: DatabaseSync, bootstrap: boolea
     CREATE TABLE IF NOT EXISTS context_record_timing(message_id TEXT PRIMARY KEY REFERENCES context_records(message_id) ON DELETE CASCADE,admitted_at INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS context_archived_records(message_id TEXT PRIMARY KEY REFERENCES context_records(message_id) ON DELETE CASCADE,archived_at TEXT NOT NULL,reason TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS context_message_names(message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,name TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS context_grants(id TEXT PRIMARY KEY,source_id TEXT NOT NULL,target_id TEXT NOT NULL,created_at TEXT NOT NULL,revoked_at TEXT);
-    CREATE UNIQUE INDEX IF NOT EXISTS context_grants_active ON context_grants(target_id,source_id) WHERE revoked_at IS NULL;
-    CREATE TRIGGER IF NOT EXISTS context_grants_conversation_removed AFTER DELETE ON conversations BEGIN UPDATE context_grants SET revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE revoked_at IS NULL AND (source_id=OLD.id OR target_id=OLD.id); END;
     CREATE TABLE IF NOT EXISTS identity_name_history (
       identity_id TEXT NOT NULL REFERENCES identities(id) ON DELETE CASCADE, space_id TEXT NOT NULL DEFAULT '',
       name TEXT NOT NULL, observed_at TEXT NOT NULL, source TEXT NOT NULL,

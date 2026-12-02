@@ -510,13 +510,44 @@ function migrateQQSharedScopesToGroupScopes(db: DatabaseSync): void {
   }
 }
 
-/** One-time versioned migration from prior context schemas, retaining all raw history, people, episodes and grants. */
+function hasObsoleteContextGrants(db: DatabaseSync): boolean {
+  return Boolean(
+    db
+      .prepare(
+        "SELECT 1 FROM sqlite_master WHERE name IN ('context_grants','context_grants_active','context_grants_conversation_removed') LIMIT 1",
+      )
+      .get(),
+  );
+}
+
+function dropObsoleteContextGrants(db: DatabaseSync): void {
+  db.exec(`DROP TRIGGER IF EXISTS context_grants_conversation_removed;
+    DROP INDEX IF EXISTS context_grants_active;
+    DROP TABLE IF EXISTS context_grants;`);
+}
+
+function ensureAssemblyBudgetSetting(db: DatabaseSync): void {
+  const settingsRow = db.prepare("SELECT value FROM agent_settings WHERE key=?").get(CONTEXT_LIBRARY_SETTINGS_KEY);
+  if (!settingsRow || typeof settingsRow.value !== "string") return;
+  try {
+    const parsed = JSON.parse(settingsRow.value) as Record<string, unknown>;
+    if (typeof parsed.assemblyBudgetBytes !== "number") {
+      parsed.assemblyBudgetBytes = 48000;
+      db.prepare("UPDATE agent_settings SET value=? WHERE key=?").run(JSON.stringify(parsed), CONTEXT_LIBRARY_SETTINGS_KEY);
+    }
+  } catch {
+    /* Retain existing settings payload when malformed. */
+  }
+}
+
+/** One-time versioned migration from prior context schemas, retaining all raw history, people, episodes and scopes. */
 export function migrateContextLibrary(db: DatabaseSync): void {
   const currentVersion = Number(db.prepare("PRAGMA user_version").get()?.user_version);
   if (
     currentVersion === CONTEXT_LIBRARY_SCHEMA &&
     db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='context_library_attempts'").get() &&
     hasAllSchema16Columns(db) &&
+    !hasObsoleteContextGrants(db) &&
     !db.prepare("SELECT 1 FROM context_scopes WHERE channel_id='web' AND mode<>'channel'").get()
   ) {
     return;
@@ -533,12 +564,14 @@ export function migrateContextLibrary(db: DatabaseSync): void {
         ensureAttemptDiagnosticColumns(db);
       }
       ensureScopeSchema16Columns(db);
+      dropObsoleteContextGrants(db);
+      ensureAssemblyBudgetSetting(db);
       consolidateChannelScopes(db, ["web"]);
       db.exec("COMMIT");
       return;
     }
 
-    if (version === 14 || version === 15) {
+    if (version === 14 || version === 15 || version === 16) {
       const now = new Date().toISOString();
       consolidateChannelScopes(db, ["web"]);
 
@@ -610,7 +643,11 @@ export function migrateContextLibrary(db: DatabaseSync): void {
       if (version === 14) {
         convergeArchivedAndWindowRecords(db);
       }
-      migrateQQSharedScopesToGroupScopes(db);
+      if (version === 14 || version === 15) {
+        migrateQQSharedScopesToGroupScopes(db);
+      }
+      dropObsoleteContextGrants(db);
+      ensureAssemblyBudgetSetting(db);
 
       db.exec(`PRAGMA user_version=${CONTEXT_LIBRARY_SCHEMA}; COMMIT`);
       return;
@@ -628,6 +665,7 @@ export function migrateContextLibrary(db: DatabaseSync): void {
       DROP TABLE IF EXISTS context_blocks;
       DROP TABLE IF EXISTS context_jobs;
       DROP TABLE IF EXISTS context_compression_service;`);
+    dropObsoleteContextGrants(db);
     installContextLibraryTables(db);
     db.exec(`CREATE TABLE context_library_service (
       id INTEGER PRIMARY KEY CHECK(id=1),state TEXT NOT NULL,category TEXT NOT NULL,
@@ -641,6 +679,7 @@ export function migrateContextLibrary(db: DatabaseSync): void {
       capacity: 50,
       triggerRatio: 80,
       organizeThreshold: 16000,
+      assemblyBudgetBytes: 48000,
       autoOrganize: true,
       planning: prior.planning ?? null,
     };
