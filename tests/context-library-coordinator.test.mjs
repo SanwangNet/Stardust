@@ -113,7 +113,7 @@ test("later source batches update the same episode, QQ conversations share chann
   assert.equal(db.prepare("SELECT count(*) AS n FROM context_library_sources WHERE entry_id=? AND version=2").get(first.id).n,4);
   const other={...qq(5),identityAccountId:"other-bot"};recordQQ(db,other);
   const otherScope=db.prepare("SELECT scope_id AS id FROM context_scope_conversations WHERE conversation_id=?").get(qqKeys(other).conversationId).id;
-  assert.equal(otherScope,scopeId);
+  assert.notEqual(otherScope,scopeId);
   // Core retains Context Scope extension capability for future starcores declaring subdivided strategies.
   db.prepare("INSERT INTO conversations(id,title,source,created_at,updated_at,starcore_id,channel_id,scope_id) VALUES('ext-c1','扩展会话','ext-ch','2026-01-01','2026-01-01','ext-sc','ext-ch','ext-c1')").run();
   db.prepare("INSERT INTO conversations(id,title,source,created_at,updated_at,starcore_id,channel_id,scope_id) VALUES('ext-c2','扩展会话2','ext-ch','2026-01-01','2026-01-01','ext-sc','ext-ch','ext-c2')").run();
@@ -222,7 +222,7 @@ test("invalidated records in a shared scope do not inflate counts or starve elig
   assert.deepEqual(store.library.entrySources(store.library.entriesForConversation(first.id)[0].id).map(row=>[row.role,row.content]),[["assistant","确认回复"]]);
 });
 
-test("QQ groups and private chats share channel short-term capacity without cross-conversation leakage",async t=>{
+test("QQ groups get independent scopes while private chats use QQ default scope without cross-conversation leakage",async t=>{
   const inputs=[];
   const store=new ConversationService({chatContext:async()=>"收到",compressContext:async(_id,_prompt,xml)=>{
     inputs.push(xml);
@@ -232,17 +232,19 @@ test("QQ groups and private chats share channel short-term capacity without cros
   }},":memory:");
   t.after(()=>store.close());
   store.library.configure({...store.library.settings(),modelId:"mock",capacity:2,autoOrganize:false});
-  const groupMsg={channelId:"qq-bot",identityAccountId:"bot",conversationType:"group",conversationId:"room-a",senderId:"u1",messageId:"gm1",timestamp:"2026-01-01T00:00:00Z",content:`研发群消息：${"详细里程碑与接口联调方案说明。".repeat(8)}`};
-  const privMsg={channelId:"qq-bot",identityAccountId:"bot",conversationType:"private",conversationId:"user-b",senderId:"u2",messageId:"pm1",timestamp:"2026-01-01T00:00:01Z",content:"私聊消息"};
-  store.recordQQ(groupMsg);
+  const nowIso=new Date().toISOString();
+  const groupMsg={channelId:"qq-bot",identityAccountId:"bot",conversationType:"group",conversationId:"room-a",senderId:"u1",messageId:"gm1",timestamp:nowIso,content:`研发群消息：${"详细里程碑与接口联调方案说明。".repeat(8)}`};
+  const privMsg={channelId:"qq-bot",identityAccountId:"bot",conversationType:"private",conversationId:"user-b",senderId:"u2",messageId:"pm1",timestamp:nowIso,content:"私聊消息"};
+  store.recordQQ(groupMsg,"研发群回复");
   store.recordQQ(privMsg);
   const qqChannel=store.library.overview().channels.find(c=>c.channelId==="qq-bot");
-  assert.equal(qqChannel.shortCount,2);
-  assert.equal(qqChannel.capacity,2);
+  assert.equal(qqChannel.scopes.length,2);
+  assert.equal(qqChannel.shortCount,3);
+  assert.equal(qqChannel.capacity,4);
   store.startContext();
   const groupConvId=qqKeys(groupMsg).conversationId,privConvId=qqKeys(privMsg).conversationId;
   await until(()=>store.library.entriesForConversation(groupConvId).length===1);
-  // Synthesizing the oldest 1 record drops channel shortCount to 1 (< capacity 2), keeping privMsg in active short-term context!
+  // Group scope synthesized its 2 records, while QQ default scope retains privMsg untouched!
   assert.equal(store.library.overview().channels.find(c=>c.channelId==="qq-bot").shortCount,1);
   assert.equal(store.library.records(privConvId).length,1);
   const groupPrepared=await store.context.forQQ({...groupMsg,messageId:"gm2",content:"后续提问"}).prepare();

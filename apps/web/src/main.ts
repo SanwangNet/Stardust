@@ -1833,6 +1833,7 @@ function extensionIcon(kind: string): SVGSVGElement {
     capabilities: ["M3 12h4l2.5-6 5 12 2.5-6H21"],
     tools: ["M4 8h6V5h4v3h6v8h-6v3h-4v-3H4z", "M9 12h6"],
     skills: ["M4 5h7v6H4zM13 5h7v6h-7zM4 13h7v6H4z", "M16.5 14v4M14.5 16h4"],
+    "context-scopes": ["M4 6h16v5H4zM4 13h10v5H4z", "M17 13.5v4M15 15.5h4"],
     "web-prompt": ["M5 4h14v16H5z", "M8 9h8M8 13h8M8 17h5"],
   };
   const icon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
@@ -2159,8 +2160,506 @@ function webToolsPage(): HTMLElement {
   window.addEventListener("stardust-channel-tools-changed", () => { void load(); });
   return container;
 }
+type StarcoreTriggerPolicy = { type: "ratio" | "count"; value: number };
+type StarcoreContextSettingView = {
+  channelId: string;
+  starcoreId: string;
+  name: string;
+  defaultCapacity: number;
+  defaultTrigger: StarcoreTriggerPolicy;
+  defaultOrganizeThreshold: number;
+  effectivePolicy: {
+    capacity: number;
+    trigger: StarcoreTriggerPolicy;
+    triggerCount: number;
+    organizeThreshold: number;
+    autoOrganize: boolean;
+    sources: { capacity: string; trigger: string; organizeThreshold: string };
+  };
+  starcoreDefaults: {
+    capacity: number;
+    trigger: StarcoreTriggerPolicy;
+    organizeThreshold: number;
+  };
+  capacityOverride: number | null;
+  triggerOverride: StarcoreTriggerPolicy | null;
+  organizeThresholdOverride: number | null;
+  autoOrganizeOverride: boolean | null;
+};
+type StarcoreScopeView = {
+  id: string;
+  mode: string;
+  kind: string;
+  title: string;
+  channelId: string;
+  starcoreId: string;
+  shortCount: number;
+  capacity: number;
+  trigger: StarcoreTriggerPolicy;
+  triggerRatio: number;
+  triggerCount: number;
+  longBytes: number;
+  entryCount: number;
+  organizeThreshold: number;
+  autoOrganize: boolean;
+  longTermPaused?: boolean;
+  stateReason?: string | null;
+  sources: { capacity: string; trigger: string; organizeThreshold: string };
+  inherited: {
+    capacity: number;
+    trigger: StarcoreTriggerPolicy;
+    triggerCount: number;
+    organizeThreshold: number;
+    autoOrganize: boolean;
+  };
+  overrides: {
+    capacity: number | null;
+    trigger: StarcoreTriggerPolicy | null;
+    organizeThreshold: number | null;
+    autoOrganize: boolean | null;
+  };
+};
+type StarcoreContextOverview = {
+  starcoreSettings?: StarcoreContextSettingView[];
+  channelSettings?: StarcoreContextSettingView[];
+  scopes: StarcoreScopeView[];
+};
+
+const policySourceText: Record<string, string> = {
+  scope_user: "域自定义覆盖",
+  starcore_user: "星核级覆盖",
+  global_user: "全局用户设置",
+  scope_declared: "星核声明域默认",
+  starcore_declared: "星核默认策略",
+  core: "Core 回退默认",
+};
+
+function formatStarcoreTrigger(trigger: StarcoreTriggerPolicy, triggerCount?: number): string {
+  const base = trigger.type === "count" ? `固定 ${trigger.value} 条` : `比例 ${trigger.value}%`;
+  return triggerCount !== undefined ? `${base}（第 ${triggerCount} 条触发）` : base;
+}
+
+async function contextPolicyApi<T>(url: string, method = "GET", body?: unknown): Promise<T> {
+  const response = await fetch(url, {
+    method,
+    cache: "no-store",
+    ...(body === undefined ? {} : { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }),
+  });
+  const payload = (await response.json()) as T & { error?: string; message?: string };
+  if (!response.ok) {
+    throw new Error(payload.message || payload.error || "设置保存失败，请检查输入参数。");
+  }
+  return payload;
+}
+
+function contextScopesPage(item: ExtensionView): HTMLElement {
+  const stack = document.createElement("div");
+  stack.className = "sd-panel-stack";
+  stack.dataset.starcoreContextPage = item.id;
+
+  const defaultSection = createPanelSection(
+    "01 / DEFAULT POLICY",
+    `${item.name} 默认上下文策略`,
+    "配置此星核所有上下文域默认继承的短期容量、综合触发方式与长期容量实验阈值；与全局上下文设置共用同一 Core 策略引擎。",
+    true,
+  );
+  const policySummary = document.createElement("p");
+  policySummary.className = "sd-scope-card-summary";
+  policySummary.textContent = "正在读取默认上下文策略…";
+
+  const defaultForm = document.createElement("form");
+  defaultForm.className = "extension-form context-scope-form";
+  defaultForm.dataset.role = "starcore-default-policy-form";
+
+  const defaultGrid = document.createElement("div");
+  defaultGrid.className = "sd-scope-form-grid";
+
+  const makeField = (labelText: string, control: HTMLElement, id: string): HTMLElement => {
+    const wrap = document.createElement("div");
+    wrap.className = "context-field";
+    const lbl = document.createElement("label");
+    lbl.htmlFor = id;
+    lbl.textContent = labelText;
+    control.id = id;
+    wrap.append(lbl, control);
+    return wrap;
+  };
+
+  const defCapInput = document.createElement("input");
+  defCapInput.type = "number";
+  defCapInput.min = "1";
+  defCapInput.max = "200";
+  defCapInput.dataset.starcoreField = "capacity";
+
+  const defTrigMode = document.createElement("select");
+  defTrigMode.dataset.starcoreField = "triggerMode";
+
+  const defTrigVal = document.createElement("input");
+  defTrigVal.type = "number";
+  defTrigVal.min = "1";
+  defTrigVal.max = "100";
+  defTrigVal.step = "1";
+  defTrigVal.dataset.starcoreField = "triggerValue";
+
+  const defThreshInput = document.createElement("input");
+  defThreshInput.type = "number";
+  defThreshInput.min = "1";
+  defThreshInput.max = "10000000";
+  defThreshInput.dataset.starcoreField = "organizeThreshold";
+
+  defTrigMode.addEventListener("change", () => {
+    defTrigVal.max = defTrigMode.value === "count" ? "200" : "100";
+    if (defTrigMode.value === "inherit") defTrigVal.value = "";
+  });
+
+  defaultGrid.append(
+    makeField("短期容量覆盖（1–200 条）", defCapInput, `sc-def-cap-${item.id}`),
+    makeField("综合触发方式", defTrigMode, `sc-def-trig-mode-${item.id}`),
+    makeField("综合触发值", defTrigVal, `sc-def-trig-val-${item.id}`),
+    makeField("长期容量实验阈值（字节）", defThreshInput, `sc-def-thresh-${item.id}`),
+  );
+
+  const defaultActions = document.createElement("div");
+  defaultActions.className = "extension-actions";
+  const saveDefaultBtn = document.createElement("button");
+  saveDefaultBtn.type = "submit";
+  saveDefaultBtn.className = "setup-primary";
+  saveDefaultBtn.textContent = "保存默认策略";
+  const resetDefaultBtn = extensionButton("恢复继承的默认策略");
+  const reloadBtn = extensionButton("刷新域列表");
+  defaultActions.append(saveDefaultBtn, resetDefaultBtn, reloadBtn);
+
+  const defaultFeedback = document.createElement("p");
+  defaultFeedback.className = "starcore-feedback";
+  defaultFeedback.setAttribute("role", "status");
+
+  defaultForm.append(defaultGrid, defaultActions, defaultFeedback);
+  defaultSection.body.append(policySummary, defaultForm);
+
+  const scopesSection = createPanelSection(
+    "02 / CONTEXT SCOPES",
+    "已创建的上下文域",
+    item.id === "qq-bot"
+      ? "每个 QQ 群聊按 Bot 实例与群稳定标识拥有独立上下文域，私聊共用默认域；群改名不改变域身份，各域可单独覆盖策略或恢复默认。"
+      : "查看并调整此星核下已创建的上下文域策略。",
+    true,
+  );
+  const scopesList = document.createElement("div");
+  scopesList.className = "sd-scope-settings-list";
+  scopesSection.body.append(scopesList);
+
+  stack.append(defaultSection.section, scopesSection.section);
+
+  const notifyGlobal = () => {
+    window.dispatchEvent(new CustomEvent("stardust-context-updated"));
+  };
+
+  const renderScopeCard = (scope: StarcoreScopeView): HTMLElement => {
+    const card = document.createElement("article");
+    card.className = "sd-scope-card";
+    card.dataset.scopeId = scope.id;
+
+    const head = document.createElement("div");
+    head.className = "sd-scope-card-head";
+    const titleGroup = document.createElement("div");
+    titleGroup.className = "sd-scope-card-title";
+    const h3 = document.createElement("h3");
+    h3.textContent = scope.title;
+    const hasOverride =
+      scope.overrides.capacity !== null ||
+      scope.overrides.trigger !== null ||
+      scope.overrides.organizeThreshold !== null ||
+      scope.overrides.autoOrganize !== null;
+    const srcSpan = document.createElement("span");
+    srcSpan.className = "sd-scope-card-source";
+    srcSpan.textContent = hasOverride
+      ? "当前使用域级自定义覆盖"
+      : `继承策略（${policySourceText[scope.sources.capacity] ?? "默认"}）`;
+    titleGroup.append(h3, srcSpan);
+
+    const statusSpec: StatusSpec =
+      scope.stateReason === "FAILED"
+        ? { tone: "error", label: "综合异常", detail: scope.longTermPaused ? "已暂停该域长期读取" : undefined }
+        : scope.stateReason === "SYNTHESIZING"
+          ? { tone: "pending", label: "正在综合" }
+          : scope.stateReason === "ORGANIZING"
+            ? { tone: "pending", label: "正在整理" }
+            : scope.stateReason === "QUEUED"
+              ? { tone: "pending", label: "排队等待" }
+              : { tone: "connected", label: "正常" };
+    const badge = createStatusBadge(statusSpec);
+    head.append(titleGroup, badge.element);
+
+    const summary = document.createElement("p");
+    summary.className = "sd-scope-card-summary";
+    summary.textContent = `短期占用 ${scope.shortCount} / ${scope.capacity} 条 · 触发 ${formatStarcoreTrigger(scope.trigger, scope.triggerCount)} · 长期内容 ${scope.longBytes.toLocaleString()} B / 阈值 ${scope.organizeThreshold.toLocaleString()} B`;
+
+    const bar = document.createElement("div");
+    bar.className = "context-scope-bar";
+    bar.setAttribute("aria-hidden", "true");
+    const max = Math.max(scope.shortCount, scope.capacity, 1);
+    const fill = document.createElement("span");
+    fill.className = "context-geo-fill";
+    fill.style.width = `${scope.shortCount > 0 ? (Math.min(scope.shortCount, scope.capacity) / max) * 100 : 0}%`;
+    if (scope.shortCount === 0) fill.style.opacity = "0";
+    const trig = document.createElement("span");
+    trig.className = "context-geo-trigger";
+    trig.style.left = `${Math.min(100, (Math.min(scope.triggerCount, max) / max) * 100)}%`;
+    bar.append(fill, trig);
+
+    const form = document.createElement("form");
+    form.className = "extension-form context-scope-form";
+    const grid = document.createElement("div");
+    grid.className = "sd-scope-form-grid";
+
+    const capInput = document.createElement("input");
+    capInput.type = "number";
+    capInput.min = "1";
+    capInput.max = "200";
+    capInput.name = "capacity";
+    capInput.placeholder = `继承 ${scope.inherited.capacity} 条`;
+    capInput.value = scope.overrides.capacity === null ? "" : String(scope.overrides.capacity);
+
+    const trigMode = document.createElement("select");
+    trigMode.name = "triggerMode";
+    const inhTrigDesc = scope.inherited.trigger.type === "count" ? `${scope.inherited.trigger.value} 条` : `${scope.inherited.trigger.value}%`;
+    trigMode.append(
+      new Option(`继承默认（${inhTrigDesc}）`, "inherit"),
+      new Option("百分比模式（ratio）", "ratio"),
+      new Option("固定条目模式（count）", "count"),
+    );
+    trigMode.value = scope.overrides.trigger ? scope.overrides.trigger.type : "inherit";
+
+    const trigVal = document.createElement("input");
+    trigVal.type = "number";
+    trigVal.min = "1";
+    trigVal.max = trigMode.value === "count" ? "200" : "100";
+    trigVal.step = "1";
+    trigVal.name = "triggerValue";
+    trigVal.placeholder = `继承 ${inhTrigDesc}`;
+    trigVal.value = scope.overrides.trigger ? String(scope.overrides.trigger.value) : "";
+
+    trigMode.addEventListener("change", () => {
+      trigVal.max = trigMode.value === "count" ? "200" : "100";
+      if (trigMode.value === "inherit") trigVal.value = "";
+    });
+
+    const threshInput = document.createElement("input");
+    threshInput.type = "number";
+    threshInput.min = "1";
+    threshInput.max = "10000000";
+    threshInput.name = "organizeThreshold";
+    threshInput.placeholder = `继承 ${scope.inherited.organizeThreshold} B`;
+    threshInput.value = scope.overrides.organizeThreshold === null ? "" : String(scope.overrides.organizeThreshold);
+
+    grid.append(
+      makeField("短期容量（条）", capInput, `scope-cap-${scope.id}`),
+      makeField("综合触发方式", trigMode, `scope-trig-mode-${scope.id}`),
+      makeField("综合触发值", trigVal, `scope-trig-val-${scope.id}`),
+      makeField("长期容量阈值（字节）", threshInput, `scope-thresh-${scope.id}`),
+    );
+
+    const actions = document.createElement("div");
+    actions.className = "extension-actions";
+    const saveBtn = document.createElement("button");
+    saveBtn.type = "submit";
+    saveBtn.className = "setup-primary";
+    saveBtn.textContent = "保存此域设置";
+    const resetBtn = extensionButton("恢复继承的默认策略");
+    actions.append(saveBtn, resetBtn);
+
+    const feedback = document.createElement("p");
+    feedback.className = "starcore-feedback";
+    feedback.setAttribute("role", "status");
+
+    form.addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      const rawCap = capInput.value.trim();
+      const rawTrig = trigVal.value.trim();
+      const rawThresh = threshInput.value.trim();
+      let triggerPayload: StarcoreTriggerPolicy | null;
+      if (trigMode.value === "inherit" && !rawTrig) {
+        triggerPayload = null;
+      } else if (!rawTrig) {
+        feedback.textContent = "选择自定义触发方式时请填写触发值，或切换为“继承默认”。";
+        return;
+      } else {
+        const effectiveType: "ratio" | "count" = trigMode.value === "count" ? "count" : "ratio";
+        triggerPayload = { type: effectiveType, value: Number(rawTrig) };
+      }
+
+      saveBtn.disabled = true;
+      void contextPolicyApi(`/api/v1/context/scopes/${encodeURIComponent(scope.id)}/settings`, "PUT", {
+        capacity: rawCap ? Number(rawCap) : null,
+        trigger: triggerPayload,
+        organizeThreshold: rawThresh ? Number(rawThresh) : null,
+      })
+        .then(async () => {
+          await load();
+          notifyGlobal();
+        })
+        .catch((err: unknown) => {
+          feedback.textContent = err instanceof Error ? err.message : "保存失败。";
+        })
+        .finally(() => {
+          saveBtn.disabled = false;
+        });
+    });
+
+    resetBtn.addEventListener("click", () => {
+      resetBtn.disabled = true;
+      void contextPolicyApi(`/api/v1/context/scopes/${encodeURIComponent(scope.id)}/settings`, "PUT", {
+        capacity: null,
+        trigger: null,
+        organizeThreshold: null,
+        autoOrganize: null,
+      })
+        .then(async () => {
+          await load();
+          notifyGlobal();
+        })
+        .catch((err: unknown) => {
+          feedback.textContent = err instanceof Error ? err.message : "恢复默认策略失败。";
+        })
+        .finally(() => {
+          resetBtn.disabled = false;
+        });
+    });
+
+    form.append(grid, actions, feedback);
+    card.append(head, summary, bar, form);
+    return card;
+  };
+
+  const load = async () => {
+    try {
+      const overview = await contextPolicyApi<StarcoreContextOverview>("/api/v1/context");
+      const list = overview.starcoreSettings ?? overview.channelSettings ?? [];
+      const scSetting = list.find((s) => s.starcoreId === item.id || s.channelId === item.id);
+      if (scSetting) {
+        const eff = scSetting.effectivePolicy;
+        const srcText = policySourceText[eff.sources.capacity] ?? "默认";
+        policySummary.textContent = `当前默认策略：短期容量 ${eff.capacity} 条 · 触发 ${formatStarcoreTrigger(eff.trigger, eff.triggerCount)} · 长期实验阈值 ${eff.organizeThreshold.toLocaleString()} B（来源：${srcText}）`;
+        defCapInput.placeholder = `继承 ${scSetting.defaultCapacity} 条（留空继承）`;
+        defCapInput.value = scSetting.capacityOverride === null ? "" : String(scSetting.capacityOverride);
+
+        const inhTrig = scSetting.defaultTrigger ?? { type: "ratio", value: 80 };
+        const inhTrigLabel = inhTrig.type === "count" ? `${inhTrig.value} 条` : `${inhTrig.value}%`;
+        defTrigMode.replaceChildren(
+          new Option(`继承默认（${inhTrigLabel}）`, "inherit"),
+          new Option("百分比模式（ratio）", "ratio"),
+          new Option("固定条目模式（count）", "count"),
+        );
+        defTrigMode.value = scSetting.triggerOverride ? scSetting.triggerOverride.type : "inherit";
+        defTrigVal.max = defTrigMode.value === "count" ? "200" : "100";
+        defTrigVal.placeholder = `继承 ${inhTrigLabel}（留空继承）`;
+        defTrigVal.value = scSetting.triggerOverride ? String(scSetting.triggerOverride.value) : "";
+
+        defThreshInput.placeholder = `继承 ${scSetting.defaultOrganizeThreshold} B（留空继承）`;
+        defThreshInput.value = scSetting.organizeThresholdOverride === null ? "" : String(scSetting.organizeThresholdOverride);
+      }
+
+      const memberScopes = overview.scopes
+        .filter((s) => s.starcoreId === item.id || s.channelId === item.id)
+        .sort((a, b) => (a.mode === "channel" ? 0 : 1) - (b.mode === "channel" ? 0 : 1) || a.title.localeCompare(b.title));
+      scopesList.replaceChildren();
+      if (!memberScopes.length) {
+        const empty = document.createElement("div");
+        empty.className = "sd-empty-bay";
+        empty.textContent =
+          item.id === "qq-bot"
+            ? "尚未创建群聊或私聊上下文域；首次收到可信群聊消息时将自动创建独立群聊域并继承上方默认策略。"
+            : "当前尚未创建任何上下文域。";
+        scopesList.append(empty);
+      } else {
+        for (const scope of memberScopes) {
+          scopesList.append(renderScopeCard(scope));
+        }
+      }
+    } catch {
+      defaultFeedback.textContent = "无法读取上下文域配置，请检查服务连接。";
+    }
+  };
+
+  defaultForm.addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    const rawCap = defCapInput.value.trim();
+    const rawTrig = defTrigVal.value.trim();
+    const rawThresh = defThreshInput.value.trim();
+    let triggerPayload: StarcoreTriggerPolicy | null;
+    if (defTrigMode.value === "inherit" && !rawTrig) {
+      triggerPayload = null;
+    } else if (!rawTrig) {
+      defaultFeedback.textContent = "选择自定义触发方式时请填写触发值，或切换为“继承默认”。";
+      return;
+    } else {
+      const effectiveType: "ratio" | "count" = defTrigMode.value === "count" ? "count" : "ratio";
+      triggerPayload = { type: effectiveType, value: Number(rawTrig) };
+    }
+
+    saveDefaultBtn.disabled = true;
+    defaultFeedback.textContent = "";
+    void contextPolicyApi(`/api/v1/context/starcores/${encodeURIComponent(item.id)}/settings`, "PUT", {
+      capacity: rawCap ? Number(rawCap) : null,
+      trigger: triggerPayload,
+      organizeThreshold: rawThresh ? Number(rawThresh) : null,
+    })
+      .then(async () => {
+        await load();
+        defaultFeedback.textContent = "已保存默认上下文策略。";
+        notifyGlobal();
+      })
+      .catch((err: unknown) => {
+        defaultFeedback.textContent = err instanceof Error ? err.message : "保存失败。";
+      })
+      .finally(() => {
+        saveDefaultBtn.disabled = false;
+      });
+  });
+
+  resetDefaultBtn.addEventListener("click", () => {
+    resetDefaultBtn.disabled = true;
+    defaultFeedback.textContent = "";
+    void contextPolicyApi(`/api/v1/context/starcores/${encodeURIComponent(item.id)}/settings`, "PUT", {
+      capacity: null,
+      trigger: null,
+      organizeThreshold: null,
+      autoOrganize: null,
+    })
+      .then(async () => {
+        await load();
+        defaultFeedback.textContent = "已恢复继承的默认策略。";
+        notifyGlobal();
+      })
+      .catch((err: unknown) => {
+        defaultFeedback.textContent = err instanceof Error ? err.message : "恢复默认策略失败。";
+      })
+      .finally(() => {
+        resetDefaultBtn.disabled = false;
+      });
+  });
+
+  reloadBtn.addEventListener("click", () => {
+    defaultFeedback.textContent = "";
+    void load();
+  });
+
+  const targetHash = `#${extensionPath(item.id)}/context-scopes`;
+  window.addEventListener("hashchange", () => {
+    if (location.hash === targetHash) void load();
+  });
+  window.addEventListener("stardust-context-updated", () => {
+    void load();
+  });
+  queueMicrotask(() => {
+    void load();
+  });
+  return stack;
+}
+
 const extensionPageFactories: Record<string, (item: ExtensionView, ui: ExtensionUI) => HTMLElement> = {
   config: configPage,
+  "context-scopes": (item) => contextScopesPage(item),
   "qq-capabilities": (item) => buildQQCapabilityTests(item.id),
   tools: toolsPage,
   skills: (item) => skillsPage(item),
@@ -2171,6 +2670,7 @@ const extensionPageFactories: Record<string, (item: ExtensionView, ui: Extension
 function subsystemCategoryLabel(pageKind: string): string {
   const map: Record<string, string> = {
     config: "CREDENTIALS & STATE",
+    "context-scopes": "CONTEXT SCOPES",
     "qq-capabilities": "PROTOCOL DIAGNOSTICS",
     tools: "TOOL CAPABILITIES",
     skills: "SKILL MODULES",
@@ -2185,6 +2685,9 @@ function subsystemLiveSummary(item: ExtensionView, pageKind: string): string {
     if (!item.fields.length) return item.enabled ? "运行中" : "已停用";
     const configured = item.fields.filter((f) => f.configured).length;
     return `凭据 ${configured}/${item.fields.length} 已配置`;
+  }
+  if (pageKind === "context-scopes") {
+    return item.id === "qq-bot" ? "群聊独立域 · 策略继承" : "上下文域策略";
   }
   if (pageKind === "qq-capabilities") return item.state === "connected" ? "网关在线 · 12 项测试" : "需连接网关 · 12 项测试";
   if (pageKind === "tools") {

@@ -158,19 +158,29 @@
                     </div>
 
                     <div class="context-form-section">
-                      <h3>容量、触发比例与长期整理</h3>
-                      <div class="context-field-grid is-three">
+                      <div class="context-form-section-head">
+                        <h3>全局默认容量、触发方式与长期整理</h3>
+                        <button id="context-reset-global-defaults" class="context-text-btn" type="button">恢复默认策略</button>
+                      </div>
+                      <div class="context-field-grid is-two">
                         <div class="context-field">
                           <label for="context-capacity">默认短期容量（1–200 条）</label>
                           <input id="context-capacity" name="capacity" type="number" min="1" max="200" required>
                         </div>
                         <div class="context-field">
-                          <label for="context-trigger-ratio">综合触发比例（1–100%）</label>
-                          <input id="context-trigger-ratio" name="triggerRatio" type="number" min="1" max="100" step="1" value="80" required>
-                        </div>
-                        <div class="context-field">
                           <label for="context-organize-threshold">默认长期容量阈值（字节）</label>
                           <input id="context-organize-threshold" name="organizeThreshold" type="number" min="1" max="10000000" required>
+                        </div>
+                        <div class="context-field">
+                          <label for="context-trigger-mode">默认综合触发方式</label>
+                          <select id="context-trigger-mode" name="triggerMode">
+                            <option value="ratio">百分比模式（ratio）</option>
+                            <option value="count">固定条目模式（count）</option>
+                          </select>
+                        </div>
+                        <div class="context-field">
+                          <label id="context-trigger-ratio-label" for="context-trigger-ratio">综合触发值（1–100%）</label>
+                          <input id="context-trigger-ratio" name="triggerRatio" type="number" min="1" max="200" step="1" value="80" required>
                         </div>
                       </div>
                       <div id="context-channel-capacities" class="context-channel-overrides"></div>

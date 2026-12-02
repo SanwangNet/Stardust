@@ -4,7 +4,7 @@ import { isAbsolute, join, relative } from "node:path";
 import { parseEnv } from "node:util";
 import { createEnvLoader, projectConfigRoot } from "./env.js";
 import { ModelError, modelService, type ModelService } from "./model.js";
-import type { CapabilityDescriptor, CapabilityPolicy, CapabilityTestInput, ChannelInstance, ChannelMessage, ChannelDeliver, ChannelResponse, ChannelObservation, ExtensionPackage, ExtensionStatus, ToolDefinition, ToolHost, MessageTarget, ChannelSendResult, ToolInput, ToolResult } from "./channel.js";
+import type { CapabilityDescriptor, CapabilityPolicy, CapabilityTestInput, ChannelInstance, ChannelMessage, ChannelDeliver, ChannelResponse, ChannelObservation, ContextScopeHandle, ContextScopeRequest, ExtensionPackage, ExtensionStatus, ToolDefinition, ToolHost, MessageTarget, ChannelSendResult, ToolInput, ToolResult } from "./channel.js";
 import { logger, type LogService } from "./logger.js";
 import { WEB_STARCORE_ID } from "./agent-core.js";
 import { qqInputDeclaration, resolveStarcoreInterfaces, StarcoreFlowRegistry, validateStarcoreFlow } from "./starcore-flow.js";
@@ -30,6 +30,13 @@ export class ExtensionManager {
   private closed = false;
   private channelChat?: (message: ChannelMessage, signal: AbortSignal, deliver?: ChannelDeliver) => Promise<ChannelResponse>;
   private channelContextObservation?: (message: ChannelMessage, signal: AbortSignal) => Promise<void>;
+  private channelContextScope?: (
+    starcoreId: string,
+    channelId: string,
+    instanceId: string | undefined,
+    request: ContextScopeRequest,
+    signal?: AbortSignal,
+  ) => Promise<ContextScopeHandle>;
   private channelObserver?: (observation: ChannelObservation, signal: AbortSignal) => void;
   constructor(private readonly root = projectConfigRoot, private readonly model: Pick<ModelService, "chat"> = modelService, packages: ExtensionPackage[] = [], private readonly logs: LogService = logger, bindings: readonly SkillBinding[] = []) {
     if (!isAbsolute(root)) throw new Error("INVALID_ROOT");
@@ -243,6 +250,7 @@ export class ExtensionManager {
         name: ctx?.displayName ?? manifest.name,
         scopeStrategy: ctx?.scopeStrategy ?? ("channel" as const),
         ...(typeof ctx?.shortTermCapacity === "number" ? { shortTermCapacity: ctx.shortTermCapacity } : {}),
+        ...(ctx?.synthesisTrigger ? { synthesisTrigger: ctx.synthesisTrigger } : {}),
         ...(typeof ctx?.synthesisTriggerRatio === "number" ? { synthesisTriggerRatio: ctx.synthesisTriggerRatio } : {}),
         ...(typeof ctx?.longTermCapacity === "number" ? { longTermCapacity: ctx.longTermCapacity } : {}),
         installed: Boolean(manifest.builtin === true || manifest.id === WEB_STARCORE_ID || isInstalled(entry)),
@@ -280,6 +288,17 @@ export class ExtensionManager {
   channelEnabled(id: string): boolean { const item = this.item(id); const entry = this.readInstalled()[id]; return item.manifest.type === "channel" && isInstalled(entry) && Boolean(entry?.enabled); }
   setChannelChat(handler: (message: ChannelMessage, signal: AbortSignal, deliver?: ChannelDeliver) => Promise<ChannelResponse>): void { this.channelChat = handler; }
   setChannelContextObservation(handler: (message: ChannelMessage, signal: AbortSignal) => Promise<void>): void { this.channelContextObservation = handler; }
+  setChannelContextScope(
+    handler: (
+      starcoreId: string,
+      channelId: string,
+      instanceId: string | undefined,
+      request: ContextScopeRequest,
+      signal?: AbortSignal,
+    ) => Promise<ContextScopeHandle>,
+  ): void {
+    this.channelContextScope = handler;
+  }
   setChannelObserver(handler: (observation: ChannelObservation, signal: AbortSignal) => void): void { this.channelObserver = handler; }
   toolSignal(name: string): AbortSignal | undefined {
     const item = this.ownerOfTool(name);
@@ -458,6 +477,22 @@ export class ExtensionManager {
         } },
         log: (level, message, details) => { if (this.runtimes.get(id) === runtime && !controller.signal.aborted) this.logs.write(level, id, message, details, item.manifest.fields.filter((field) => field.sensitive).map((field) => config[field.key] ?? "")); },
         reportError: (code) => { if (this.runtimes.get(id) === runtime && !controller.signal.aborted) runtime.error = code === "MODEL_FAILED" ? runtime.error ?? "模型请求失败，请检查模型配置和服务状态。" : "渠道发送失败，请检查平台权限和连接状态。"; },
+        ...(item.manifest.type === "channel" && this.channelContextScope
+          ? {
+              ensureContextScope: async (request: ContextScopeRequest, signal?: AbortSignal) => {
+                if (this.closed || controller.signal.aborted || signal?.aborted) throw new Error("STOPPED");
+                const channelId = item.manifest.context?.channelId ?? id;
+                const trustedInstanceId = id === "qq-bot" ? config.appId : config.accountId || config.appId || undefined;
+                return this.channelContextScope!(
+                  id,
+                  channelId,
+                  trustedInstanceId,
+                  request,
+                  signal ? AbortSignal.any([controller.signal, signal]) : controller.signal,
+                );
+              },
+            }
+          : {}),
         ...(id === "qq-bot" && this.channelContextObservation ? { observeMessage: async (message:ChannelMessage, signal:AbortSignal) => {
           if (controller.signal.aborted || signal.aborted || message.channelId !== id) throw new Error("STOPPED");
           await this.channelContextObservation!({ ...message, identityAccountId:config.appId },AbortSignal.any([controller.signal,signal]));

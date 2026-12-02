@@ -89,10 +89,18 @@ export function installContextLibraryTables(db:DatabaseSync):void {
   CREATE TABLE context_scopes(
     id TEXT PRIMARY KEY, mode TEXT NOT NULL CHECK(mode IN ('channel','instance','conversation')),
     channel_id TEXT NOT NULL, starcore_id TEXT NOT NULL, instance_key TEXT,
+    scope_key TEXT, display_name TEXT,
     capacity INTEGER CHECK(capacity BETWEEN 1 AND 200),
     trigger_ratio INTEGER CHECK(trigger_ratio BETWEEN 1 AND 100),
+    trigger_mode TEXT CHECK(trigger_mode IN ('ratio','count')),
+    trigger_value INTEGER CHECK(trigger_value BETWEEN 1 AND 200),
     organize_threshold INTEGER CHECK(organize_threshold>0),
-    auto_organize INTEGER CHECK(auto_organize IN (0,1)), revision INTEGER NOT NULL DEFAULT 0,
+    auto_organize INTEGER CHECK(auto_organize IN (0,1)),
+    declared_capacity INTEGER CHECK(declared_capacity BETWEEN 1 AND 200),
+    declared_trigger_mode TEXT CHECK(declared_trigger_mode IN ('ratio','count')),
+    declared_trigger_value INTEGER CHECK(declared_trigger_value BETWEEN 1 AND 200),
+    declared_organize_threshold INTEGER CHECK(declared_organize_threshold>0),
+    revision INTEGER NOT NULL DEFAULT 0,
     last_organized_at TEXT, last_organized_revision INTEGER, organize_retry_at INTEGER,
     last_organize_before INTEGER, last_organize_after INTEGER, last_organize_outcome TEXT
   );

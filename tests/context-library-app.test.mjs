@@ -51,7 +51,10 @@ test("formal application creates, updates, organizes and recovers context across
     const result=await until(()=>app.events.find(event=>event.id===`qq-${n}`));assert.equal(result.type,"qq-done",result.error);
   }
   const qqScopes=(await request("/api/v1/context")).scopes.filter(item=>item.channelId==="qq-bot");
-  assert.equal(qqScopes.length,1);assert.equal(qqScopes[0].mode,"channel");assert.equal(qqScopes[0].conversations.length,3);
+  assert.equal(qqScopes.length,3);
+  assert.equal(qqScopes.filter(item=>item.mode==="channel").length,1);
+  assert.equal(qqScopes.filter(item=>item.kind==="group").length,2);
+  assert.equal(qqScopes.reduce((sum,item)=>sum+item.conversations.length,0),3);
   const db=new DatabaseSync(join(root,"data","conversations.sqlite"));
-  try {assert.equal(db.prepare("PRAGMA user_version").get().user_version,15);assert.equal(db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name IN ('context_jobs','context_blocks')").get().n,0);assert.ok(db.prepare("SELECT count(*) AS n FROM messages").get().n>=8);}finally{db.close();}
+  try {assert.equal(db.prepare("PRAGMA user_version").get().user_version,16);assert.equal(db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name IN ('context_jobs','context_blocks')").get().n,0);assert.ok(db.prepare("SELECT count(*) AS n FROM messages").get().n>=8);}finally{db.close();}
 });

@@ -478,7 +478,7 @@ test("Items 8, 9, 10: Restart recovery keeps Task ID, Provider backoff is not by
   coordinator2.resumeService();
   await until(() => db.prepare("SELECT count(*) AS n FROM context_library_jobs WHERE status='done'").get().n === 2);
 
-  // --- Item 10: Single conversation failure does NOT block other eligible conversations in the same channel ---
+  // --- Item 10: Single conversation failure does NOT block other eligible conversations in the same shared scope ---
   behavior = "fail_group_bad";
   coordinator2.configure({
     ...coordinator2.settings(),
@@ -486,14 +486,14 @@ test("Items 8, 9, 10: Restart recovery keeps Task ID, Provider backoff is not by
     triggerRatio: 50, // triggers at 4
     planning: { ...base.planning, minRecords: 2, minBytes: 10 },
   });
-  recordQQ(db, qqMsg(10, { conversationId: "group-bad", content: "坏群消息 1：用于模拟单会话格式错误" }));
-  recordQQ(db, qqMsg(11, { conversationId: "group-bad", content: "坏群消息 2：用于模拟单会话格式错误" }));
-  recordQQ(db, qqMsg(12, { conversationId: "group-good", content: "好群消息 1：正常推进的功能里程碑" }));
-  recordQQ(db, qqMsg(13, { conversationId: "group-good", content: "好群消息 2：正常推进的功能里程碑" }));
+  recordQQ(db, qqMsg(10, { conversationType: "private", conversationId: "priv-bad", senderId: "priv-bad", content: "坏群消息 1：用于模拟单会话格式错误" }));
+  recordQQ(db, qqMsg(11, { conversationType: "private", conversationId: "priv-bad", senderId: "priv-bad", content: "坏群消息 2：用于模拟单会话格式错误" }));
+  recordQQ(db, qqMsg(12, { conversationType: "private", conversationId: "priv-good", senderId: "priv-good", content: "好会话消息 1：正常推进的功能里程碑" }));
+  recordQQ(db, qqMsg(13, { conversationType: "private", conversationId: "priv-good", senderId: "priv-good", content: "好会话消息 2：正常推进的功能里程碑" }));
   coordinator2.wake();
 
-  const goodConvId = qqKeys(qqMsg(12, { conversationId: "group-good" })).conversationId;
-  const scopeId = db.prepare("SELECT id FROM context_scopes WHERE channel_id='qq-bot'").get().id;
+  const goodConvId = qqKeys(qqMsg(12, { conversationType: "private", conversationId: "priv-good", senderId: "priv-good" })).conversationId;
+  const scopeId = coordinator2.access.scopeForConversation(goodConvId);
   await until(() => readLibraryEntries(db, scopeId, goodConvId).length === 1, 8000);
   assert.match(readLibraryEntries(db, scopeId, goodConvId)[0].content, /恢复并综合 2 条记录/);
 });
@@ -533,10 +533,10 @@ test("Items 11 & 12: Low-activity sessions avoid micro-tasks & unbounded archive
   });
   coordinator.start();
 
-  // 4 different low-activity groups each receive 1 tiny message ("嗯"/"收到"): reaches triggerCount=4,
+  // 4 different low-activity private sessions in QQ's shared default scope each receive 1 tiny message ("收到"): reaches triggerCount=4,
   // but NONE meets minRecords=3 or minBytes=120 -> must NOT create empty tasks or archived records!
   for (let i = 1; i <= 4; i++) {
-    recordQQ(db, qqMsg(i, { conversationId: `low-group-${i}`, content: `收到${i}` }));
+    recordQQ(db, qqMsg(i, { conversationType: "private", conversationId: `low-priv-${i}`, senderId: `low-priv-${i}`, content: `收到${i}` }));
   }
   coordinator.wake();
   await sleep(60);
@@ -544,19 +544,19 @@ test("Items 11 & 12: Low-activity sessions avoid micro-tasks & unbounded archive
   assert.equal(db.prepare("SELECT count(*) AS n FROM context_library_jobs WHERE kind='synthesize'").get().n, 0);
   assert.equal(db.prepare("SELECT count(*) AS n FROM context_archived_records").get().n, 0);
 
-  // Send 1 content-rich single message (>= 120 UTF-8 bytes) in a new group: independently eligible!
+  // Send 1 content-rich single message (>= 120 UTF-8 bytes) in another private session of that shared default scope: independently eligible!
   const richText =
     "这是一条信息量非常完整的单条长消息：详细记录了本周服务端接口协议评审结论、超时重试边界、数据迁移回滚预案以及联调排期安排。";
   assert.ok(Buffer.byteLength(richText, "utf8") >= 120);
-  const richMsg = qqMsg(99, { conversationId: "rich-group", content: richText });
+  const richMsg = qqMsg(99, { conversationType: "private", conversationId: "rich-priv", senderId: "rich-priv", content: richText });
   recordQQ(db, richMsg);
   coordinator.wake();
 
   const richConvId = qqKeys(richMsg).conversationId;
-  const qqScopeId = db.prepare("SELECT id FROM context_scopes WHERE channel_id='qq-bot'").get().id;
+  const qqScopeId = coordinator.access.scopeForConversation(richConvId);
   await until(() => readLibraryEntries(db, qqScopeId, richConvId).length === 1);
   assert.equal(synthCalls, 1);
-  // The 4 low-activity tiny messages in QQ were NOT merged into rich-group or synthesized prematurely
+  // The 4 low-activity tiny messages in QQ default scope were NOT merged into rich-priv or synthesized prematurely
   assert.equal(
     db
       .prepare(
@@ -906,9 +906,9 @@ test("Item 17: Schema 14 -> 15 migration converges lossless archives safely with
   const beforeMsgCount = db.prepare("SELECT count(*) AS n FROM messages").get().n;
   const beforePeopleCount = db.prepare("SELECT count(*) AS n FROM people").get().n;
 
-  // Run Schema 14 -> 15 migration!
+  // Run Schema 14 -> 16 migration!
   migrateContextLibrary(db);
-  assert.equal(Number(db.prepare("PRAGMA user_version").get().user_version), 15);
+  assert.equal(Number(db.prepare("PRAGMA user_version").get().user_version), 16);
 
   // 1) context_archived_records converged to 0
   assert.equal(db.prepare("SELECT count(*) AS n FROM context_archived_records").get().n, 0);

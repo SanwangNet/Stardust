@@ -69,7 +69,7 @@ test('schema 10 migration preserves memory IDs, revisions, sources, queued jobs 
  assert.equal(store.globalContext.memoryScope(id).visibility,'web_local');assert.ok(store.globalContext.memorySources(id).some(x=>x.messageId===sources[0].messageId));
  db=new DatabaseSync(path);db.exec('PRAGMA foreign_keys=ON');assert.equal(db.prepare('SELECT content FROM global_context_revisions WHERE entry_id=?').get(id).content,'原始正文');
  assert.equal(db.prepare('SELECT count(*) n FROM global_context_sources WHERE entry_id=?').get(id).n,1);assert.equal(db.prepare('SELECT count(*) n FROM global_context_message_sources WHERE entry_id=?').get(id).n,1);
- assert.equal(db.prepare('PRAGMA user_version').get().user_version,15);assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[]);db.exec('PRAGMA user_version=11');migrateMemoryIdentity(db);db.exec('PRAGMA user_version=15');db.close();
+ assert.equal(db.prepare('PRAGMA user_version').get().user_version,16);assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[]);db.exec('PRAGMA user_version=11');migrateMemoryIdentity(db);db.exec('PRAGMA user_version=16');db.close();
  store.close();store=new ConversationService(model,path);
  assert.equal(store.globalContext.entries('web:default').find(x=>x.id===id).content,'更新正文');
  assert.equal(store.globalContext.jobs('web:default')[0].status,'pending');
@@ -103,7 +103,7 @@ test('early schema 10 without space visibility migrates without losing memories'
  COMMIT; PRAGMA foreign_keys=ON;`);db.close();
  store=new ConversationService({chatContext:async()=> '答复'},path);assert.equal(store.globalContext.entries('web:default').find(x=>x.id===id).content,'旧数据');
  assert.equal(store.globalContext.memorySources(id).length,1);assert.equal(store.globalContext.memoryScope(id).visibility,'web_local');
- const check=new DatabaseSync(path);check.exec('PRAGMA foreign_keys=ON');assert.equal(check.prepare('PRAGMA user_version').get().user_version,15);assert.deepEqual(check.prepare('PRAGMA foreign_key_check').all(),[]);check.close();
+ const check=new DatabaseSync(path);check.exec('PRAGMA foreign_keys=ON');assert.equal(check.prepare('PRAGMA user_version').get().user_version,16);assert.deepEqual(check.prepare('PRAGMA foreign_key_check').all(),[]);check.close();
 });
 
 test('a forged library target is rejected and cannot change another conversation',async t=>{

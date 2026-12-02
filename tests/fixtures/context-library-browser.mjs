@@ -1,15 +1,27 @@
 // Isolated in-memory fixture for visual checks; it never opens the user's database.
 import { randomUUID } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { ConversationService } from "../../apps/server/dist/conversation.js";
 import { createStardustServer } from "../../apps/server/dist/app.js";
 import { ExtensionManager } from "../../apps/server/dist/extension-manager.js";
 import { webChatExtension } from "../../apps/server/dist/extensions/web-chat.js";
 import { createQQBotExtension } from "../../apps/server/dist/extensions/qq-bot.js";
+import { LogService } from "../../apps/server/dist/logger.js";
+
+const tempExtRoot = mkdtempSync(join(tmpdir(), "stardust-browser-ext-"));
+process.on("exit", () => {
+  try {
+    rmSync(tempExtRoot, { recursive: true, force: true });
+  } catch {}
+});
 
 const model = {
   getConfig: () => ({ baseUrl: "https://example.test/v1", modelId: "test-model", timeoutMs: 30000, stream: false, keyConfigured: true }),
-  chatContext: async () => "已记录，按原有简洁渠道上下文布局推进。",
+  chat: async () => "已记录，按统一上下文域接口推进。",
+  chatContext: async () => "已记录，按统一上下文域接口推进。",
   compressContext: async (_model, _prompt, xml) => {
     if (!xml.includes("<short-term>")) {
       const summary = /<summary id="([^"]+)" version="(\d+)">([\s\S]*?)<\/summary>/.exec(xml);
@@ -32,8 +44,8 @@ const model = {
     const ref = /sender="([^"]+)"/.exec(xml)?.[1];
     const target = /<summary id="([^"]+)" version="(\d+)">/.exec(xml);
     const content = ref
-      ? `[[person:${ref}]]在群内确认共享渠道短期容量与长期上下文整理方案。`
-      : "Web 渠道讨论了短期上下文容量与长期上下文库管理策略。";
+      ? `[[person:${ref}]]在群内确认各群聊独立上下文域与长期整理方案。`
+      : "Web 渠道讨论了默认上下文域短期容量与长期上下文库管理策略。";
     return JSON.stringify({
       operations: [target ? { type: "update", target: target[1], version: Number(target[2]), sources, content } : { type: "create", sources, content }],
     });
@@ -75,9 +87,9 @@ store.startContext();
 
 const webConvA = store.create("架构演进讨论");
 const webConvB = store.create("接口验收清单");
-await store.submit(webConvA.id, randomUUID(), "请确认恢复原有全局上下文简洁设计。");
+await store.submit(webConvA.id, randomUUID(), "请确认统一上下文域接口与全局上下文页面布局。");
 store.recordQQ(
-  { channelId: "qq-bot", identityAccountId: "bot-secret", conversationType: "group", conversationId: "room-rd", senderId: "sender-bai", senderName: "小白", messageId: "rd-1", timestamp: new Date().toISOString(), content: "我们核对一下渠道共享短期容量的规划逻辑" },
+  { channelId: "qq-bot", identityAccountId: "bot-secret", conversationType: "group", conversationId: "room-rd", senderId: "sender-bai", senderName: "小白", messageId: "rd-1", timestamp: new Date().toISOString(), content: "我们核对一下每个群聊独立上下文域的容量规划逻辑" },
   "收到，已记录研发群讨论。",
 );
 for (let i = 0; i < 100 && store.library.overview().channels.filter((c) => c.entryCount > 0).length < 2; i++) await sleep(20);
@@ -86,12 +98,14 @@ store.library.configure({
   ...store.library.settings(),
   modelId: "test-model",
   capacity: 50,
+  trigger: { type: "ratio", value: 80 },
+  globalOverrides: { capacity: false, trigger: false, organizeThreshold: false },
   organizeThreshold: 16000,
   autoOrganize: true,
   planning: { ...baseSettings.planning, maxWaitMs: 3600000 },
 });
 await store.submit(webConvA.id, randomUUID(), "补充上下文记录阅览器的交互核对。");
-await store.submit(webConvB.id, randomUUID(), "核对集中设置中的渠道容量覆盖。");
+await store.submit(webConvB.id, randomUUID(), "核对集中设置中的全局默认策略。");
 store.recordQQ(
   { channelId: "qq-bot", identityAccountId: "bot-secret", conversationType: "group", conversationId: "room-rd", senderId: "sender-bai", senderName: "小白", messageId: "rd-2", timestamp: new Date().toISOString(), content: "研发群跟进第二阶段联调安排" },
   "已同步至活跃短期上下文。",
@@ -107,17 +121,12 @@ store.recordQQ(
   { channelId: "qq-bot", identityAccountId: "bot-secret", conversationType: "group", conversationId: "room-unlisted", senderId: "sender-anon", messageId: "un-1", timestamp: new Date().toISOString(), content: "尚未同步群资料的新增测试群消息" },
 );
 
-const extensions = new ExtensionManager(process.cwd(), model, [webChatExtension, createQQBotExtension()]);
+const extensions = new ExtensionManager(tempExtRoot, model, [webChatExtension, createQQBotExtension()], new LogService(100, () => {}));
+await extensions.install("qq-bot");
+
 const app = createStardustServer({
   setupService: { getInitializationState: () => ({ initialized: true }), getSetupConfig: () => ({ web: { title: "Stardust" } }) },
-  extensionManager: {
-    restore: async () => {},
-    shutdown: async () => {},
-    availableTools: () => [],
-    availableTargets: () => [],
-    channelContextContracts: () =>
-      extensions.channelContextContracts().map((item) => (item.channelId === "qq-bot" ? { ...item, installed: true } : item)),
-  },
+  extensionManager: extensions,
   modelService: model,
   conversationService: store,
 });

@@ -63,7 +63,7 @@ test("one-time library migration preserves raw messages, identity data, grants a
   db.prepare("INSERT INTO context_compression_service(id,state,category,failures,retry_at,updated_at) VALUES(1,'rate_limited','RATE_LIMITED',1,NULL,?)").run(now);
   const counts=Object.fromEntries(["messages","message_provenance","people","identities","memberships","spaces","identity_name_history","context_records","context_grants"].map(table=>[table,db.prepare(`SELECT count(*) AS n FROM ${table}`).get().n]));
   migrateContextLibrary(db);
-  assert.equal(db.prepare("PRAGMA user_version").get().user_version,15);
+  assert.equal(db.prepare("PRAGMA user_version").get().user_version,16);
   for(const [table,count] of Object.entries(counts)) assert.equal(db.prepare(`SELECT count(*) AS n FROM ${table}`).get().n,count,table);
   assert.deepEqual(db.prepare("SELECT key,value FROM agent_settings WHERE key<>'context.library.v1' ORDER BY key").all(),preservedSettings);
   assert.equal(db.prepare("SELECT count(*) AS n FROM agent_settings WHERE key='context.compression.v1'").get().n,0);
@@ -139,14 +139,14 @@ for(const version of [11,12]) test(`schema ${version} migrates atomically withou
   if(version===11)db.exec("DROP TABLE context_record_timing; DROP TABLE context_archived_records; DROP TABLE context_records; DROP TABLE context_bootstrap;");
   else db.exec("CREATE TABLE context_jobs(id TEXT PRIMARY KEY,level INTEGER); CREATE TABLE context_blocks(id TEXT PRIMARY KEY,level INTEGER);");
   db.exec(`PRAGMA user_version=${version}`);migrateContextLibrary(db);
-  assert.equal(db.prepare("PRAGMA user_version").get().user_version,15);
+  assert.equal(db.prepare("PRAGMA user_version").get().user_version,16);
   assert.equal(db.prepare("SELECT count(*) AS n FROM messages WHERE conversation_id=?").get(web.id).n,2);
   assert.equal(db.prepare("SELECT count(*) AS n FROM context_records WHERE conversation_id=? AND active=1").get(web.id).n,2);
   assert.equal(db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name IN ('context_jobs','context_blocks')").get().n,0);
   assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(),[]);
 });
 
-test("existing schema 14 conversation-level QQ scopes safely fold into channel scope while retaining entries, versions, sources, people and read isolation",async t=>{
+test("existing schema 14 and schema 15 QQ scopes migrate group chats to deterministic group scopes and keep private chats in default scope while preserving entries, versions, sources, people, overrides and read isolation",async t=>{
   const dir=mkdtempSync(join(tmpdir(),"context-scope-consolidate-")),path=join(dir,"data.sqlite");
   let store=new ConversationService({chatContext:async()=>"答复"},path),db;
   t.after(()=>{try{db?.close();store?.close();}catch{}rmSync(dir,{recursive:true,force:true,maxRetries:10,retryDelay:100});});
@@ -160,35 +160,41 @@ test("existing schema 14 conversation-level QQ scopes safely fold into channel s
   const groupConvId=qqKeys(groupA).conversationId,privConvId=qqKeys(privB).conversationId;
   store.close();store=undefined;
 
-  // Simulate prior Schema 14 database where QQ conversations were split into conversation-level scopes with active entries, person refs and open jobs.
+  // Simulate prior Schema 15 database where QQ conversations shared a single channel-level scope with user capacity override (35) and open jobs.
   db=new DatabaseSync(path);db.exec("PRAGMA foreign_keys=ON");
   const now=new Date().toISOString();
   db.exec("DELETE FROM context_scope_conversations WHERE scope_id IN (SELECT id FROM context_scopes WHERE channel_id='qq-bot'); DELETE FROM context_scopes WHERE channel_id='qq-bot';");
-  db.prepare("INSERT INTO context_scopes(id,mode,channel_id,starcore_id,instance_key,revision) VALUES('scope-aaaa','conversation','qq-bot','qq-bot','inst-a',2)").run();
-  db.prepare("INSERT INTO context_scopes(id,mode,channel_id,starcore_id,instance_key,revision) VALUES('scope-bbbb','conversation','qq-bot','qq-bot','inst-a',1)").run();
-  db.prepare("INSERT INTO context_scope_conversations(scope_id,conversation_id) VALUES('scope-aaaa',?)").run(groupConvId);
-  db.prepare("INSERT INTO context_scope_conversations(scope_id,conversation_id) VALUES('scope-bbbb',?)").run(privConvId);
+  db.prepare("INSERT INTO context_scopes(id,mode,channel_id,starcore_id,instance_key,capacity,trigger_ratio,revision) VALUES('scope-legacy-shared','channel','qq-bot','qq-bot',NULL,35,60,3)").run();
+  db.prepare("INSERT INTO context_scope_conversations(scope_id,conversation_id) VALUES('scope-legacy-shared',?)").run(groupConvId);
+  db.prepare("INSERT INTO context_scope_conversations(scope_id,conversation_id) VALUES('scope-legacy-shared',?)").run(privConvId);
 
   const gaMsgId=db.prepare("SELECT id FROM messages WHERE conversation_id=? AND role='user'").get(groupConvId).id;
   const pbMsgId=db.prepare("SELECT id FROM messages WHERE conversation_id=? AND role='user'").get(privConvId).id;
-  const gaCaptured=captureLibraryRecord(db,"scope-aaaa",gaMsgId,groupConvId),gaRef=gaCaptured.personRefs[0];
-  const pbCaptured=captureLibraryRecord(db,"scope-bbbb",pbMsgId,privConvId),pbRef=pbCaptured.personRefs[0];
+  const gaCaptured=captureLibraryRecord(db,"scope-legacy-shared",gaMsgId,groupConvId),gaRef=gaCaptured.personRefs[0];
+  const pbCaptured=captureLibraryRecord(db,"scope-legacy-shared",pbMsgId,privConvId),pbRef=pbCaptured.personRefs[0];
 
-  db.prepare("INSERT INTO context_library_jobs(id,scope_id,kind,status,snapshot,created_at) VALUES('job-ga-1','scope-aaaa','synthesize','processing',?,?)").run(JSON.stringify({kind:"synthesize",records:[gaCaptured],entries:[],scopeRevision:2}),now);
+  db.prepare("INSERT INTO context_library_jobs(id,scope_id,kind,status,snapshot,created_at) VALUES('job-ga-1','scope-legacy-shared','synthesize','processing',?,?)").run(JSON.stringify({kind:"synthesize",conversationId:groupConvId,records:[gaCaptured],entries:[],scopeRevision:3}),now);
   commitContextLibraryPlan(db,"job-ga-1",{operations:[{type:"create",sources:[gaMsgId],content:`[[person:${gaRef}]]提出群聊方案。`}]});
-  db.prepare("INSERT INTO context_library_jobs(id,scope_id,kind,status,snapshot,created_at) VALUES('job-pb-1','scope-bbbb','synthesize','processing',?,?)").run(JSON.stringify({kind:"synthesize",records:[pbCaptured],entries:[],scopeRevision:1}),now);
+  db.prepare("INSERT INTO context_library_jobs(id,scope_id,kind,status,snapshot,created_at) VALUES('job-pb-1','scope-legacy-shared','synthesize','processing',?,?)").run(JSON.stringify({kind:"synthesize",conversationId:privConvId,records:[pbCaptured],entries:[],scopeRevision:4}),now);
   commitContextLibraryPlan(db,"job-pb-1",{operations:[{type:"create",sources:[pbMsgId],content:`[[person:${pbRef}]]确认私聊事项。`}]});
-  // Add open pending jobs on both conversation scopes to verify unique partial index safety during consolidation.
-  db.prepare("INSERT INTO context_library_jobs(id,scope_id,kind,status,snapshot,created_at) VALUES('open-ga','scope-aaaa','organize','pending',?,?)").run(JSON.stringify({kind:"organize",conversationId:groupConvId}),now);
-  db.prepare("INSERT INTO context_library_jobs(id,scope_id,kind,status,snapshot,created_at) VALUES('open-pb','scope-bbbb','synthesize','pending',?,?)").run(JSON.stringify({kind:"synthesize",conversationId:privConvId}),now);
+  // Add an in-flight/pending synthesize job on the old shared scope to verify safe cancellation without losing history.
+  db.prepare("INSERT INTO context_library_jobs(id,scope_id,kind,status,snapshot,created_at) VALUES('open-shared','scope-legacy-shared','synthesize','pending',?,?)").run(JSON.stringify({kind:"synthesize",conversationId:groupConvId}),now);
+  db.exec("PRAGMA user_version=15;");
   db.close();db=undefined;
 
   store=new ConversationService({chatContext:async()=>"答复"},path);
   const qqScopes=store.library.overview().scopes.filter(s=>s.channelId==="qq-bot");
-  assert.equal(qqScopes.length,1);
-  assert.equal(qqScopes[0].mode,"channel");
-  assert.equal(qqScopes[0].capacity,50);
-  assert.equal(qqScopes[0].conversations.length,2);
+  assert.equal(qqScopes.length,2);
+  const defaultScope=qqScopes.find(s=>s.mode==="channel");
+  const groupScope=qqScopes.find(s=>s.kind==="group");
+  assert.ok(defaultScope && groupScope);
+  assert.equal(groupScope.title,"星尘研发群");
+  assert.equal(defaultScope.title,"默认域（私聊）");
+  // Old shared channel override (35 / 60%) preserved as QQ Starcore-level inherited config!
+  assert.equal(groupScope.capacity,35);
+  assert.equal(groupScope.triggerRatio,60);
+  assert.equal(defaultScope.capacity,35);
+  assert.equal(defaultScope.triggerRatio,60);
 
   const gaEntries=store.library.entriesForConversation(groupConvId);
   const pbEntries=store.library.entriesForConversation(privConvId);

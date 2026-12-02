@@ -396,7 +396,7 @@ test("restored global context UI shares channel capacity for QQ and Web, keeps c
     ["qq-bot", "web"],
   );
 
-  // 2. Main page contains ZERO scope labels, ZERO L0-L4, ZERO redundant buttons or config status spam
+  // 2. Main page contains ZERO L0-L4, ZERO redundant action buttons or config status spam
   const visiblePageText =
     fixture.ids.get("global-overview").textContent +
     channelsEl.textContent +
@@ -404,19 +404,22 @@ test("restored global context UI shares channel capacity for QQ and Web, keeps c
     fixture.ids.get("context-jobs-bar").textContent;
   assert.doesNotMatch(
     visiblePageText,
-    /L[0-4]|压缩等级|最高压缩层级|上下文域|渠道域|会话域|自动整理已开启|自动整理已关闭|整理阈值|域设置|渠道设置|开始整理|上下文记录/,
+    /L[0-4]|压缩等级|最高压缩层级|自动整理已开启|自动整理已关闭|整理阈值|域设置|渠道设置|开始整理|上下文记录/,
   );
 
   const qqCard = channelsEl.children[0];
   const webCard = channelsEl.children[1];
 
-  // 3. Both QQ and Web share 50 channel capacity by default; QQ sessions show real names + safe fallback, NO per-session action buttons
+  // 3. QQ displays its 4 scopes (Default private scope + 3 Group scopes, cumulative capacity 4 * 50 = 200), Web displays single 50 capacity; progress bars have trigger markers
   assert.equal(qqCard.querySelector(".context-capacity-current").textContent, "3");
-  assert.equal(qqCard.querySelector(".context-capacity-max").textContent, "50");
+  assert.equal(qqCard.querySelector(".context-capacity-max").textContent, "200");
   assert.equal(webCard.querySelector(".context-capacity-current").textContent, "2");
   assert.equal(webCard.querySelector(".context-capacity-max").textContent, "50");
 
-  assert.equal(qqCard.querySelectorAll(".context-session").length, 4);
+  assert.equal(qqCard.querySelectorAll(".context-scope-row").length, 4);
+  assert.ok(qqCard.querySelectorAll(".context-geo-trigger").length >= 5);
+  assert.ok(webCard.querySelectorAll(".context-geo-trigger").length >= 1);
+  assert.match(qqCard.textContent, /默认域（私聊）/);
   assert.match(qqCard.textContent, /星尘研发群/);
   assert.match(qqCard.textContent, /测试协作群/);
   assert.match(qqCard.textContent, /小林/);
@@ -479,7 +482,7 @@ test("restored global context UI shares channel capacity for QQ and Web, keeps c
 
   await until(
     () =>
-      qqCard.querySelector(".context-capacity-max").textContent === "80" &&
+      qqCard.querySelector(".context-capacity-max").textContent === "320" &&
       webCard.querySelector(".context-capacity-max").textContent === "35",
   );
   assert.equal(store.library.settings().capacity, 60);

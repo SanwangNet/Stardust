@@ -28,25 +28,53 @@ export type ChannelObservation = { kind: "identity"; value: IdentityObservation 
 
 export type ExtensionStatus = "disconnected" | "connecting" | "connected" | "error";
 export interface ExtensionField { key: string; env: string; label: string; sensitive: boolean; required: boolean }
+export type ContextTriggerPolicy =
+  | { type: "ratio"; value: number }
+  | { type: "count"; value: number };
+
+export interface ContextPolicyDefaults {
+  /** Default active short-term window capacity (1-200 records) declared by this starcore or scope. */
+  shortTermCapacity?: number;
+  /** Default short-term synthesis trigger policy (mutually exclusive ratio or fixed count). */
+  synthesisTrigger?: ContextTriggerPolicy;
+  /** Shorthand for { type: "ratio", value } when synthesisTrigger is omitted. */
+  synthesisTriggerRatio?: number;
+  /** Default long-term context organize threshold (UTF-8 bytes). */
+  longTermCapacity?: number;
+}
+
+export interface ContextScopeRequest {
+  /** Stable starcore-owned scope identifier (never a mutable display name). Use "default" for the starcore default scope. */
+  scopeKey: string;
+  /** Display label metadata (e.g. group name); never used as scope identity. */
+  displayName?: string;
+  /** Optional starcore-declared default policy for this specific scope. */
+  defaults?: ContextPolicyDefaults;
+  /** Optional trusted source conversation binding owned by this starcore. */
+  conversation?: {
+    conversationType: "private" | "group" | "web";
+    conversationId: string;
+  };
+}
+
+export interface ContextScopeHandle {
+  scopeId: string;
+}
+
 export interface ManagementPage { pageId: string; title: string; description: string; pageKind: string }
-export interface ChannelContextDefinition {
+export interface ChannelContextDefinition extends ContextPolicyDefaults {
   /** Trusted channel identifier stored on conversations; defaults to manifest.id. */
   channelId?: string;
   /** Short channel label for overview cards; defaults to manifest.name. */
   displayName?: string;
-  /** Scope partitioning strategy owned by this starcore. Omit or "channel" means unsubdivided channel context. */
+  /** Scope partitioning strategy owned by this starcore. Omit or "channel" means default channel scope unless dynamic scopes are requested. */
   scopeStrategy?: "channel" | "instance" | "conversation";
-  /** Default active short-term window capacity (1-200 records) declared by this starcore. */
-  shortTermCapacity?: number;
-  /** Default short-term synthesis trigger ratio percentage (1-100) declared by this starcore. */
-  synthesisTriggerRatio?: number;
-  /** Default long-term context organize threshold (UTF-8 bytes) declared by this starcore. */
-  longTermCapacity?: number;
 }
 export interface ExtensionManifest { id: string; name: string; version: string; description: string; type: "channel" | "tool"; fields: ExtensionField[]; builtin?: boolean; managementPages?: ManagementPage[]; skills?: SkillDeclaration[]; context?: ChannelContextDefinition }
 export interface ChannelHost {
   message(message: ChannelMessage, signal: AbortSignal, deliver?: ChannelDeliver): Promise<ChannelResponse>;
   observeMessage?(message: ChannelMessage, signal: AbortSignal): Promise<void>;
+  ensureContextScope?(request: ContextScopeRequest, signal?: AbortSignal): Promise<ContextScopeHandle>;
   observe?(observation: ChannelObservation, signal: AbortSignal): void;
   qqInputFlow?(request: QQInputRequest): Promise<"allow" | "skip">;
   status(state: ExtensionStatus, error?: string): void;

@@ -34,7 +34,7 @@ test('schema 9 data, sources, pending jobs and legacy Web visibility survive upg
  assert.deepEqual(store.globalContext.memorySources('old').map(x=>x.authorKind),['web_user','agent']);
  store.close();store=new ConversationService(model,path);
  assert.equal(store.globalContext.entries('web:default')[0].content,'旧记忆');
- db=new DatabaseSync(path);assert.equal(db.prepare('PRAGMA user_version').get().user_version,15);db.exec('PRAGMA user_version=11');migrateMemoryScopes(db);db.exec('PRAGMA user_version=15');db.close();
+ db=new DatabaseSync(path);assert.equal(db.prepare('PRAGMA user_version').get().user_version,16);db.exec('PRAGMA user_version=11');migrateMemoryScopes(db);db.exec('PRAGMA user_version=16');db.close();
 });
 
 test('scope migration rolls back transaction on collision', t=>{

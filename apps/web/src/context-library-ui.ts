@@ -7,15 +7,26 @@ type Planning = {
   maxGapMs: number;
 };
 
+type TriggerPolicy = {
+  type: "ratio" | "count";
+  value: number;
+};
+
 type Settings = {
   modelId: string;
   synthesisPrompt: string;
   organizePrompt: string;
   stream: boolean;
   capacity: number;
+  trigger?: TriggerPolicy;
   triggerRatio?: number;
   organizeThreshold: number;
   autoOrganize: boolean;
+  globalOverrides?: {
+    capacity: boolean;
+    trigger: boolean;
+    organizeThreshold: boolean;
+  };
   planning: Planning;
 };
 
@@ -23,9 +34,11 @@ type ChannelSettingItem = {
   channelId: string;
   name: string;
   defaultCapacity?: number;
+  defaultTrigger?: TriggerPolicy;
   defaultTriggerRatio?: number;
   defaultOrganizeThreshold?: number;
   capacityOverride: number | null;
+  triggerOverride?: TriggerPolicy | null;
   triggerRatioOverride?: number | null;
   organizeThresholdOverride?: number | null;
 };
@@ -55,14 +68,37 @@ type TaskSummary = {
   afterBytes: number | null;
 };
 
-type ChannelSummary = {
+type ScopeSummary = {
+  id: string;
+  mode: string;
+  kind: string;
+  title: string;
   channelId: string;
   starcoreId: string;
-  name: string;
   shortCount: number;
   archived: number;
   evictedCount?: number;
   capacity: number;
+  trigger?: TriggerPolicy;
+  triggerRatio: number;
+  triggerCount: number;
+  longTermPaused?: boolean;
+  stateReason?: string | null;
+  task: TaskSummary | null;
+  conversations: ConversationSummary[];
+};
+
+type ChannelSummary = {
+  channelId: string;
+  starcoreId: string;
+  name: string;
+  subdivided?: boolean;
+  scopeCount?: number;
+  shortCount: number;
+  archived: number;
+  evictedCount?: number;
+  capacity: number;
+  trigger?: TriggerPolicy;
   triggerRatio?: number;
   triggerCount?: number;
   excess: number;
@@ -83,6 +119,7 @@ type ChannelSummary = {
   lastOrganizeOutcome?: string | null;
   task: TaskSummary | null;
   conversations: ConversationSummary[];
+  scopes?: ScopeSummary[];
 };
 
 type PlanValidationDiagnostic = {
@@ -317,8 +354,12 @@ async function request<T>(path: string, method = "GET", body?: unknown): Promise
     cache: "no-store",
     ...(body === undefined ? {} : { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }),
   });
-  const payload = (await response.json()) as T & { error?: string };
-  if (!response.ok) throw new Error(payload.error ?? "REQUEST_FAILED");
+  const payload = (await response.json()) as T & { error?: string; message?: string };
+  if (!response.ok) {
+    const err = new Error(payload.message || payload.error || "REQUEST_FAILED");
+    (err as Error & { code?: string }).code = payload.error;
+    throw err;
+  }
   return payload;
 }
 
@@ -382,7 +423,10 @@ export function initializeContextLibraryUI(): void {
   const synthesisPromptInput = el<HTMLTextAreaElement>("context-synthesis-prompt");
   const organizePromptInput = el<HTMLTextAreaElement>("context-organize-prompt");
   const capacityInput = el<HTMLInputElement>("context-capacity");
+  const triggerModeInput = el<HTMLSelectElement>("context-trigger-mode");
+  const triggerRatioLabel = el("context-trigger-ratio-label");
   const triggerRatioInput = el<HTMLInputElement>("context-trigger-ratio");
+  const resetGlobalDefaultsBtn = el<HTMLButtonElement>("context-reset-global-defaults");
   const thresholdInput = el<HTMLInputElement>("context-organize-threshold");
   const autoOrganizeInput = el<HTMLInputElement>("context-auto-organize");
   const channelCapacitiesBox = el("context-channel-capacities");
@@ -399,8 +443,24 @@ export function initializeContextLibraryUI(): void {
   let lastLoadedAt: string | null = null;
   let loading = false;
   let dirty = false;
+  let pendingGlobalReset = false;
   let showCompletedJobs = false;
   let detailGeneration = 0;
+
+  const syncGlobalTriggerFieldUI = () => {
+    const mode = triggerModeInput?.value === "count" ? "count" : "ratio";
+    if (triggerRatioLabel) {
+      triggerRatioLabel.textContent = mode === "count" ? "综合触发值（固定条数）" : "综合触发值（1–100%）";
+    }
+    if (triggerRatioInput) {
+      triggerRatioInput.max = mode === "count" ? "200" : "100";
+    }
+  };
+  triggerModeInput?.addEventListener("change", () => {
+    dirty = true;
+    pendingGlobalReset = false;
+    syncGlobalTriggerFieldUI();
+  });
 
   const resolvedPersonNames = new Map<string, string>();
 
@@ -1388,6 +1448,12 @@ export function initializeContextLibraryUI(): void {
     settingsBtn.hidden = true;
   }
 
+  function formatTriggerSummary(trigger: TriggerPolicy | undefined, triggerRatio: number | undefined, triggerCount: number): string {
+    if (trigger?.type === "count") return `触发 ${triggerCount} 条`;
+    const pct = trigger?.value ?? triggerRatio ?? 80;
+    return `触发 ${triggerCount} 条 (${pct}%)`;
+  }
+
   function renderOverview(): void {
     if (!data) return;
     const overview = el("global-overview");
@@ -1399,6 +1465,7 @@ export function initializeContextLibraryUI(): void {
     const capacityTotal = data.channels.reduce((sum, c) => sum + c.capacity, 0);
     const excessTotal = data.channels.reduce((sum, c) => sum + c.excess, 0);
     const convTotal = data.channels.reduce((sum, c) => sum + c.conversationCount, 0);
+    const scopeTotal = data.channels.reduce((sum, c) => sum + Math.max(c.scopeCount ?? 0, c.subdivided ? 0 : 1), 0);
     const entryTotal = data.channels.reduce((sum, c) => sum + c.entryCount, 0);
     const longBytesTotal = data.channels.reduce((sum, c) => sum + c.longBytes, 0);
     const pausedChannels = data.channels.filter((c) => c.longTermPaused).length;
@@ -1413,7 +1480,11 @@ export function initializeContextLibraryUI(): void {
     const capParts: string[] = [];
     if (capacityTotal) {
       capParts.push(`已占用 ${Math.round((shortTotal / capacityTotal) * 100)}%`);
-      capParts.push(`触发比例 ${data.settings.triggerRatio ?? 80}%`);
+      if (scopeTotal > data.channels.length) capParts.push(`累计 ${scopeTotal} 个域`);
+      const gTrig = data.settings.trigger;
+      capParts.push(
+        gTrig?.type === "count" ? `默认触发 ${gTrig.value} 条` : `默认触发 ${gTrig?.value ?? data.settings.triggerRatio ?? 80}%`,
+      );
       if (excessTotal) capParts.push(`超出 ${excessTotal} 条`);
     } else {
       capParts.push("随活跃渠道自动计算");
@@ -1436,7 +1507,7 @@ export function initializeContextLibraryUI(): void {
         note: shortParts.join(" · "),
       },
       {
-        label: "渠道标称容量",
+        label: "累计短期容量",
         value: capacityTotal.toLocaleString(),
         note: capParts.join(" · "),
       },
@@ -1474,6 +1545,7 @@ export function initializeContextLibraryUI(): void {
     geoLayer.append(
       node("span", "", "context-geo-fill"),
       node("span", "", "context-geo-overflow"),
+      node("span", "", "context-geo-trigger"),
       node("span", "", "context-geo-boundary"),
     );
 
@@ -1504,6 +1576,91 @@ export function initializeContextLibraryUI(): void {
 
     section.append(hero, list);
     return section;
+  }
+
+  function buildSessionButton(conv: ConversationSummary, channel: ChannelSummary): HTMLButtonElement {
+    const row = node("button", "", "context-session");
+    row.type = "button";
+    row.dataset.conversationId = conv.id;
+    const nameWrap = node("span", "", "context-session-name");
+    const kindText = conversationKindLabel(conv);
+    const primaryTitle = conv.title || kindText;
+    nameWrap.append(node("strong", primaryTitle));
+
+    const subParts: string[] = [];
+    if (conv.channelId !== "web" && primaryTitle && !primaryTitle.startsWith(kindText)) {
+      subParts.push(kindText);
+    }
+    if (conv.archived) subParts.push(`无损归档 ${conv.archived} 条`);
+    if (subParts.length) nameWrap.append(node("small", subParts.join(" · ")));
+
+    const right = node("span", "", "context-session-meta");
+    right.append(node("span", `${conv.shortCount} 条`, "context-session-count"));
+
+    row.append(nameWrap, right);
+    row.addEventListener("click", () => openSessionRecords(conv, channel));
+    return row;
+  }
+
+  function renderScopeItem(scope: ScopeSummary, channel: ChannelSummary): HTMLElement {
+    const singleGroupSession = scope.mode !== "channel" && scope.conversations.length === 1 ? scope.conversations[0]! : null;
+    const container: HTMLElement = singleGroupSession
+      ? (() => {
+          const btn = node("button", "", "context-scope-row context-session");
+          btn.type = "button";
+          btn.dataset.conversationId = singleGroupSession.id;
+          btn.addEventListener("click", () => openSessionRecords(singleGroupSession, channel));
+          return btn;
+        })()
+      : node("div", "", "context-scope-row");
+    container.dataset.scopeId = scope.id;
+
+    const head = node("span", "", "context-scope-row-head");
+    head.append(node("strong", scope.title));
+
+    const stateLabel = scope.longTermPaused && scope.task?.status === "failed"
+      ? "综合异常（暂停长期读取）"
+      : scope.stateReason
+        ? channelReasons[scope.stateReason] ?? scope.stateReason
+        : "正常";
+    const stateCls =
+      scope.task?.status === "failed"
+        ? "context-scope-row-state is-error"
+        : scope.stateReason
+          ? "context-scope-row-state is-warn"
+          : "context-scope-row-state";
+    head.append(node("span", stateLabel, stateCls));
+
+    const stats = node("span", "", "context-scope-row-stats");
+    stats.append(
+      node("span", `${scope.shortCount} / ${scope.capacity} 条`),
+      node("span", formatTriggerSummary(scope.trigger, scope.triggerRatio, scope.triggerCount)),
+    );
+
+    const bar = node("span", "", "context-scope-bar");
+    bar.setAttribute("aria-hidden", "true");
+    const scopeMax = Math.max(scope.shortCount, scope.capacity, 1);
+    const scopeFillPct = scope.shortCount > 0 ? (Math.min(scope.shortCount, scope.capacity) / scopeMax) * 100 : 0;
+    const scopeTriggerPct = Math.min(100, (Math.min(scope.triggerCount, scopeMax) / scopeMax) * 100);
+    const fill = node("span", "", "context-geo-fill");
+    fill.style.width = `${scopeFillPct}%`;
+    if (scope.shortCount === 0) fill.style.opacity = "0";
+    const triggerMark = node("span", "", "context-geo-trigger");
+    triggerMark.style.left = `${scopeTriggerPct}%`;
+    triggerMark.title = formatTriggerSummary(scope.trigger, scope.triggerRatio, scope.triggerCount);
+    bar.append(fill, triggerMark);
+
+    container.append(head, stats, bar);
+
+    if (!singleGroupSession && scope.conversations.length > 0) {
+      const subList = node("div", "", "context-scope-subsessions");
+      for (const conv of scope.conversations) {
+        subList.append(buildSessionButton(conv, channel));
+      }
+      container.append(subList);
+    }
+
+    return container;
   }
 
   function renderChannels(): void {
@@ -1543,6 +1700,7 @@ export function initializeContextLibraryUI(): void {
       const hero = section.querySelector<HTMLElement>(".context-channel-hero")!;
       const fillEl = section.querySelector<HTMLElement>(".context-geo-fill")!;
       const overflowEl = section.querySelector<HTMLElement>(".context-geo-overflow")!;
+      const triggerEl = section.querySelector<HTMLElement>(".context-geo-trigger");
       const boundaryEl = section.querySelector<HTMLElement>(".context-geo-boundary")!;
       const headingTitle = section.querySelector<HTMLElement>(".context-channel-heading h3")!;
       const stateEl = section.querySelector<HTMLElement>(".context-channel-state")!;
@@ -1563,18 +1721,27 @@ export function initializeContextLibraryUI(): void {
       hero.dataset.fillState = fillState;
       hero.setAttribute(
         "aria-label",
-        `${channel.name} 活跃记录 ${channel.shortCount} 条，标称容量 ${channel.capacity} 条`,
+        `${channel.name} 活跃记录 ${channel.shortCount} 条，容量 ${channel.capacity} 条`,
       );
 
       const max = Math.max(channel.shortCount, channel.capacity, 1);
       const fillPct = channel.shortCount > 0 ? (Math.min(channel.shortCount, channel.capacity) / max) * 100 : 0;
       const nominalPct = excess > 0 ? (channel.capacity / max) * 100 : 100;
       const overflowPct = excess > 0 ? (excess / max) * 100 : 0;
+      const chTriggerCount =
+        channel.triggerCount ?? Math.max(1, Math.ceil((channel.capacity * (channel.triggerRatio ?? 80)) / 100));
+      const triggerPct = Math.min(100, (Math.min(chTriggerCount, max) / max) * 100);
 
       fillEl.style.width = `${fillPct}%`;
       overflowEl.style.left = `${nominalPct}%`;
       overflowEl.style.width = `${overflowPct}%`;
       boundaryEl.style.left = `${nominalPct}%`;
+      if (triggerEl) {
+        triggerEl.style.left = `${triggerPct}%`;
+        triggerEl.title = !channel.subdivided
+          ? formatTriggerSummary(channel.trigger, channel.triggerRatio, chTriggerCount)
+          : `累计触发位 ${chTriggerCount} 条`;
+      }
 
       headingTitle.textContent = channel.name;
       stateEl.textContent = channel.reason ? channelReasons[channel.reason] ?? channel.reason : "运行正常";
@@ -1588,6 +1755,11 @@ export function initializeContextLibraryUI(): void {
       maxEl.textContent = channel.capacity.toLocaleString();
 
       const activeNotes: string[] = [];
+      if (channel.subdivided && (channel.scopes?.length ?? 0) > 1) {
+        activeNotes.push(`${channel.scopes!.length} 个域累计容量`);
+      } else if (!channel.subdivided) {
+        activeNotes.push(formatTriggerSummary(channel.trigger, channel.triggerRatio, chTriggerCount));
+      }
       if (channel.processing) activeNotes.push(`执行中 ${channel.processing} 项`);
       if (channel.queued) activeNotes.push(`排队 ${channel.queued} 项`);
       if (channel.failed) activeNotes.push(`异常 ${channel.failed} 项`);
@@ -1604,31 +1776,15 @@ export function initializeContextLibraryUI(): void {
 
       const prevScrollTop = list.scrollTop;
       list.replaceChildren();
-      if (!channel.conversations.length) {
+      if (channel.subdivided && channel.scopes && channel.scopes.length > 0) {
+        for (const scope of channel.scopes) {
+          list.append(renderScopeItem(scope, channel));
+        }
+      } else if (!channel.conversations.length) {
         list.append(node("p", "暂无会话", "context-session-empty"));
       } else {
         for (const conv of channel.conversations) {
-          const row = node("button", "", "context-session");
-          row.type = "button";
-          row.dataset.conversationId = conv.id;
-          const nameWrap = node("span", "", "context-session-name");
-          const kindText = conversationKindLabel(conv);
-          const primaryTitle = conv.title || kindText;
-          nameWrap.append(node("strong", primaryTitle));
-
-          const subParts: string[] = [];
-          if (conv.channelId !== "web" && primaryTitle && !primaryTitle.startsWith(kindText)) {
-            subParts.push(kindText);
-          }
-          if (conv.archived) subParts.push(`无损归档 ${conv.archived} 条`);
-          if (subParts.length) nameWrap.append(node("small", subParts.join(" · ")));
-
-          const right = node("span", "", "context-session-meta");
-          right.append(node("span", `${conv.shortCount} 条`, "context-session-count"));
-
-          row.append(nameWrap, right);
-          row.addEventListener("click", () => openSessionRecords(conv, channel));
-          list.append(row);
+          list.append(buildSessionButton(conv, channel));
         }
       }
 
@@ -1783,7 +1939,7 @@ export function initializeContextLibraryUI(): void {
   function renderChannelCapacityFields(): void {
     if (!data || !channelCapacitiesBox) return;
     const defaultCap = data.settings.capacity;
-    const defaultRatio = data.settings.triggerRatio ?? 80;
+    const defaultTrig = data.settings.trigger ?? { type: "ratio" as const, value: data.settings.triggerRatio ?? 80 };
     const defaultThresh = data.settings.organizeThreshold;
     const items: ChannelSettingItem[] =
       data.channelSettings ??
@@ -1791,16 +1947,18 @@ export function initializeContextLibraryUI(): void {
         channelId: c.channelId,
         name: c.name,
         defaultCapacity: defaultCap,
-        defaultTriggerRatio: defaultRatio,
+        defaultTrigger: defaultTrig,
+        defaultTriggerRatio: data?.settings.triggerRatio ?? 80,
         defaultOrganizeThreshold: defaultThresh,
         capacityOverride: null,
+        triggerOverride: null,
         triggerRatioOverride: null,
         organizeThresholdOverride: null,
       }));
     channelCapacitiesBox.replaceChildren();
     for (const item of items) {
       const group = node("div", "", "context-channel-override-group");
-      const grid = node("div", "", "context-field-grid is-three");
+      const grid = node("div", "", "sd-scope-form-grid context-scope-form");
 
       const capField = node("div", "", "context-field");
       const capId = `context-channel-cap-${item.channelId}`;
@@ -1814,24 +1972,49 @@ export function initializeContextLibraryUI(): void {
       capInput.dataset.channelCapacity = item.channelId;
       capInput.dataset.channelId = item.channelId;
       capInput.dataset.overrideField = "capacity";
-      capInput.placeholder = `默认 ${item.defaultCapacity ?? defaultCap}（留空默认）`;
+      capInput.placeholder = `默认 ${item.defaultCapacity ?? defaultCap}（留空继承）`;
       capInput.value = item.capacityOverride === null || item.capacityOverride === undefined ? "" : String(item.capacityOverride);
       capField.append(capLabel, capInput);
 
+      const modeField = node("div", "", "context-field");
+      const modeId = `context-channel-trigger-mode-${item.channelId}`;
+      const modeLabel = node("label", `${item.name} 触发方式覆盖`);
+      modeLabel.setAttribute("for", modeId);
+      const modeSelect = node("select", "", "context-channel-override-select");
+      modeSelect.id = modeId;
+      modeSelect.dataset.channelId = item.channelId;
+      const inheritedTrig = item.defaultTrigger ?? defaultTrig;
+      const inheritedDesc = inheritedTrig.type === "count" ? `${inheritedTrig.value} 条` : `${inheritedTrig.value}%`;
+      modeSelect.append(
+        new Option(`继承默认（${inheritedDesc}）`, "inherit"),
+        new Option("百分比（ratio）", "ratio"),
+        new Option("固定条目（count）", "count"),
+      );
+      const activeOverrideTrigger =
+        item.triggerOverride ??
+        (typeof item.triggerRatioOverride === "number" ? { type: "ratio" as const, value: item.triggerRatioOverride } : null);
+      modeSelect.value = activeOverrideTrigger ? activeOverrideTrigger.type : "inherit";
+      modeField.append(modeLabel, modeSelect);
+
       const ratioField = node("div", "", "context-field");
       const ratioId = `context-channel-ratio-${item.channelId}`;
-      const ratioLabel = node("label", `${item.name} 触发比例覆盖（%）`);
+      const ratioLabel = node("label", `${item.name} 触发值覆盖`);
       ratioLabel.setAttribute("for", ratioId);
       const ratioInput = node("input", "", "context-channel-override-input");
       ratioInput.id = ratioId;
       ratioInput.type = "number";
       ratioInput.min = "1";
-      ratioInput.max = "100";
+      ratioInput.max = modeSelect.value === "count" ? "200" : "100";
       ratioInput.step = "1";
       ratioInput.dataset.channelId = item.channelId;
-      ratioInput.dataset.overrideField = "triggerRatio";
-      ratioInput.placeholder = `默认 ${item.defaultTriggerRatio ?? defaultRatio}%（留空默认）`;
-      ratioInput.value = item.triggerRatioOverride === null || item.triggerRatioOverride === undefined ? "" : String(item.triggerRatioOverride);
+      ratioInput.dataset.overrideField = "triggerValue";
+      ratioInput.placeholder = `默认 ${inheritedDesc}（留空继承）`;
+      ratioInput.value = activeOverrideTrigger ? String(activeOverrideTrigger.value) : "";
+      modeSelect.addEventListener("change", () => {
+        dirty = true;
+        ratioInput.max = modeSelect.value === "count" ? "200" : "100";
+        if (modeSelect.value === "inherit") ratioInput.value = "";
+      });
       ratioField.append(ratioLabel, ratioInput);
 
       const threshField = node("div", "", "context-field");
@@ -1845,14 +2028,14 @@ export function initializeContextLibraryUI(): void {
       threshInput.max = "10000000";
       threshInput.dataset.channelId = item.channelId;
       threshInput.dataset.overrideField = "organizeThreshold";
-      threshInput.placeholder = `默认 ${item.defaultOrganizeThreshold ?? defaultThresh}（留空默认）`;
+      threshInput.placeholder = `默认 ${item.defaultOrganizeThreshold ?? defaultThresh}（留空继承）`;
       threshInput.value =
         item.organizeThresholdOverride === null || item.organizeThresholdOverride === undefined
           ? ""
           : String(item.organizeThresholdOverride);
       threshField.append(threshLabel, threshInput);
 
-      grid.append(capField, ratioField, threshField);
+      grid.append(capField, modeField, ratioField, threshField);
       group.append(grid);
       channelCapacitiesBox.append(group);
     }
@@ -1890,12 +2073,15 @@ export function initializeContextLibraryUI(): void {
       maxGapInput
     ) {
       const s = data.settings;
+      const gTrig = s.trigger ?? { type: "ratio", value: s.triggerRatio ?? 80 };
       modelInput.value = s.modelId;
       streamInput.checked = s.stream;
       synthesisPromptInput.value = s.synthesisPrompt;
       organizePromptInput.value = s.organizePrompt;
       capacityInput.value = String(s.capacity);
-      if (triggerRatioInput) triggerRatioInput.value = String(s.triggerRatio ?? 80);
+      if (triggerModeInput) triggerModeInput.value = gTrig.type;
+      syncGlobalTriggerFieldUI();
+      if (triggerRatioInput) triggerRatioInput.value = String(gTrig.value);
       thresholdInput.value = String(s.organizeThreshold);
       autoOrganizeInput.checked = s.autoOrganize;
       minRecordsInput.value = String(s.planning.minRecords);
@@ -1939,8 +2125,26 @@ export function initializeContextLibraryUI(): void {
     }
   }
 
-  form?.addEventListener("input", () => {
+  resetGlobalDefaultsBtn?.addEventListener("click", () => {
+    if (capacityInput) capacityInput.value = "50";
+    if (triggerModeInput) triggerModeInput.value = "ratio";
+    syncGlobalTriggerFieldUI();
+    if (triggerRatioInput) triggerRatioInput.value = "80";
+    if (thresholdInput) thresholdInput.value = "16000";
+    pendingGlobalReset = true;
     dirty = true;
+    tell("已填入默认容量与触发策略，点击“保存设置”生效。", "info");
+  });
+
+  form?.addEventListener("input", (ev) => {
+    dirty = true;
+    const target = ev.target as HTMLElement | null;
+    if (
+      target &&
+      (target.id === "context-capacity" || target.id === "context-trigger-ratio" || target.id === "context-organize-threshold")
+    ) {
+      pendingGlobalReset = false;
+    }
   });
 
   form?.addEventListener("submit", (event) => {
@@ -1966,9 +2170,13 @@ export function initializeContextLibraryUI(): void {
     const channelCapacities: Record<string, number | null> = {};
     const channelOverrides: Record<
       string,
-      { capacity?: number | null; triggerRatio?: number | null; organizeThreshold?: number | null }
+      { capacity?: number | null; trigger?: TriggerPolicy | null; organizeThreshold?: number | null }
     > = {};
     if (channelCapacitiesBox) {
+      const modeByChannel = new Map<string, string>();
+      for (const sel of Array.from(channelCapacitiesBox.querySelectorAll<HTMLSelectElement>(".context-channel-override-select"))) {
+        if (sel.dataset.channelId) modeByChannel.set(sel.dataset.channelId, sel.value);
+      }
       for (const input of Array.from(channelCapacitiesBox.querySelectorAll<HTMLInputElement>(".context-channel-override-input"))) {
         const cid = input.dataset.channelId ?? input.dataset.channelCapacity;
         const field = input.dataset.overrideField ?? (input.dataset.channelCapacity ? "capacity" : "");
@@ -1979,22 +2187,37 @@ export function initializeContextLibraryUI(): void {
         if (field === "capacity") {
           channelCapacities[cid] = parsed;
           channelOverrides[cid]!.capacity = parsed;
-        } else if (field === "triggerRatio") {
-          channelOverrides[cid]!.triggerRatio = parsed;
+        } else if (field === "triggerValue" || field === "triggerRatio") {
+          const selectedMode = modeByChannel.get(cid) ?? "inherit";
+          if (parsed === null) {
+            if (selectedMode !== "inherit") {
+              tell("填写自定义触发方式时请同时输入触发值，或切换回“继承默认”。", "error");
+              return;
+            }
+            channelOverrides[cid]!.trigger = null;
+          } else {
+            const effectiveMode: "ratio" | "count" = selectedMode === "count" ? "count" : "ratio";
+            channelOverrides[cid]!.trigger = { type: effectiveMode, value: parsed };
+          }
         } else if (field === "organizeThreshold") {
           channelOverrides[cid]!.organizeThreshold = parsed;
         }
       }
     }
+    const gMode: "ratio" | "count" = triggerModeInput?.value === "count" ? "count" : "ratio";
+    const gVal = triggerRatioInput ? num(triggerRatioInput) : (data?.settings.trigger?.value ?? data?.settings.triggerRatio ?? 80);
     void request("/api/v1/context/settings", "PUT", {
       modelId: modelInput.value,
       stream: streamInput.checked,
       synthesisPrompt: synthesisPromptInput.value,
       organizePrompt: organizePromptInput.value,
       capacity: num(capacityInput),
-      triggerRatio: triggerRatioInput ? num(triggerRatioInput) : (data?.settings.triggerRatio ?? 80),
+      trigger: { type: gMode, value: gVal },
       organizeThreshold: num(thresholdInput),
       autoOrganize: autoOrganizeInput.checked,
+      ...(pendingGlobalReset
+        ? { globalOverrides: { capacity: false, trigger: false, organizeThreshold: false } }
+        : {}),
       channelCapacities,
       channelOverrides,
       planning: {
@@ -2008,10 +2231,19 @@ export function initializeContextLibraryUI(): void {
     })
       .then(async () => {
         dirty = false;
+        pendingGlobalReset = false;
         await refresh();
+        if (typeof window.dispatchEvent === "function" && typeof CustomEvent === "function") {
+          window.dispatchEvent(new CustomEvent("stardust-context-updated"));
+        }
         tell("设置已保存。", "ok");
       })
-      .catch(() => tell("无法保存设置，请检查各项数值范围。", "error"));
+      .catch((err: unknown) => {
+        const msg = err instanceof Error && err.message && err.message !== "REQUEST_FAILED"
+          ? err.message
+          : "无法保存设置，请检查各项数值范围。";
+        tell(msg, "error");
+      });
   });
 
   el("context-load-models")?.addEventListener("click", () => {
@@ -2063,6 +2295,10 @@ export function initializeContextLibraryUI(): void {
     if (location.hash === "#/model/context") void refresh();
   };
   window.addEventListener("hashchange", onRoute);
+  window.addEventListener("stardust-context-updated", () => {
+    dirty = false;
+    void refresh();
+  });
   window.setInterval(() => {
     if (!document.hidden && !root.querySelector("dialog[open]")) onRoute();
   }, 5000);

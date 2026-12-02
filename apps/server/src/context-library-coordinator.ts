@@ -1,24 +1,33 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import type { ContextPolicyDefaults, ContextTriggerPolicy } from "./channel.js";
 import { ContextLibraryAccess, ELIGIBLE_CONTEXT_RECORD, type LibraryAudience } from "./context-library-access.js";
 import { sharedContextRecord } from "./context-assembler.js";
 import { captureLibraryRecord, commitContextLibraryPlan, type LibraryAttemptSnapshot, type LibraryRecord } from "./context-library.js";
 import { CONTEXT_LIBRARY_SETTINGS_KEY, consolidateChannelScopes } from "./context-library-migration.js";
 import {
   CONTEXT_STARCORE_DEFAULTS_KEY,
+  assertTriggerFitsCapacity,
+  computeTriggerCount,
   countScopeActiveRecords,
+  effectiveTriggerRatioEquivalent,
   enforceScopeRollingWindow,
+  parseTriggerPolicyInput,
+  readStoredStarcoreOverridesMap,
   resolveChannelDefaultsFromDb,
   resolveScopePolicyFromDb,
   scopeHasEligibleSynthesisBatch,
   selectConversationSegment,
   syncScopeSynthesisCycle,
-  synthesisTriggerCount,
+  writeStoredStarcoreOverridesMap,
+  type PolicySource,
   type StarcoreDeclaredDefaults,
+  type StoredPolicyOverride,
 } from "./context-lifecycle.js";
 import { readLibraryEntries, readLibraryVersion } from "./context-library-reader.js";
 import { contextScopeId, type ContextScopeMode, type TrustedContextSource } from "./context-scope.js";
-import { bindLibraryConversation } from "./context-library-bindings.js";
+import { bindLibraryConversation, ensureDynamicContextScope } from "./context-library-bindings.js";
+import { qqKeys } from "./history-provenance.js";
 import { ContextPlanValidationError, detectIncompleteJsonOutput, parseRawContextPlanOutput, type ContextPlanDiagnostic } from "./context-plan.js";
 import { serializeLibraryXml, type LibraryXmlEntry, type LibraryXmlRecord } from "./context-library-xml.js";
 import { synthesisPrompt, organizationPrompt } from "./context-library-prompt.js";
@@ -31,14 +40,35 @@ export type StarcoreContextContract = {
   name: string;
   scopeStrategy: ContextScopeMode;
   shortTermCapacity?: number;
+  synthesisTrigger?: ContextTriggerPolicy;
   synthesisTriggerRatio?: number;
   longTermCapacity?: number;
   installed?: boolean;
 };
 
 const builtInContracts: readonly StarcoreContextContract[] = [
-  { starcoreId: "qq-bot", channelId: "qq-bot", name: "QQ", scopeStrategy: "channel", shortTermCapacity: 50, synthesisTriggerRatio: 80, longTermCapacity: 16000, installed: false },
-  { starcoreId: "web-chat", channelId: "web", name: "Web", scopeStrategy: "channel", shortTermCapacity: 50, synthesisTriggerRatio: 80, longTermCapacity: 16000, installed: true },
+  {
+    starcoreId: "qq-bot",
+    channelId: "qq-bot",
+    name: "QQ",
+    scopeStrategy: "channel",
+    shortTermCapacity: 50,
+    synthesisTrigger: { type: "ratio", value: 80 },
+    synthesisTriggerRatio: 80,
+    longTermCapacity: 16000,
+    installed: false,
+  },
+  {
+    starcoreId: "web-chat",
+    channelId: "web",
+    name: "Web",
+    scopeStrategy: "channel",
+    shortTermCapacity: 50,
+    synthesisTrigger: { type: "ratio", value: 80 },
+    synthesisTriggerRatio: 80,
+    longTermCapacity: 16000,
+    installed: true,
+  },
 ];
 const channelRank = (channelId: string) => (channelId === "qq-bot" ? 0 : channelId === "web" ? 1 : 2);
 
@@ -57,6 +87,7 @@ type Settings = {
   organizePrompt: string;
   stream: boolean;
   capacity: number;
+  trigger: ContextTriggerPolicy;
   triggerRatio: number;
   organizeThreshold: number;
   autoOrganize: boolean;
@@ -66,13 +97,15 @@ type Settings = {
 type StoredSettings = Settings & {
   globalOverrides?: {
     capacity?: boolean;
+    trigger?: boolean;
     triggerRatio?: boolean;
     organizeThreshold?: boolean;
   };
 };
 
-type ChannelOverrideInput = {
+type PolicyOverrideInput = {
   capacity?: number | null;
+  trigger?: ContextTriggerPolicy | null;
   triggerRatio?: number | null;
   organizeThreshold?: number | null;
   autoOrganize?: boolean | null;
@@ -98,6 +131,7 @@ const defaults: Settings = {
   organizePrompt: "",
   stream: false,
   capacity: 50,
+  trigger: { type: "ratio", value: 80 },
   triggerRatio: 80,
   organizeThreshold: 16000,
   autoOrganize: true,
@@ -108,6 +142,7 @@ type Scope = {
   id: string;
   channelId: string;
   capacity: number;
+  trigger: ContextTriggerPolicy;
   triggerRatio: number;
   triggerCount: number;
   threshold: number;
@@ -115,6 +150,19 @@ type Scope = {
   revision: number;
   lastOrganizedRevision: number | null;
   retryAt: number | null;
+  sources: {
+    capacity: PolicySource;
+    trigger: PolicySource;
+    organizeThreshold: PolicySource;
+    autoOrganize: PolicySource;
+  };
+  inherited: {
+    capacity: number;
+    trigger: ContextTriggerPolicy;
+    triggerCount: number;
+    organizeThreshold: number;
+    autoOrganize: boolean;
+  };
 };
 
 type ConversationFailureState = {
@@ -272,13 +320,21 @@ export class ContextLibraryCoordinator {
     if (!item) return undefined;
     return {
       shortTermCapacity: item.shortTermCapacity,
+      synthesisTrigger: item.synthesisTrigger,
       synthesisTriggerRatio: item.synthesisTriggerRatio,
       longTermCapacity: item.longTermCapacity,
     };
   }
 
+  private resolveChannelKey(starcoreOrChannelId: string): string {
+    if (this.contracts.has(starcoreOrChannelId)) return starcoreOrChannelId;
+    for (const contract of this.contracts.values()) {
+      if (contract.starcoreId === starcoreOrChannelId) return contract.channelId;
+    }
+    return starcoreOrChannelId;
+  }
+
   registerStarcoreContracts(contracts: readonly StarcoreContextContract[]): void {
-    const channelManaged: string[] = [];
     let hasCustomDefaults = false;
     for (const item of contracts) {
       if (!item.channelId || !item.starcoreId || !["channel", "instance", "conversation"].includes(item.scopeStrategy)) continue;
@@ -287,23 +343,41 @@ export class ContextLibraryCoordinator {
         typeof item.shortTermCapacity === "number" && Number.isInteger(item.shortTermCapacity) && item.shortTermCapacity >= 1 && item.shortTermCapacity <= 200
           ? item.shortTermCapacity
           : existing?.shortTermCapacity ?? 50;
-      const synthesisTriggerRatio =
-        typeof item.synthesisTriggerRatio === "number" && Number.isInteger(item.synthesisTriggerRatio) && item.synthesisTriggerRatio >= 1 && item.synthesisTriggerRatio <= 100
-          ? item.synthesisTriggerRatio
-          : existing?.synthesisTriggerRatio ?? 80;
+      let synthesisTrigger: ContextTriggerPolicy;
+      if (item.synthesisTrigger && typeof item.synthesisTrigger === "object") {
+        const parsed = parseTriggerPolicyInput(item.synthesisTrigger);
+        synthesisTrigger = parsed ?? existing?.synthesisTrigger ?? { type: "ratio", value: 80 };
+      } else if (
+        typeof item.synthesisTriggerRatio === "number" &&
+        Number.isInteger(item.synthesisTriggerRatio) &&
+        item.synthesisTriggerRatio >= 1 &&
+        item.synthesisTriggerRatio <= 100
+      ) {
+        synthesisTrigger = { type: "ratio", value: item.synthesisTriggerRatio };
+      } else {
+        synthesisTrigger = existing?.synthesisTrigger ?? { type: "ratio", value: 80 };
+      }
+      const synthesisTriggerRatio = effectiveTriggerRatioEquivalent(shortTermCapacity, synthesisTrigger);
       const longTermCapacity =
         typeof item.longTermCapacity === "number" && Number.isSafeInteger(item.longTermCapacity) && item.longTermCapacity >= 1 && item.longTermCapacity <= 10_000_000
           ? item.longTermCapacity
           : existing?.longTermCapacity ?? 16000;
-      if (shortTermCapacity !== 50 || synthesisTriggerRatio !== 80 || longTermCapacity !== 16000) hasCustomDefaults = true;
+      if (
+        shortTermCapacity !== 50 ||
+        synthesisTrigger.type !== "ratio" ||
+        synthesisTrigger.value !== 80 ||
+        longTermCapacity !== 16000
+      ) {
+        hasCustomDefaults = true;
+      }
       this.contracts.set(item.channelId, {
         ...item,
         shortTermCapacity,
+        synthesisTrigger,
         synthesisTriggerRatio,
         longTermCapacity,
         installed: item.installed ?? true,
       });
-      if (item.scopeStrategy === "channel") channelManaged.push(item.channelId);
     }
 
     const existingDefaultsRow = this.db.prepare("SELECT value FROM agent_settings WHERE key=?").get(CONTEXT_STARCORE_DEFAULTS_KEY);
@@ -312,12 +386,18 @@ export class ContextLibraryCoordinator {
         Object.fromEntries(
           [...this.contracts.entries()].map(([cid, c]) => [
             cid,
-            { shortTermCapacity: c.shortTermCapacity, synthesisTriggerRatio: c.synthesisTriggerRatio, longTermCapacity: c.longTermCapacity },
+            {
+              shortTermCapacity: c.shortTermCapacity,
+              synthesisTrigger: c.synthesisTrigger,
+              synthesisTriggerRatio: c.synthesisTriggerRatio,
+              longTermCapacity: c.longTermCapacity,
+            },
           ]),
         ),
       );
       if (existingDefaultsRow?.value !== serialized) {
-        this.db.prepare("INSERT INTO agent_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+        this.db
+          .prepare("INSERT INTO agent_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
           .run(CONTEXT_STARCORE_DEFAULTS_KEY, serialized);
         for (const row of this.db.prepare("SELECT id, channel_id AS channelId FROM context_scopes").all()) {
           const policy = resolveScopePolicyFromDb(this.db, String(row.id), this.declaredDefaults(String(row.channelId)));
@@ -326,19 +406,15 @@ export class ContextLibraryCoordinator {
       }
     }
 
-    if (channelManaged.length) {
-      const needsConsolidation = channelManaged.filter(
-        id => !!this.db.prepare("SELECT 1 FROM context_scopes WHERE channel_id=? AND mode<>'channel' LIMIT 1").get(id),
-      );
-      if (needsConsolidation.length) {
-        this.db.exec("BEGIN IMMEDIATE");
-        try {
-          consolidateChannelScopes(this.db, needsConsolidation);
-          this.db.exec("COMMIT");
-        } catch (error) {
-          this.db.exec("ROLLBACK");
-          throw error;
-        }
+    // Only Web is strictly single-scope consolidated; dynamic scopes requested by starcores (such as QQ groups) are preserved.
+    if (this.db.prepare("SELECT 1 FROM context_scopes WHERE channel_id='web' AND mode<>'channel' LIMIT 1").get()) {
+      this.db.exec("BEGIN IMMEDIATE");
+      try {
+        consolidateChannelScopes(this.db, ["web"]);
+        this.db.exec("COMMIT");
+      } catch (error) {
+        this.db.exec("ROLLBACK");
+        throw error;
       }
     }
   }
@@ -351,11 +427,130 @@ export class ContextLibraryCoordinator {
         name: channelId,
         scopeStrategy: "channel",
         shortTermCapacity: 50,
+        synthesisTrigger: { type: "ratio", value: 80 },
         synthesisTriggerRatio: 80,
         longTermCapacity: 16000,
         installed: true,
       }
     );
+  }
+
+  /** Unified Host runtime entrypoint for a Starcore to request or reuse an independent Context Scope. */
+  ensureStarcoreScope(input: {
+    starcoreId: string;
+    channelId?: string;
+    instanceId?: string;
+    scopeKey: string;
+    displayName?: string;
+    defaults?: ContextPolicyDefaults;
+    conversation?: {
+      conversationType: "private" | "group" | "web";
+      conversationId: string;
+    };
+  }): { scopeId: string } {
+    const validId = (s: unknown, max = 512): s is string =>
+      typeof s === "string" && !!s && s === s.trim() && Buffer.byteLength(s, "utf8") <= max && !/[\u0000-\u001f\u007f]/.test(s);
+    if (!validId(input.starcoreId, 128)) throw new Error("INVALID_CONTEXT_SCOPE");
+    const channelId = input.channelId ?? this.resolveChannelKey(input.starcoreId);
+    if (!validId(channelId, 128)) throw new Error("INVALID_CONTEXT_SCOPE");
+    const registered = this.contracts.get(channelId);
+    if (registered && registered.starcoreId !== input.starcoreId) {
+      throw new Error("INVALID_CONTEXT_SCOPE");
+    }
+
+    this.db.exec("BEGIN IMMEDIATE");
+    let scopeId: string;
+    try {
+      let boundConversationId: string | undefined;
+      if (input.conversation !== undefined) {
+        if (
+          !input.conversation ||
+          typeof input.conversation !== "object" ||
+          Array.isArray(input.conversation) ||
+          !["private", "group", "web"].includes(input.conversation.conversationType) ||
+          !validId(input.conversation.conversationId, 1024)
+        ) {
+          throw new Error("INVALID_CONTEXT_SCOPE");
+        }
+        const now = new Date().toISOString();
+        if (channelId === "qq-bot") {
+          if (!validId(input.instanceId, 512) || (input.conversation.conversationType !== "private" && input.conversation.conversationType !== "group")) {
+            throw new Error("INVALID_CONTEXT_SCOPE");
+          }
+          const keys = qqKeys({
+            channelId: "qq-bot",
+            identityAccountId: input.instanceId,
+            senderId: "scope-check",
+            conversationType: input.conversation.conversationType,
+            conversationId: input.conversation.conversationId,
+            messageId: "scope-check",
+            content: "scope",
+            timestamp: now,
+          });
+          this.db
+            .prepare(
+              "INSERT OR IGNORE INTO conversations(id,title,source,created_at,updated_at,starcore_id,channel_id,scope_id) VALUES(?, 'QQ 对话', 'qq-bot', ?, ?, 'qq-bot', 'qq-bot', ?)",
+            )
+            .run(keys.conversationId, now, now, keys.conversationId);
+          boundConversationId = keys.conversationId;
+        } else if (channelId === "web") {
+          const webRow = this.db
+            .prepare("SELECT id FROM conversations WHERE id=? AND channel_id='web' AND scope_id='web:default'")
+            .get(input.conversation.conversationId);
+          if (!webRow) throw new Error("INVALID_CONTEXT_SCOPE");
+          boundConversationId = String(webRow.id);
+        } else {
+          const rawCid = input.conversation.conversationId;
+          const existingConv = this.db
+            .prepare("SELECT channel_id AS channelId, starcore_id AS starcoreId FROM conversations WHERE id=?")
+            .get(rawCid);
+          if (existingConv) {
+            if (existingConv.channelId !== channelId || existingConv.starcoreId !== input.starcoreId) {
+              throw new Error("INVALID_CONTEXT_SCOPE");
+            }
+          } else {
+            this.db
+              .prepare(
+                "INSERT INTO conversations(id,title,source,created_at,updated_at,starcore_id,channel_id,scope_id) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+              )
+              .run(
+                rawCid,
+                input.displayName?.trim() || `${channelId} 对话`,
+                channelId,
+                now,
+                now,
+                input.starcoreId,
+                channelId,
+                rawCid,
+              );
+          }
+          boundConversationId = rawCid;
+        }
+      }
+
+      scopeId = ensureDynamicContextScope(this.db, {
+        channelId,
+        starcoreId: input.starcoreId,
+        instanceId: input.instanceId,
+        scopeKey: input.scopeKey,
+        displayName: input.displayName,
+        defaults: input.defaults,
+        conversationId: boundConversationId,
+      });
+
+      const policy = resolveScopePolicyFromDb(this.db, scopeId, this.declaredDefaults(channelId));
+      if (input.defaults !== undefined && policy.sources.trigger === "scope_declared") {
+        assertTriggerFitsCapacity(policy.capacity, policy.trigger);
+      }
+      enforceScopeRollingWindow(this.db, scopeId, policy.capacity);
+      syncScopeSynthesisCycle(this.db, scopeId, this.declaredDefaults(channelId));
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+    this.wake();
+    return { scopeId };
   }
 
   records(conversationId: string, before?: number) {
@@ -395,7 +590,7 @@ export class ContextLibraryCoordinator {
     const conv = this.db.prepare("SELECT channel_id AS channelId FROM conversations WHERE id=?").get(conversationId);
     if (conv) {
       const channelId = String(conv.channelId);
-      if (this.starcoreContract(channelId).scopeStrategy === "channel") {
+      if (channelId === "web") {
         const row = this.db.prepare("SELECT id FROM context_scopes WHERE channel_id=? AND mode='channel' LIMIT 1").get(channelId);
         if (row) return this.scope(String(row.id)).capacity;
       }
@@ -411,34 +606,140 @@ export class ContextLibraryCoordinator {
 
   settings(): Settings {
     const data = this.rawStoredSettings();
+    const cap = typeof data.capacity === "number" ? data.capacity : defaults.capacity;
+    const trigger: ContextTriggerPolicy =
+      data.trigger &&
+      typeof data.trigger === "object" &&
+      (data.trigger.type === "ratio" || data.trigger.type === "count") &&
+      typeof data.trigger.value === "number"
+        ? { type: data.trigger.type, value: data.trigger.value }
+        : typeof data.triggerRatio === "number"
+          ? { type: "ratio", value: data.triggerRatio }
+          : defaults.trigger;
+    const thresh = typeof data.organizeThreshold === "number" ? data.organizeThreshold : defaults.organizeThreshold;
     return {
       modelId: typeof data.modelId === "string" ? data.modelId : defaults.modelId,
       synthesisPrompt: typeof data.synthesisPrompt === "string" ? data.synthesisPrompt : defaults.synthesisPrompt,
       organizePrompt: typeof data.organizePrompt === "string" ? data.organizePrompt : defaults.organizePrompt,
       stream: typeof data.stream === "boolean" ? data.stream : defaults.stream,
-      capacity: typeof data.capacity === "number" ? data.capacity : defaults.capacity,
-      triggerRatio: typeof data.triggerRatio === "number" ? data.triggerRatio : defaults.triggerRatio,
-      organizeThreshold: typeof data.organizeThreshold === "number" ? data.organizeThreshold : defaults.organizeThreshold,
+      capacity: cap,
+      trigger,
+      triggerRatio: effectiveTriggerRatioEquivalent(cap, trigger),
+      organizeThreshold: thresh,
       autoOrganize: typeof data.autoOrganize === "boolean" ? data.autoOrganize : defaults.autoOrganize,
       planning: { ...defaults.planning, ...(data.planning ?? {}) },
     };
   }
 
+  private parsePolicyOverrideEntry(rawEntry: unknown): PolicyOverrideInput {
+    if (!rawEntry || typeof rawEntry !== "object" || Array.isArray(rawEntry)) throw new Error("INVALID_INPUT");
+    const val = rawEntry as Record<string, unknown>;
+    if (Object.keys(val).some(k => !["capacity", "trigger", "triggerRatio", "organizeThreshold", "autoOrganize"].includes(k))) {
+      throw new Error("INVALID_INPUT");
+    }
+    if (val.capacity !== undefined && val.capacity !== null && (!Number.isInteger(val.capacity) || Number(val.capacity) < 1 || Number(val.capacity) > 200)) {
+      throw new Error("INVALID_INPUT");
+    }
+    const parsedTrigger = parseTriggerPolicyInput(val.trigger, val.triggerRatio);
+    if (
+      val.organizeThreshold !== undefined &&
+      val.organizeThreshold !== null &&
+      (!Number.isSafeInteger(val.organizeThreshold) || Number(val.organizeThreshold) < 1 || Number(val.organizeThreshold) > 10000000)
+    ) {
+      throw new Error("INVALID_INPUT");
+    }
+    if (val.autoOrganize !== undefined && val.autoOrganize !== null && typeof val.autoOrganize !== "boolean") {
+      throw new Error("INVALID_INPUT");
+    }
+    return {
+      ...(val.capacity !== undefined ? { capacity: val.capacity as number | null } : {}),
+      ...(parsedTrigger !== undefined ? { trigger: parsedTrigger } : {}),
+      ...(val.organizeThreshold !== undefined ? { organizeThreshold: val.organizeThreshold as number | null } : {}),
+      ...(val.autoOrganize !== undefined ? { autoOrganize: val.autoOrganize as boolean | null } : {}),
+    };
+  }
+
+  private validateAndRefreshScopesInTx(channelFilter?: string): void {
+    // Verify Starcore-level resolved policies do not violate count <= capacity.
+    const channelIds = channelFilter ? [channelFilter] : [...new Set([...this.contracts.keys(), ...Object.keys(readStoredStarcoreOverridesMap(this.db))])];
+    for (const cid of channelIds) {
+      const chPolicy = resolveChannelDefaultsFromDb(this.db, cid, this.declaredDefaults(cid));
+      assertTriggerFitsCapacity(chPolicy.effectiveDefaultCapacity, chPolicy.effectiveDefaultTrigger);
+    }
+
+    const svcRow = this.db.prepare("SELECT retry_at AS retryAt FROM context_library_service WHERE id=1").get();
+    const serviceBlocked = Boolean(svcRow && (svcRow.retryAt === null || Number(svcRow.retryAt) > Date.now()));
+    const scopeRows = channelFilter
+      ? this.db.prepare("SELECT id, channel_id AS channelId FROM context_scopes WHERE channel_id=?").all(channelFilter)
+      : this.db.prepare("SELECT id, channel_id AS channelId FROM context_scopes").all();
+
+    for (const scopeRow of scopeRows) {
+      const sid = String(scopeRow.id);
+      const chId = String(scopeRow.channelId);
+      const policy = resolveScopePolicyFromDb(this.db, sid, this.declaredDefaults(chId));
+      assertTriggerFitsCapacity(policy.capacity, policy.trigger);
+      syncScopeSynthesisCycle(this.db, sid, this.declaredDefaults(chId));
+      const hasFailedSynth = Boolean(
+        this.db
+          .prepare("SELECT 1 FROM context_library_jobs WHERE scope_id=? AND kind='synthesize' AND (status='failed' OR (status='pending' AND attempts>0)) LIMIT 1")
+          .get(sid),
+      );
+      if (
+        !policy.modelId ||
+        !this.compress ||
+        !this.providerReady() ||
+        serviceBlocked ||
+        hasFailedSynth ||
+        !scopeHasEligibleSynthesisBatch(this.db, sid, policy)
+      ) {
+        enforceScopeRollingWindow(this.db, sid, policy.capacity);
+      }
+    }
+  }
+
   configure(input: unknown): Settings {
     if (!input || typeof input !== "object" || Array.isArray(input)) throw new Error("INVALID_INPUT");
     const raw = input as Settings & {
+      trigger?: unknown;
       triggerRatio?: unknown;
       channelCapacities?: unknown;
       channelOverrides?: unknown;
+      starcoreOverrides?: unknown;
       globalOverrides?: unknown;
     };
-    const optionalKeys = new Set(["triggerRatio", "channelCapacities", "channelOverrides", "globalOverrides"]);
+    const optionalKeys = new Set([
+      "trigger",
+      "triggerRatio",
+      "channelCapacities",
+      "channelOverrides",
+      "starcoreOverrides",
+      "globalOverrides",
+    ]);
     const requiredKeys = Object.keys(raw)
       .filter(k => !optionalKeys.has(k))
       .sort()
       .join(",");
     const current = this.settings();
-    const triggerRatio = raw.triggerRatio === undefined ? current.triggerRatio : raw.triggerRatio;
+    let effRawTrigger: unknown = raw.trigger;
+    let effRawTriggerRatio: unknown = raw.triggerRatio;
+    if (effRawTrigger !== undefined && effRawTriggerRatio !== undefined) {
+      const trigSameAsCurrent =
+        effRawTrigger &&
+        typeof effRawTrigger === "object" &&
+        !Array.isArray(effRawTrigger) &&
+        (effRawTrigger as { type?: unknown }).type === current.trigger.type &&
+        (effRawTrigger as { value?: unknown }).value === current.trigger.value;
+      const ratioSameAsCurrent = effRawTriggerRatio === current.triggerRatio;
+      if (trigSameAsCurrent && !ratioSameAsCurrent) {
+        effRawTrigger = undefined;
+      } else if (!trigSameAsCurrent && ratioSameAsCurrent) {
+        effRawTriggerRatio = undefined;
+      }
+    }
+    const parsedGlobalTrigger = parseTriggerPolicyInput(effRawTrigger, effRawTriggerRatio);
+    const nextTrigger: ContextTriggerPolicy =
+      parsedGlobalTrigger === undefined ? current.trigger : parsedGlobalTrigger === null ? defaults.trigger : parsedGlobalTrigger;
+
     if (
       requiredKeys !== "autoOrganize,capacity,modelId,organizePrompt,organizeThreshold,planning,stream,synthesisPrompt" ||
       typeof raw.modelId !== "string" ||
@@ -453,9 +754,6 @@ export class ContextLibraryCoordinator {
       !Number.isInteger(raw.capacity) ||
       raw.capacity < 1 ||
       raw.capacity > 200 ||
-      !Number.isInteger(triggerRatio) ||
-      Number(triggerRatio) < 1 ||
-      Number(triggerRatio) > 100 ||
       !Number.isSafeInteger(raw.organizeThreshold) ||
       raw.organizeThreshold < 1 ||
       raw.organizeThreshold > 10000000 ||
@@ -485,54 +783,28 @@ export class ContextLibraryCoordinator {
       throw new Error("INVALID_INPUT");
     }
 
-    const mergedChannelOverrides = new Map<string, ChannelOverrideInput>();
+    assertTriggerFitsCapacity(raw.capacity, nextTrigger);
+
+    const mergedStarcoreOverrides = new Map<string, PolicyOverrideInput>();
     if (raw.channelCapacities !== undefined) {
       if (!raw.channelCapacities || typeof raw.channelCapacities !== "object" || Array.isArray(raw.channelCapacities)) {
         throw new Error("INVALID_INPUT");
       }
-      for (const [channelId, cap] of Object.entries(raw.channelCapacities as Record<string, unknown>)) {
-        if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(channelId)) throw new Error("INVALID_INPUT");
-        if (this.starcoreContract(channelId).scopeStrategy !== "channel") throw new Error("SCOPE_SUBDIVIDED");
+      for (const [idKey, cap] of Object.entries(raw.channelCapacities as Record<string, unknown>)) {
+        if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(idKey)) throw new Error("INVALID_INPUT");
         if (cap !== null && (!Number.isInteger(cap) || Number(cap) < 1 || Number(cap) > 200)) throw new Error("INVALID_INPUT");
-        mergedChannelOverrides.set(channelId, { ...(mergedChannelOverrides.get(channelId) ?? {}), capacity: cap as number | null });
+        const channelId = this.resolveChannelKey(idKey);
+        mergedStarcoreOverrides.set(channelId, { ...(mergedStarcoreOverrides.get(channelId) ?? {}), capacity: cap as number | null });
       }
     }
-    if (raw.channelOverrides !== undefined) {
-      if (!raw.channelOverrides || typeof raw.channelOverrides !== "object" || Array.isArray(raw.channelOverrides)) {
-        throw new Error("INVALID_INPUT");
-      }
-      for (const [channelId, entry] of Object.entries(raw.channelOverrides as Record<string, unknown>)) {
-        if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(channelId)) throw new Error("INVALID_INPUT");
-        if (this.starcoreContract(channelId).scopeStrategy !== "channel") throw new Error("SCOPE_SUBDIVIDED");
-        if (!entry || typeof entry !== "object" || Array.isArray(entry)) throw new Error("INVALID_INPUT");
-        const val = entry as Record<string, unknown>;
-        if (Object.keys(val).some(k => !["capacity", "triggerRatio", "organizeThreshold", "autoOrganize"].includes(k))) {
-          throw new Error("INVALID_INPUT");
-        }
-        if (val.capacity !== undefined && val.capacity !== null && (!Number.isInteger(val.capacity) || Number(val.capacity) < 1 || Number(val.capacity) > 200)) {
-          throw new Error("INVALID_INPUT");
-        }
-        if (val.triggerRatio !== undefined && val.triggerRatio !== null && (!Number.isInteger(val.triggerRatio) || Number(val.triggerRatio) < 1 || Number(val.triggerRatio) > 100)) {
-          throw new Error("INVALID_INPUT");
-        }
-        if (
-          val.organizeThreshold !== undefined &&
-          val.organizeThreshold !== null &&
-          (!Number.isSafeInteger(val.organizeThreshold) || Number(val.organizeThreshold) < 1 || Number(val.organizeThreshold) > 10000000)
-        ) {
-          throw new Error("INVALID_INPUT");
-        }
-        if (val.autoOrganize !== undefined && val.autoOrganize !== null && typeof val.autoOrganize !== "boolean") {
-          throw new Error("INVALID_INPUT");
-        }
-        const prev = mergedChannelOverrides.get(channelId) ?? {};
-        mergedChannelOverrides.set(channelId, {
-          ...prev,
-          ...(val.capacity !== undefined ? { capacity: val.capacity as number | null } : {}),
-          ...(val.triggerRatio !== undefined ? { triggerRatio: val.triggerRatio as number | null } : {}),
-          ...(val.organizeThreshold !== undefined ? { organizeThreshold: val.organizeThreshold as number | null } : {}),
-          ...(val.autoOrganize !== undefined ? { autoOrganize: val.autoOrganize as boolean | null } : {}),
-        });
+    for (const mapArg of [raw.channelOverrides, raw.starcoreOverrides]) {
+      if (mapArg === undefined) continue;
+      if (!mapArg || typeof mapArg !== "object" || Array.isArray(mapArg)) throw new Error("INVALID_INPUT");
+      for (const [idKey, entry] of Object.entries(mapArg as Record<string, unknown>)) {
+        if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(idKey)) throw new Error("INVALID_INPUT");
+        const channelId = this.resolveChannelKey(idKey);
+        const parsed = this.parsePolicyOverrideEntry(entry);
+        mergedStarcoreOverrides.set(channelId, { ...(mergedStarcoreOverrides.get(channelId) ?? {}), ...parsed });
       }
     }
 
@@ -542,48 +814,76 @@ export class ContextLibraryCoordinator {
       }
       const go = raw.globalOverrides as Record<string, unknown>;
       if (
-        Object.keys(go).some(k => !["capacity", "triggerRatio", "organizeThreshold"].includes(k)) ||
+        Object.keys(go).some(k => !["capacity", "trigger", "triggerRatio", "organizeThreshold"].includes(k)) ||
         (go.capacity !== undefined && typeof go.capacity !== "boolean") ||
+        (go.trigger !== undefined && typeof go.trigger !== "boolean") ||
         (go.triggerRatio !== undefined && typeof go.triggerRatio !== "boolean") ||
         (go.organizeThreshold !== undefined && typeof go.organizeThreshold !== "boolean")
       ) {
         throw new Error("INVALID_INPUT");
       }
     }
-    const explicitGlobal = (raw.globalOverrides ?? {}) as { capacity?: boolean; triggerRatio?: boolean; organizeThreshold?: boolean };
+    const explicitGlobal = (raw.globalOverrides ?? {}) as {
+      capacity?: boolean;
+      trigger?: boolean;
+      triggerRatio?: boolean;
+      organizeThreshold?: boolean;
+    };
     const priorStored = this.rawStoredSettings();
     const priorOverrides = priorStored.globalOverrides ?? {};
+    const priorTrigger: ContextTriggerPolicy =
+      priorStored.trigger &&
+      typeof priorStored.trigger === "object" &&
+      (priorStored.trigger.type === "ratio" || priorStored.trigger.type === "count")
+        ? priorStored.trigger
+        : typeof priorStored.triggerRatio === "number"
+          ? { type: "ratio", value: priorStored.triggerRatio }
+          : defaults.trigger;
+
+    const explicitTrigFlag = explicitGlobal.trigger ?? explicitGlobal.triggerRatio;
     const globalOverrides = {
       capacity:
         explicitGlobal.capacity !== undefined
           ? explicitGlobal.capacity
           : priorOverrides.capacity === true || raw.capacity !== (priorStored.capacity ?? defaults.capacity),
-      triggerRatio:
-        explicitGlobal.triggerRatio !== undefined
-          ? explicitGlobal.triggerRatio
-          : raw.triggerRatio !== undefined
-            ? priorOverrides.triggerRatio === true || Number(triggerRatio) !== (priorStored.triggerRatio ?? defaults.triggerRatio)
-            : Boolean(priorOverrides.triggerRatio),
+      trigger:
+        parsedGlobalTrigger === null
+          ? false
+          : explicitTrigFlag !== undefined
+            ? explicitTrigFlag
+            : parsedGlobalTrigger !== undefined
+              ? (priorOverrides.trigger ?? priorOverrides.triggerRatio) === true ||
+                nextTrigger.type !== priorTrigger.type ||
+                nextTrigger.value !== priorTrigger.value
+              : Boolean(priorOverrides.trigger ?? priorOverrides.triggerRatio),
       organizeThreshold:
         explicitGlobal.organizeThreshold !== undefined
           ? explicitGlobal.organizeThreshold
           : priorOverrides.organizeThreshold === true || raw.organizeThreshold !== (priorStored.organizeThreshold ?? defaults.organizeThreshold),
     };
 
-    const settings: Settings = {
+    const storedCapacity = globalOverrides.capacity ? raw.capacity : defaults.capacity;
+    const storedTrigger = globalOverrides.trigger ? nextTrigger : defaults.trigger;
+    const storedThreshold = globalOverrides.organizeThreshold ? raw.organizeThreshold : defaults.organizeThreshold;
+    assertTriggerFitsCapacity(storedCapacity, storedTrigger);
+
+    const toStore: StoredSettings = {
       modelId: raw.modelId.trim(),
       synthesisPrompt: raw.synthesisPrompt.trim(),
       organizePrompt: raw.organizePrompt.trim(),
       stream: raw.stream,
-      capacity: raw.capacity,
-      triggerRatio: Number(triggerRatio),
-      organizeThreshold: raw.organizeThreshold,
+      capacity: storedCapacity,
+      trigger: storedTrigger,
+      triggerRatio: effectiveTriggerRatioEquivalent(storedCapacity, storedTrigger),
+      organizeThreshold: storedThreshold,
       autoOrganize: raw.autoOrganize,
+      globalOverrides: {
+        capacity: globalOverrides.capacity,
+        trigger: globalOverrides.trigger,
+        triggerRatio: globalOverrides.trigger,
+        organizeThreshold: globalOverrides.organizeThreshold,
+      },
       planning: raw.planning,
-    };
-    const toStore: StoredSettings = {
-      ...settings,
-      ...(globalOverrides.capacity || globalOverrides.triggerRatio || globalOverrides.organizeThreshold ? { globalOverrides } : {}),
     };
 
     this.db.exec("BEGIN IMMEDIATE");
@@ -591,45 +891,33 @@ export class ContextLibraryCoordinator {
       this.db
         .prepare("INSERT INTO agent_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
         .run(CONTEXT_LIBRARY_SETTINGS_KEY, JSON.stringify(toStore));
-      for (const [channelId, ov] of mergedChannelOverrides) {
-        const hasNonNull =
-          (ov.capacity !== undefined && ov.capacity !== null) ||
-          (ov.triggerRatio !== undefined && ov.triggerRatio !== null) ||
-          (ov.organizeThreshold !== undefined && ov.organizeThreshold !== null) ||
-          (ov.autoOrganize !== undefined && ov.autoOrganize !== null);
-        const existingScope = this.db.prepare("SELECT id FROM context_scopes WHERE channel_id=? AND mode='channel' LIMIT 1").get(channelId);
-        const scopeId = existingScope ? String(existingScope.id) : hasNonNull ? this.ensureChannelScope(channelId) : undefined;
-        if (!scopeId) continue;
-        if (ov.capacity !== undefined) this.db.prepare("UPDATE context_scopes SET capacity=? WHERE id=?").run(ov.capacity, scopeId);
-        if (ov.triggerRatio !== undefined) this.db.prepare("UPDATE context_scopes SET trigger_ratio=? WHERE id=?").run(ov.triggerRatio, scopeId);
-        if (ov.organizeThreshold !== undefined) this.db.prepare("UPDATE context_scopes SET organize_threshold=? WHERE id=?").run(ov.organizeThreshold, scopeId);
-        if (ov.autoOrganize !== undefined) {
-          this.db.prepare("UPDATE context_scopes SET auto_organize=? WHERE id=?").run(ov.autoOrganize === null ? null : ov.autoOrganize ? 1 : 0, scopeId);
+
+      if (mergedStarcoreOverrides.size > 0) {
+        const starcoreMap = readStoredStarcoreOverridesMap(this.db);
+        for (const [channelId, ov] of mergedStarcoreOverrides) {
+          const prev: StoredPolicyOverride = { ...(starcoreMap[channelId] ?? {}) };
+          if (ov.capacity !== undefined) {
+            if (ov.capacity === null) delete prev.capacity;
+            else prev.capacity = ov.capacity;
+          }
+          if (ov.trigger !== undefined) {
+            if (ov.trigger === null) delete prev.trigger;
+            else prev.trigger = ov.trigger;
+          }
+          if (ov.organizeThreshold !== undefined) {
+            if (ov.organizeThreshold === null) delete prev.organizeThreshold;
+            else prev.organizeThreshold = ov.organizeThreshold;
+          }
+          if (ov.autoOrganize !== undefined) {
+            if (ov.autoOrganize === null) delete prev.autoOrganize;
+            else prev.autoOrganize = ov.autoOrganize;
+          }
+          starcoreMap[channelId] = prev;
         }
+        writeStoredStarcoreOverridesMap(this.db, starcoreMap);
       }
-      const svcRow = this.db.prepare("SELECT retry_at AS retryAt FROM context_library_service WHERE id=1").get();
-      const serviceBlocked = Boolean(svcRow && (svcRow.retryAt === null || Number(svcRow.retryAt) > Date.now()));
-      for (const scopeRow of this.db.prepare("SELECT id, channel_id AS channelId FROM context_scopes").all()) {
-        const sid = String(scopeRow.id);
-        const chId = String(scopeRow.channelId);
-        const policy = resolveScopePolicyFromDb(this.db, sid, this.declaredDefaults(chId));
-        syncScopeSynthesisCycle(this.db, sid, this.declaredDefaults(chId));
-        const hasFailedSynth = Boolean(
-          this.db
-            .prepare("SELECT 1 FROM context_library_jobs WHERE scope_id=? AND kind='synthesize' AND (status='failed' OR (status='pending' AND attempts>0)) LIMIT 1")
-            .get(sid),
-        );
-        if (
-          !policy.modelId ||
-          !this.compress ||
-          !this.providerReady() ||
-          serviceBlocked ||
-          hasFailedSynth ||
-          !scopeHasEligibleSynthesisBatch(this.db, sid, policy)
-        ) {
-          enforceScopeRollingWindow(this.db, sid, policy.capacity);
-        }
-      }
+
+      this.validateAndRefreshScopesInTx();
       this.db.prepare("DELETE FROM context_library_service WHERE id=1").run();
       this.db.exec("COMMIT");
     } catch (error) {
@@ -637,45 +925,105 @@ export class ContextLibraryCoordinator {
       throw error;
     }
     this.wake();
-    return settings;
+    return this.settings();
+  }
+
+  configureStarcore(starcoreOrChannelId: string, input: unknown): void {
+    if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(starcoreOrChannelId)) throw new Error("INVALID_INPUT");
+    const channelId = this.resolveChannelKey(starcoreOrChannelId);
+    const parsed = this.parsePolicyOverrideEntry(input);
+
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const starcoreMap = readStoredStarcoreOverridesMap(this.db);
+      const prev: StoredPolicyOverride = { ...(starcoreMap[channelId] ?? {}) };
+      if (parsed.capacity !== undefined) {
+        if (parsed.capacity === null) delete prev.capacity;
+        else prev.capacity = parsed.capacity;
+      }
+      if (parsed.trigger !== undefined) {
+        if (parsed.trigger === null) delete prev.trigger;
+        else prev.trigger = parsed.trigger;
+      }
+      if (parsed.organizeThreshold !== undefined) {
+        if (parsed.organizeThreshold === null) delete prev.organizeThreshold;
+        else prev.organizeThreshold = parsed.organizeThreshold;
+      }
+      if (parsed.autoOrganize !== undefined) {
+        if (parsed.autoOrganize === null) delete prev.autoOrganize;
+        else prev.autoOrganize = parsed.autoOrganize;
+      }
+      starcoreMap[channelId] = prev;
+      writeStoredStarcoreOverridesMap(this.db, starcoreMap);
+
+      this.validateAndRefreshScopesInTx(channelId);
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+    this.wake();
   }
 
   configureScope(scopeId: string, input: unknown): void {
-    if (!input || typeof input !== "object" || Array.isArray(input)) throw new Error("INVALID_INPUT");
-    const value = input as Record<string, unknown>;
-    const keys = Object.keys(value)
-      .filter(k => k !== "triggerRatio")
-      .sort()
-      .join(",");
-    if (
-      keys !== "autoOrganize,capacity,organizeThreshold" ||
-      (value.capacity !== null && (!Number.isInteger(value.capacity) || Number(value.capacity) < 1 || Number(value.capacity) > 200)) ||
-      (value.triggerRatio !== undefined &&
-        value.triggerRatio !== null &&
-        (!Number.isInteger(value.triggerRatio) || Number(value.triggerRatio) < 1 || Number(value.triggerRatio) > 100)) ||
-      (value.organizeThreshold !== null &&
-        (!Number.isSafeInteger(value.organizeThreshold) || Number(value.organizeThreshold) < 1 || Number(value.organizeThreshold) > 10000000)) ||
-      (value.autoOrganize !== null && typeof value.autoOrganize !== "boolean")
-    ) {
-      throw new Error("INVALID_INPUT");
-    }
+    const parsed = this.parsePolicyOverrideEntry(input);
+    const rawKeys = Object.keys(input as Record<string, unknown>);
+    if (rawKeys.length === 0) throw new Error("INVALID_INPUT");
+
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      const current = this.db.prepare("SELECT channel_id AS channelId, trigger_ratio AS triggerRatio FROM context_scopes WHERE id=?").get(scopeId);
+      const current = this.db
+        .prepare(
+          `SELECT channel_id AS channelId, capacity, trigger_ratio AS triggerRatio,
+            trigger_mode AS triggerMode, trigger_value AS triggerValue,
+            organize_threshold AS organizeThreshold, auto_organize AS autoOrganize
+           FROM context_scopes WHERE id=?`,
+        )
+        .get(scopeId);
       if (!current) throw new Error("NOT_FOUND");
-      const nextRatio = value.triggerRatio === undefined ? (current.triggerRatio as number | null) : (value.triggerRatio as number | null);
+
+      const nextCap = parsed.capacity !== undefined ? parsed.capacity : (current.capacity as number | null);
+      let nextTriggerMode: string | null;
+      let nextTriggerValue: number | null;
+      let nextTriggerRatio: number | null;
+      if (parsed.trigger !== undefined) {
+        if (parsed.trigger === null) {
+          nextTriggerMode = null;
+          nextTriggerValue = null;
+          nextTriggerRatio = null;
+        } else {
+          nextTriggerMode = parsed.trigger.type;
+          nextTriggerValue = parsed.trigger.value;
+          nextTriggerRatio = parsed.trigger.type === "ratio" ? parsed.trigger.value : null;
+        }
+      } else {
+        nextTriggerMode = (current.triggerMode as string | null) ?? (current.triggerRatio !== null ? "ratio" : null);
+        nextTriggerValue = (current.triggerValue as number | null) ?? (current.triggerRatio as number | null);
+        nextTriggerRatio = (current.triggerRatio as number | null) ?? null;
+      }
+      const nextThresh =
+        parsed.organizeThreshold !== undefined ? parsed.organizeThreshold : (current.organizeThreshold as number | null);
+      const nextAuto =
+        parsed.autoOrganize !== undefined
+          ? parsed.autoOrganize === null
+            ? null
+            : parsed.autoOrganize
+              ? 1
+              : 0
+          : (current.autoOrganize as number | null);
+
       const changed = this.db
-        .prepare("UPDATE context_scopes SET capacity=?, trigger_ratio=?, organize_threshold=?, auto_organize=? WHERE id=?")
-        .run(
-          value.capacity as number | null,
-          nextRatio,
-          value.organizeThreshold as number | null,
-          value.autoOrganize === null ? null : value.autoOrganize ? 1 : 0,
-          scopeId,
-        );
+        .prepare(
+          `UPDATE context_scopes SET capacity=?, trigger_ratio=?, trigger_mode=?, trigger_value=?,
+            organize_threshold=?, auto_organize=? WHERE id=?`,
+        )
+        .run(nextCap, nextTriggerRatio, nextTriggerMode, nextTriggerValue, nextThresh, nextAuto, scopeId);
       if (!changed.changes) throw new Error("NOT_FOUND");
+
       const chId = String(current.channelId);
       const policy = resolveScopePolicyFromDb(this.db, scopeId, this.declaredDefaults(chId));
+      assertTriggerFitsCapacity(policy.capacity, policy.trigger);
+
       syncScopeSynthesisCycle(this.db, scopeId, this.declaredDefaults(chId));
       const svcRow = this.db.prepare("SELECT retry_at AS retryAt FROM context_library_service WHERE id=1").get();
       const serviceBlocked = Boolean(svcRow && (svcRow.retryAt === null || Number(svcRow.retryAt) > Date.now()));
@@ -846,6 +1194,7 @@ export class ContextLibraryCoordinator {
       id: scopeId,
       channelId,
       capacity: policy.capacity,
+      trigger: policy.trigger,
       triggerRatio: policy.triggerRatio,
       triggerCount: policy.triggerCount,
       threshold: policy.organizeThreshold,
@@ -853,6 +1202,8 @@ export class ContextLibraryCoordinator {
       revision: Number(row.revision ?? 0),
       lastOrganizedRevision: typeof row.lastOrganizedRevision === "number" ? Number(row.lastOrganizedRevision) : null,
       retryAt: typeof row.retryAt === "number" ? Number(row.retryAt) : null,
+      sources: policy.sources,
+      inherited: policy.inherited,
     };
   }
 
@@ -934,21 +1285,8 @@ export class ContextLibraryCoordinator {
     return { title: clean || `会话 · ${conversationId.slice(0, 8)}`, conversationType: type };
   }
 
-  private ensureChannelScope(channelId: string): string {
-    const contract = this.starcoreContract(channelId);
-    if (contract.scopeStrategy !== "channel") throw new Error("SCOPE_SUBDIVIDED");
-    const existing = this.db.prepare("SELECT id FROM context_scopes WHERE channel_id=? AND mode='channel' LIMIT 1").get(channelId);
-    if (existing) return String(existing.id);
-    const scopeId = contextScopeId({ channelId, starcoreId: contract.starcoreId, conversationId: channelId }, "channel");
-    this.db
-      .prepare("INSERT OR IGNORE INTO context_scopes(id,mode,channel_id,starcore_id,instance_key) VALUES(?,'channel',?,?,NULL)")
-      .run(scopeId, channelId, contract.starcoreId);
-    return scopeId;
-  }
-
   configureChannel(channelId: string, input: unknown): void {
-    const scopeId = this.ensureChannelScope(channelId);
-    this.configureScope(scopeId, input);
+    this.configureStarcore(channelId, input);
   }
 
   startChannelOrganize(channelId: string): string | null {
@@ -968,6 +1306,7 @@ export class ContextLibraryCoordinator {
       string,
       {
         id: string;
+        mode: string;
         channelId: string;
         title: string;
         conversations: { id: string; title: string }[];
@@ -995,12 +1334,14 @@ export class ContextLibraryCoordinator {
 
     const channelName = scope ? this.starcoreContract(scope.channelId).name : "上下文";
     const scopeTitle = scope
-      ? this.starcoreContract(scope.channelId).scopeStrategy === "channel"
+      ? scope.mode === "channel"
         ? sourceConversations.length > 1
           ? `${channelName}（${sourceConversations.length} 个会话）`
           : convTitle
             ? `${channelName} / ${convTitle}`
-            : channelName
+            : scope.channelId === "qq-bot"
+              ? `${channelName} / ${scope.title}`
+              : channelName
         : `${channelName} / ${scope.title}`
       : scopeId;
 
@@ -1100,155 +1441,222 @@ export class ContextLibraryCoordinator {
   overview() {
     const settings = this.settings();
     const configured = !!settings.modelId && !!this.compress && this.providerReady();
-    const scopes = this.db
+    const rawScopes = this.db
       .prepare(`SELECT id,mode,channel_id AS channelId,starcore_id AS starcoreId,instance_key AS instanceKey,
+        scope_key AS scopeKey,display_name AS displayName,
         capacity AS capacityOverride,trigger_ratio AS triggerRatioOverride,
+        trigger_mode AS triggerModeOverride,trigger_value AS triggerValueOverride,
+        declared_capacity AS declaredCapacity,declared_trigger_mode AS declaredTriggerMode,
+        declared_trigger_value AS declaredTriggerValue,declared_organize_threshold AS declaredOrganizeThreshold,
         organize_threshold AS thresholdOverride,auto_organize AS autoOrganizeOverride,
         last_organized_at AS lastOrganizedAt,last_organize_before AS lastOrganizeBefore,
         last_organize_after AS lastOrganizeAfter,last_organize_outcome AS lastOrganizeOutcome
-        FROM context_scopes ORDER BY channel_id,id`)
-      .all()
-      .map(row => {
-        const id = String(row.id),
-          channelId = String(row.channelId),
-          mode = String(row.mode),
-          config = this.scope(id),
-          entries = this.scopeEntries(id);
-        const usage = this.db
-          .prepare(`SELECT
+        FROM context_scopes ORDER BY channel_id, CASE WHEN mode='channel' THEN 0 ELSE 1 END, id`)
+      .all();
+
+    const botInstancesByChannel = new Map<string, Set<string>>();
+    for (const r of rawScopes) {
+      if (typeof r.instanceKey === "string") {
+        const ch = String(r.channelId);
+        const set = botInstancesByChannel.get(ch) ?? new Set<string>();
+        set.add(r.instanceKey);
+        botInstancesByChannel.set(ch, set);
+      }
+    }
+
+    const scopes = rawScopes.map(row => {
+      const id = String(row.id),
+        channelId = String(row.channelId),
+        mode = String(row.mode),
+        config = this.scope(id),
+        entries = this.scopeEntries(id);
+      const usage = this.db
+        .prepare(`SELECT
+          sum(CASE WHEN r.active=1 AND ar.message_id IS NULL THEN 1 ELSE 0 END) AS shortCount,
+          sum(CASE WHEN r.active=1 AND ar.message_id IS NOT NULL THEN 1 ELSE 0 END) AS archived,
+          sum(CASE WHEN r.active=0 AND ex.reason IN ('WINDOW_EVICTED','ARCHIVE_OVER_BUDGET') THEN 1 ELSE 0 END) AS evictedCount
+          FROM context_records r JOIN context_scope_conversations sc ON sc.conversation_id=r.conversation_id
+          JOIN messages m ON m.id=r.message_id AND m.conversation_id=r.conversation_id
+          JOIN conversations c ON c.id=m.conversation_id JOIN message_provenance p ON p.message_id=m.id
+          LEFT JOIN context_archived_records ar ON ar.message_id=r.message_id
+          LEFT JOIN context_record_exits ex ON ex.message_id=r.message_id
+          WHERE sc.scope_id=? AND ${ELIGIBLE_CONTEXT_RECORD}`)
+        .get(id);
+      const archivedEntryCount = Number(
+        this.db.prepare("SELECT count(*) AS n FROM context_library_entries WHERE scope_id=? AND status<>'active'").get(id)?.n ?? 0,
+      );
+      const status =
+        this.db
+          .prepare(`SELECT id,kind,status,error,organize_outcome AS organizeOutcome,created_at AS createdAt,finished_at AS finishedAt,
+          before_bytes AS beforeBytes,after_bytes AS afterBytes,attempts FROM context_library_jobs
+          WHERE scope_id=? ORDER BY rowid DESC LIMIT 1`)
+          .get(id) ?? null;
+      const longBytes = this.measureXmlBytes(entries);
+      const longTermPressure = longBytes >= config.threshold;
+      const activeEntryConvs = new Set(entries.map(e => e.conversationId));
+      const unorganizedActive = activeEntryConvs.size
+        ? this.db
+            .prepare(`SELECT conversation_id AS cid, library_revision AS rev, last_organized_revision AS lastRev
+              FROM context_scope_conversations WHERE scope_id=?`)
+            .all(id)
+            .some(sc => activeEntryConvs.has(String(sc.cid)) && sc.lastRev !== sc.rev)
+        : false;
+      const organizeConverged = longTermPressure && activeEntryConvs.size > 0 && !unorganizedActive;
+      const longTermPaused = this.access.isScopeLongTermPaused(id);
+
+      const conversations = this.db
+        .prepare(`SELECT c.id,c.title,c.channel_id AS channelId,c.updated_at AS updatedAt,
+        (SELECT count(*) FROM messages m WHERE m.conversation_id=c.id) AS totalMessages
+        FROM context_scope_conversations sc JOIN conversations c ON c.id=sc.conversation_id
+        WHERE sc.scope_id=? ORDER BY c.updated_at DESC,c.id`)
+        .all(id)
+        .map(conv => {
+          const convId = String(conv.id),
+            convChannel = String(conv.channelId);
+          const label = this.conversationLabel(convId, convChannel, String(conv.title));
+          const convUsage = this.db
+            .prepare(`SELECT
             sum(CASE WHEN r.active=1 AND ar.message_id IS NULL THEN 1 ELSE 0 END) AS shortCount,
             sum(CASE WHEN r.active=1 AND ar.message_id IS NOT NULL THEN 1 ELSE 0 END) AS archived,
             sum(CASE WHEN r.active=0 AND ex.reason IN ('WINDOW_EVICTED','ARCHIVE_OVER_BUDGET') THEN 1 ELSE 0 END) AS evictedCount
-            FROM context_records r JOIN context_scope_conversations sc ON sc.conversation_id=r.conversation_id
-            JOIN messages m ON m.id=r.message_id AND m.conversation_id=r.conversation_id
+            FROM context_records r JOIN messages m ON m.id=r.message_id AND m.conversation_id=r.conversation_id
             JOIN conversations c ON c.id=m.conversation_id JOIN message_provenance p ON p.message_id=m.id
             LEFT JOIN context_archived_records ar ON ar.message_id=r.message_id
             LEFT JOIN context_record_exits ex ON ex.message_id=r.message_id
-            WHERE sc.scope_id=? AND ${ELIGIBLE_CONTEXT_RECORD}`)
-          .get(id);
-        const archivedEntryCount = Number(
-          this.db.prepare("SELECT count(*) AS n FROM context_library_entries WHERE scope_id=? AND status<>'active'").get(id)?.n ?? 0,
-        );
-        const status =
-          this.db
-            .prepare(`SELECT id,kind,status,error,organize_outcome AS organizeOutcome,created_at AS createdAt,finished_at AS finishedAt,
-            before_bytes AS beforeBytes,after_bytes AS afterBytes,attempts FROM context_library_jobs
-            WHERE scope_id=? ORDER BY rowid DESC LIMIT 1`)
-            .get(id) ?? null;
-        const longBytes = this.measureXmlBytes(entries);
-        const longTermPressure = longBytes >= config.threshold;
-        const activeEntryConvs = new Set(entries.map(e => e.conversationId));
-        const unorganizedActive = activeEntryConvs.size
-          ? this.db
-              .prepare(`SELECT conversation_id AS cid, library_revision AS rev, last_organized_revision AS lastRev
-                FROM context_scope_conversations WHERE scope_id=?`)
-              .all(id)
-              .some(sc => activeEntryConvs.has(String(sc.cid)) && sc.lastRev !== sc.rev)
-          : false;
-        const organizeConverged = longTermPressure && activeEntryConvs.size > 0 && !unorganizedActive;
-        const longTermPaused = this.access.isScopeLongTermPaused(id);
+            WHERE r.conversation_id=? AND ${ELIGIBLE_CONTEXT_RECORD}`)
+            .get(convId);
+          return {
+            id: convId,
+            title: label.title,
+            rawTitle: String(conv.title),
+            channelId: convChannel,
+            conversationType: label.conversationType,
+            updatedAt: String(conv.updatedAt),
+            shortCount: Number(convUsage?.shortCount ?? 0),
+            archived: Number(convUsage?.archived ?? 0),
+            evictedCount: Number(convUsage?.evictedCount ?? 0),
+            totalMessages: Number(conv.totalMessages ?? 0),
+          };
+        });
+      const primary = conversations[0];
+      const scopeSecrets = conversations.flatMap(c => this.conversationSecrets(c.id));
+      const botInstance =
+        typeof row.instanceKey === "string" ? createHash("sha256").update("scope-bot:").update(row.instanceKey).digest("hex").slice(0, 12) : null;
+      const multiBot = (botInstancesByChannel.get(channelId)?.size ?? 0) > 1;
+      const safeStoredName =
+        typeof row.displayName === "string" && row.displayName.trim() ? redactContextText(row.displayName.trim(), scopeSecrets) : null;
+      const liveGroupName = primary && primary.conversationType === "group" ? this.access.groupName(primary.id) : undefined;
 
-        const conversations = this.db
-          .prepare(`SELECT c.id,c.title,c.channel_id AS channelId,c.updated_at AS updatedAt,
-          (SELECT count(*) FROM messages m WHERE m.conversation_id=c.id) AS totalMessages
-          FROM context_scope_conversations sc JOIN conversations c ON c.id=sc.conversation_id
-          WHERE sc.scope_id=? ORDER BY c.updated_at DESC,c.id`)
-          .all(id)
-          .map(conv => {
-            const convId = String(conv.id),
-              convChannel = String(conv.channelId);
-            const label = this.conversationLabel(convId, convChannel, String(conv.title));
-            const convUsage = this.db
-              .prepare(`SELECT
-              sum(CASE WHEN r.active=1 AND ar.message_id IS NULL THEN 1 ELSE 0 END) AS shortCount,
-              sum(CASE WHEN r.active=1 AND ar.message_id IS NOT NULL THEN 1 ELSE 0 END) AS archived,
-              sum(CASE WHEN r.active=0 AND ex.reason IN ('WINDOW_EVICTED','ARCHIVE_OVER_BUDGET') THEN 1 ELSE 0 END) AS evictedCount
-              FROM context_records r JOIN messages m ON m.id=r.message_id AND m.conversation_id=r.conversation_id
-              JOIN conversations c ON c.id=m.conversation_id JOIN message_provenance p ON p.message_id=m.id
-              LEFT JOIN context_archived_records ar ON ar.message_id=r.message_id
-              LEFT JOIN context_record_exits ex ON ex.message_id=r.message_id
-              WHERE r.conversation_id=? AND ${ELIGIBLE_CONTEXT_RECORD}`)
-              .get(convId);
-            return {
-              id: convId,
-              title: label.title,
-              rawTitle: String(conv.title),
-              channelId: convChannel,
-              conversationType: label.conversationType,
-              shortCount: Number(convUsage?.shortCount ?? 0),
-              archived: Number(convUsage?.archived ?? 0),
-              evictedCount: Number(convUsage?.evictedCount ?? 0),
-              totalMessages: Number(conv.totalMessages ?? 0),
-            };
-          });
-        const primary = conversations[0];
-        const botInstance =
-          typeof row.instanceKey === "string" ? createHash("sha256").update("scope-bot:").update(row.instanceKey).digest("hex").slice(0, 12) : null;
-        const kind =
-          mode === "channel"
-            ? "channel"
+      const kind =
+        mode === "channel"
+          ? "default"
+          : primary?.conversationType === "group" || channelId === "qq-bot"
+            ? "group"
             : mode === "instance"
               ? "instance"
-              : primary?.conversationType === "group"
-                ? "group"
-                : primary?.conversationType === "private"
-                  ? "private"
-                  : "conversation";
-        const title =
-          mode === "channel"
-            ? this.starcoreContract(channelId).name
-            : mode === "instance"
-              ? botInstance
-                ? `实例 · ${botInstance.slice(0, 8)}`
-                : `实例 · ${id.slice(6, 14)}`
-              : primary?.title ?? `上下文域 · ${id.slice(6, 14)}`;
-        return {
-          id,
-          mode,
-          kind,
-          title,
-          botInstance,
-          channelId,
-          starcoreId: String(row.starcoreId),
-          capacity: config.capacity,
-          triggerRatio: config.triggerRatio,
-          triggerCount: config.triggerCount,
-          overrides: {
-            capacity: (row.capacityOverride as number | null) ?? null,
-            triggerRatio: (row.triggerRatioOverride as number | null) ?? null,
-            organizeThreshold: (row.thresholdOverride as number | null) ?? null,
-            autoOrganize: row.autoOrganizeOverride === null ? null : !!row.autoOrganizeOverride,
-          },
-          shortCount: Number(usage?.shortCount ?? 0),
-          archived: Number(usage?.archived ?? 0),
-          evictedCount: Number(usage?.evictedCount ?? 0),
-          entryCount: entries.length,
-          archivedEntryCount,
-          longBytes,
-          longTermPaused,
-          longTermPressure,
-          organizeConverged,
-          organizeThreshold: config.threshold,
-          autoOrganize: !!config.autoOrganize,
-          lastOrganizedAt: (row.lastOrganizedAt as string | null) ?? null,
-          lastOrganizeBefore: (row.lastOrganizeBefore as number | null) ?? null,
-          lastOrganizeAfter: (row.lastOrganizeAfter as number | null) ?? null,
-          lastOrganizeOutcome: (row.lastOrganizeOutcome as string | null) ?? null,
-          task: status as {
-            id: string;
-            kind: string;
-            status: string;
-            error: string | null;
-            organizeOutcome: string | null;
-            attempts: number;
-            createdAt: string;
-            finishedAt: string | null;
-            beforeBytes: number | null;
-            afterBytes: number | null;
-          } | null,
-          conversations,
-        };
-      });
+              : "custom";
+
+      let title: string;
+      if (mode === "channel") {
+        title = channelId === "qq-bot" ? "默认域（私聊）" : this.starcoreContract(channelId).name;
+      } else {
+        const baseTitle =
+          liveGroupName ||
+          safeStoredName ||
+          primary?.title ||
+          (channelId === "qq-bot" ? `群聊 · ${id.slice(6, 14)}` : `上下文域 · ${id.slice(6, 14)}`);
+        title = multiBot && botInstance ? `${baseTitle} · 实例 ${botInstance.slice(0, 6)}` : baseTitle;
+      }
+
+      const overrideTrigger: ContextTriggerPolicy | null =
+        (row.triggerModeOverride === "ratio" || row.triggerModeOverride === "count") &&
+        typeof row.triggerValueOverride === "number"
+          ? { type: row.triggerModeOverride, value: Number(row.triggerValueOverride) }
+          : typeof row.triggerRatioOverride === "number"
+            ? { type: "ratio", value: Number(row.triggerRatioOverride) }
+            : null;
+
+      const declaredTrigger: ContextTriggerPolicy | null =
+        (row.declaredTriggerMode === "ratio" || row.declaredTriggerMode === "count") &&
+        typeof row.declaredTriggerValue === "number"
+          ? { type: row.declaredTriggerMode, value: Number(row.declaredTriggerValue) }
+          : null;
+
+      const shortCount = Number(usage?.shortCount ?? 0);
+      const taskView = status as {
+        id: string;
+        kind: string;
+        status: string;
+        error: string | null;
+        organizeOutcome: string | null;
+        attempts: number;
+        createdAt: string;
+        finishedAt: string | null;
+        beforeBytes: number | null;
+        afterBytes: number | null;
+      } | null;
+
+      const stateReason =
+        taskView?.status === "failed"
+          ? "FAILED"
+          : taskView?.status === "processing"
+            ? taskView.kind === "organize"
+              ? "ORGANIZING"
+              : "SYNTHESIZING"
+            : taskView?.status === "pending"
+              ? "QUEUED"
+              : !settings.modelId && shortCount >= config.triggerCount && config.capacity > 0
+                ? "MODEL_NOT_CONFIGURED"
+                : !configured && shortCount >= config.triggerCount && config.capacity > 0
+                  ? "PROVIDER_UNAVAILABLE"
+                  : null;
+
+      return {
+        id,
+        mode,
+        kind,
+        title,
+        botInstance,
+        channelId,
+        starcoreId: String(row.starcoreId),
+        capacity: config.capacity,
+        trigger: config.trigger,
+        triggerRatio: config.triggerRatio,
+        triggerCount: config.triggerCount,
+        sources: config.sources,
+        inherited: config.inherited,
+        declaredDefaults: {
+          capacity: (row.declaredCapacity as number | null) ?? null,
+          trigger: declaredTrigger,
+          organizeThreshold: (row.declaredOrganizeThreshold as number | null) ?? null,
+        },
+        overrides: {
+          capacity: (row.capacityOverride as number | null) ?? null,
+          trigger: overrideTrigger,
+          triggerRatio: overrideTrigger?.type === "ratio" ? overrideTrigger.value : null,
+          organizeThreshold: (row.thresholdOverride as number | null) ?? null,
+          autoOrganize: row.autoOrganizeOverride === null ? null : !!row.autoOrganizeOverride,
+        },
+        shortCount,
+        archived: Number(usage?.archived ?? 0),
+        evictedCount: Number(usage?.evictedCount ?? 0),
+        entryCount: entries.length,
+        archivedEntryCount,
+        longBytes,
+        longTermPaused,
+        longTermPressure,
+        organizeConverged,
+        organizeThreshold: config.threshold,
+        autoOrganize: !!config.autoOrganize,
+        stateReason,
+        lastOrganizedAt: (row.lastOrganizedAt as string | null) ?? null,
+        lastOrganizeBefore: (row.lastOrganizeBefore as number | null) ?? null,
+        lastOrganizeAfter: (row.lastOrganizeAfter as number | null) ?? null,
+        lastOrganizeOutcome: (row.lastOrganizeOutcome as string | null) ?? null,
+        task: taskView,
+        conversations,
+      };
+    });
 
     const scopeById = new Map(scopes.map(item => [item.id, item]));
     const channelOrder = new Set<string>();
@@ -1261,19 +1669,36 @@ export class ContextLibraryCoordinator {
     const channels = sortedChannelIds.map(channelId => {
       const contract = this.starcoreContract(channelId);
       const chDefaults = resolveChannelDefaultsFromDb(this.db, channelId, this.declaredDefaults(channelId));
-      const subdivided = contract.scopeStrategy !== "channel";
-      const memberScopes = scopes.filter(item => item.channelId === channelId);
-      const channelScope = !subdivided ? memberScopes[0] ?? null : null;
+      const memberScopes = scopes
+        .filter(item => item.channelId === channelId)
+        .sort((a, b) => {
+          const modeRank = (a.mode === "channel" ? 0 : 1) - (b.mode === "channel" ? 0 : 1);
+          if (modeRank !== 0) return modeRank;
+          const aTime = a.conversations[0]?.updatedAt ?? "";
+          const bTime = b.conversations[0]?.updatedAt ?? "";
+          return bTime.localeCompare(aTime) || a.title.localeCompare(b.title) || a.id.localeCompare(b.id);
+        });
+      const subdivided =
+        channelId === "qq-bot" ||
+        contract.scopeStrategy !== "channel" ||
+        memberScopes.some(item => item.mode !== "channel") ||
+        memberScopes.length > 1;
+      const channelScope = memberScopes.find(item => item.mode === "channel") ?? (!subdivided ? memberScopes[0] ?? null : null);
       const shortCount = memberScopes.reduce((sum, item) => sum + item.shortCount, 0);
       const archived = memberScopes.reduce((sum, item) => sum + item.archived, 0);
       const evictedCount = memberScopes.reduce((sum, item) => sum + item.evictedCount, 0);
-      const capacity = subdivided
-        ? memberScopes.reduce((sum, item) => sum + item.capacity, 0)
-        : channelScope
-          ? channelScope.capacity
+      const capacity =
+        memberScopes.length > 0
+          ? memberScopes.reduce((sum, item) => sum + item.capacity, 0)
           : chDefaults.effectiveDefaultCapacity;
-      const triggerRatio = channelScope ? channelScope.triggerRatio : chDefaults.effectiveDefaultTriggerRatio;
-      const triggerCount = channelScope ? channelScope.triggerCount : synthesisTriggerCount(capacity, triggerRatio);
+      const trigger =
+        !subdivided && channelScope ? channelScope.trigger : chDefaults.effectiveDefaultTrigger;
+      const triggerRatio =
+        !subdivided && channelScope ? channelScope.triggerRatio : chDefaults.effectiveDefaultTriggerRatio;
+      const triggerCount =
+        memberScopes.length > 0
+          ? memberScopes.reduce((sum, item) => sum + item.triggerCount, 0)
+          : chDefaults.effectiveDefaultTriggerCount;
       const excess = Math.max(0, shortCount - capacity);
       const entryCount = memberScopes.reduce((sum, item) => sum + item.entryCount, 0);
       const archivedEntryCount = memberScopes.reduce((sum, item) => sum + item.archivedEntryCount, 0);
@@ -1285,6 +1710,10 @@ export class ContextLibraryCoordinator {
       const processing = memberScopes.filter(item => item.task?.status === "processing").length;
       const queued = memberScopes.filter(item => item.task?.status === "pending").length;
       const failed = memberScopes.filter(item => item.task?.status === "failed").length;
+      const anyScopeAboveTrigger =
+        memberScopes.length > 0
+          ? memberScopes.some(item => item.shortCount >= item.triggerCount && item.capacity > 0)
+          : shortCount >= triggerCount && capacity > 0;
       const reason = failed
         ? "FAILED"
         : processing
@@ -1293,11 +1722,14 @@ export class ContextLibraryCoordinator {
             : "SYNTHESIZING"
           : queued
             ? "QUEUED"
-            : !settings.modelId && shortCount >= triggerCount && capacity > 0
+            : !settings.modelId && anyScopeAboveTrigger
               ? "MODEL_NOT_CONFIGURED"
-              : !configured && shortCount >= triggerCount && capacity > 0
+              : !configured && anyScopeAboveTrigger
                 ? "PROVIDER_UNAVAILABLE"
                 : null;
+      const userOv = chDefaults.starcoreUserOverride;
+      const userTrigger =
+        userOv.trigger && (userOv.trigger.type === "ratio" || userOv.trigger.type === "count") ? userOv.trigger : null;
       return {
         channelId,
         starcoreId: contract.starcoreId,
@@ -1309,6 +1741,7 @@ export class ContextLibraryCoordinator {
         archived,
         evictedCount,
         capacity,
+        trigger,
         triggerRatio,
         triggerCount,
         excess,
@@ -1318,15 +1751,36 @@ export class ContextLibraryCoordinator {
         longTermPaused,
         longTermPressure,
         organizeConverged,
-        scopeCount: subdivided ? memberScopes.length : memberScopes.length ? 1 : 0,
+        scopeCount: memberScopes.length,
         conversationCount: conversations.length,
         processing,
         queued,
         failed,
         reason,
-        organizeThreshold: channelScope ? channelScope.organizeThreshold : chDefaults.effectiveDefaultOrganizeThreshold,
-        autoOrganize: channelScope ? channelScope.autoOrganize : settings.autoOrganize,
-        overrides: channelScope ? channelScope.overrides : { capacity: null, triggerRatio: null, organizeThreshold: null, autoOrganize: null },
+        organizeThreshold: !subdivided && channelScope ? channelScope.organizeThreshold : chDefaults.effectiveDefaultOrganizeThreshold,
+        autoOrganize: !subdivided && channelScope ? channelScope.autoOrganize : chDefaults.autoOrganize,
+        overrides: {
+          capacity: typeof userOv.capacity === "number" ? userOv.capacity : (!subdivided && channelScope ? channelScope.overrides.capacity : null),
+          trigger: userTrigger ?? (!subdivided && channelScope ? channelScope.overrides.trigger : null),
+          triggerRatio:
+            userTrigger?.type === "ratio"
+              ? userTrigger.value
+              : !subdivided && channelScope
+                ? channelScope.overrides.triggerRatio
+                : null,
+          organizeThreshold:
+            typeof userOv.organizeThreshold === "number"
+              ? userOv.organizeThreshold
+              : !subdivided && channelScope
+                ? channelScope.overrides.organizeThreshold
+                : null,
+          autoOrganize:
+            typeof userOv.autoOrganize === "boolean"
+              ? userOv.autoOrganize
+              : !subdivided && channelScope
+                ? channelScope.overrides.autoOrganize
+                : null,
+        },
         lastOrganizedAt: channelScope?.lastOrganizedAt ?? null,
         lastOrganizeBefore: channelScope?.lastOrganizeBefore ?? null,
         lastOrganizeAfter: channelScope?.lastOrganizeAfter ?? null,
@@ -1340,27 +1794,40 @@ export class ContextLibraryCoordinator {
     const configurableChannelIds = new Set<string>([...this.contracts.keys(), ...sortedChannelIds]);
     const channelSettings = [...configurableChannelIds]
       .sort((a, b) => channelRank(a) - channelRank(b) || a.localeCompare(b))
-      .filter(channelId => this.starcoreContract(channelId).scopeStrategy === "channel")
       .map(channelId => {
         const contract = this.starcoreContract(channelId);
         const chDefaults = resolveChannelDefaultsFromDb(this.db, channelId, this.declaredDefaults(channelId));
-        const channelScope = scopes.find(item => item.channelId === channelId && item.mode === "channel");
+        const userOv = chDefaults.starcoreUserOverride;
+        const userTrigger =
+          userOv.trigger && (userOv.trigger.type === "ratio" || userOv.trigger.type === "count") ? userOv.trigger : null;
         return {
           channelId,
           starcoreId: contract.starcoreId,
           name: contract.name,
-          defaultCapacity: chDefaults.effectiveDefaultCapacity,
-          defaultTriggerRatio: chDefaults.effectiveDefaultTriggerRatio,
-          defaultOrganizeThreshold: chDefaults.effectiveDefaultOrganizeThreshold,
+          defaultCapacity: chDefaults.inheritedCapacity,
+          defaultTrigger: chDefaults.inheritedTrigger,
+          defaultTriggerRatio: effectiveTriggerRatioEquivalent(chDefaults.inheritedCapacity, chDefaults.inheritedTrigger),
+          defaultOrganizeThreshold: chDefaults.inheritedOrganizeThreshold,
+          effectivePolicy: {
+            capacity: chDefaults.effectiveDefaultCapacity,
+            trigger: chDefaults.effectiveDefaultTrigger,
+            triggerRatio: chDefaults.effectiveDefaultTriggerRatio,
+            triggerCount: chDefaults.effectiveDefaultTriggerCount,
+            organizeThreshold: chDefaults.effectiveDefaultOrganizeThreshold,
+            autoOrganize: chDefaults.autoOrganize,
+            sources: chDefaults.sources,
+          },
           starcoreDefaults: {
             capacity: chDefaults.starcoreCapacity,
+            trigger: chDefaults.starcoreTrigger,
             triggerRatio: chDefaults.starcoreTriggerRatio,
             organizeThreshold: chDefaults.starcoreOrganizeThreshold,
           },
-          capacityOverride: channelScope?.overrides.capacity ?? null,
-          triggerRatioOverride: channelScope?.overrides.triggerRatio ?? null,
-          organizeThresholdOverride: channelScope?.overrides.organizeThreshold ?? null,
-          autoOrganizeOverride: channelScope?.overrides.autoOrganize ?? null,
+          capacityOverride: typeof userOv.capacity === "number" ? userOv.capacity : null,
+          triggerOverride: userTrigger,
+          triggerRatioOverride: userTrigger?.type === "ratio" ? userTrigger.value : null,
+          organizeThresholdOverride: typeof userOv.organizeThreshold === "number" ? userOv.organizeThreshold : null,
+          autoOrganizeOverride: typeof userOv.autoOrganize === "boolean" ? userOv.autoOrganize : null,
         };
       });
 
@@ -1381,7 +1848,7 @@ export class ContextLibraryCoordinator {
       .all()
       .map(job => this.formatJobView(job, scopeById, 20));
 
-    return { settings, channelSettings, configured, service, channels, scopes, jobs };
+    return { settings, channelSettings, starcoreSettings: channelSettings, configured, service, channels, scopes, jobs };
   }
 
   entries(scopeId: string) {

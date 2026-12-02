@@ -32,6 +32,7 @@ export function createQQBotExtension(factory: BotFactory = defaultFactory, diagn
     ],
     managementPages: [
       { pageId: "config", title: "机器人信息配置", description: "配置凭据与连接状态。", pageKind: "config" },
+      { pageId: "context-scopes", title: "上下文域", description: "管理 QQ 默认上下文策略与各群聊独立上下文域。", pageKind: "context-scopes" },
       { pageId: "capabilities", title: "机器人能力测试", description: "手动测试 QQ 平台能力。", pageKind: "qq-capabilities" },
       { pageId: "tools", title: "Tool 管理", description: "管理此扩展提供的 Tool。", pageKind: "tools" },
       { pageId: "skills", title: "Skill 管理", description: "查看此扩展提供的 Skill。", pageKind: "skills" },
@@ -184,6 +185,19 @@ export function createQQBotExtension(factory: BotFactory = defaultFactory, diagn
               membership: { ...(name ? { displayName: name } : {}), ...meta },
             } }, controller.signal);
           } catch { host.log("WARN", "人物观察提交失败。", { code: "OBSERVATION_FAILED" }); }
+          if (message.kind === "group") {
+            try {
+              await host.ensureContextScope?.(
+                {
+                  scopeKey: `group:${replyTarget.targetId}`,
+                  conversation: { conversationType: "group", conversationId: replyTarget.targetId },
+                },
+                controller.signal,
+              );
+            } catch {
+              host.log("WARN", "QQ 群聊上下文域初始化未完成。", { code: "CONTEXT_SCOPE_UNAVAILABLE" });
+            }
+          }
           if (observeOnly()) {
             try { await host.observeMessage?.({channelId:"qq-bot",eventId,messageId:message.messageId,senderId:message.senderId,...(name ? {senderName:name} : {}),conversationId:replyTarget.targetId,conversationType:"group",content:message.content.trim(),timestamp:message.timestamp},controller.signal); }
             catch { host.log("WARN","QQ 普通群消息记录未完成。",{code:"CONTEXT_UNAVAILABLE"}); }

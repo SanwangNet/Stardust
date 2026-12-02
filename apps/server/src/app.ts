@@ -269,6 +269,21 @@ export function createStardustServer(options: AppOptions = {}): Server {
   const qqPolicy = options.qqToolCalling?.policy ?? options.qqToolAdapter?.policy ?? { private: envList("STARDUST_QQ_TOOL_PRIVATE_ALLOW"), group: envList("STARDUST_QQ_TOOL_GROUP_ALLOW"), privateSenders: envList("STARDUST_QQ_TOOL_PRIVATE_SENDERS"), groups: envList("STARDUST_QQ_TOOL_GROUPS"), groupSenders: envList("STARDUST_QQ_TOOL_GROUP_SENDERS") };
   const qqEnabled = options.qqToolCalling?.enabled ?? process.env.STARDUST_QQ_TOOL_CALLING === "1";
   const qqRuns = new QQToolRuns(toolRuns, extensions, async () => (await openConversations()).agent, qqPolicy, options.qqToolAdapter?.runTimeoutMs, options.qqToolAdapter?.retentionMs, options.qqToolCalling?.maxActive, async (context, input, signal) => scopedHistory.search((await openConversations()).databasePath, context, input, signal));
+  if (typeof (extensions as { setChannelContextScope?: unknown }).setChannelContextScope === "function") {
+    extensions.setChannelContextScope(async (starcoreId, channelId, instanceId, request, signal) => {
+      if (signal?.aborted) throw new Error("STOPPED");
+      const store = await openConversations();
+      return store.library.ensureStarcoreScope({
+        starcoreId,
+        channelId,
+        instanceId,
+        scopeKey: request.scopeKey,
+        displayName: request.displayName,
+        defaults: request.defaults,
+        conversation: request.conversation,
+      });
+    });
+  }
   if (typeof extensions.setChannelContextObservation === "function") extensions.setChannelContextObservation(async (message,signal) => {
     await openConversations();
     await contextService!.forQQ(message).observe(signal);

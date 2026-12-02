@@ -1669,7 +1669,8 @@ details[open] > summary::before { content: "−"; border-color: var(--sd-accent)
 }
 .context-geo-fill,
 .context-geo-overflow,
-.context-geo-boundary {
+.context-geo-boundary,
+.context-geo-trigger {
   position: absolute;
   top: 0;
   bottom: 0;
@@ -1694,9 +1695,18 @@ details[open] > summary::before { content: "−"; border-color: var(--sd-accent)
   width: 1.5px;
   transform: translateX(-0.75px);
   background: var(--sd-ink-secondary);
-  opacity: 1;
+  opacity: 0;
   top: -3px;
   bottom: -3px;
+}
+.context-geo-trigger {
+  width: 1.5px;
+  transform: translateX(-0.75px);
+  background: color-mix(in srgb, var(--sd-accent) 72%, var(--sd-ink-primary));
+  opacity: 0.92;
+  top: -3px;
+  bottom: -3px;
+  z-index: 2;
 }
 .context-channel-hero[data-fill-state="over"] .context-geo-overflow,
 .context-channel-hero[data-fill-state="over"] .context-geo-boundary {
@@ -1855,6 +1865,142 @@ details[open] > summary::before { content: "−"; border-color: var(--sd-accent)
 .context-session:hover .context-session-count,
 .context-session:focus-visible .context-session-count {
   color: var(--text);
+}
+
+/* Multi-scope list inside channel card & Starcore Context Scope settings */
+.context-scope-row {
+  width: 100%;
+  display: grid;
+  gap: 6px;
+  padding: 11px 10px;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  background: transparent;
+  box-shadow: inset 2px 0 0 transparent;
+  color: var(--text);
+  text-align: left;
+  transition:
+    background-color var(--motion-feedback) ease-out,
+    box-shadow var(--motion-feedback) ease-out;
+}
+.context-scope-row:last-child { border-bottom: 0; }
+button.context-scope-row { cursor: pointer; }
+button.context-scope-row:hover,
+button.context-scope-row:focus-visible {
+  background: var(--surface);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+.context-scope-row-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+}
+.context-scope-row-head strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 14px;
+  font-weight: 580;
+  color: var(--sd-ink-primary);
+}
+.context-scope-row-state {
+  flex-shrink: 0;
+  font-size: 12.5px;
+  color: var(--sd-ink-muted);
+}
+.context-scope-row-state.is-warn { color: var(--sd-status-warn); font-weight: 560; }
+.context-scope-row-state.is-error { color: var(--sd-status-err); font-weight: 560; }
+.context-scope-row-stats {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  font-size: 12.5px;
+  color: var(--sd-ink-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.context-scope-bar {
+  position: relative;
+  height: 5px;
+  background: var(--sd-surface-inset);
+  pointer-events: none;
+}
+.context-scope-bar .context-geo-fill {
+  top: 0;
+  bottom: 0;
+}
+.context-scope-bar .context-geo-trigger {
+  top: -2px;
+  bottom: -2px;
+}
+.context-scope-subsessions {
+  display: grid;
+  margin-top: 4px;
+  padding-left: 10px;
+  border-left: 1.5px solid var(--sd-border-subtle);
+}
+.context-scope-subsessions .context-session {
+  padding: 7px 8px;
+}
+
+.sd-scope-settings-list {
+  display: grid;
+  gap: 16px;
+}
+.sd-scope-card {
+  display: grid;
+  gap: 12px;
+  padding: 16px 18px;
+  border: 1px solid var(--sd-border-subtle);
+  background: var(--sd-surface-l1, transparent);
+}
+.sd-scope-card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+}
+.sd-scope-card-title {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  min-width: 0;
+}
+.sd-scope-card-title h3 {
+  margin: 0;
+  font-size: 15.5px;
+  font-weight: 620;
+  color: var(--sd-ink-primary);
+}
+.sd-scope-card-source {
+  font-size: 12.5px;
+  color: var(--sd-ink-muted);
+}
+.sd-scope-card-summary {
+  margin: 0;
+  font-size: 13px;
+  color: var(--sd-ink-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.sd-scope-form-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+@media (max-width: 960px) {
+  .sd-scope-form-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (max-width: 600px) {
+  .sd-scope-form-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -2144,7 +2290,16 @@ details[open] > summary::before { content: "−"; border-color: var(--sd-accent)
 .context-channel-override-group { padding-top: 10px; border-top: 1px dashed var(--sd-border-subtle); }
 .context-channel-override-group .context-field-grid.is-three { margin-top: 0; }
 
+.context-form-section-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+}
+
 #context-settings input:not([type="checkbox"]),
+#context-settings select,
 #context-settings textarea,
 .context-scope-form input:not([type="checkbox"]),
 .context-scope-form select {
@@ -2158,6 +2313,7 @@ details[open] > summary::before { content: "−"; border-color: var(--sd-accent)
   font-size: 14px;
 }
 #context-settings input:not([type="checkbox"]):focus,
+#context-settings select:focus,
 #context-settings textarea:focus,
 .context-scope-form input:not([type="checkbox"]):focus,
 .context-scope-form select:focus {

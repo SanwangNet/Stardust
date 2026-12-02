@@ -69,7 +69,7 @@ test("QQ worker reads the library without leaking another bot or exposing platfo
   assert.match(JSON.stringify(snapshot.messages),/项目进度 1/);
   assert.doesNotMatch(JSON.stringify(snapshot.messages),/bot-secret|group-secret|person-secret|other-secret|项目进度 2|level=/);
   assert.equal(snapshot.messages.at(-1).content,current.content);
-  assert.equal(store.library.access.scopeForConversation(qqKeys(message(1)).conversationId),store.library.access.scopeForConversation(qqKeys(message(2,"other-secret")).conversationId));
+  assert.notEqual(store.library.access.scopeForConversation(qqKeys(message(1)).conversationId),store.library.access.scopeForConversation(qqKeys(message(2,"other-secret")).conversationId));
 });
 
 test("closing during synthesis safely recovers the fixed task after restart",async t=>{

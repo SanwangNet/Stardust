@@ -301,7 +301,7 @@ test("QQ manifest exposes controlled page declarations and Tool state through ma
   const post = (action, body) => fetch(`${origin}/api/v1/extensions/qq-bot/${action}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
   assert.equal((await post("install", {})).status, 200);
   let data = (await (await fetch(`${origin}/api/v1/extensions`)).json()).extensions;
-  assert.deepEqual(data[0].managementPages.map((page) => page.pageKind), ["config", "qq-capabilities", "tools", "skills"]);
+  assert.deepEqual(data[0].managementPages.map((page) => page.pageKind), ["config", "context-scopes", "qq-capabilities", "tools", "skills"]);
   assert.deepEqual(data[0].skills, []); assert.equal(data[0].tools[0].name, "send_message"); assert.equal(data[0].tools[0].enabled, false);
   assert.equal((await post("tool", { name: "send_message", enabled: true })).status, 200);
   data = (await (await fetch(`${origin}/api/v1/extensions`)).json()).extensions;
