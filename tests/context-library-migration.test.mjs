@@ -64,7 +64,7 @@ test("one-time library migration preserves raw messages, identity data, grants a
   db.prepare("INSERT INTO context_compression_service(id,state,category,failures,retry_at,updated_at) VALUES(1,'rate_limited','RATE_LIMITED',1,NULL,?)").run(now);
   const counts=Object.fromEntries(["messages","message_provenance","people","identities","memberships","spaces","identity_name_history","context_records"].map(table=>[table,db.prepare(`SELECT count(*) AS n FROM ${table}`).get().n]));
   migrateContextLibrary(db);
-  assert.equal(db.prepare("PRAGMA user_version").get().user_version,17);
+  assert.equal(db.prepare("PRAGMA user_version").get().user_version,18);
   for(const [table,count] of Object.entries(counts)) assert.equal(db.prepare(`SELECT count(*) AS n FROM ${table}`).get().n,count,table);
   assert.equal(db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name IN ('context_grants','context_grants_active','context_grants_conversation_removed')").get().n,0);
   assert.deepEqual(db.prepare("SELECT key,value FROM agent_settings WHERE key<>'context.library.v1' ORDER BY key").all(),preservedSettings);
@@ -139,7 +139,7 @@ for(const version of [11,12]) test(`schema ${version} migrates atomically withou
   if(version===11)db.exec("DROP TABLE context_record_timing; DROP TABLE context_archived_records; DROP TABLE context_records; DROP TABLE context_bootstrap;");
   else db.exec("CREATE TABLE context_jobs(id TEXT PRIMARY KEY,level INTEGER); CREATE TABLE context_blocks(id TEXT PRIMARY KEY,level INTEGER);");
   db.exec(`PRAGMA user_version=${version}`);migrateContextLibrary(db);
-  assert.equal(db.prepare("PRAGMA user_version").get().user_version,17);
+  assert.equal(db.prepare("PRAGMA user_version").get().user_version,18);
   assert.equal(db.prepare("SELECT count(*) AS n FROM messages WHERE conversation_id=?").get(web.id).n,2);
   assert.equal(db.prepare("SELECT count(*) AS n FROM context_records WHERE conversation_id=? AND active=1").get(web.id).n,2);
   assert.equal(db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name IN ('context_jobs','context_blocks')").get().n,0);

@@ -1,4 +1,17 @@
-type Row = Record<string, string | number | null>;
+type PersonImpressionView = {
+  status: "active" | "stale" | "empty";
+  content: string | null;
+  updatedAt: string | null;
+};
+type PersonMemoryItem = {
+  id: string;
+  version: number;
+  content: string;
+  updatedAt: string;
+  sourceCount: number;
+  origin: string;
+};
+type Row = Record<string, string | number | null | undefined | PersonImpressionView | PersonMemoryItem[]>;
 type Page<T = Row> = { items: T[]; hasMore: boolean; offset: number; limit: number };
 type Kind = "people" | "spaces";
 type Tab = "profile" | "identities" | "groups" | "history" | "overview" | "members";
@@ -308,6 +321,105 @@ export function initializePeopleUI(): void {
       ["创建时间", time(row.createdAt)], ["更新时间", time(row.updatedAt)],
     ]));
     content.append(node("h3", "备注"), node("p", String(row.note || "暂无备注。"), "people-note"));
+
+    const impression = row.impression && typeof row.impression === "object" && !Array.isArray(row.impression)
+      ? (row.impression as PersonImpressionView)
+      : undefined;
+    content.append(node("h3", "人物印象"));
+    if (impression?.status === "active" && impression.content) {
+      content.append(
+        node("p", impression.content, "people-note people-impression"),
+        node("p", `印象更新时间：${time(impression.updatedAt)}`, "people-muted"),
+      );
+    } else if (impression?.status === "stale") {
+      content.append(
+        node("p", "相关记忆已发生变更，旧印象已停用，将在下次记忆反思后更新。", "people-muted"),
+      );
+    } else {
+      content.append(node("p", "尚未形成印象。", "people-muted"));
+    }
+
+    const memories = Array.isArray(row.memories) ? (row.memories as PersonMemoryItem[]) : [];
+    content.append(node("h3", "相关记忆"));
+    if (!memories.length) {
+      content.append(node("p", "暂无相关记忆。", "people-muted"));
+    } else {
+      const memGrid = node("div", "", "people-relation-grid");
+      for (const mem of memories) {
+        const cardBtn = button("", () =>
+          operation("相关记忆详情", (holder, scope) => {
+            void renderPersonMemoryDetail(mem.id, holder, scope);
+          }),
+        );
+        cardBtn.className = "people-related-card";
+        cardBtn.append(
+          node("strong", mem.content),
+          node(
+            "small",
+            `v${mem.version} · ${mem.sourceCount} 条来源 · 更新于 ${time(mem.updatedAt)}`,
+            "people-muted",
+          ),
+        );
+        memGrid.append(cardBtn);
+      }
+      content.append(memGrid);
+    }
+  }
+
+  async function renderPersonMemoryDetail(entryId: string, holder: HTMLElement, view: View): Promise<void> {
+    holder.textContent = "正在读取记忆与来源…";
+    try {
+      const res = await fetch(`/api/v1/memory/entries/${encodeURIComponent(entryId)}`, {
+        cache: "no-store",
+        signal: view.signal,
+      });
+      if (!res.ok) throw new Error(res.status === 404 ? "NOT_FOUND" : "FAILED");
+      const detail = (await res.json()) as {
+        entry: { id: string; version: number; content: string; updatedAt: string; origin: string };
+        sources: Array<{
+          channelId: string | null;
+          conversationTitle: string | null;
+          senderName: string | null;
+          sender: string | null;
+          role: string | null;
+          createdAt: string | null;
+          content: string | null;
+          available: boolean;
+        }>;
+      };
+      if (!view.active()) return;
+      holder.replaceChildren(
+        node("p", detail.entry.content, "people-note"),
+        facts([
+          ["版本", `v${detail.entry.version}`],
+          ["状态来源", detail.entry.origin === "user_corrected" ? "用户人工纠正" : "定期记忆反思"],
+          ["更新时间", time(detail.entry.updatedAt)],
+        ]),
+        node("h4", `证据来源（${detail.sources.length} 条）`),
+      );
+      if (!detail.sources.length) {
+        holder.append(node("p", "暂无可用来源记录。", "people-muted"));
+      } else {
+        for (const src of detail.sources) {
+          const block = node("div", "", "people-identity");
+          const label = [
+            src.channelId === "qq-bot" ? "QQ" : src.channelId === "web" ? "Web" : src.channelId || "来源",
+            src.conversationTitle,
+            src.senderName || src.sender || (src.role === "assistant" ? "Stardust" : "用户"),
+            src.createdAt ? time(src.createdAt) : "",
+          ]
+            .filter(Boolean)
+            .join(" · ");
+          block.append(
+            node("p", label, "people-muted"),
+            node("p", src.content || "（原始消息已删除）", "people-note"),
+          );
+          holder.append(block);
+        }
+      }
+    } catch (error) {
+      if (view.active()) readFailure(holder, error);
+    }
   }
 
   function relationList<T>(holder: HTMLElement, path: string, view: View, empty: string, render: (row: T) => HTMLElement): void {

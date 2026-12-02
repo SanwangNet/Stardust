@@ -33,6 +33,7 @@ import { serializeLibraryXml, type LibraryXmlEntry, type LibraryXmlRecord } from
 import { synthesisPrompt, organizationPrompt } from "./context-library-prompt.js";
 import { compressionFailureDiagnostic, validatedCompressionModel } from "./model.js";
 import { contextAlias, redactContextText } from "./context-common.js";
+import { prepareMemoryForAgent } from "./memory-store.js";
 
 export type StarcoreContextContract = {
   starcoreId: string;
@@ -1891,10 +1892,12 @@ export class ContextLibraryCoordinator {
       .sort((a, b) => a.firstSequence - b.firstSequence);
     const xml = serializeLibraryXml(globalRecent, globalLoadableEntries);
     const xmlBytes = Buffer.byteLength(xml, "utf8");
+    const agentMemory = prepareMemoryForAgent(this.db);
     const estimatedInputBytes = Buffer.byteLength(
       JSON.stringify([
         { role: "system", content: "context safety" },
         { role: "user", content: xml },
+        { role: "user", content: agentMemory.xml },
         { role: "user", content: "<trigger-environment channel=\"web\" conversation=\"000000000000000000000000\" type=\"web\"/>" },
         { role: "user", content: "" },
       ]),
@@ -1908,6 +1911,8 @@ export class ContextLibraryCoordinator {
       activeShortRecords: globalRecent.length,
       activeLongEntries: globalLoadableEntries.length,
       activeLongBytes,
+      memoryBytes: agentMemory.loadStatus.loadedBytes,
+      memoryLoadState: agentMemory.loadStatus.state,
       pausedLongEntries,
       pausedLongBytes,
       pausedScopeCount: pausedScopes.length,

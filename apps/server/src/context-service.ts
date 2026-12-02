@@ -14,6 +14,7 @@ import type { ExecutableFlow } from "./executable-flow.js";
 import { ContextAccessPolicy } from "./context-access-policy.js";
 import { qqKeys } from "./history-provenance.js";
 import { historyContext, type ScopedHistorySearch } from "./scoped-history-search.js";
+import { prepareMemoryForAgent, type MemoryLoadStatus } from "./memory-store.js";
 
 /** A handle is created by Core from an admitted event, and exposes no source selector. */
 export interface StarcoreContextHandle {
@@ -29,6 +30,8 @@ export type ContextSnapshot = {
   boundary?: number;
   recentSequences?: number[];
   selectedEntryIds?: string[];
+  selectedMemoryIds?: string[];
+  memoryStatus?: MemoryLoadStatus;
   budget?: ContextBudget;
   selection?: ContextSelection;
 };
@@ -121,6 +124,7 @@ export class ContextService {
       ...(currentSender ? { sender: currentSender } : {}),
       ...(currentName ? { senderName: currentName } : {}),
     };
+    const memoryPrepared = prepareMemoryForAgent(this.store["db"]);
     try {
       const assembled = assembleLibraryContext(
         recent,
@@ -132,9 +136,12 @@ export class ContextService {
         currentSender,
         currentName,
         triggerEnvironment,
+        memoryPrepared.xml,
       );
       return {
         ...assembled,
+        selectedMemoryIds: memoryPrepared.selectedMemoryIds,
+        memoryStatus: memoryPrepared.loadStatus,
         persisted: false,
         budget: { maxMessages: library.settings().capacity, maxBytes: budgetBytes },
       };
@@ -255,8 +262,9 @@ export class ContextService {
             ),
             entries,
           );
+          const memoryPrepared = prepareMemoryForAgent(this.store["db"]);
           try {
-            return assembleLibraryContext(
+            const assembled = assembleLibraryContext(
               recent,
               entries,
               current,
@@ -266,7 +274,13 @@ export class ContextService {
               undefined,
               undefined,
               triggerEnvironment,
+              memoryPrepared.xml,
             );
+            return {
+              ...assembled,
+              selectedMemoryIds: memoryPrepared.selectedMemoryIds,
+              memoryStatus: memoryPrepared.loadStatus,
+            };
           } catch (error) {
             if (error instanceof LibraryCapacityError) {
               this.libraryDiagnostics.observe(access, id, "web", selection, budgetBytes)(error.bytes, error.message);

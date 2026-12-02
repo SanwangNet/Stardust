@@ -225,8 +225,11 @@ export class ContextLibraryAccess {
   }
 
   globalVersion(): string {
+    const memRev = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_state'").get()
+      ? Number(this.db.prepare("SELECT revision FROM memory_state WHERE id=1").get()?.revision ?? 0)
+      : 0;
     return createHash("sha256")
-      .update(JSON.stringify(this.sources().map(source => [source.id, this.version(source.id)])))
+      .update(JSON.stringify([memRev, this.sources().map(source => [source.id, this.version(source.id)])]))
       .digest("hex");
   }
 }

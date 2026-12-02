@@ -171,6 +171,23 @@ export class ModelService {
   contextCompressionAvailable(): boolean {
     return !!this.store.loadConfig().model.baseUrl;
   }
+  reflectMemory(
+    modelId: string,
+    system: string,
+    input: string,
+    signal: AbortSignal,
+    context?: {
+      taskId: string;
+      stream?: boolean;
+      privateTexts?: string[];
+      maxOutputTokens?: number;
+      dispatchTracked?: boolean;
+      onDispatch?: () => void;
+      responseMeta?: { finishReason?: string; truncated?: boolean };
+    },
+  ): Promise<string> {
+    return this.compressContext(modelId, system, input, signal, context);
+  }
   async compressContext(
     modelId: string,
     system: string,

@@ -8,6 +8,7 @@ import { assembleLibraryContext, type LibrarySelection, type TriggerEnvironment 
 import { librarySelection } from "./context-library-observability.js";
 import { admitContextRecords, resolveAssemblyBudgetBytesFromDb } from "./context-lifecycle.js";
 import { qqKeys, recordQQ } from "./history-provenance.js";
+import { prepareMemoryForAgent } from "./memory-store.js";
 
 /** Builds the unified global context snapshot for QQ under one transaction after admitting the trusted event. */
 export function prepareLibraryQQContext(
@@ -128,6 +129,7 @@ export function prepareLibraryQQContext(
       ...(currentGroupName ? { groupName: currentGroupName } : {}),
     };
 
+    const memoryPrepared = prepareMemoryForAgent(db);
     let assembled: ReturnType<typeof assembleLibraryContext>;
     try {
       assembled = assembleLibraryContext(
@@ -140,6 +142,7 @@ export function prepareLibraryQQContext(
         currentSender,
         currentName,
         triggerEnvironment,
+        memoryPrepared.xml,
       );
     } finally {
       admitContextRecords(db, keys.conversationId, keys.eventKey);
@@ -147,6 +150,8 @@ export function prepareLibraryQQContext(
     db.exec("COMMIT");
     return {
       ...assembled,
+      selectedMemoryIds: memoryPrepared.selectedMemoryIds,
+      memoryStatus: memoryPrepared.loadStatus,
       persisted: true,
       boundary,
       recentSequences: localRecords.map(record => record.sequence),
@@ -203,6 +208,7 @@ export function prepareLibraryWebContext(
       conversationId,
       conversationType: "web",
     };
+    const memoryPrepared = prepareMemoryForAgent(db);
     const result = assembleLibraryContext(
       recent,
       entries,
@@ -213,10 +219,13 @@ export function prepareLibraryWebContext(
       undefined,
       undefined,
       triggerEnvironment,
+      memoryPrepared.xml,
     );
     db.exec("COMMIT");
     return {
       ...result,
+      selectedMemoryIds: memoryPrepared.selectedMemoryIds,
+      memoryStatus: memoryPrepared.loadStatus,
       persisted: false,
       budget: { maxMessages: options.capacity ?? 50, maxBytes: budgetBytes },
     };

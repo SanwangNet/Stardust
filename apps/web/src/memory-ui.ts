@@ -1,0 +1,926 @@
+import { classifyModelName, isCompactModel } from "./model-classification.js";
+
+type MemorySettings = {
+  autoReflect: boolean;
+  intervalHours: number;
+  modelId: string;
+  prompt: string;
+  stream: boolean;
+  inputBudgetBytes: number;
+  maxOutputTokens: number;
+  loadBudgetBytes: number;
+};
+
+type MemoryPerson = {
+  personId: string;
+  personRef: string;
+  displayName: string;
+  status: string;
+};
+
+type MemoryEntry = {
+  id: string;
+  version: number;
+  content: string;
+  rawContent: string;
+  status: "active" | "forgotten" | "merged" | "invalid";
+  origin: "reflection" | "user_corrected";
+  forgottenBy: "model" | "user" | null;
+  mergedIntoId: string | null;
+  sourceCount: number;
+  people: MemoryPerson[];
+  createdAt: string;
+  updatedAt: string;
+};
+
+type MemoryCycle = {
+  id: string;
+  triggerKind: string;
+  status: string;
+  startCursor: number;
+  currentCursor: number;
+  targetSequence: number;
+  phase: string;
+  batchCount: number;
+  updatedImpressions: number;
+  overviewUpdated: boolean;
+  failures: number;
+  error: string | null;
+  attemptCount: number;
+  createdAt: string;
+  startedAt: string | null;
+  finishedAt: string | null;
+};
+
+type MemoryOverviewPayload = {
+  configured: boolean;
+  settings: MemorySettings;
+  runtime: {
+    activeEntryCount: number;
+    linkedPersonCount: number;
+    activeImpressionCount: number;
+    lastProcessedSequence: number;
+    maxSequence: number;
+    pendingMessageCount: number;
+    lastReflectedAt: string | null;
+    nextReflectionAt: string | null;
+    service: {
+      state: string;
+      category: string;
+      failures: number;
+      retryAt: string | null;
+    };
+  };
+  loadStatus: {
+    state: "empty" | "loaded" | "over_budget_paused";
+    totalBytes: number;
+    loadedBytes: number;
+    budgetBytes: number;
+    entryCount: number;
+    impressionCount: number;
+    pressureRatio: number;
+    warning: string | null;
+  };
+  memoryOverview: {
+    status: "active" | "stale" | "empty";
+    content: string | null;
+    updatedAt: string | null;
+  };
+  entries: MemoryEntry[];
+  cycles: MemoryCycle[];
+};
+
+type EntryDetailPayload = {
+  entry: MemoryEntry;
+  versions: Array<{
+    version: number;
+    content: string;
+    status: string;
+    actor: string;
+    cycleId: string | null;
+    sourceCount: number;
+    createdAt: string;
+  }>;
+  sources: Array<{
+    id: string;
+    available: boolean;
+    channelId: string | null;
+    conversationRef: string | null;
+    conversationTitle: string | null;
+    conversationType: string | null;
+    role: string | null;
+    sender: string | null;
+    senderName: string | null;
+    createdAt: string | null;
+    content: string | null;
+  }>;
+};
+
+type CycleDetailPayload = {
+  cycle: MemoryCycle;
+  attempts: Array<{
+    id: string;
+    attemptNumber: number;
+    stage: string;
+    targetPerson: { personId: string; displayName: string } | null;
+    modelId: string | null;
+    status: string;
+    inputBytes: number | null;
+    outputBytes: number | null;
+    promptText: string | null;
+    inputText: string | null;
+    rawOutput: string | null;
+    rawOutputClipped: boolean;
+    finishReason: string | null;
+    outputTruncated: boolean;
+    validationError: { code: string; message: string } | null;
+    error: string | null;
+    startedAt: string;
+    finishedAt: string | null;
+  }>;
+};
+
+const fmtNum = (n: number) => n.toLocaleString("zh-CN");
+const fmtBytes = (b: number) => `${fmtNum(b)} B`;
+const fmtTime = (value: string | null | undefined) =>
+  typeof value === "string" && Number.isFinite(Date.parse(value))
+    ? new Date(value).toLocaleString("zh-CN", { hour12: false })
+    : "尚未执行";
+
+function el<K extends keyof HTMLElementTagNameMap>(tag: K, text = "", className = ""): HTMLElementTagNameMap[K] {
+  const node = document.createElement(tag);
+  if (text) node.textContent = text;
+  if (className) node.className = className;
+  return node;
+}
+
+function statusLabel(status: string): string {
+  switch (status) {
+    case "active":
+      return "有效";
+    case "forgotten":
+      return "已遗忘";
+    case "merged":
+      return "已合并";
+    case "invalid":
+      return "证据失效";
+    case "pending":
+      return "排队中";
+    case "processing":
+      return "执行中";
+    case "done":
+      return "已完成";
+    case "skipped":
+      return "无变更跳过";
+    case "failed":
+      return "执行失败";
+    default:
+      return status;
+  }
+}
+
+function triggerLabel(kind: string): string {
+  if (kind === "manual") return "手动整理";
+  if (kind === "catchup") return "离线补执行";
+  return "定期反思";
+}
+
+function stageLabel(stage: string): string {
+  if (stage === "synthesize") return "记忆综合";
+  if (stage === "impression") return "人物印象";
+  if (stage === "overview") return "记忆概览";
+  return stage;
+}
+
+function actorLabel(actor: string): string {
+  if (actor === "user") return "用户纠正";
+  if (actor === "reflection") return "定期反思";
+  return "系统重验";
+}
+
+export function initializeMemoryUI(): void {
+  const root = document.getElementById("memory-content");
+  if (!root) return;
+
+  const feedback = document.getElementById("memory-feedback")!;
+  const banner = document.getElementById("memory-service-banner")!;
+  const bannerTitle = document.getElementById("memory-banner-title")!;
+  const bannerDesc = document.getElementById("memory-banner-desc")!;
+  const bannerResume = document.getElementById("memory-service-resume") as HTMLButtonElement;
+  const runtimeOverview = document.getElementById("memory-runtime-overview")!;
+  const overviewBox = document.getElementById("memory-overview-content")!;
+  const overviewUpdated = document.getElementById("memory-overview-updated")!;
+  const entriesList = document.getElementById("memory-entries-list")!;
+  const filterButtons = Array.from(document.querySelectorAll<HTMLButtonElement>("[data-memory-filter]"));
+  const cyclesSummary = document.getElementById("memory-cycles-summary")!;
+  const showHistoryBtn = document.getElementById("memory-show-history") as HTMLButtonElement;
+  const cyclesBar = document.getElementById("memory-cycles-bar")!;
+  const cyclesList = document.getElementById("memory-cycles-list")!;
+
+  const settingsDialog = document.getElementById("memory-settings-dialog") as HTMLDialogElement;
+  const settingsForm = document.getElementById("memory-settings-form") as HTMLFormElement;
+  const settingsNote = document.getElementById("memory-configured-note")!;
+  const settingsFeedback = settingsDialog.querySelector<HTMLElement>(".context-dialog-feedback")!;
+  const intervalPreset = document.getElementById("memory-interval-preset") as HTMLSelectElement;
+  const intervalHoursInput = document.getElementById("memory-interval-hours") as HTMLInputElement;
+  const intervalCustomWrap = document.getElementById("memory-interval-custom-wrap")!;
+  const modelInput = document.getElementById("memory-model") as HTMLInputElement;
+  const modelList = document.getElementById("memory-model-list") as HTMLDataListElement;
+  const loadModelsBtn = document.getElementById("memory-load-models") as HTMLButtonElement;
+
+  const detailDialog = document.getElementById("memory-detail-dialog") as HTMLDialogElement;
+  const detailTitle = document.getElementById("memory-detail-title")!;
+  const detailSubtitle = document.getElementById("memory-detail-subtitle")!;
+  const detailFeedback = detailDialog.querySelector<HTMLElement>(".context-dialog-feedback")!;
+  const detailContent = document.getElementById("memory-detail-content")!;
+
+  const reflectNowBtn = document.getElementById("memory-reflect-now") as HTMLButtonElement | null;
+  const refreshBtn = document.getElementById("memory-refresh") as HTMLButtonElement | null;
+
+  let currentData: MemoryOverviewPayload | null = null;
+  let currentFilter: "active" | "inactive" | "all" = "active";
+  let showCompletedCycles = false;
+  let pollTimer: number | undefined;
+  let loading = false;
+
+  async function api<T>(path: string, method = "GET", body?: unknown): Promise<T> {
+    const res = await fetch(path, {
+      method,
+      cache: "no-store",
+      headers: method === "GET" ? {} : { "Content-Type": "application/json" },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
+    const data = (await res.json().catch(() => ({}))) as T & { error?: string; message?: string };
+    if (!res.ok) {
+      throw new Error(data.message || data.error || "请求失败，请稍后重试。");
+    }
+    return data;
+  }
+
+  function setFeedback(text: string, isError = false): void {
+    feedback.textContent = text;
+    feedback.dataset.error = isError ? "true" : "false";
+  }
+
+  function syncIntervalControls(hours: number): void {
+    if (hours === 24 || hours === 72 || hours === 168) {
+      intervalPreset.value = String(hours);
+      intervalCustomWrap.hidden = true;
+      intervalHoursInput.value = String(hours);
+    } else {
+      intervalPreset.value = "custom";
+      intervalCustomWrap.hidden = false;
+      intervalHoursInput.value = String(hours);
+    }
+  }
+
+  intervalPreset.addEventListener("change", () => {
+    if (intervalPreset.value === "custom") {
+      intervalCustomWrap.hidden = false;
+      intervalHoursInput.focus();
+    } else {
+      intervalCustomWrap.hidden = true;
+      intervalHoursInput.value = intervalPreset.value;
+    }
+  });
+
+  function populateSettingsForm(data: MemoryOverviewPayload): void {
+    const s = data.settings;
+    settingsNote.textContent = data.configured
+      ? `当前反思模型：${s.modelId} · 默认周期每 ${s.intervalHours} 小时`
+      : "尚未配置记忆反思模型，自动与手动反思处于暂停状态。";
+    (document.getElementById("memory-auto-reflect") as HTMLInputElement).checked = s.autoReflect;
+    syncIntervalControls(s.intervalHours);
+    modelInput.value = s.modelId;
+    (document.getElementById("memory-stream") as HTMLInputElement).checked = s.stream;
+    (document.getElementById("memory-prompt") as HTMLTextAreaElement).value = s.prompt;
+    (document.getElementById("memory-input-budget") as HTMLInputElement).value = String(s.inputBudgetBytes);
+    (document.getElementById("memory-output-tokens") as HTMLInputElement).value = String(s.maxOutputTokens);
+    (document.getElementById("memory-load-budget") as HTMLInputElement).value = String(s.loadBudgetBytes);
+  }
+
+  function renderBanner(data: MemoryOverviewPayload): void {
+    const svc = data.runtime.service;
+    bannerResume.hidden = true;
+    if (data.loadStatus.state === "over_budget_paused" && data.loadStatus.warning) {
+      banner.hidden = false;
+      banner.dataset.tone = "warn";
+      bannerTitle.textContent = "记忆加载预算超限（已暂停向主 Agent 注入）";
+      bannerDesc.textContent = data.loadStatus.warning;
+      return;
+    }
+    if (svc.state !== "idle") {
+      banner.hidden = false;
+      banner.dataset.tone = svc.state === "auth_failed" || svc.state === "config_error" ? "error" : "warn";
+      bannerTitle.textContent = "记忆反思服务退避中";
+      bannerDesc.textContent = `最近异常类别：${svc.category}${svc.retryAt ? ` · 预计重试：${fmtTime(svc.retryAt)}` : " · 请检查模型配置后恢复服务"}`;
+      bannerResume.hidden = false;
+      return;
+    }
+    if (!data.configured) {
+      banner.hidden = false;
+      banner.dataset.tone = "warn";
+      bannerTitle.textContent = "尚未配置记忆反思模型";
+      bannerDesc.textContent = "请在顶部“记忆设置”中选择反思模型（可复用上下文压缩模型），启用每三天一次的定期反思或手动整理。";
+      return;
+    }
+    banner.hidden = true;
+  }
+
+  function renderRuntimeOverview(data: MemoryOverviewPayload): void {
+    const rt = data.runtime;
+    const ls = data.loadStatus;
+    const intervalText =
+      data.settings.intervalHours === 24
+        ? "每天一次"
+        : data.settings.intervalHours === 72
+          ? "每三天一次"
+          : `每 ${data.settings.intervalHours} 小时`;
+
+    const loadNote =
+      ls.state === "over_budget_paused"
+        ? `超出预算 ${fmtBytes(ls.budgetBytes)}（已暂停加载）`
+        : ls.state === "loaded"
+          ? `主 Agent 已加载 · 预算 ${fmtBytes(ls.budgetBytes)}（${ls.pressureRatio}%）`
+          : `加载预算 ${fmtBytes(ls.budgetBytes)} · 当前无有效记忆`;
+
+    const nextText = !data.settings.autoReflect
+      ? "自动整理已关闭"
+      : rt.nextReflectionAt
+        ? `下次计划：${fmtTime(rt.nextReflectionAt)}`
+        : "等待计划初始化";
+
+    const metrics: Array<{ label: string; value: string; sub: string; warn?: boolean }> = [
+      {
+        label: "有效记忆",
+        value: fmtNum(rt.activeEntryCount),
+        sub: `待反思原始消息 ${fmtNum(rt.pendingMessageCount)} 条 · 游标 #${fmtNum(rt.lastProcessedSequence)}`,
+      },
+      {
+        label: "关联人物",
+        value: fmtNum(rt.linkedPersonCount),
+        sub: `有效人物印象 ${fmtNum(rt.activeImpressionCount)} 份`,
+      },
+      {
+        label: "当前记忆大小",
+        value: fmtBytes(ls.totalBytes),
+        sub: loadNote,
+        warn: ls.state === "over_budget_paused",
+      },
+      {
+        label: `反思周期（${intervalText}）`,
+        value: rt.lastReflectedAt ? fmtTime(rt.lastReflectedAt).split(" ")[0]! : "未执行",
+        sub: `上次：${fmtTime(rt.lastReflectedAt)} · ${nextText}`,
+      },
+    ];
+
+    runtimeOverview.replaceChildren(
+      ...metrics.map(m => {
+        const card = el("div", "", "context-metric");
+        const dt = el("span", m.label, "context-metric-label");
+        const dd = el("strong", m.value, `context-metric-value${m.warn ? " is-warn" : ""}`);
+        const sub = el("small", m.sub, "context-metric-sub");
+        card.append(dt, dd, sub);
+        return card;
+      }),
+    );
+  }
+
+  function renderMemoryOverview(data: MemoryOverviewPayload): void {
+    const ov = data.memoryOverview;
+    overviewUpdated.textContent = ov.updatedAt && ov.status !== "empty" ? `最后更新：${fmtTime(ov.updatedAt)}` : "";
+    overviewBox.replaceChildren();
+    if (ov.status === "active" && ov.content) {
+      const prose = el("div", ov.content, "memory-overview-prose");
+      overviewBox.append(prose);
+      return;
+    }
+    if (ov.status === "stale") {
+      const stale = el(
+        "p",
+        "相关记忆已被纠正、遗忘或因来源变更失效，原概览已停止展示；将在下次定期反思或点击顶部“手动整理”后更新。",
+        "memory-empty-state is-stale",
+      );
+      overviewBox.append(stale);
+      return;
+    }
+    overviewBox.append(
+      el("p", "尚未生成记忆概览。完成首次记忆反思后，将在此以自然语言呈现星尘沉淀的长期认知。", "memory-empty-state"),
+    );
+  }
+
+  function renderEntries(data: MemoryOverviewPayload): void {
+    const filtered = data.entries.filter(item => {
+      if (currentFilter === "active") return item.status === "active";
+      if (currentFilter === "inactive") return item.status !== "active";
+      return true;
+    });
+
+    for (const btn of filterButtons) {
+      const mode = btn.dataset.memoryFilter;
+      btn.setAttribute("aria-pressed", String(mode === currentFilter));
+    }
+
+    if (!filtered.length) {
+      const emptyMsg =
+        currentFilter === "active"
+          ? "当前还没有有效记忆。星尘会在定期反思或手动整理后将值得保留的认知沉淀于此。"
+          : "没有已遗忘、已合并或失效的记忆记录。";
+      entriesList.replaceChildren(el("p", emptyMsg, "memory-empty-state"));
+      return;
+    }
+
+    entriesList.replaceChildren(
+      ...filtered.map(entry => {
+        const card = el("button", "", "memory-entry-card");
+        card.type = "button";
+        card.addEventListener("click", () => {
+          void openEntryDetail(entry.id);
+        });
+
+        const body = el("p", entry.content, "memory-entry-text");
+        const meta = el("div", "", "memory-entry-meta");
+
+        const left = el("div", "", "memory-entry-tags");
+        const badge = el(
+          "span",
+          statusLabel(entry.status),
+          `memory-tag${entry.status === "active" ? " is-active" : " is-muted"}`,
+        );
+        left.append(badge);
+        if (entry.origin === "user_corrected") {
+          left.append(el("span", "用户已纠正", "memory-tag is-corrected"));
+        }
+        for (const p of entry.people) {
+          left.append(el("span", p.displayName, "memory-person-pill"));
+        }
+
+        const right = el(
+          "small",
+          `v${entry.version} · ${entry.sourceCount} 条来源 · 更新于 ${fmtTime(entry.updatedAt)}`,
+          "memory-entry-time",
+        );
+        meta.append(left, right);
+        card.append(body, meta);
+        return card;
+      }),
+    );
+  }
+
+  function renderCycles(data: MemoryOverviewPayload): void {
+    const activeOrFailed = data.cycles.filter(c => ["pending", "processing", "failed"].includes(c.status));
+    const history = data.cycles.filter(c => ["done", "skipped", "cancelled"].includes(c.status));
+
+    showHistoryBtn.hidden = history.length === 0;
+    showHistoryBtn.textContent = showCompletedCycles ? "收起历史任务" : `查看历史任务 (${history.length})`;
+
+    if (activeOrFailed.some(c => c.status === "processing" || c.status === "pending")) {
+      cyclesSummary.textContent = "正在执行记忆反思周期…";
+      cyclesBar.dataset.state = "active";
+    } else if (activeOrFailed.some(c => c.status === "failed")) {
+      cyclesSummary.textContent = `存在 ${activeOrFailed.filter(c => c.status === "failed").length} 个异常反思周期，点击可查看诊断或重试`;
+      cyclesBar.dataset.state = "error";
+    } else {
+      cyclesSummary.textContent = "当前没有进行中或异常的反思任务";
+      cyclesBar.dataset.state = "idle";
+    }
+
+    const visible = showCompletedCycles ? [...activeOrFailed, ...history] : activeOrFailed;
+    cyclesList.hidden = visible.length === 0;
+    cyclesList.replaceChildren(
+      ...visible.map(cycle => {
+        const row = el("button", "", "context-job-row memory-cycle-row");
+        row.type = "button";
+        row.addEventListener("click", () => {
+          void openCycleDetail(cycle.id);
+        });
+
+        const main = el("div", "", "context-job-main");
+        const title = el(
+          "strong",
+          `${triggerLabel(cycle.triggerKind)} · ${statusLabel(cycle.status)}`,
+        );
+        const detail = el(
+          "span",
+          `游标 #${cycle.startCursor} → #${cycle.currentCursor}（目标 #${cycle.targetSequence}） · 批次 ${cycle.batchCount} · 更新印象 ${cycle.updatedImpressions} · 调用 ${cycle.attemptCount} 次`,
+          "context-job-meta",
+        );
+        main.append(title, detail);
+
+        const right = el(
+          "small",
+          cycle.error ? `错误：${cycle.error}` : fmtTime(cycle.finishedAt ?? cycle.createdAt),
+          `context-job-time${cycle.status === "failed" ? " is-error" : ""}`,
+        );
+        row.append(main, right);
+        return row;
+      }),
+    );
+  }
+
+  async function refresh(silent = false): Promise<void> {
+    if (loading) return;
+    loading = true;
+    try {
+      const data = await api<MemoryOverviewPayload>("/api/v1/memory");
+      currentData = data;
+      renderBanner(data);
+      renderRuntimeOverview(data);
+      renderMemoryOverview(data);
+      renderEntries(data);
+      renderCycles(data);
+      if (!silent) setFeedback("");
+
+      const hasRunning = data.cycles.some(c => c.status === "pending" || c.status === "processing");
+      if (pollTimer) {
+        window.clearTimeout(pollTimer);
+        pollTimer = undefined;
+      }
+      if (hasRunning && location.hash === "#/model/memory") {
+        pollTimer = window.setTimeout(() => {
+          void refresh(true);
+        }, 1200);
+      }
+    } catch (err) {
+      setFeedback(err instanceof Error ? err.message : "读取记忆状态失败", true);
+    } finally {
+      loading = false;
+    }
+  }
+
+  async function openEntryDetail(entryId: string): Promise<void> {
+    detailTitle.textContent = "记忆详情";
+    detailSubtitle.hidden = true;
+    detailFeedback.textContent = "正在读取详情…";
+    detailContent.replaceChildren();
+    if (!detailDialog.open) detailDialog.showModal();
+
+    try {
+      const detail = await api<EntryDetailPayload>(`/api/v1/memory/entries/${encodeURIComponent(entryId)}`);
+      detailFeedback.textContent = "";
+      const { entry, versions, sources } = detail;
+      detailSubtitle.textContent = `版本 v${entry.version} · ${statusLabel(entry.status)} · 更新于 ${fmtTime(entry.updatedAt)}`;
+      detailSubtitle.hidden = false;
+
+      const bodyCard = el("section", "", "memory-detail-section");
+      bodyCard.append(el("h3", "记忆正文"), el("p", entry.content, "memory-detail-prose"));
+
+      if (entry.people.length) {
+        const peopleRow = el("div", "", "memory-detail-people");
+        peopleRow.append(el("span", "关联人物：", "memory-muted-inline"));
+        for (const p of entry.people) {
+          const link = el("a", `${p.displayName}（前往人物与群组）`, "text-link");
+          link.href = "#/model/people";
+          link.addEventListener("click", () => detailDialog.close());
+          peopleRow.append(link);
+        }
+        bodyCard.append(peopleRow);
+      }
+
+      if (entry.status === "active") {
+        const actionWrap = el("div", "", "memory-detail-actions");
+        const editBox = el("div", "", "memory-edit-box");
+        editBox.hidden = true;
+        const textarea = el("textarea", "", "memory-edit-textarea");
+        textarea.rows = 4;
+        textarea.maxLength = 6000;
+        textarea.value = entry.content;
+        const editBtns = el("div", "", "model-actions");
+        const saveEditBtn = el("button", "保存纠正", "setup-primary");
+        saveEditBtn.type = "button";
+        const cancelEditBtn = el("button", "取消", "setup-secondary");
+        cancelEditBtn.type = "button";
+        cancelEditBtn.addEventListener("click", () => {
+          editBox.hidden = true;
+          textarea.value = entry.content;
+        });
+        saveEditBtn.addEventListener("click", async () => {
+          const nextText = textarea.value.trim();
+          if (!nextText) {
+            detailFeedback.textContent = "记忆正文不能为空。";
+            return;
+          }
+          saveEditBtn.disabled = true;
+          try {
+            await api(`/api/v1/memory/entries/${encodeURIComponent(entry.id)}`, "PUT", {
+              content: nextText,
+              expectedVersion: entry.version,
+            });
+            await refresh(true);
+            await openEntryDetail(entry.id);
+            detailFeedback.textContent = "已保存人工纠正，后续反思不会在无新证据时覆盖此内容。";
+          } catch (err) {
+            detailFeedback.textContent = err instanceof Error ? err.message : "保存纠正失败";
+          } finally {
+            saveEditBtn.disabled = false;
+          }
+        });
+        editBtns.append(saveEditBtn, cancelEditBtn);
+        editBox.append(
+          el("p", "人工纠正后的记忆会受到保护，后续定期反思在没有新增事实证据时不会覆盖您的修正。", "context-note"),
+          textarea,
+          editBtns,
+        );
+
+        const openEditBtn = el("button", "纠正内容", "setup-secondary");
+        openEditBtn.type = "button";
+        openEditBtn.addEventListener("click", () => {
+          editBox.hidden = !editBox.hidden;
+          if (!editBox.hidden) textarea.focus();
+        });
+
+        const forgetBtn = el("button", "逻辑遗忘", "setup-secondary");
+        forgetBtn.type = "button";
+        forgetBtn.addEventListener("click", async () => {
+          forgetBtn.disabled = true;
+          try {
+            await api(`/api/v1/memory/entries/${encodeURIComponent(entry.id)}/forget`, "POST", {
+              expectedVersion: entry.version,
+            });
+            await refresh(true);
+            detailDialog.close();
+            setFeedback("已将该条记忆标记为逻辑遗忘（原始聊天历史未删除）。");
+          } catch (err) {
+            detailFeedback.textContent = err instanceof Error ? err.message : "逻辑遗忘失败";
+          } finally {
+            forgetBtn.disabled = false;
+          }
+        });
+
+        const bar = el("div", "", "model-actions");
+        bar.append(openEditBtn, forgetBtn);
+        actionWrap.append(bar, editBox);
+        bodyCard.append(actionWrap);
+      }
+
+      const sourcesSec = el("section", "", "memory-detail-section");
+      sourcesSec.append(el("h3", `可追溯证据来源（${sources.length} 条）`));
+      if (!sources.length) {
+        sourcesSec.append(el("p", "暂无可用来源记录。", "memory-empty-state"));
+      } else {
+        for (const src of sources) {
+          const item = el("article", "", "memory-source-item");
+          const head = el(
+            "header",
+            [
+              src.channelId === "qq-bot" ? "QQ" : src.channelId === "web" ? "Web" : src.channelId || "未知渠道",
+              src.conversationTitle,
+              src.senderName || src.sender || (src.role === "assistant" ? "Stardust" : "用户"),
+              src.createdAt ? fmtTime(src.createdAt) : "",
+              !src.available ? "（来源已失效）" : "",
+            ]
+              .filter(Boolean)
+              .join(" · "),
+            "memory-source-head",
+          );
+          const body = el("p", src.content ?? "（原始消息已删除或不可用）", "memory-source-body");
+          item.append(head, body);
+          sourcesSec.append(item);
+        }
+      }
+
+      const historySec = el("section", "", "memory-detail-section");
+      historySec.append(el("h3", `修订历史（${versions.length} 个版本）`));
+      for (const ver of versions) {
+        const vRow = el("div", "", "memory-version-item");
+        vRow.append(
+          el(
+            "small",
+            `v${ver.version} · ${actorLabel(ver.actor)} · ${statusLabel(ver.status)} · ${fmtTime(ver.createdAt)}`,
+            "memory-source-head",
+          ),
+          el("p", ver.content, "memory-source-body"),
+        );
+        historySec.append(vRow);
+      }
+
+      detailContent.replaceChildren(bodyCard, sourcesSec, historySec);
+    } catch (err) {
+      detailFeedback.textContent = err instanceof Error ? err.message : "读取记忆详情失败";
+    }
+  }
+
+  async function openCycleDetail(cycleId: string): Promise<void> {
+    detailTitle.textContent = "反思周期与模型调用诊断";
+    detailSubtitle.hidden = true;
+    detailFeedback.textContent = "正在读取诊断…";
+    detailContent.replaceChildren();
+    if (!detailDialog.open) detailDialog.showModal();
+
+    try {
+      const { cycle, attempts } = await api<CycleDetailPayload>(`/api/v1/memory/cycles/${encodeURIComponent(cycleId)}`);
+      detailFeedback.textContent = "";
+      detailSubtitle.textContent = `${triggerLabel(cycle.triggerKind)} · ${statusLabel(cycle.status)} · 游标 #${cycle.startCursor} → #${cycle.currentCursor}（目标 #${cycle.targetSequence}）`;
+      detailSubtitle.hidden = false;
+
+      const headSec = el("section", "", "memory-detail-section");
+      headSec.append(
+        el(
+          "p",
+          `当前阶段：${stageLabel(cycle.phase)} · 已完成综合批次：${cycle.batchCount} · 更新人物印象：${cycle.updatedImpressions} · 概览已更新：${cycle.overviewUpdated ? "是" : "否"}`,
+          "context-note",
+        ),
+      );
+      if (cycle.error) {
+        headSec.append(el("p", `最近错误：${cycle.error}`, "context-note"));
+      }
+      if (cycle.status === "failed") {
+        const retryBtn = el("button", "重试该反思周期", "setup-primary");
+        retryBtn.type = "button";
+        retryBtn.addEventListener("click", async () => {
+          retryBtn.disabled = true;
+          try {
+            await api(`/api/v1/memory/cycles/${encodeURIComponent(cycle.id)}/retry`, "POST");
+            detailDialog.close();
+            setFeedback("已重新加入反思队列。");
+            void refresh(true);
+          } catch (err) {
+            detailFeedback.textContent = err instanceof Error ? err.message : "重试失败";
+          } finally {
+            retryBtn.disabled = false;
+          }
+        });
+        headSec.append(retryBtn);
+      }
+
+      const attemptsSec = el("section", "", "memory-detail-section");
+      attemptsSec.append(el("h3", `模型调用记录（${attempts.length} 次）`));
+      if (!attempts.length) {
+        attemptsSec.append(el("p", "本周期无需发起模型请求。", "memory-empty-state"));
+      } else {
+        for (const a of attempts) {
+          const card = el("article", "", "memory-source-item");
+          const personNote = a.targetPerson ? ` · 目标人物：${a.targetPerson.displayName}` : "";
+          card.append(
+            el(
+              "header",
+              `#${a.attemptNumber} · ${stageLabel(a.stage)}${personNote} · ${statusLabel(a.status)} · 模型：${a.modelId ?? "未记录"}`,
+              "memory-source-head",
+            ),
+            el(
+              "p",
+              `输入：${a.inputBytes !== null ? fmtBytes(a.inputBytes) : "—"} · 输出：${a.outputBytes !== null ? fmtBytes(a.outputBytes) : "—"} · 结束原因：${a.finishReason ?? "—"} · 时间：${fmtTime(a.startedAt)} → ${fmtTime(a.finishedAt)}`,
+              "context-note",
+            ),
+          );
+          if (a.validationError) {
+            const vbox = el("div", "", "context-validation-box");
+            vbox.append(el("p", `协议校验失败 [${a.validationError.code}]：${a.validationError.message}`));
+            card.append(vbox);
+          } else if (a.error) {
+            card.append(el("p", `调用异常：${a.error}`, "context-note"));
+          }
+
+          const disclosures = el("div", "", "context-attempt-disclosures");
+          for (const [label, payload] of [
+            ["查看反思提示词", a.promptText],
+            ["查看模型实际输入", a.inputText],
+            [`查看最终模型输出${a.rawOutputClipped ? "（已截断）" : ""}`, a.rawOutput],
+          ] as const) {
+            if (!payload) continue;
+            const det = el("details", "", "context-attempt-disclosure");
+            det.append(el("summary", label));
+            const pre = el("pre", payload, "context-attempt-pre");
+            det.append(pre);
+            disclosures.append(det);
+          }
+          card.append(disclosures);
+          attemptsSec.append(card);
+        }
+      }
+
+      detailContent.replaceChildren(headSec, attemptsSec);
+    } catch (err) {
+      detailFeedback.textContent = err instanceof Error ? err.message : "读取周期诊断失败";
+    }
+  }
+
+  for (const btn of filterButtons) {
+    btn.addEventListener("click", () => {
+      const mode = btn.dataset.memoryFilter as "active" | "inactive" | "all";
+      currentFilter = mode;
+      if (currentData) renderEntries(currentData);
+    });
+  }
+
+  showHistoryBtn.addEventListener("click", () => {
+    showCompletedCycles = !showCompletedCycles;
+    if (currentData) renderCycles(currentData);
+  });
+
+  document.addEventListener("click", event => {
+    const target = event.target instanceof Element ? event.target : null;
+    if (!target) return;
+    const openTrigger = target.closest<HTMLElement>("[data-memory-open]");
+    if (openTrigger) {
+      const dialogId = openTrigger.dataset.memoryOpen;
+      if (dialogId === "memory-settings-dialog") {
+        settingsFeedback.textContent = "";
+        if (currentData) populateSettingsForm(currentData);
+        if (!settingsDialog.open) settingsDialog.showModal();
+      }
+      return;
+    }
+    const closeTrigger = target.closest<HTMLElement>("[data-memory-close]");
+    if (closeTrigger) {
+      closeTrigger.closest("dialog")?.close();
+    }
+  });
+
+  loadModelsBtn.addEventListener("click", async () => {
+    loadModelsBtn.disabled = true;
+    settingsFeedback.textContent = "正在扫描模型列表…";
+    try {
+      const data = await api<{ models: string[]; categories?: Record<string, "chat" | "other"> }>(
+        "/api/v1/model/list",
+        "POST",
+        {},
+      );
+      const sorted = [...data.models].sort((a, b) => {
+        const ca = data.categories?.[a] ?? classifyModelName(a);
+        const cb = data.categories?.[b] ?? classifyModelName(b);
+        if (ca !== cb) return ca === "chat" ? -1 : 1;
+        return Number(isCompactModel(b)) - Number(isCompactModel(a)) || a.localeCompare(b);
+      });
+      modelList.replaceChildren(
+        ...sorted.map(id => {
+          const opt = document.createElement("option");
+          opt.value = id;
+          return opt;
+        }),
+      );
+      settingsFeedback.textContent = `已加载 ${sorted.length} 个可用模型。`;
+    } catch (err) {
+      settingsFeedback.textContent = err instanceof Error ? err.message : "读取模型列表失败";
+    } finally {
+      loadModelsBtn.disabled = false;
+    }
+  });
+
+  settingsForm.addEventListener("submit", async event => {
+    event.preventDefault();
+    const hours =
+      intervalPreset.value === "custom" ? Number(intervalHoursInput.value) : Number(intervalPreset.value);
+    const payload = {
+      autoReflect: (document.getElementById("memory-auto-reflect") as HTMLInputElement).checked,
+      intervalHours: hours,
+      modelId: modelInput.value.trim(),
+      stream: (document.getElementById("memory-stream") as HTMLInputElement).checked,
+      prompt: (document.getElementById("memory-prompt") as HTMLTextAreaElement).value.trim(),
+      inputBudgetBytes: Number((document.getElementById("memory-input-budget") as HTMLInputElement).value),
+      maxOutputTokens: Number((document.getElementById("memory-output-tokens") as HTMLInputElement).value),
+      loadBudgetBytes: Number((document.getElementById("memory-load-budget") as HTMLInputElement).value),
+    };
+    settingsFeedback.textContent = "正在保存…";
+    try {
+      await api("/api/v1/memory/settings", "PUT", payload);
+      settingsFeedback.textContent = "记忆设置已保存。";
+      await refresh(true);
+      if (currentData) populateSettingsForm(currentData);
+    } catch (err) {
+      settingsFeedback.textContent = err instanceof Error ? err.message : "保存失败，请检查数值范围。";
+    }
+  });
+
+  bannerResume.addEventListener("click", async () => {
+    bannerResume.disabled = true;
+    try {
+      await api("/api/v1/memory/service/resume", "POST", {});
+      setFeedback("记忆反思服务已恢复。");
+      await refresh(true);
+    } catch (err) {
+      setFeedback(err instanceof Error ? err.message : "恢复服务失败", true);
+    } finally {
+      bannerResume.disabled = false;
+    }
+  });
+
+  reflectNowBtn?.addEventListener("click", async () => {
+    reflectNowBtn.disabled = true;
+    try {
+      await api("/api/v1/memory/reflect", "POST", {});
+      setFeedback("已触发手动记忆反思。");
+      await refresh(true);
+    } catch (err) {
+      setFeedback(err instanceof Error ? err.message : "触发手动整理失败", true);
+    } finally {
+      reflectNowBtn.disabled = false;
+    }
+  });
+
+  refreshBtn?.addEventListener("click", () => {
+    void refresh();
+  });
+
+  function syncRoute(): void {
+    if (location.hash === "#/model/memory") {
+      void refresh(true);
+    } else if (pollTimer) {
+      window.clearTimeout(pollTimer);
+      pollTimer = undefined;
+    }
+  }
+
+  window.addEventListener("hashchange", syncRoute);
+  syncRoute();
+}

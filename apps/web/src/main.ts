@@ -4,6 +4,7 @@ import { classifyModelName, isCompactModel } from "./model-classification.js";
 import { initializeConversationUI } from "./conversation-ui.js";
 import { initializePeopleUI } from "./people-ui.js";
 import { initializeContextLibraryUI } from "./context-library-ui.js";
+import { initializeMemoryUI } from "./memory-ui.js";
 import { initializeFlowBoard } from "./flow-board.js";
 import { categoryForNavigation, deferredNavigationOrigin, usesRootPageTransition, waitsForExtensionRoutes } from "./navigation-transition.js";
 import { createNavigationDiagnostics } from "./navigation-diagnostics.js";
@@ -25,6 +26,7 @@ function getElement<T extends HTMLElement>(id: string): T {
 
 const refreshButton = getElement<HTMLButtonElement>("refresh-button");
 const contextHeaderActions = document.getElementById("context-header-actions");
+const memoryHeaderActions = document.getElementById("memory-header-actions");
 const statusLabel = getElement<HTMLElement>("connection-label");
 const statusDot = getElement<HTMLElement>("connection-dot");
 const serverVersion = getElement<HTMLElement>("server-version");
@@ -52,6 +54,7 @@ const menu: MenuCategory[] = [
       { label: "模型对话", path: "/model/chat" },
       { label: "可视化流程", path: "/model/flow" },
       { label: "全局上下文", path: "/model/context" },
+      { label: "记忆", path: "/model/memory" },
       { label: "日志", path: "/model/logs" },
     ],
   },
@@ -71,6 +74,7 @@ const pageDescriptions: Record<string, string> = {
   "/model/flow": "查看星尘当前的渠道、上下文与工具关系。",
   "/settings/agent": "设置星尘在各渠道共享的主体提示词。",
   "/model/context": "查看各渠道的短期活跃记录与长期上下文状态。",
+  "/model/memory": "查看星尘从经历中沉淀的长期认知、人物印象与定期反思任务。",
   "/model/service/config": "连接模型，调整请求方式与访问凭证。",
   "/model/service/test": "确认当前模型配置可以正常响应。",
   "/model/logs": "观察服务、模型与扩展的实时运行记录。",
@@ -205,7 +209,7 @@ function animateRootPage(snapshot: HTMLElement, direction: number): void {
 function spaceLevels(path: string): string[] {
   const modelServicePath = "/model/service";
   const extensions = { path: "/extensions/installed", label: "星核中心", icon: "⊞" };
-  if (path === modelServicePath || path === "/model/chat" || path === "/model/people" || path === "/model/flow" || path === "/model/context" || path === "/model/logs") return [path];
+  if (path === modelServicePath || path === "/model/chat" || path === "/model/people" || path === "/model/flow" || path === "/model/context" || path === "/model/memory" || path === "/model/logs") return [path];
   if (path === "/model/service/config" || path === "/model/service/test") {
     return [modelServicePath, path];
   }
@@ -933,6 +937,7 @@ function renderNavigation(origin: "click" | "history" | "programmatic" | "initia
   spaceShell.classList.toggle("is-space", nextLevels.length > 0);
   refreshButton.hidden = path !== "/overview/status";
   if (contextHeaderActions) contextHeaderActions.hidden = path !== "/model/context";
+  if (memoryHeaderActions) memoryHeaderActions.hidden = path !== "/model/memory";
   primaryLinks.forEach((link, item) => {
     const targetPath = lastVisited.get(item.label) ?? pages(item)[0]!.path;
     link.href = `#${targetPath}`;
@@ -1438,6 +1443,7 @@ modelTest.addEventListener("click", () => {
 initializeConversationUI();
 initializePeopleUI();
 initializeContextLibraryUI();
+initializeMemoryUI();
 initializeFlowBoard();
 
 type ExtensionFieldView = { key: string; label: string; sensitive: boolean; required: boolean; configured: boolean; value?: string };

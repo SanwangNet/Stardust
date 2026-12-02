@@ -20,6 +20,8 @@ import type { ExecutableFlow } from "./executable-flow.js";
 import { admitContextRecords } from "./context-lifecycle.js";
 import { CONTEXT_LIBRARY_SCHEMA, migrateContextLibrary } from "./context-library-migration.js";
 import { ContextLibraryCoordinator } from "./context-library-coordinator.js";
+import { MemoryCoordinator, type MemoryModelCaller } from "./memory-coordinator.js";
+import type { MemoryLoadStatus } from "./memory-store.js";
 import { prepareLibraryQQContext } from "./context-library-prepare.js";
 import { sharedContextRecord } from "./context-assembler.js";
 import { bindBuiltInLibraryConversation } from "./context-library-bindings.js";
@@ -31,11 +33,13 @@ export interface ConversationModel {
   chatContext(messages: ConversationContextMessage[], signal?: AbortSignal): Promise<string>;
   synthesizeGlobalContext?(system: string, input: string, signal?: AbortSignal): Promise<string>;
   compressContext?(modelId: string, system: string, input: string, signal: AbortSignal, context?: {taskId:string;stream?:boolean;privateTexts?:string[];maxOutputTokens?:number;dispatchTracked?:boolean;onDispatch?:()=>void}): Promise<string>;
+  reflectMemory?: MemoryModelCaller;
   contextCompressionAvailable?(): boolean;
   chatWithTools?: HistoryToolModel["chatWithTools"];
 }
 export type ConversationOptions = {
   contextFlow?: { enabled: boolean; definition?: ExecutableFlow };
+  memoryClock?: () => number;
 };
 export type WebSubmitExecute = (context: ConversationContextMessage[], activity: (activity: Omit<ModelActivity, "requestId">) => void, evidence: (item: HistoryEvidence) => void, modelObserver?:ContextModelObserver) => Promise<string>;
 export type WebSubmitOptions = { signal?: AbortSignal; flowDefinition?: ExecutableFlow; prepareSkills?: (context: ConversationContextMessage[], budgetBytes: number) => Promise<{ message?: ConversationContextMessage; assertAvailable: () => void }>; contextHandle?: WebContextHandle };
@@ -48,6 +52,7 @@ export class ConversationService {
   private readonly activities = new Map<string, ModelActivity>();
   readonly globalContext: GlobalContextService;
   readonly library: ContextLibraryCoordinator;
+  readonly memory: MemoryCoordinator;
   readonly agent: AgentCore;
   readonly people: PeopleRepository;
   readonly context: ContextService;
@@ -92,6 +97,12 @@ export class ConversationService {
         this.contextDb.exec("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=250");
       }
       this.library = new ContextLibraryCoordinator(this.contextDb ?? this.db,model.compressContext?.bind(model),model.contextCompressionAvailable?.bind(model));
+      this.memory = new MemoryCoordinator(
+        this.contextDb ?? this.db,
+        (model.reflectMemory ?? model.compressContext)?.bind(model),
+        model.contextCompressionAvailable?.bind(model),
+        options.memoryClock,
+      );
     }
     this.db.prepare("UPDATE messages SET status = 'unknown' WHERE status = 'pending' AND conversation_id IN (SELECT id FROM conversations WHERE channel_id != 'qq-bot')").run();
     this.globalContext = new GlobalContextService(this.db);
@@ -149,6 +160,10 @@ export class ConversationService {
   /** Trusted Core ingress; this never exposes provenance to a model or public API. */
   startContext(): void {
     this.library.start();
+    this.memory.start();
+  }
+  startMemory(): void {
+    this.memory.start();
   }
   wakeContext(): void {
     this.library.wake();
@@ -225,7 +240,7 @@ export class ConversationService {
     this.running.add(id);
     try {
       let context: ConversationContextMessage[], selectedEntryIds: string[] = [];
-      let webSnapshot: { persisted:boolean; boundary?:number; selection?:ContextSelection } | undefined;
+      let webSnapshot: { persisted:boolean; boundary?:number; selection?:ContextSelection; memoryStatus?:MemoryLoadStatus } | undefined;
       if (conversation.channelId === WEB_CHANNEL_ID && conversation.scopeId === WEB_SCOPE_ID) {
         const handle=options.contextHandle ?? this.context.forWeb(id);
         if (!this.context.ownsWebHandle(handle,id)) throw new Error("HISTORY_ACCESS_DENIED");
@@ -255,6 +270,13 @@ export class ConversationService {
         assertSkills();
       }
       for (const entryId of selectedEntryIds) logger.write("DEBUG", "context", "已选取全局上下文条目。", { requestId, code: entryId });
+      if (webSnapshot?.memoryStatus?.state === "over_budget_paused" && webSnapshot.memoryStatus.warning) {
+        logger.write("WARN", "memory", "有效记忆大小超出加载预算，已暂停向主 Agent 加载。", {
+          requestId,
+          code: "MEMORY_OVER_BUDGET",
+          message: webSnapshot.memoryStatus.warning,
+        });
+      }
       const currentSequence = this.saveUserRequest(id,requestId,content,existing[0],"pending");
       if (webSnapshot) { webSnapshot.boundary=currentSequence; webSnapshot.persisted=true; }
       const evidenceEpoch = this.globalContext.epoch(WEB_CONTEXT_OWNER);
@@ -302,6 +324,7 @@ export class ConversationService {
     } finally { this.running.delete(id); }
   }
   close(): void {
+    this.memory?.stop();
     this.library?.stop();
     this.globalContext.stop();
     if (this.running.size) throw new Error("CONVERSATION_BUSY");

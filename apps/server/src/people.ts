@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import { readPersonMemoryProfile, revalidateMemoryOnPeopleChange } from "./memory-store.js";
 
 /** Provider namespaces must distinguish independent platform applications/accounts. */
 export type IdentityScope = { kind: "account" } | { kind: "space"; spaceId: string };
@@ -332,7 +333,8 @@ export class PeopleRepository {
     if (!person) throw new Error("NOT_FOUND");
     const latest = this.db.prepare("SELECT display_name AS name FROM identities WHERE person_id=? AND display_name IS NOT NULL ORDER BY display_name_observed_at DESC,id LIMIT 1").get(personId)?.name;
     const observedName = typeof latest === "string" ? latest : person.displayNameSource === "manual" ? null : person.displayName;
-    return { ...person, observedName, displayName: person.manualName ?? observedName };
+    const memoryProfile = readPersonMemoryProfile(this.db, personId);
+    return { ...person, observedName, displayName: person.manualName ?? observedName, ...memoryProfile };
   }
   managementPersonIdentities(personId: string, limit: number, offset: number) {
     if (!this.getPerson(personId)) throw new Error("NOT_FOUND");
@@ -428,6 +430,7 @@ export class PeopleRepository {
       this.activePerson(before.personId); this.activePerson(personId);
       if (before.linkVersion !== expectedVersion || before.personId === personId) throw new Error("CONFLICT");
       this.db.prepare("UPDATE identities SET person_id=?,link_method='manual_confirmation',link_version=link_version+1,updated_at=? WHERE id=?").run(personId,new Date().toISOString(),identityId);
+      revalidateMemoryOnPeopleChange(this.db, { kind: "identity_change", personIds: [before.personId, personId] });
       const after = this.identityLink(identityId);
       const auditId = this.audit("identity_reassign","identity",identityId,before.personId,personId,{ personId: before.personId, linkVersion: before.linkVersion, linkMethod: before.linkMethod },{ personId, linkVersion: after.linkVersion, linkMethod: after.linkMethod },why);
       return { identity: this.managementIdentity(identityId), auditId };
@@ -441,6 +444,7 @@ export class PeopleRepository {
       if (before.linkVersion !== expectedVersion || before.linkMethod !== "manual_confirmation") throw new Error("CONFLICT");
       const person = this.insertPerson(before.displayName,"provisional",{ at: before.nameAt ?? before.at, source: before.nameSource ?? before.source });
       this.db.prepare("UPDATE identities SET person_id=?,link_method='observed',link_version=link_version+1,updated_at=? WHERE id=?").run(person.id,new Date().toISOString(),identityId);
+      revalidateMemoryOnPeopleChange(this.db, { kind: "identity_change", personIds: [before.personId, person.id] });
       const after = this.identityLink(identityId);
       const auditId = this.audit("identity_detach","identity",identityId,before.personId,person.id,{ personId: before.personId, linkVersion: before.linkVersion, linkMethod: before.linkMethod },{ personId: person.id, linkVersion: after.linkVersion, linkMethod: after.linkMethod },why);
       return { identity: this.managementIdentity(identityId), personId: person.id, auditId };
@@ -457,6 +461,7 @@ export class PeopleRepository {
       const current = this.identityLink(row.targetId);
       if (current.personId !== after.personId || current.linkVersion !== after.linkVersion || current.linkMethod !== after.linkMethod || !this.getPerson(before.personId) || this.getPerson(before.personId)?.mergedIntoId || this.getPerson(current.personId)?.mergedIntoId) throw new Error("CONFLICT");
       this.db.prepare("UPDATE identities SET person_id=?,link_method=?,link_version=link_version+1,updated_at=? WHERE id=?").run(before.personId,before.linkMethod,new Date().toISOString(),row.targetId);
+      revalidateMemoryOnPeopleChange(this.db, { kind: "identity_change", personIds: [current.personId, before.personId] });
       const updated = this.identityLink(row.targetId);
       const undoId = this.audit("identity_undo","identity",row.targetId,current.personId,before.personId,{ personId: current.personId, linkVersion: current.linkVersion, linkMethod: current.linkMethod },{ personId: updated.personId, linkVersion: updated.linkVersion, linkMethod: updated.linkMethod },why,auditId);
       return { identity: this.managementIdentity(row.targetId), auditId: undoId };
@@ -501,6 +506,7 @@ export class PeopleRepository {
       for (const item of preview.identities) this.db.prepare("UPDATE identities SET person_id=?,link_method='manual_confirmation',link_version=link_version+1,updated_at=? WHERE id=?").run(targetId,now,item.id);
       this.db.prepare("UPDATE people SET manual_name=?,note=?,version=version+1,updated_at=? WHERE id=?").run(preview.final.manualName,preview.final.note,now,targetId);
       this.db.prepare("UPDATE people SET merged_into_id=?,merged_at=?,merge_audit_id=?,version=version+1,updated_at=? WHERE id=?").run(targetId,now,auditId,now,sourceId);
+      revalidateMemoryOnPeopleChange(this.db, { kind: "merge", sourcePersonId: sourceId, targetPersonId: targetId });
       const after = { sourceVersion: preview.source.version+1, targetVersion: preview.target.version+1, identities: this.batchIdentities(targetId).map(item => ({ id:item.id,linkVersion:item.linkVersion,linkMethod:item.linkMethod })), final: preview.final };
       const before = { sourceId,targetId,targetProfile: { manualName:preview.target.manualName,note:preview.target.note }, identities:preview.identities.map(item => ({ id:item.id,linkVersion:item.linkVersion,linkMethod:item.linkMethod })), choices:preview.choices };
       this.audit("person_merge","person",sourceId,sourceId,targetId,before,after,why,null,auditId);
@@ -529,6 +535,7 @@ export class PeopleRepository {
       const destination = targetId ?? this.insertPerson(null,"provisional").id, now = new Date().toISOString();
       for (const item of preview.identities) this.db.prepare("UPDATE identities SET person_id=?,link_method='manual_confirmation',link_version=link_version+1,updated_at=? WHERE id=?").run(destination,now,item.id);
       this.db.prepare("UPDATE people SET version=version+1,updated_at=? WHERE id IN (?,?)").run(now,sourceId,destination);
+      revalidateMemoryOnPeopleChange(this.db, { kind: "identity_change", personIds: [sourceId, destination] });
       const before = { sourceId,targetId, identities:preview.identities.map(item=>({id:item.id,linkVersion:item.linkVersion,linkMethod:item.linkMethod})) };
       const after = { sourceId,targetId:destination, identities:preview.identities.map(item=>({id:item.id,linkVersion:item.linkVersion+1})) };
       const auditId = this.audit("person_split","person",sourceId,sourceId,destination,before,after,why);
@@ -553,6 +560,7 @@ export class PeopleRepository {
       this.db.prepare("UPDATE people SET merged_into_id=NULL,merged_at=NULL,merge_audit_id=NULL,version=version+1,updated_at=? WHERE id=?").run(now,row.sourceId);
       for (const item of before.identities) this.db.prepare("UPDATE identities SET person_id=?,link_method=?,link_version=link_version+1,updated_at=? WHERE id=?").run(row.sourceId,item.linkMethod,now,item.id);
       this.db.prepare("UPDATE people SET manual_name=?,note=?,version=version+1,updated_at=? WHERE id=?").run(before.targetProfile.manualName,before.targetProfile.note,now,row.targetId);
+      revalidateMemoryOnPeopleChange(this.db, { kind: "identity_change", personIds: [row.targetId, row.sourceId] });
       const undoId = this.audit("person_merge_undo","person",row.sourceId,row.targetId,row.sourceId,{ originalAuditId:auditId,targetVersion:after.targetVersion },{ sourceId:row.sourceId,targetId:row.targetId,identities:before.identities.map(item=>item.id) },why,auditId);
       return { auditId:undoId,sourceId:row.sourceId,targetId:row.targetId };
     });

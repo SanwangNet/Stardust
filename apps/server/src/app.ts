@@ -28,6 +28,7 @@ import { AgentOrchestrator } from "./agent-orchestrator.js";
 import type { ConversationService } from "./conversation.js";
 import { WEB_CONTEXT_OWNER } from "./global-context.js";
 import { routeContextLibrary } from "./context-library-api.js";
+import { routeMemoryApi } from "./memory-api.js";
 import type { StarcoreContextContract } from "./context-library-coordinator.js";
 import { webChatExtension } from "./extensions/web-chat.js";
 import { WebContextFlowError } from "./web-context-flow.js";
@@ -174,6 +175,7 @@ const staticFiles: Readonly<Record<string, { filename: string; contentType: stri
   "/approval-ui.js": { filename: "approval-ui.js", contentType: "text/javascript; charset=utf-8" },
   "/people-ui.js": { filename: "people-ui.js", contentType: "text/javascript; charset=utf-8" },
   "/context-library-ui.js": { filename: "context-library-ui.js", contentType: "text/javascript; charset=utf-8" },
+  "/memory-ui.js": { filename: "memory-ui.js", contentType: "text/javascript; charset=utf-8" },
   "/flow-board.js": { filename: "flow-board.js", contentType: "text/javascript; charset=utf-8" },
   "/flow-project-board.js": { filename: "flow-project-board.js", contentType: "text/javascript; charset=utf-8" },
   "/flow-project.js": { filename: "flow-project.js", contentType: "text/javascript; charset=utf-8" },
@@ -311,10 +313,24 @@ export function createStardustServer(options: AppOptions = {}): Server {
           handle=contextService!.forQQ(message);
           const snapshot=await handle.prepare(signal);
           contextMessages=snapshot.messages;
+          if (snapshot.memoryStatus?.state === "over_budget_paused" && snapshot.memoryStatus.warning) {
+            logs.write("WARN", "memory", "有效记忆大小超出加载预算，已暂停向主 Agent 加载。", {
+              channel: "qq-bot",
+              code: "MEMORY_OVER_BUDGET",
+              message: snapshot.memoryStatus.warning,
+            });
+          }
           if (store.library && snapshot.selection) modelObserver=contextService!.libraryDiagnostics.observe(store.library.access,qqKeys(message).conversationId,"qq-bot",snapshot.selection,snapshot.budget?.maxBytes ?? channelBudgetBytes);
         } else if (contextService && store.library) {
           const snapshot=contextService.prepareForChannel(message);
           contextMessages=snapshot.messages;
+          if (snapshot.memoryStatus?.state === "over_budget_paused" && snapshot.memoryStatus.warning) {
+            logs.write("WARN", "memory", "有效记忆大小超出加载预算，已暂停向主 Agent 加载。", {
+              channel: message.channelId,
+              code: "MEMORY_OVER_BUDGET",
+              message: snapshot.memoryStatus.warning,
+            });
+          }
           if (snapshot.selection) modelObserver=contextService.libraryDiagnostics.observe(store.library.access,conversationId,message.channelId,snapshot.selection,snapshot.budget?.maxBytes ?? channelBudgetBytes);
         }
       }
@@ -576,6 +592,29 @@ export function createStardustServer(options: AppOptions = {}): Server {
         sendJson(response, 200, { entries });
       }
       catch { sendJson(response, 500, { error: "FLOW_CATALOG_UNAVAILABLE" }); }
+      return;
+    }
+
+    if (pathname === "/api/v1/memory" || pathname.startsWith("/api/v1/memory/")) {
+      try {
+        if (!setup.getInitializationState().initialized) { sendJson(response, 403, { error: "SETUP_REQUIRED" }); return; }
+        if (!trusted(false) || !isSameOrigin(request) || (request.method !== "GET" && !request.headers.origin)) { sendJson(response, 403, { error: "INVALID_ORIGIN" }); return; }
+        const store = await openConversations();
+        const result = await routeMemoryApi({
+          request,
+          pathname,
+          query: new URL(request.url ?? "/", "http://localhost").searchParams,
+          memory: store.memory,
+          readBody: () => readSetupBody(request, 32 * 1024),
+        });
+        if (result) sendJson(response, result.status, result.body);
+        else sendJson(response, 404, { error: "NOT_FOUND" });
+      } catch (error) {
+        const code = error instanceof Error ? error.message : "";
+        sendJson(response, code === "INVALID_INPUT" ? 400 : code === "NOT_FOUND" ? 404 : 500, {
+          error: ["INVALID_INPUT", "NOT_FOUND"].includes(code) ? code : "MEMORY_UNAVAILABLE",
+        });
+      }
       return;
     }
 
