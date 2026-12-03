@@ -259,7 +259,7 @@ export function initializeMemoryUI(): void {
   const retrieval = document.getElementById("memory-retrieval-dialog") as HTMLDialogElement;
   const retrievalForm = document.getElementById("memory-retrieval-form") as HTMLFormElement;
   const retrievalResult = document.getElementById("memory-retrieval-result")!;
-  const retrievalFeedback = document.getElementById("memory-retrieval-feedback")!;
+  const retrievalFeedback = modalNotice(retrieval, document.getElementById("memory-retrieval-feedback")!);
   const retrievalQuery = document.getElementById("memory-retrieval-query") as HTMLTextAreaElement;
   const retrievalSubmit = retrievalForm.querySelector<HTMLButtonElement>("button[type=submit]")!;
   const retrievalPerson = document.getElementById("memory-retrieval-person") as HTMLSelectElement;
@@ -323,6 +323,8 @@ export function initializeMemoryUI(): void {
   let showCompletedCycles = false;
   let pollTimer: number | undefined;
   let indexTimer: number | undefined;
+  let indexEnabled = !rebuildIndex.disabled;
+  let rebuildingIndex = false;
   let retrievalRequest: AbortController | undefined;
   let retrievalPeopleRequest: AbortController | undefined;
   let retrievalPeopleToken = "";
@@ -378,6 +380,7 @@ export function initializeMemoryUI(): void {
       if (!response.ok) throw new Error("PEOPLE_UNAVAILABLE");
       const page = await response.json() as RetrievalPeoplePage;
       signal.throwIfAborted();
+      if (!retrieval.open) return;
       const selected = retrievalPerson.selectedOptions[0];
       const options = page.items.map(person => new Option(`${person.displayName || "未命名人物"} · ${person.id.slice(0, 8)}`, person.id));
       if (selected?.value && !page.items.some(person => person.id === selected.value)) options.unshift(new Option(selected.text, selected.value));
@@ -389,7 +392,7 @@ export function initializeMemoryUI(): void {
       retrievalPersonStatus.textContent = page.items.length ? `第 ${fmtNum(page.offset / retrievalPeoplePageSize + 1)} 页`
         : search ? "没有符合搜索条件的人物。" : "此页没有可选人物。";
     } catch {
-      if (!controller.signal.aborted) retrievalPersonStatus.textContent = "无法读取人物目录，请重试。";
+      if (!controller.signal.aborted && retrieval.open) retrievalPersonStatus.textContent = "无法读取人物目录，请重试。";
     } finally {
       if (retrievalPeopleRequest === controller) {
         retrievalPeopleRequest = undefined;
@@ -523,10 +526,16 @@ export function initializeMemoryUI(): void {
     );
   }
 
+  function syncRebuildButton(): void {
+    rebuildIndex.disabled = rebuildingIndex || !indexEnabled;
+  }
+
   function renderIndex(index: IndexStatus): void {
     if (indexTimer !== undefined) window.clearTimeout(indexTimer);
     indexTimer = undefined;
-    rebuildIndex.disabled = !index.enabled;
+    if (currentData) currentData.index = index;
+    indexEnabled = index.enabled;
+    syncRebuildButton();
     const state = { disabled: "未启用", empty: "等待有效记忆", building: "正在构建", ready: "就绪", degraded: "部分索引异常" }[index.state];
     const coverage = index.total ? Math.round(100 * index.indexed / index.total) : 0;
     indexStatus.textContent = [
@@ -545,7 +554,9 @@ export function initializeMemoryUI(): void {
           const data = await api<{ index: IndexStatus }>("/api/v1/memory/index");
           if (location.hash === "#/model/memory") renderIndex(data.index);
         } catch (err) {
-          setFeedback(err instanceof Error ? err.message : "读取语义索引失败", true);
+          if (location.hash === "#/model/memory") {
+            setFeedback(err instanceof Error ? err.message : "读取语义索引失败", true);
+          }
         }
       }, Math.max(1200, Math.min(15_000, (index.retryAt ?? 0) - Date.now())));
     }
@@ -989,7 +1000,7 @@ export function initializeMemoryUI(): void {
         openModal(settingsDialog);
       }
       if (dialogId === "memory-retrieval-dialog" && !retrieval.open) {
-        retrieval.showModal();
+        openModal(retrieval, { onClose: resetRetrievalDialog });
         void loadRetrievalPeople("", 0);
       }
       return;
@@ -1001,7 +1012,7 @@ export function initializeMemoryUI(): void {
     }
   });
 
-  retrieval.addEventListener("close", () => {
+  function resetRetrievalDialog(): void {
     retrievalRequest?.abort();
     retrievalRequest = undefined;
     retrievalPeopleRequest?.abort();
@@ -1013,9 +1024,8 @@ export function initializeMemoryUI(): void {
     retrievalPerson.replaceChildren(new Option("不指定", ""));
     retrievalPersonStatus.textContent = "";
     retrievalResult.replaceChildren();
-    retrievalFeedback.textContent = "";
     syncRetrievalControls();
-  });
+  }
   retrievalPersonFind.addEventListener("click", () => { void loadRetrievalPeople(retrievalPersonSearch.value.trim(), 0); });
   retrievalPersonSearch.addEventListener("keydown", event => {
     if (event.key !== "Enter" || event.isComposing) return;
@@ -1031,14 +1041,18 @@ export function initializeMemoryUI(): void {
     const hasQuery = Boolean(query.trim());
     retrievalResult.replaceChildren();
     if (!hasQuery || new TextEncoder().encode(query).byteLength > 8_000) {
-      retrievalFeedback.textContent = hasQuery ? "查询文本超过 8,000 UTF-8 字节，请缩短后重试。" : "请输入查询文本。";
+      retrievalFeedback.capture().show(
+        hasQuery ? "查询文本超过 8,000 UTF-8 字节，请缩短后重试。" : "请输入查询文本。",
+        "error",
+      );
       retrievalQuery.focus();
       return;
     }
     const controller = new AbortController();
     retrievalRequest = controller;
+    const target = retrievalFeedback.capture();
     syncRetrievalControls();
-    retrievalFeedback.textContent = "正在检索…";
+    target.show("正在检索…");
     try {
       const data = await api<RetrievalTest>("/api/v1/memory/retrieval-test", "POST", {
         query,
@@ -1046,7 +1060,7 @@ export function initializeMemoryUI(): void {
         forceRetrieval: (document.getElementById("memory-force-retrieval") as HTMLInputElement).checked,
         useEmbedding: (document.getElementById("memory-test-embedding") as HTMLInputElement).checked,
       }, controller.signal);
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || !target.active()) return;
       const { summary } = data;
       const strategy = { empty: "没有有效记忆", full: "全量加载", hybrid: "混合检索", fallback: "降级检索" }[summary.strategy];
       const labels = { person: "人物关联", semantic: "语义向量", text: "文字匹配", full: "全量加载", fallback: "降级加载" };
@@ -1054,11 +1068,11 @@ export function initializeMemoryUI(): void {
         disabled: "语义检索已关闭", embedding_not_requested: "本次未授权调用", empty_query: "查询缺少可检索文字",
         index_unavailable: "当前无可用向量索引", insufficient_budget: "组装剩余预算不足", embedding_failed: "Embedding 调用失败",
       };
-      retrievalFeedback.textContent = [
+      target.show([
         strategy, `共 ${summary.durationMs} ms`,
         summary.embeddingCalled ? `Embedding ${summary.modelId ?? ""} · ${summary.embeddingDurationMs} ms` : "未调用 Embedding",
         summary.fallbackReason ? fallbackLabels[summary.fallbackReason] ?? summary.fallbackReason : null,
-      ].filter(Boolean).join(" · ");
+      ].filter(Boolean).join(" · "));
       const formatted = (title: string, content: string) => {
         const section = el("details", "", "context-attempt-disclosure");
         section.append(el("summary", title), el("pre", content, "context-attempt-pre"));
@@ -1076,7 +1090,9 @@ export function initializeMemoryUI(): void {
       }
       if (!data.candidates.length) retrievalResult.append(el("p", "未召回符合条件的记忆。", "memory-empty-state"));
     } catch (err) {
-      if (!controller.signal.aborted) retrievalFeedback.textContent = err instanceof Error ? err.message : "检索测试失败";
+      if (!controller.signal.aborted) {
+        target.show(err instanceof Error ? err.message : "检索测试失败", "error");
+      }
     } finally {
       if (retrievalRequest === controller) {
         retrievalRequest = undefined;
@@ -1086,14 +1102,20 @@ export function initializeMemoryUI(): void {
   });
 
   rebuildIndex.addEventListener("click", async () => {
-    rebuildIndex.disabled = true;
+    if (rebuildingIndex || rebuildIndex.disabled) return;
+    rebuildingIndex = true;
+    syncRebuildButton();
+    const target = settingsFeedback.capture();
+    target.show("正在提交重建请求…");
     try {
       const data = await api<{ index: IndexStatus }>("/api/v1/memory/index/rebuild", "POST", {});
       renderIndex(data.index);
-      settingsFeedback.textContent = "已安排后台重建语义索引。";
+      target.show("已安排后台重建语义索引。", "ok");
     } catch (err) {
-      settingsFeedback.textContent = err instanceof Error ? err.message : "重建失败";
-      rebuildIndex.disabled = false;
+      target.show(err instanceof Error ? err.message : "重建失败", "error");
+    } finally {
+      rebuildingIndex = false;
+      syncRebuildButton();
     }
   });
 
