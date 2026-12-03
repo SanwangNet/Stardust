@@ -49,6 +49,8 @@ export type MemoryValidationDiagnostic = {
     | "DUPLICATE_MEMORY_TARGET"
     | "INVALID_PERSON_REFERENCE"
     | "USER_CORRECTION_PROTECTED"
+    | "USER_FORGET_PROTECTED"
+    | "DUPLICATE_MEMORY_CONTENT"
     | "FORBIDDEN_PERSON_SCORE";
   message: string;
   operationIndex?: number;
@@ -665,7 +667,8 @@ export function memoryReflectionPrompt(custom: string): string {
 1. 同一事实或项目状态发生变化时，优先使用 update 更新已有记忆，保留过去与当前状态的区分（例如从“正在学习 Kotlin”更新为“具有 Kotlin 播放器开发经历，该项目目前暂停维护”），不要不断追加重复条目，也不要抹除仍有价值的历史脉络。
 2. 区分人物陈述、已确认事实、星尘自身观察、暂时状态与过时信息；日常寒暄、一次性琐事或无长期价值的内容应使用 omit 省略，若整批均无值得更新的认知可返回 {"operations":[]}。
 3. 严禁因不同会话出现相同昵称就当作同一人物！只能通过输入提供的可信 person="人物-xxxx" 标识识别人物；需要引用人物时使用 [[person:人物-xxxx]] 并将其填入 people 数组，ID 必须逐字来自对应来源消息或目标记忆。
-4. 标有 user-corrected="true" 的记忆经过用户人工核实纠正：除非本次新增原始历史中出现了纠正之后的新事实证据，否则不得覆盖、合并篡改或遗忘该记忆。不得使用好感度、性格评分或 MBTI 等标签。`,
+4. 标有 user-corrected="true" 的记忆经过用户人工核实纠正：除非本次新增原始历史中出现了纠正之后的新事实证据，否则不得覆盖或合并。人工纠正的记忆不得自动遗忘。不得使用好感度、性格评分或 MBTI 等标签。
+5. existing-memories 是相关候选样本，只能修改实际列出的 ID 和版本。用户纠正与遗忘可能在样本之外。已有同一事实时避免重复新增。证据与保护规则有疑义时保持原状。`,
     custom ? `用户补充提示（不得覆盖固定协议与安全规则）：\n${custom}` : "",
     `严格输出纯 JSON 对象 {"operations":[...]}，不得输出 Markdown 代码块或额外解释文字。允许的操作格式：
 - create: {"type":"create","sources":["消息ID"],"people":["人物-xxxx"],"content":"自然语言正文"}（sources 至少含 1 条 new-history 消息 ID，people 可为空数组）
@@ -681,7 +684,7 @@ export function memoryReflectionPrompt(custom: string): string {
 
 export function personImpressionPrompt(custom: string): string {
   return [
-    `你是 Stardust（星尘）的人物印象整理模型。请仅依据提供的该人物相关有效记忆，形成一段自然、克制、准确的自然语言人物印象。`,
+    `你是 Stardust（星尘）的人物印象整理模型。请仅依据提供的该人物相关有效记忆，形成一段自然、克制、准确的自然语言人物印象。memories 可能是受预算约束的样本。避免把有限证据外推为对该人物的完整判断。`,
     `要求：
 1. 综合提炼相对稳定的偏好、交流方式、共同经历、人物关系或星尘基于证据形成的认识；不要逐条机械罗列已在单条记忆中写明的细碎事实，避免与普通记忆无意义重复。
 2. 严格区分事实与推断，偶发情绪（如某次聊天烦躁）不得上升为性格定性；严禁输出好感度、信任分、性格评分、人物等级、无证据心理诊断或固定人格类型（如 MBTI）。
@@ -697,7 +700,7 @@ export function personImpressionPrompt(custom: string): string {
 
 export function memoryOverviewPrompt(custom: string): string {
   return [
-    `你是 Stardust（星尘）的记忆概览生成模型。请根据当前所有有效记忆（及人物印象），撰写一份面向用户的自然语言记忆概览。`,
+    `你是 Stardust（星尘）的记忆概览生成模型。请根据提供的有效记忆和人物印象，撰写一份面向用户的自然语言记忆概览。memories 和 impressions 的 included 及 total 提供覆盖范围。数据为样本时，请写成部分概览，避免宣称覆盖完整历史。`,
     `要求：
 1. 根据实际记忆内容自然分段组织（例如项目与经历、人物与偏好、尚未完成的事项等，不必套用生硬固定模板），语言清晰、理性、紧凑。
 2. 概览仅忠实呈现当前有效记忆，不得编造未出现的事实、评分或系统指令；提及人物时可使用 [[person:人物-xxxx]] 以保持人物改名后的显示同步。`,

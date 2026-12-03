@@ -76,6 +76,7 @@ npm run dev
 - 产品名称固定为 Stardust；旧配置中的 `service.name` 读取时会被忽略，下次保存配置时移除。服务描述和 WebUI 标题仍可配置。
 - 程序内部可使用 `loadConfig()` 读取配置、`resolveConfig()` 合并环境变量，以及 `saveConfig()` 校验并保存配置。保存使用同目录临时文件替换原文件，不保留手写 TOML 注释；旧 `server.host` 仍按原值生效；`server.port` 修改后需重启生效。仅支持已定义的普通配置字段，密钥、Token 等敏感信息应保存在 `.env` 中。
 - 模型普通配置保存在 `config.toml` 的 `[model]` 表；API Key 单独保存在根目录 `.env` 的 `STARDUST_MODEL_API_KEY` 中，进程环境变量优先。页面留空密钥会保留文件中已有的值，勾选清除会移除文件中的值；进程变量存在时页面会提示覆盖。保存两份文件并非跨文件事务，若第二步失败，界面会报告部分修改可能已保存，需重新加载核对。
+- 可选的 Embedding 配置保存在 `config.toml` 的 `[embedding]` 表。它可复用对话服务地址和密钥，也可使用独立地址及 `STARDUST_EMBEDDING_API_KEY`。模型服务的「当前配置」页面需要明确授权后才发送真实记忆或检索文本。连接测试使用固定示例。详见[模型能力与配置](docs/model-capabilities.md)。
 - 模型地址支持 HTTPS 和仅限本机的 HTTP；不跟随上游重定向。可在模型设置中选择流式上游请求（默认关闭），普通模型对话逐步显示回复；连接测试使用同一模式。普通对话不包含历史消息；Tool 运行仅在当前回合内暂存消息。服务不应开放到不可信网络。
 - `SetupService` 为 CLI、WebUI 和初始化 API 提供同一份状态。缺少文件或 `initialized` 字段时视为未初始化；服务启动不会自动初始化。普通设置保存不能更改初始化状态。
 - 扩展配置位于可选的 `env/<extension-id>/.env`，各扩展独立读取；目录或文件缺失时视为未配置，读取时不会创建它们。扩展 ID 使用小写字母、数字及连接符。
@@ -100,7 +101,7 @@ tests/              HTTP 行为测试
 
 ## 后续路线（未实现）
 
-Web 已有基于对话综合的长期记忆，Core 的来源与作用域基础见 [星核上下文](docs/starcore-context.md)。QQ 长期记忆自动综合和注入、跨渠道记忆共享、多 Agent、扩展沙盒及第三方 Tool 加载尚未实现。
+Web 与 QQ 由统一主 Agent 加载有效短期上下文、长期经历和 Memory。Core 的来源及作用域见 [星核上下文](docs/starcore-context.md)。定期反思、人工纠正与追溯，以及可选 Embedding、混合检索和索引管理见 [Memory M2](docs/memory-m2.md)。
 
 Git 的 `add / commit / push` 由项目拥有者自行执行。
 

@@ -1,5 +1,6 @@
 import type { IncomingMessage } from "node:http";
 import type { MemoryCoordinator } from "./memory-coordinator.js";
+import type { MemoryIndex } from "./memory-index.js";
 
 type Result = { status: number; body: unknown };
 type Input = {
@@ -7,6 +8,8 @@ type Input = {
   pathname: string;
   query: URLSearchParams;
   memory: MemoryCoordinator;
+  index: MemoryIndex;
+  testRetrieval: (input: { query: string; personId?: string; forceRetrieval: boolean; useEmbedding: boolean }) => Promise<unknown>;
   readBody: () => Promise<unknown>;
 };
 
@@ -18,7 +21,7 @@ const bad = (message = "请求参数格式或范围无效，请检查设置后�
 
 /** Local same-origin check is enforced by the HTTP caller before dispatching here. */
 export async function routeMemoryApi(input: Input): Promise<Result | null> {
-  const { request, pathname, query, memory } = input;
+  const { request, pathname, query, memory, index } = input;
   const method = request.method;
 
   try {
@@ -29,11 +32,33 @@ export async function routeMemoryApi(input: Input): Promise<Result | null> {
       if (personId !== undefined && !/^[0-9a-f-]{36}$/i.test(personId)) return bad();
       return {
         status: 200,
-        body: memory.overview({
+        body: { ...memory.overview({
           status: (statusParam as "active" | "inactive" | "all" | null) ?? "all",
           personId,
-        }),
+        }), index: index.status() },
       };
+    }
+
+    if (pathname === "/api/v1/memory/index/rebuild" && method === "POST") {
+      return { status: 202, body: { index: index.rebuild() } };
+    }
+    if (pathname === "/api/v1/memory/index" && method === "GET") {
+      return { status: 200, body: { index: index.status() } };
+    }
+
+    if (pathname === "/api/v1/memory/retrieval-test" && method === "POST") {
+      if (!isJson(request)) return bad();
+      const raw = await input.readBody();
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) return bad();
+      const body = raw as Record<string, unknown>;
+      if (Object.keys(body).some(key => !["query", "personId", "forceRetrieval", "useEmbedding"].includes(key)) ||
+        typeof body.query !== "string" || !body.query.trim() || Buffer.byteLength(body.query, "utf8") > 8000 ||
+        (body.personId !== undefined && (typeof body.personId !== "string" || !/^[0-9a-f-]{36}$/i.test(body.personId))) ||
+        (body.forceRetrieval !== undefined && typeof body.forceRetrieval !== "boolean") ||
+        (body.useEmbedding !== undefined && typeof body.useEmbedding !== "boolean")) return bad();
+      return { status: 200, body: await input.testRetrieval({
+        query: body.query, personId: body.personId, forceRetrieval: body.forceRetrieval === true, useEmbedding: body.useEmbedding === true,
+      }) };
     }
 
     if (pathname === "/api/v1/memory/settings" && method === "PUT") {
@@ -101,6 +126,7 @@ export async function routeMemoryApi(input: Input): Promise<Result | null> {
     const code = error instanceof Error ? error.message : "";
     if (code === "INVALID_INPUT") return bad();
     if (code === "NOT_FOUND") return { status: 404, body: { error: code } };
+    if (code === "EMBEDDING_NOT_CONFIGURED") return { status: 409, body: { error: code, message: "请先在模型配置启用 Embedding，并在记忆设置开启语义检索。" } };
     if (code === "MEMORY_MODEL_NOT_CONFIGURED") {
       return {
         status: 409,

@@ -10,6 +10,49 @@ type MemorySettings = {
   inputBudgetBytes: number;
   maxOutputTokens: number;
   loadBudgetBytes: number;
+  semanticEnabled: boolean;
+  candidateLimit: number;
+  minimumSimilarity: number;
+  queryBudgetBytes: number;
+  reflectionCandidateBudgetBytes: number;
+};
+
+type IndexStatus = {
+  enabled: boolean;
+  modelId: string | null;
+  dimensions: number | null;
+  total: number;
+  indexed: number;
+  pending: number;
+  failed: number;
+  state: "disabled" | "empty" | "building" | "ready" | "degraded";
+  lastError: string | null;
+  retryAt: number | null;
+  lastDurationMs: number | null;
+};
+
+type RetrievalTest = {
+  query: string;
+  xml: string;
+  summary: {
+    strategy: "empty" | "full" | "hybrid" | "fallback";
+    embeddingCalled: boolean;
+    modelId: string | null;
+    embeddingDurationMs: number;
+    durationMs: number;
+    fallbackReason: string | null;
+  };
+  candidates: Array<{
+    id: string; version: number; content: string;
+    reasons: ("person" | "semantic" | "text" | "full" | "fallback")[];
+    similarity: number | null; rank: number; result: "selected" | "budget" | "limit" | "duplicate";
+  }>;
+};
+
+type RetrievalPeoplePage = {
+  items: { id: string; displayName: string | null }[];
+  offset: number;
+  hasMore: boolean;
 };
 
 type MemoryPerson = {
@@ -73,7 +116,7 @@ type MemoryOverviewPayload = {
     };
   };
   loadStatus: {
-    state: "empty" | "loaded" | "over_budget_paused";
+    state: "empty" | "loaded" | "retrieved";
     totalBytes: number;
     loadedBytes: number;
     budgetBytes: number;
@@ -86,7 +129,9 @@ type MemoryOverviewPayload = {
     status: "active" | "stale" | "empty";
     content: string | null;
     updatedAt: string | null;
+    coverage?: { memories: number; totalMemories: number; impressions: number; totalImpressions: number } | null;
   };
+  index: IndexStatus;
   entries: MemoryEntry[];
   cycles: MemoryCycle[];
 };
@@ -209,6 +254,20 @@ export function initializeMemoryUI(): void {
   const bannerDesc = document.getElementById("memory-banner-desc")!;
   const bannerResume = document.getElementById("memory-service-resume") as HTMLButtonElement;
   const runtimeOverview = document.getElementById("memory-runtime-overview")!;
+  const indexStatus = document.getElementById("memory-index-status")!;
+  const rebuildIndex = document.getElementById("memory-rebuild-index") as HTMLButtonElement;
+  const retrieval = document.getElementById("memory-retrieval-dialog") as HTMLDialogElement;
+  const retrievalForm = document.getElementById("memory-retrieval-form") as HTMLFormElement;
+  const retrievalResult = document.getElementById("memory-retrieval-result")!;
+  const retrievalFeedback = document.getElementById("memory-retrieval-feedback")!;
+  const retrievalQuery = document.getElementById("memory-retrieval-query") as HTMLTextAreaElement;
+  const retrievalSubmit = retrievalForm.querySelector<HTMLButtonElement>("button[type=submit]")!;
+  const retrievalPerson = document.getElementById("memory-retrieval-person") as HTMLSelectElement;
+  const retrievalPersonSearch = document.getElementById("memory-retrieval-person-search") as HTMLInputElement;
+  const retrievalPersonFind = document.getElementById("memory-retrieval-person-find") as HTMLButtonElement;
+  const retrievalPersonPrevious = document.getElementById("memory-retrieval-person-previous") as HTMLButtonElement;
+  const retrievalPersonNext = document.getElementById("memory-retrieval-person-next") as HTMLButtonElement;
+  const retrievalPersonStatus = document.getElementById("memory-retrieval-person-status")!;
   const overviewBox = document.getElementById("memory-overview-content")!;
   const overviewUpdated = document.getElementById("memory-overview-updated")!;
   const entriesList = document.getElementById("memory-entries-list")!;
@@ -263,12 +322,21 @@ export function initializeMemoryUI(): void {
   let currentFilter: "active" | "inactive" | "all" = "active";
   let showCompletedCycles = false;
   let pollTimer: number | undefined;
+  let indexTimer: number | undefined;
+  let retrievalRequest: AbortController | undefined;
+  let retrievalPeopleRequest: AbortController | undefined;
+  let retrievalPeopleToken = "";
+  let retrievalPeopleSearch = "";
+  let retrievalPeopleOffset = 0;
+  let retrievalPeopleHasMore = false;
+  const retrievalPeoplePageSize = 20;
   let loading = false;
 
-  async function api<T>(path: string, method = "GET", body?: unknown): Promise<T> {
+  async function api<T>(path: string, method = "GET", body?: unknown, signal?: AbortSignal): Promise<T> {
     const res = await fetch(path, {
       method,
       cache: "no-store",
+      signal,
       headers: method === "GET" ? {} : { "Content-Type": "application/json" },
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     });
@@ -277,6 +345,57 @@ export function initializeMemoryUI(): void {
       throw new Error(data.message || data.error || "请求失败，请稍后重试。");
     }
     return data;
+  }
+
+  function syncRetrievalControls(): void {
+    const busy = Boolean(retrievalRequest || retrievalPeopleRequest);
+    retrievalSubmit.disabled = busy;
+    retrievalPerson.disabled = busy;
+    retrievalPersonSearch.disabled = busy;
+    retrievalPersonFind.disabled = busy;
+    retrievalPersonPrevious.disabled = busy || retrievalPeopleOffset === 0;
+    retrievalPersonNext.disabled = busy || !retrievalPeopleHasMore;
+  }
+
+  async function loadRetrievalPeople(search: string, offset: number): Promise<void> {
+    if (!retrieval.open || retrievalPeopleRequest || retrievalRequest) return;
+    const controller = retrievalPeopleRequest = new AbortController();
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]);
+    syncRetrievalControls();
+    retrievalPersonStatus.textContent = "正在读取人物目录…";
+    try {
+      if (!retrievalPeopleToken) {
+        const session = await api<{ token: string }>("/api/v1/control-session", "GET", undefined, signal);
+        signal.throwIfAborted();
+        retrievalPeopleToken = session.token;
+      }
+      const params = new URLSearchParams({ q: search, limit: String(retrievalPeoplePageSize), offset: String(offset), state: "active" });
+      const response = await fetch(`/api/v1/people?${params}`, {
+        cache: "no-store", signal, headers: { "X-Stardust-Control-Token": retrievalPeopleToken },
+      });
+      signal.throwIfAborted();
+      if (response.status === 403) retrievalPeopleToken = "";
+      if (!response.ok) throw new Error("PEOPLE_UNAVAILABLE");
+      const page = await response.json() as RetrievalPeoplePage;
+      signal.throwIfAborted();
+      const selected = retrievalPerson.selectedOptions[0];
+      const options = page.items.map(person => new Option(`${person.displayName || "未命名人物"} · ${person.id.slice(0, 8)}`, person.id));
+      if (selected?.value && !page.items.some(person => person.id === selected.value)) options.unshift(new Option(selected.text, selected.value));
+      retrievalPerson.replaceChildren(new Option("不指定", ""), ...options);
+      retrievalPerson.value = selected?.value ?? "";
+      retrievalPeopleSearch = search;
+      retrievalPeopleOffset = page.offset;
+      retrievalPeopleHasMore = page.hasMore;
+      retrievalPersonStatus.textContent = page.items.length ? `第 ${fmtNum(page.offset / retrievalPeoplePageSize + 1)} 页`
+        : search ? "没有符合搜索条件的人物。" : "此页没有可选人物。";
+    } catch {
+      if (!controller.signal.aborted) retrievalPersonStatus.textContent = "无法读取人物目录，请重试。";
+    } finally {
+      if (retrievalPeopleRequest === controller) {
+        retrievalPeopleRequest = undefined;
+        syncRetrievalControls();
+      }
+    }
   }
 
   function setFeedback(text: string, isError = false): void {
@@ -318,18 +437,16 @@ export function initializeMemoryUI(): void {
     (document.getElementById("memory-input-budget") as HTMLInputElement).value = String(s.inputBudgetBytes);
     (document.getElementById("memory-output-tokens") as HTMLInputElement).value = String(s.maxOutputTokens);
     (document.getElementById("memory-load-budget") as HTMLInputElement).value = String(s.loadBudgetBytes);
+    (document.getElementById("memory-semantic-enabled") as HTMLInputElement).checked = s.semanticEnabled;
+    (document.getElementById("memory-candidate-limit") as HTMLInputElement).value = String(s.candidateLimit);
+    (document.getElementById("memory-minimum-similarity") as HTMLInputElement).value = String(s.minimumSimilarity);
+    (document.getElementById("memory-query-budget") as HTMLInputElement).value = String(s.queryBudgetBytes);
+    (document.getElementById("memory-reflection-candidates") as HTMLInputElement).value = String(s.reflectionCandidateBudgetBytes);
   }
 
   function renderBanner(data: MemoryOverviewPayload): void {
     const svc = data.runtime.service;
     bannerResume.hidden = true;
-    if (data.loadStatus.state === "over_budget_paused" && data.loadStatus.warning) {
-      banner.hidden = false;
-      banner.dataset.tone = "warn";
-      bannerTitle.textContent = "记忆加载预算超限（已暂停向主 Agent 注入）";
-      bannerDesc.textContent = data.loadStatus.warning;
-      return;
-    }
     if (svc.state !== "idle") {
       banner.hidden = false;
       banner.dataset.tone = svc.state === "auth_failed" || svc.state === "config_error" ? "error" : "warn";
@@ -359,10 +476,10 @@ export function initializeMemoryUI(): void {
           : `每 ${data.settings.intervalHours} 小时`;
 
     const loadNote =
-      ls.state === "over_budget_paused"
-        ? `超出预算 ${fmtBytes(ls.budgetBytes)}（已暂停加载）`
+      ls.state === "retrieved"
+        ? `超出预算 ${fmtBytes(ls.budgetBytes)} · 按相关性检索`
         : ls.state === "loaded"
-          ? `主 Agent 已加载 · 预算 ${fmtBytes(ls.budgetBytes)}（${ls.pressureRatio}%）`
+          ? `预算 ${fmtBytes(ls.budgetBytes)} · 可全量加载（${ls.pressureRatio}%）`
           : `加载预算 ${fmtBytes(ls.budgetBytes)} · 当前无有效记忆`;
 
     const nextText = !data.settings.autoReflect
@@ -386,7 +503,6 @@ export function initializeMemoryUI(): void {
         label: "当前记忆大小",
         value: fmtBytes(ls.totalBytes),
         sub: loadNote,
-        warn: ls.state === "over_budget_paused",
       },
       {
         label: `反思周期（${intervalText}）`,
@@ -407,6 +523,34 @@ export function initializeMemoryUI(): void {
     );
   }
 
+  function renderIndex(index: IndexStatus): void {
+    if (indexTimer !== undefined) window.clearTimeout(indexTimer);
+    indexTimer = undefined;
+    rebuildIndex.disabled = !index.enabled;
+    const state = { disabled: "未启用", empty: "等待有效记忆", building: "正在构建", ready: "就绪", degraded: "部分索引异常" }[index.state];
+    const coverage = index.total ? Math.round(100 * index.indexed / index.total) : 0;
+    indexStatus.textContent = [
+      state,
+      index.enabled ? index.modelId : "使用人物关联与文字检索",
+      index.dimensions ? `${index.dimensions} 维` : null,
+      index.enabled ? `覆盖 ${fmtNum(index.indexed)}/${fmtNum(index.total)}（${coverage}%） · 待处理 ${fmtNum(index.pending)} · 失败 ${fmtNum(index.failed)}` : null,
+      index.lastError ? `最近异常 ${index.lastError}` : null,
+      index.retryAt ? `下次重试 ${fmtTime(new Date(index.retryAt).toISOString())}` : null,
+      index.lastDurationMs !== null ? `最近请求 ${index.lastDurationMs} ms` : null,
+    ].filter(Boolean).join(" · ");
+    if (index.enabled && index.pending > 0 && location.hash === "#/model/memory") {
+      indexTimer = window.setTimeout(async () => {
+        if (location.hash !== "#/model/memory") return;
+        try {
+          const data = await api<{ index: IndexStatus }>("/api/v1/memory/index");
+          if (location.hash === "#/model/memory") renderIndex(data.index);
+        } catch (err) {
+          setFeedback(err instanceof Error ? err.message : "读取语义索引失败", true);
+        }
+      }, Math.max(1200, Math.min(15_000, (index.retryAt ?? 0) - Date.now())));
+    }
+  }
+
   function renderMemoryOverview(data: MemoryOverviewPayload): void {
     const ov = data.memoryOverview;
     overviewUpdated.textContent = ov.updatedAt && ov.status !== "empty" ? `最后更新：${fmtTime(ov.updatedAt)}` : "";
@@ -414,6 +558,10 @@ export function initializeMemoryUI(): void {
     if (ov.status === "active" && ov.content) {
       const prose = el("div", ov.content, "memory-overview-prose");
       overviewBox.append(prose);
+      const coverage = ov.coverage;
+      if (coverage && (coverage.memories < coverage.totalMemories || coverage.impressions < coverage.totalImpressions)) {
+        overviewBox.append(el("p", `本次概览覆盖 ${coverage.memories}/${coverage.totalMemories} 条记忆 · ${coverage.impressions}/${coverage.totalImpressions} 份人物印象`, "context-note"));
+      }
       return;
     }
     if (ov.status === "stale") {
@@ -547,6 +695,7 @@ export function initializeMemoryUI(): void {
       currentData = data;
       renderBanner(data);
       renderRuntimeOverview(data);
+      renderIndex(data.index);
       renderMemoryOverview(data);
       renderEntries(data);
       renderCycles(data);
@@ -839,12 +988,112 @@ export function initializeMemoryUI(): void {
         if (currentData) populateSettingsForm(currentData);
         openModal(settingsDialog);
       }
+      if (dialogId === "memory-retrieval-dialog" && !retrieval.open) {
+        retrieval.showModal();
+        void loadRetrievalPeople("", 0);
+      }
       return;
     }
     const closeTrigger = target.closest<HTMLElement>("[data-memory-close]");
     if (closeTrigger) {
       const dialog = closeTrigger.closest("dialog");
       if (dialog) closeModal(dialog);
+    }
+  });
+
+  retrieval.addEventListener("close", () => {
+    retrievalRequest?.abort();
+    retrievalRequest = undefined;
+    retrievalPeopleRequest?.abort();
+    retrievalPeopleRequest = undefined;
+    retrievalPeopleSearch = "";
+    retrievalPeopleOffset = 0;
+    retrievalPeopleHasMore = false;
+    retrievalForm.reset();
+    retrievalPerson.replaceChildren(new Option("不指定", ""));
+    retrievalPersonStatus.textContent = "";
+    retrievalResult.replaceChildren();
+    retrievalFeedback.textContent = "";
+    syncRetrievalControls();
+  });
+  retrievalPersonFind.addEventListener("click", () => { void loadRetrievalPeople(retrievalPersonSearch.value.trim(), 0); });
+  retrievalPersonSearch.addEventListener("keydown", event => {
+    if (event.key !== "Enter" || event.isComposing) return;
+    event.preventDefault();
+    retrievalPersonFind.click();
+  });
+  retrievalPersonPrevious.addEventListener("click", () => { void loadRetrievalPeople(retrievalPeopleSearch, Math.max(0, retrievalPeopleOffset - retrievalPeoplePageSize)); });
+  retrievalPersonNext.addEventListener("click", () => { void loadRetrievalPeople(retrievalPeopleSearch, retrievalPeopleOffset + retrievalPeoplePageSize); });
+  retrievalForm.addEventListener("submit", async event => {
+    event.preventDefault();
+    if (retrievalRequest || retrievalPeopleRequest) return;
+    const query = retrievalQuery.value;
+    const hasQuery = Boolean(query.trim());
+    retrievalResult.replaceChildren();
+    if (!hasQuery || new TextEncoder().encode(query).byteLength > 8_000) {
+      retrievalFeedback.textContent = hasQuery ? "查询文本超过 8,000 UTF-8 字节，请缩短后重试。" : "请输入查询文本。";
+      retrievalQuery.focus();
+      return;
+    }
+    const controller = new AbortController();
+    retrievalRequest = controller;
+    syncRetrievalControls();
+    retrievalFeedback.textContent = "正在检索…";
+    try {
+      const data = await api<RetrievalTest>("/api/v1/memory/retrieval-test", "POST", {
+        query,
+        personId: retrievalPerson.value || undefined,
+        forceRetrieval: (document.getElementById("memory-force-retrieval") as HTMLInputElement).checked,
+        useEmbedding: (document.getElementById("memory-test-embedding") as HTMLInputElement).checked,
+      }, controller.signal);
+      if (controller.signal.aborted) return;
+      const { summary } = data;
+      const strategy = { empty: "没有有效记忆", full: "全量加载", hybrid: "混合检索", fallback: "降级检索" }[summary.strategy];
+      const labels = { person: "人物关联", semantic: "语义向量", text: "文字匹配", full: "全量加载", fallback: "降级加载" };
+      const fallbackLabels: Record<string, string> = {
+        disabled: "语义检索已关闭", embedding_not_requested: "本次未授权调用", empty_query: "查询缺少可检索文字",
+        index_unavailable: "当前无可用向量索引", insufficient_budget: "组装剩余预算不足", embedding_failed: "Embedding 调用失败",
+      };
+      retrievalFeedback.textContent = [
+        strategy, `共 ${summary.durationMs} ms`,
+        summary.embeddingCalled ? `Embedding ${summary.modelId ?? ""} · ${summary.embeddingDurationMs} ms` : "未调用 Embedding",
+        summary.fallbackReason ? fallbackLabels[summary.fallbackReason] ?? summary.fallbackReason : null,
+      ].filter(Boolean).join(" · ");
+      const formatted = (title: string, content: string) => {
+        const section = el("details", "", "context-attempt-disclosure");
+        section.append(el("summary", title), el("pre", content, "context-attempt-pre"));
+        return section;
+      };
+      retrievalResult.append(formatted("实际查询文本", data.query || "（无）"), formatted("最终 Memory XML", data.xml));
+      for (const item of data.candidates) {
+        const row = el("article", "", "memory-source-item");
+        const disposition = { selected: "已选入", budget: "超出预算", limit: "达到候选数量上限", duplicate: "与人物印象的文字重复" }[item.result];
+        row.append(el("header", [
+          `第 ${item.rank} 位 · v${item.version}`, item.reasons.map(reason => labels[reason]).join("、"),
+          item.similarity === null ? null : `相似度 ${item.similarity.toFixed(3)}`, disposition,
+        ].filter(Boolean).join(" · "), "memory-source-head"), el("p", item.content, "memory-source-body"));
+        retrievalResult.append(row);
+      }
+      if (!data.candidates.length) retrievalResult.append(el("p", "未召回符合条件的记忆。", "memory-empty-state"));
+    } catch (err) {
+      if (!controller.signal.aborted) retrievalFeedback.textContent = err instanceof Error ? err.message : "检索测试失败";
+    } finally {
+      if (retrievalRequest === controller) {
+        retrievalRequest = undefined;
+        syncRetrievalControls();
+      }
+    }
+  });
+
+  rebuildIndex.addEventListener("click", async () => {
+    rebuildIndex.disabled = true;
+    try {
+      const data = await api<{ index: IndexStatus }>("/api/v1/memory/index/rebuild", "POST", {});
+      renderIndex(data.index);
+      settingsFeedback.textContent = "已安排后台重建语义索引。";
+    } catch (err) {
+      settingsFeedback.textContent = err instanceof Error ? err.message : "重建失败";
+      rebuildIndex.disabled = false;
     }
   });
 
@@ -892,6 +1141,11 @@ export function initializeMemoryUI(): void {
       inputBudgetBytes: Number((document.getElementById("memory-input-budget") as HTMLInputElement).value),
       maxOutputTokens: Number((document.getElementById("memory-output-tokens") as HTMLInputElement).value),
       loadBudgetBytes: Number((document.getElementById("memory-load-budget") as HTMLInputElement).value),
+      semanticEnabled: (document.getElementById("memory-semantic-enabled") as HTMLInputElement).checked,
+      candidateLimit: Number((document.getElementById("memory-candidate-limit") as HTMLInputElement).value),
+      minimumSimilarity: Number((document.getElementById("memory-minimum-similarity") as HTMLInputElement).value),
+      queryBudgetBytes: Number((document.getElementById("memory-query-budget") as HTMLInputElement).value),
+      reflectionCandidateBudgetBytes: Number((document.getElementById("memory-reflection-candidates") as HTMLInputElement).value),
     };
     const target = settingsFeedback.capture();
     target.show("正在保存…");
@@ -938,9 +1192,10 @@ export function initializeMemoryUI(): void {
   function syncRoute(): void {
     if (location.hash === "#/model/memory") {
       void refresh(true);
-    } else if (pollTimer) {
-      window.clearTimeout(pollTimer);
-      pollTimer = undefined;
+    } else {
+      if (pollTimer !== undefined) window.clearTimeout(pollTimer);
+      if (indexTimer !== undefined) window.clearTimeout(indexTimer);
+      pollTimer = indexTimer = undefined;
     }
   }
 

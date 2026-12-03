@@ -1314,6 +1314,12 @@ void loadServerSettings().catch(() => {});
 initManagement();
 
 type ModelView = { baseUrl: string; modelId: string; timeoutMs: number; stream: boolean; keyConfigured: boolean; keySource: "process" | "file" | "none"; fileKeyConfigured: boolean; processOverride: boolean };
+type EmbeddingView = {
+  enabled: boolean; providerId: "shared" | "custom"; baseUrl: string; sharedBaseUrl: string; modelId: string;
+  timeoutMs: number; batchSize: number; dimensions: number | null;
+  state: "not_configured" | "enabled" | "authorization_required" | "disabled";
+  customKeyConfigured: boolean; customFileKeyConfigured: boolean; customProcessOverride: boolean;
+};
 const modelForm = getElement<HTMLFormElement>("model-form");
 const modelUrl = getElement<HTMLInputElement>("model-url");
 const modelId = getElement<HTMLInputElement>("model-id");
@@ -1330,6 +1336,25 @@ const modelStatus = getElement<HTMLElement>("model-status");
 const modelTestStatus = getElement<HTMLElement>("model-test-status");
 const modelSave = getElement<HTMLButtonElement>("model-save");
 const modelTest = getElement<HTMLButtonElement>("model-test");
+const embeddingForm = getElement<HTMLFormElement>("embedding-form");
+const embeddingProvider = getElement<HTMLSelectElement>("embedding-provider");
+const embeddingSharedUrl = getElement<HTMLElement>("embedding-shared-url");
+const embeddingCustomFields = getElement<HTMLElement>("embedding-custom-fields");
+const embeddingUrl = getElement<HTMLInputElement>("embedding-url");
+const embeddingModelId = getElement<HTMLInputElement>("embedding-model-id");
+const embeddingTimeout = getElement<HTMLInputElement>("embedding-timeout");
+const embeddingBatchSize = getElement<HTMLInputElement>("embedding-batch-size");
+const embeddingDimensions = getElement<HTMLInputElement>("embedding-dimensions");
+const embeddingEnabled = getElement<HTMLInputElement>("embedding-enabled");
+const embeddingKey = getElement<HTMLInputElement>("embedding-key");
+const embeddingClearKey = getElement<HTMLInputElement>("embedding-clear-key");
+const embeddingKeyStatus = getElement<HTMLElement>("embedding-key-status");
+const embeddingState = getElement<HTMLElement>("embedding-state");
+const embeddingConfigStatus = getElement<HTMLElement>("embedding-config-status");
+const embeddingTestStatus = getElement<HTMLElement>("embedding-test-status");
+const embeddingSave = getElement<HTMLButtonElement>("embedding-save");
+const embeddingTest = getElement<HTMLButtonElement>("embedding-test");
+let embeddingView: EmbeddingView | undefined;
 let modelLoaded = false;
 let savedModelBaseUrl = "";
 const modelListStorageKey = "stardust.model.lists.v1";
@@ -1392,6 +1417,49 @@ function renderModelConfig(config: ModelView): void {
     modelKeyStatus.textContent = config.keyConfigured ? "API Key 已配置；留空可保留。" : "API Key 未配置；本地无鉴权服务可留空。";
   }
 }
+
+function canonicalModelBaseUrl(value: string): string {
+  try { return new URL(value).toString().replace(/\/+$/, ""); }
+  catch { return ""; }
+}
+
+function renderEmbeddingProvider(): void {
+  const custom = embeddingProvider.value === "custom";
+  embeddingCustomFields.hidden = !custom;
+  embeddingUrl.disabled = !custom;
+  embeddingKey.disabled = !custom || embeddingClearKey.checked;
+  embeddingClearKey.disabled = !custom;
+  embeddingSharedUrl.hidden = custom;
+  embeddingSharedUrl.textContent = embeddingView?.sharedBaseUrl || "请先保存对话模型服务的 API Base URL。";
+}
+
+function renderEmbeddingState(state: EmbeddingView["state"]): void {
+  embeddingState.textContent = {
+    not_configured: "尚未配置向量模型",
+    disabled: "已配置，尚未授权发送真实记忆或查询",
+    authorization_required: "Provider 地址已变更，请核对地址后重新授权",
+    enabled: "已授权。可在连接测试中验证模型能力。",
+  }[state];
+}
+
+function renderEmbeddingConfig(config: EmbeddingView): void {
+  embeddingView = config;
+  embeddingProvider.value = config.providerId;
+  embeddingUrl.value = config.baseUrl;
+  embeddingModelId.value = config.modelId;
+  embeddingTimeout.value = String(config.timeoutMs);
+  embeddingBatchSize.value = String(config.batchSize);
+  embeddingDimensions.value = config.dimensions === null ? "" : String(config.dimensions);
+  embeddingEnabled.checked = config.state === "enabled";
+  embeddingKey.value = "";
+  embeddingClearKey.checked = false;
+  embeddingKeyStatus.textContent = config.customProcessOverride
+    ? `进程环境变量优先。文件密钥${config.customFileKeyConfigured ? "已配置" : "未配置"}。`
+    : config.customKeyConfigured ? "已有密钥；留空可保留。" : "本地无鉴权服务可留空。";
+  renderEmbeddingProvider();
+  renderEmbeddingState(config.state);
+}
+
 function showModel(): void {
   showExtensions();
   window.dispatchEvent(new Event("stardust-conversations-ready"));
@@ -1401,6 +1469,12 @@ function showModel(): void {
     modelLoaded = false;
     getElement<HTMLElement>("overview-model").textContent = "配置读取失败";
     modelStatus.textContent = error instanceof Error ? error.message : "无法读取模型配置。";
+  });
+  if (!embeddingView) void modelRequest("/api/v1/model/embedding/config").then((value) => {
+    renderEmbeddingConfig(value as EmbeddingView);
+    embeddingSave.disabled = false;
+  }).catch((error: unknown) => {
+    embeddingConfigStatus.textContent = error instanceof Error ? error.message : "无法读取 Embedding 配置。";
   });
 }
 function setModelBusy(busy: boolean): void { modelSave.disabled = busy; modelTest.disabled = busy; modelScan.disabled = busy; }
@@ -1432,7 +1506,17 @@ modelForm.addEventListener("submit", (event) => {
   const input: Record<string, unknown> = { baseUrl: modelUrl.value, modelId: modelId.value, timeoutMs: modelTimeout.valueAsNumber, stream: modelStream.checked, keyAction };
   if (keyAction === "set") input.apiKey = modelKey.value;
   void modelRequest("/api/v1/model/config", input).then((value) => {
-    renderModelConfig(value as ModelView);
+    const config = value as ModelView;
+    renderModelConfig(config);
+    if (embeddingView) {
+      const sharedBaseUrl = canonicalModelBaseUrl(config.baseUrl);
+      if (sharedBaseUrl !== embeddingView.sharedBaseUrl && embeddingProvider.value === "shared") {
+        embeddingEnabled.checked = false;
+        if (embeddingView.providerId === "shared" && embeddingView.enabled) renderEmbeddingState("authorization_required");
+      }
+      embeddingView.sharedBaseUrl = sharedBaseUrl;
+      renderEmbeddingProvider();
+    }
     modelStatus.textContent = "配置已保存。";
   }).catch((error: unknown) => { modelStatus.textContent = error instanceof Error ? error.message : "保存失败，请重试。"; })
     .finally(() => setModelBusy(false));
@@ -1444,6 +1528,43 @@ modelTest.addEventListener("click", () => {
   void modelRequest("/api/v1/model/test", {}).then(() => { modelTestStatus.textContent = "连接测试成功。"; })
     .catch((error: unknown) => { modelTestStatus.textContent = error instanceof Error ? error.message : "连接测试失败。"; })
     .finally(() => setModelBusy(false));
+});
+embeddingProvider.addEventListener("change", () => {
+  embeddingEnabled.checked = false;
+  renderEmbeddingProvider();
+});
+embeddingUrl.addEventListener("input", () => {
+  if (canonicalModelBaseUrl(embeddingUrl.value) !== canonicalModelBaseUrl(embeddingView?.baseUrl ?? "")) embeddingEnabled.checked = false;
+});
+embeddingClearKey.addEventListener("change", renderEmbeddingProvider);
+embeddingForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  if (!embeddingView || embeddingSave.disabled) return;
+  embeddingSave.disabled = true;
+  embeddingConfigStatus.textContent = "正在保存…";
+  const keyAction = embeddingProvider.value !== "custom" ? "keep" : embeddingClearKey.checked ? "clear" : embeddingKey.value ? "set" : "keep";
+  const input = {
+    providerId: embeddingProvider.value, baseUrl: embeddingUrl.value, sharedBaseUrl: embeddingView.sharedBaseUrl,
+    modelId: embeddingModelId.value, timeoutMs: embeddingTimeout.valueAsNumber, batchSize: embeddingBatchSize.valueAsNumber,
+    dimensions: embeddingDimensions.value ? embeddingDimensions.valueAsNumber : null, enabled: embeddingEnabled.checked, keyAction,
+    ...(keyAction === "set" && { apiKey: embeddingKey.value }),
+  };
+  void modelRequest("/api/v1/model/embedding/config", input).then((value) => {
+    renderEmbeddingConfig(value as EmbeddingView);
+    embeddingConfigStatus.textContent = "Embedding 配置已保存。";
+    embeddingTestStatus.textContent = "配置已保存，等待测试。";
+  }).catch((error: unknown) => { embeddingConfigStatus.textContent = error instanceof Error ? error.message : "保存失败，请重试。"; })
+    .finally(() => { embeddingSave.disabled = false; });
+});
+embeddingTest.addEventListener("click", () => {
+  if (embeddingTest.disabled) return;
+  embeddingTest.disabled = true;
+  embeddingTestStatus.textContent = "正在测试已保存的 Embedding 配置…";
+  void modelRequest("/api/v1/model/embedding/test", {}).then((value) => {
+    const result = value as { capability: "available"; dimensions: number; durationMs: number };
+    embeddingTestStatus.textContent = `连接测试成功，模型支持 Embedding。\n返回维度：${result.dimensions}\n耗时：${result.durationMs} 毫秒`;
+  }).catch((error: unknown) => { embeddingTestStatus.textContent = error instanceof Error ? error.message : "Embedding 连接测试失败。"; })
+    .finally(() => { embeddingTest.disabled = false; });
 });
 initializeConversationUI();
 initializePeopleUI();

@@ -21,7 +21,9 @@ import { admitContextRecords } from "./context-lifecycle.js";
 import { CONTEXT_LIBRARY_SCHEMA, migrateContextLibrary } from "./context-library-migration.js";
 import { ContextLibraryCoordinator } from "./context-library-coordinator.js";
 import { MemoryCoordinator, type MemoryModelCaller } from "./memory-coordinator.js";
-import type { MemoryLoadStatus } from "./memory-store.js";
+import { MemoryIndex, type MemoryEmbeddingModel } from "./memory-index.js";
+import { resolvePersonSummary, type MemoryLoadStatus } from "./memory-store.js";
+import { retrieveAgentMemory } from "./memory-retrieval.js";
 import { prepareLibraryQQContext } from "./context-library-prepare.js";
 import { sharedContextRecord } from "./context-assembler.js";
 import { bindBuiltInLibraryConversation } from "./context-library-bindings.js";
@@ -29,7 +31,7 @@ import type { ContextModelObserver, ContextSelection } from "./context-observabi
 
 export type Conversation = { id: string; title: string; source: string; starcoreId: string; channelId: string; scopeId: string; createdAt: string; updatedAt: string };
 export type ConversationMessage = { id: string; conversationId: string; role: "user" | "assistant"; content: string; createdAt: string; status: "pending" | "complete" | "failed" | "unknown"; requestId: string; sequence: number };
-export interface ConversationModel {
+export interface ConversationModel extends MemoryEmbeddingModel {
   chatContext(messages: ConversationContextMessage[], signal?: AbortSignal): Promise<string>;
   synthesizeGlobalContext?(system: string, input: string, signal?: AbortSignal): Promise<string>;
   compressContext?(modelId: string, system: string, input: string, signal: AbortSignal, context?: {taskId:string;stream?:boolean;privateTexts?:string[];maxOutputTokens?:number;dispatchTracked?:boolean;onDispatch?:()=>void}): Promise<string>;
@@ -53,6 +55,7 @@ export class ConversationService {
   readonly globalContext: GlobalContextService;
   readonly library: ContextLibraryCoordinator;
   readonly memory: MemoryCoordinator;
+  readonly memoryIndex: MemoryIndex;
   readonly agent: AgentCore;
   readonly people: PeopleRepository;
   readonly context: ContextService;
@@ -103,6 +106,7 @@ export class ConversationService {
         model.contextCompressionAvailable?.bind(model),
         options.memoryClock,
       );
+      this.memoryIndex = new MemoryIndex(this.contextDb ?? this.db, model, () => this.memory.settings().semanticEnabled);
     }
     this.db.prepare("UPDATE messages SET status = 'unknown' WHERE status = 'pending' AND conversation_id IN (SELECT id FROM conversations WHERE channel_id != 'qq-bot')").run();
     this.globalContext = new GlobalContextService(this.db);
@@ -160,17 +164,33 @@ export class ConversationService {
   /** Trusted Core ingress; this never exposes provenance to a model or public API. */
   startContext(): void {
     this.library.start();
-    this.memory.start();
+    this.startMemory();
   }
   startMemory(): void {
     this.memory.start();
+    this.memoryIndex.start();
+  }
+  sanitizeEmbeddingText(text: string): string { return this.model.sanitizeEmbeddingText?.(text) ?? text; }
+  memoryPrivateTexts(): readonly string[] {
+    const { agentPrompt, webPrompt } = this.agent.settings();
+    return [agentPrompt, webPrompt, this.agent.instructions(), this.agent.instructions("qq-bot"), this.memory.settings().prompt].filter(Boolean);
+  }
+  async testMemoryRetrieval(input: { query: string; personId?: string; forceRetrieval: boolean; useEmbedding: boolean }, signal?: AbortSignal) {
+    if (input.personId) {
+      const person = resolvePersonSummary(this.db, input.personId);
+      if (!person || person.status === "merged") throw new Error("NOT_FOUND");
+    }
+    return await retrieveAgentMemory(this.db, { current: input.query, personId: input.personId }, {
+      index: this.memoryIndex, sanitize: text => this.sanitizeEmbeddingText(text), privateTexts: this.memoryPrivateTexts(),
+      diagnostic: true, forceRetrieval: input.forceRetrieval, allowEmbedding: input.useEmbedding, signal,
+    });
   }
   wakeContext(): void {
     this.library.wake();
   }
   recordQQ(message: ChannelMessage, reply?: string, status?: "pending" | "complete" | "failed" | "unknown"): void { recordQQ(this.db, message, reply, status); this.wakeContext(); }
-  prepareQQContext(message: ChannelMessage) {
-    try {return prepareLibraryQQContext(this.db,message,this.library.capacityForConversation(qqKeys(message).conversationId),this.library.assemblyBudgetBytes(this.budgetBytes));} finally {this.wakeContext();}
+  prepareQQContext(message: ChannelMessage, deferMemory = false) {
+    try {return prepareLibraryQQContext(this.db,message,this.library.capacityForConversation(qqKeys(message).conversationId),this.library.assemblyBudgetBytes(this.budgetBytes),deferMemory);} finally {this.wakeContext();}
   }
   /** Restricted to the caller's current conversation. Other dimensions require future policy. */
   historyProvenance(currentConversationId: string, requestedConversationId: string, after = 0, limit = 50) {
@@ -270,13 +290,6 @@ export class ConversationService {
         assertSkills();
       }
       for (const entryId of selectedEntryIds) logger.write("DEBUG", "context", "已选取全局上下文条目。", { requestId, code: entryId });
-      if (webSnapshot?.memoryStatus?.state === "over_budget_paused" && webSnapshot.memoryStatus.warning) {
-        logger.write("WARN", "memory", "有效记忆大小超出加载预算，已暂停向主 Agent 加载。", {
-          requestId,
-          code: "MEMORY_OVER_BUDGET",
-          message: webSnapshot.memoryStatus.warning,
-        });
-      }
       const currentSequence = this.saveUserRequest(id,requestId,content,existing[0],"pending");
       if (webSnapshot) { webSnapshot.boundary=currentSequence; webSnapshot.persisted=true; }
       const evidenceEpoch = this.globalContext.epoch(WEB_CONTEXT_OWNER);
@@ -324,6 +337,7 @@ export class ConversationService {
     } finally { this.running.delete(id); }
   }
   close(): void {
+    this.memoryIndex?.stop();
     this.memory?.stop();
     this.library?.stop();
     this.globalContext.stop();

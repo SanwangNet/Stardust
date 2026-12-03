@@ -15,6 +15,8 @@ export function removeContextSchemaForFixture(db) {
     DROP TRIGGER IF EXISTS context_identity_name_insert; DROP TRIGGER IF EXISTS context_identity_name_update;
     DROP TRIGGER IF EXISTS context_member_name_insert; DROP TRIGGER IF EXISTS context_member_name_update;
     DROP TRIGGER IF EXISTS context_grants_conversation_removed;
+    DROP TRIGGER IF EXISTS memory_vector_entry_insert; DROP TRIGGER IF EXISTS memory_vector_entry_change;
+    DROP TABLE IF EXISTS memory_vectors; DROP TABLE IF EXISTS memory_vector_state;
     DROP TABLE IF EXISTS memory_attempts; DROP TABLE IF EXISTS memory_cycles; DROP TABLE IF EXISTS memory_overview;
     DROP TABLE IF EXISTS memory_impression_entries; DROP TABLE IF EXISTS memory_person_impressions;
     DROP TABLE IF EXISTS memory_entry_people; DROP TABLE IF EXISTS memory_sources; DROP TABLE IF EXISTS memory_versions;

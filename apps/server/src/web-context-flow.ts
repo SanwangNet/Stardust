@@ -21,7 +21,7 @@ type RunOptions = {
   memoryEnabled?: boolean;
   unifiedMemory?: boolean;
   signal?: AbortSignal;
-  assembleLibrary?: (recent: RecentMessage[], entries: AuthorizedLibraryEntry[]) => Assembled;
+  assembleLibrary?: (recent: RecentMessage[], entries: AuthorizedLibraryEntry[]) => Assembled | Promise<Assembled>;
 };
 
 const edge = (from: string, fromPort: string, to: string, toPort: string) => ({
@@ -108,13 +108,13 @@ export function createWebContextRegistry(sources: Sources, options: RunOptions, 
     role: "node",
     inputs: { current: str, recent: json, global: json },
     outputs: { value: json },
-    execute: i => {
+    execute: async i => {
       const recent = (i.recent ?? []) as RecentMessage[],
         entries = (i.global ?? []) as AuthorizedLibraryEntry[];
       try {
         return {
           value: options.assembleLibrary
-            ? options.assembleLibrary(recent, entries)
+            ? await options.assembleLibrary(recent, entries)
             : assembleLibraryContext(recent, entries, i.current as string, options.budgetBytes, options.instructions),
         };
       } catch (error) {

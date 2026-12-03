@@ -1,6 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { installContextLibraryTables, installContextLibraryTriggers } from "./context-library.js";
 import { hasMemoryTables, installMemoryTables } from "./memory-store.js";
+import { hasMemoryIndexTables, installMemoryIndexTables } from "./memory-index-schema.js";
 import { ensureDynamicContextScope } from "./context-library-bindings.js";
 import { contextScopeId } from "./context-scope.js";
 import {
@@ -548,6 +549,7 @@ export function migrateContextLibrary(db: DatabaseSync): void {
     currentVersion === CONTEXT_LIBRARY_SCHEMA &&
     db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='context_library_attempts'").get() &&
     hasMemoryTables(db) &&
+    hasMemoryIndexTables(db) &&
     hasAllSchema16Columns(db) &&
     !hasObsoleteContextGrants(db) &&
     !db.prepare("SELECT 1 FROM context_scopes WHERE channel_id='web' AND mode<>'channel'").get()
@@ -570,7 +572,15 @@ export function migrateContextLibrary(db: DatabaseSync): void {
       ensureAssemblyBudgetSetting(db);
       consolidateChannelScopes(db, ["web"]);
       installMemoryTables(db);
+      installMemoryIndexTables(db);
       db.exec("COMMIT");
+      return;
+    }
+
+    if (version === 18) {
+      if (!hasMemoryTables(db)) installMemoryTables(db);
+      installMemoryIndexTables(db);
+      db.exec(`PRAGMA user_version=${CONTEXT_LIBRARY_SCHEMA}; COMMIT`);
       return;
     }
 
@@ -652,6 +662,7 @@ export function migrateContextLibrary(db: DatabaseSync): void {
       dropObsoleteContextGrants(db);
       ensureAssemblyBudgetSetting(db);
       installMemoryTables(db);
+      installMemoryIndexTables(db);
 
       db.exec(`PRAGMA user_version=${CONTEXT_LIBRARY_SCHEMA}; COMMIT`);
       return;
@@ -692,6 +703,7 @@ export function migrateContextLibrary(db: DatabaseSync): void {
     convergeArchivedAndWindowRecords(db);
     migrateQQSharedScopesToGroupScopes(db);
     installMemoryTables(db);
+    installMemoryIndexTables(db);
     db.exec(`PRAGMA user_version=${CONTEXT_LIBRARY_SCHEMA}; COMMIT`);
   } catch (error) {
     db.exec("ROLLBACK");

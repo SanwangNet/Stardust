@@ -19,6 +19,11 @@ export type MemorySettings = {
   inputBudgetBytes: number;
   maxOutputTokens: number;
   loadBudgetBytes: number;
+  semanticEnabled: boolean;
+  candidateLimit: number;
+  minimumSimilarity: number;
+  queryBudgetBytes: number;
+  reflectionCandidateBudgetBytes: number;
 };
 
 export const defaultMemorySettings: MemorySettings = {
@@ -30,11 +35,17 @@ export const defaultMemorySettings: MemorySettings = {
   inputBudgetBytes: DEFAULT_MEMORY_INPUT_BUDGET_BYTES,
   maxOutputTokens: DEFAULT_MEMORY_MAX_OUTPUT_TOKENS,
   loadBudgetBytes: DEFAULT_MEMORY_LOAD_BUDGET_BYTES,
+  semanticEnabled: true,
+  candidateLimit: 16,
+  minimumSimilarity: 0.35,
+  queryBudgetBytes: 1600,
+  reflectionCandidateBudgetBytes: 10_000,
 };
 
 export type MemoryLoadStatus = {
-  state: "empty" | "loaded" | "over_budget_paused";
+  state: "empty" | "loaded" | "retrieved";
   totalBytes: number;
+  totalBytesIsLowerBound?: boolean;
   loadedBytes: number;
   budgetBytes: number;
   entryCount: number;
@@ -392,12 +403,39 @@ export function readMemorySettingsFromDb(db: DatabaseSync): MemorySettings {
           typeof raw.loadBudgetBytes === "number" && Number.isSafeInteger(raw.loadBudgetBytes) && raw.loadBudgetBytes >= 512 && raw.loadBudgetBytes <= 500_000
             ? raw.loadBudgetBytes
             : defaultMemorySettings.loadBudgetBytes,
+        semanticEnabled: typeof raw.semanticEnabled === "boolean" ? raw.semanticEnabled : defaultMemorySettings.semanticEnabled,
+        ...memoryRetrievalNumbers(raw, defaultMemorySettings, false),
       };
     }
   } catch {
     /* Fall back to Core defaults on malformed row. */
   }
   return { ...defaultMemorySettings };
+}
+
+const retrievalSettingRanges = {
+  candidateLimit: [1, 64],
+  minimumSimilarity: [-1, 1],
+  queryBudgetBytes: [128, 8000],
+  reflectionCandidateBudgetBytes: [0, 200_000],
+} as const;
+
+function memoryRetrievalNumbers(raw: Record<string, unknown>, defaults: MemorySettings, strict: boolean) {
+  const values = {} as Pick<MemorySettings, keyof typeof retrievalSettingRanges>;
+  for (const key of Object.keys(retrievalSettingRanges) as (keyof typeof retrievalSettingRanges)[]) {
+    const value = raw[key];
+    const [min, max] = retrievalSettingRanges[key];
+    if (
+      typeof value === "number" && Number.isFinite(value) && value >= min && value <= max &&
+      (key === "minimumSimilarity" || Number.isSafeInteger(value))
+    ) {
+      values[key] = value;
+    } else {
+      if (strict && value !== undefined) throw new Error("INVALID_INPUT");
+      values[key] = defaults[key];
+    }
+  }
+  return values;
 }
 
 export function validateMemorySettingsInput(input: unknown, current: MemorySettings): MemorySettings {
@@ -412,6 +450,8 @@ export function validateMemorySettingsInput(input: unknown, current: MemorySetti
     "inputBudgetBytes",
     "maxOutputTokens",
     "loadBudgetBytes",
+    "semanticEnabled",
+    ...Object.keys(retrievalSettingRanges),
   ]);
   if (!Object.keys(raw).length || Object.keys(raw).some(k => !allowed.has(k))) {
     throw new Error("INVALID_INPUT");
@@ -424,9 +464,10 @@ export function validateMemorySettingsInput(input: unknown, current: MemorySetti
   const inputBudgetBytes = raw.inputBudgetBytes === undefined ? current.inputBudgetBytes : raw.inputBudgetBytes;
   const maxOutputTokens = raw.maxOutputTokens === undefined ? current.maxOutputTokens : raw.maxOutputTokens;
   const loadBudgetBytes = raw.loadBudgetBytes === undefined ? current.loadBudgetBytes : raw.loadBudgetBytes;
+  const semanticEnabled = raw.semanticEnabled === undefined ? current.semanticEnabled : raw.semanticEnabled;
 
   if (
-    typeof autoReflect !== "boolean" ||
+    typeof autoReflect !== "boolean" || typeof semanticEnabled !== "boolean" ||
     typeof intervalHours !== "number" ||
     !Number.isSafeInteger(intervalHours) ||
     intervalHours < 1 ||
@@ -462,6 +503,8 @@ export function validateMemorySettingsInput(input: unknown, current: MemorySetti
     inputBudgetBytes,
     maxOutputTokens,
     loadBudgetBytes,
+    semanticEnabled,
+    ...memoryRetrievalNumbers(raw, current, true),
   };
 }
 
@@ -646,6 +689,17 @@ export function resolveMessagePersonId(
   }
   return null;
 }
+
+/** SQL predicate for current active entries aliased as `e`. */
+export const VALID_MEMORY_ENTRY_SQL = `e.status = 'active' AND e.source_count > 0 AND EXISTS (
+  SELECT 1 FROM memory_sources s
+  LEFT JOIN messages m ON m.id = s.message_id
+  LEFT JOIN conversations c ON c.id = m.conversation_id
+  LEFT JOIN message_provenance p ON p.message_id = m.id
+  WHERE s.entry_id = e.id AND s.version = e.version
+  GROUP BY s.entry_id
+  HAVING count(*) = e.source_count AND count(CASE WHEN ${ELIGIBLE_CONTEXT_RECORD_SQL} THEN 1 END) = e.source_count
+)`;
 
 export function entryHasValidEvidence(db: DatabaseSync, entryId: string, version: number, expectedSourceCount: number): boolean {
   if (expectedSourceCount < 1) return false;
@@ -877,13 +931,11 @@ export function readPersonMemoryProfile(db: DatabaseSync, personId: string) {
   };
 }
 
-export function serializeMemoryXml(
-  db: DatabaseSync,
-  entries: ReadonlyArray<{ id: string; version: number; content: string; personIds: readonly string[] }>,
-  impressions: ReadonlyArray<{ personId: string; content: string }>,
-  secrets: readonly string[] = [],
-): string {
-  if (!entries.length && !impressions.length) return "<memory></memory>";
+export type AgentMemoryEntry = { id: string; version: number; content: string; personIds: readonly string[]; updatedAt: string };
+export type AgentMemoryImpression = { personId: string; content: string };
+export const EMPTY_MEMORY_XML = "<memory></memory>";
+
+export function memoryXmlSerializer(db: DatabaseSync, secrets: readonly string[] = []) {
   const refMap = new Map<string, { ref: string; name: string }>();
   const ensurePerson = (pid: string) => {
     let cached = refMap.get(pid);
@@ -893,89 +945,60 @@ export function serializeMemoryXml(
     }
     return cached;
   };
-  for (const e of entries) for (const pid of e.personIds) ensurePerson(pid);
-  for (const imp of impressions) ensurePerson(imp.personId);
-
-  let xml = "<memory>";
-  for (const entry of entries) {
+  const entry = (entry: Pick<AgentMemoryEntry, "content" | "personIds">) => {
+    for (const pid of entry.personIds) ensurePerson(pid);
     const inlineIds = new Set([...entry.content.matchAll(/\[\[person:([^\]\[]+)\]\]/g)].map(m => m[1]!));
     const extraRefs = entry.personIds.filter(pid => !inlineIds.has(pid)).map(pid => ensurePerson(pid).ref);
-    xml += `<entry${extraRefs.length ? attr("people", extraRefs.join(",")) : ""}>${renderMemoryTextForXml(
+    return `<entry${extraRefs.length ? attr("people", extraRefs.join(",")) : ""}>${renderMemoryTextForXml(
       db,
       entry.content,
       secrets,
       refMap,
     )}</entry>`;
-  }
-  for (const imp of impressions) {
+  };
+  const impression = (imp: AgentMemoryImpression) => {
     const info = ensurePerson(imp.personId);
     const aliases = resolvePersonSenderAliases(db, imp.personId);
-    xml += `<person${attr("ref", info.ref)}${attr("name", info.name)}${aliases.length ? attr("aliases", aliases.join(",")) : ""}><impression>${renderMemoryTextForXml(
+    return `<person${attr("ref", info.ref)}${attr("name", info.name)}${aliases.length ? attr("aliases", aliases.join(",")) : ""}><impression>${renderMemoryTextForXml(
       db,
       imp.content,
       secrets,
       refMap,
     )}</impression></person>`;
-  }
-  xml += "</memory>";
-  return xml;
+  };
+  return { entry, impression };
 }
 
-/** Reads valid active Memories & verified Person Impressions for Main Agent injection, enforcing Memory loadBudgetBytes without silent deletion or random truncation. */
-export function prepareMemoryForAgent(db: DatabaseSync): {
-  xml: string;
-  loaded: boolean;
-  selectedMemoryIds: string[];
-  loadStatus: MemoryLoadStatus;
-} {
-  if (!hasMemoryTables(db)) {
-    return {
-      xml: "<memory></memory>",
-      loaded: false,
-      selectedMemoryIds: [],
-      loadStatus: {
-        state: "empty",
-        totalBytes: 0,
-        loadedBytes: 0,
-        budgetBytes: DEFAULT_MEMORY_LOAD_BUDGET_BYTES,
-        entryCount: 0,
-        impressionCount: 0,
-        pressureRatio: 0,
-        warning: null,
-      },
-    };
-  }
-  const settings = readMemorySettingsFromDb(db);
-  const secrets = collectPlatformSecrets(db);
+export function serializeMemoryXml(
+  db: DatabaseSync,
+  entries: ReadonlyArray<Pick<AgentMemoryEntry, "content" | "personIds">>,
+  impressions: readonly AgentMemoryImpression[],
+  secrets: readonly string[] = [],
+): string {
+  const serialize = memoryXmlSerializer(db, secrets);
+  return `<memory>${entries.map(serialize.entry).join("")}${impressions.map(serialize.impression).join("")}</memory>`;
+}
 
-  const rawEntries = db
+/** The source-count comparison also rejects partially deleted or newly ineligible evidence. */
+export function readAgentMemoryEntries(db: DatabaseSync, limit = -1): AgentMemoryEntry[] {
+  return db
     .prepare(
-      `SELECT id, version, content, source_count AS sourceCount
-       FROM memory_entries
-       WHERE status = 'active'
-       ORDER BY created_at ASC, id ASC`,
+      `SELECT e.id, e.version, e.content, e.updated_at AS updatedAt,
+          (SELECT json_group_array(person_id ORDER BY person_id)
+           FROM memory_entry_people ep JOIN people person ON person.id=ep.person_id AND person.merged_into_id IS NULL
+           WHERE ep.entry_id=e.id AND ep.version=e.version) AS personIds
+        FROM memory_entries e
+        WHERE ${VALID_MEMORY_ENTRY_SQL}
+        ORDER BY e.created_at, e.id LIMIT ?`,
     )
-    .all();
+    .all(limit)
+    .map(row => ({
+      id: String(row.id), version: Number(row.version), content: String(row.content),
+      updatedAt: String(row.updatedAt), personIds: JSON.parse(String(row.personIds)) as string[],
+    }));
+}
 
-  const validEntries: Array<{ id: string; version: number; content: string; personIds: string[] }> = [];
-  for (const row of rawEntries) {
-    const id = String(row.id);
-    const version = Number(row.version);
-    const sourceCount = Number(row.sourceCount);
-    if (!entryHasValidEvidence(db, id, version, sourceCount)) continue;
-    const personIds = db
-      .prepare(
-        `SELECT mep.person_id AS personId
-         FROM memory_entry_people mep
-         JOIN people p ON p.id = mep.person_id AND p.merged_into_id IS NULL
-         WHERE mep.entry_id = ? AND mep.version = ?
-         ORDER BY mep.person_id ASC`,
-      )
-      .all(id, version)
-      .map(r => String(r.personId));
-    validEntries.push({ id, version, content: String(row.content), personIds });
-  }
-
+export function readAgentMemoryImpressions(db: DatabaseSync): AgentMemoryImpression[] {
   const rawImpressions = db
     .prepare(
       `SELECT imp.person_id AS personId, imp.content
@@ -994,60 +1017,28 @@ export function prepareMemoryForAgent(db: DatabaseSync): {
     }
   }
 
-  if (!validEntries.length && !validImpressions.length) {
-    return {
-      xml: "<memory></memory>",
-      loaded: false,
-      selectedMemoryIds: [],
-      loadStatus: {
-        state: "empty",
-        totalBytes: 0,
-        loadedBytes: 0,
-        budgetBytes: settings.loadBudgetBytes,
-        entryCount: 0,
-        impressionCount: 0,
-        pressureRatio: 0,
-        warning: null,
-      },
-    };
-  }
+  return validImpressions;
+}
 
-  const fullXml = serializeMemoryXml(db, validEntries, validImpressions, secrets);
-  const fullBytes = Buffer.byteLength(fullXml, "utf8");
-  const pressureRatio = Math.round((fullBytes / settings.loadBudgetBytes) * 100);
-
-  if (fullBytes > settings.loadBudgetBytes) {
-    return {
-      xml: "<memory></memory>",
-      loaded: false,
-      selectedMemoryIds: [],
-      loadStatus: {
-        state: "over_budget_paused",
-        totalBytes: fullBytes,
-        loadedBytes: 0,
-        budgetBytes: settings.loadBudgetBytes,
-        entryCount: validEntries.length,
-        impressionCount: validImpressions.length,
-        pressureRatio,
-        warning: `当前有效记忆大小（${fullBytes} B）超出记忆加载预算（${settings.loadBudgetBytes} B），已暂停加载至主 Agent（未删除或随机截断任何记忆）；请整理记忆或调高记忆加载预算。`,
-      },
-    };
-  }
-
+/** Read-only size estimate for management surfaces. Live requests use the event-aware retrieval path. */
+export function prepareMemoryForAgent(db: DatabaseSync) {
+  const { loadBudgetBytes: budgetBytes } = readMemorySettingsFromDb(db);
+  const entries = hasMemoryTables(db) ? readAgentMemoryEntries(db) : [];
+  const impressions = entries.length ? readAgentMemoryImpressions(db) : [];
+  const fullXml = entries.length || impressions.length ? serializeMemoryXml(db, entries, impressions, collectPlatformSecrets(db)) : EMPTY_MEMORY_XML;
+  const totalBytes = fullXml === EMPTY_MEMORY_XML ? 0 : Buffer.byteLength(fullXml, "utf8");
+  const state: MemoryLoadStatus["state"] = !totalBytes ? "empty" : totalBytes > budgetBytes ? "retrieved" : "loaded";
+  const loadStatus: MemoryLoadStatus = {
+    state, totalBytes, loadedBytes: state === "loaded" ? totalBytes : 0, budgetBytes,
+    entryCount: entries.length, impressionCount: impressions.length,
+    pressureRatio: Math.round(100 * totalBytes / budgetBytes),
+    warning: state === "retrieved" ? "完整记忆超出加载预算，主 Agent 将按当前话题和人物检索。" : null,
+  };
   return {
-    xml: fullXml,
-    loaded: true,
-    selectedMemoryIds: validEntries.map(e => e.id),
-    loadStatus: {
-      state: "loaded",
-      totalBytes: fullBytes,
-      loadedBytes: fullBytes,
-      budgetBytes: settings.loadBudgetBytes,
-      entryCount: validEntries.length,
-      impressionCount: validImpressions.length,
-      pressureRatio,
-      warning: null,
-    },
+    xml: state === "loaded" ? fullXml : EMPTY_MEMORY_XML,
+    loaded: state === "loaded",
+    selectedMemoryIds: state === "loaded" ? entries.map(e => e.id) : [],
+    loadStatus,
   };
 }
 

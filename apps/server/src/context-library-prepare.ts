@@ -4,11 +4,11 @@ import { ContextAccessPolicy } from "./context-access-policy.js";
 import { sharedContextRecord } from "./context-assembler.js";
 import { contextAlias, redactContextText } from "./context-common.js";
 import { ContextLibraryAccess } from "./context-library-access.js";
-import { assembleLibraryContext, type LibrarySelection, type TriggerEnvironment } from "./context-library-assembler.js";
+import { assembleAgentMemory, assembleLibraryContext, type LibrarySelection, type TriggerEnvironment } from "./context-library-assembler.js";
 import { librarySelection } from "./context-library-observability.js";
 import { admitContextRecords, resolveAssemblyBudgetBytesFromDb } from "./context-lifecycle.js";
 import { qqKeys, recordQQ } from "./history-provenance.js";
-import { prepareMemoryForAgent } from "./memory-store.js";
+import { memoryRecentMessages, type MemoryQueryInput } from "./memory-retrieval.js";
 
 /** Builds the unified global context snapshot for QQ under one transaction after admitting the trusted event. */
 export function prepareLibraryQQContext(
@@ -16,6 +16,7 @@ export function prepareLibraryQQContext(
   message: ChannelMessage,
   capacity = 50,
   explicitBudgetBytes?: number,
+  deferMemory = false,
 ) {
   const keys = qqKeys(message),
     request = { conversationId: keys.conversationId, channelId: "qq-bot" };
@@ -24,7 +25,7 @@ export function prepareLibraryQQContext(
     recordQQ(db, message, undefined, undefined, true, true);
     const current = db
       .prepare(
-        `SELECT m.sequence FROM messages m JOIN conversations c ON c.id=m.conversation_id
+        `SELECT m.id, m.sequence FROM messages m JOIN conversations c ON c.id=m.conversation_id
          JOIN message_provenance p ON p.message_id=m.id WHERE m.conversation_id=? AND c.channel_id='qq-bot' AND c.scope_id=?
          AND m.request_id=? AND m.role='user' AND p.provenance_kind='trusted_channel' AND p.channel_id='qq-bot' AND p.provider='qq'
          AND p.account_key=? AND p.conversation_type=? AND p.space_key IS ? AND p.sender_key=?`,
@@ -129,8 +130,12 @@ export function prepareLibraryQQContext(
       ...(currentGroupName ? { groupName: currentGroupName } : {}),
     };
 
-    const memoryPrepared = prepareMemoryForAgent(db);
     let assembled: ReturnType<typeof assembleLibraryContext>;
+    const memoryQuery: MemoryQueryInput = {
+      current: redactContextText(message.content, secrets),
+      currentMessageId: String(current.id),
+      recent: memoryRecentMessages(recent, keys.conversationId),
+    };
     try {
       assembled = assembleLibraryContext(
         recent,
@@ -142,16 +147,15 @@ export function prepareLibraryQQContext(
         currentSender,
         currentName,
         triggerEnvironment,
-        memoryPrepared.xml,
       );
     } finally {
       admitContextRecords(db, keys.conversationId, keys.eventKey);
     }
+    const prepared = deferMemory ? assembled : assembleAgentMemory(db, assembled, memoryQuery, budgetBytes);
     db.exec("COMMIT");
     return {
-      ...assembled,
-      selectedMemoryIds: memoryPrepared.selectedMemoryIds,
-      memoryStatus: memoryPrepared.loadStatus,
+      ...prepared,
+      memoryQuery,
       persisted: true,
       boundary,
       recentSequences: localRecords.map(record => record.sequence),
@@ -208,8 +212,7 @@ export function prepareLibraryWebContext(
       conversationId,
       conversationType: "web",
     };
-    const memoryPrepared = prepareMemoryForAgent(db);
-    const result = assembleLibraryContext(
+    const base = assembleLibraryContext(
       recent,
       entries,
       current,
@@ -219,13 +222,11 @@ export function prepareLibraryWebContext(
       undefined,
       undefined,
       triggerEnvironment,
-      memoryPrepared.xml,
     );
+    const result = assembleAgentMemory(db, base, { current, recent: memoryRecentMessages(recent, conversationId) }, budgetBytes);
     db.exec("COMMIT");
     return {
       ...result,
-      selectedMemoryIds: memoryPrepared.selectedMemoryIds,
-      memoryStatus: memoryPrepared.loadStatus,
       persisted: false,
       budget: { maxMessages: options.capacity ?? 50, maxBytes: budgetBytes },
     };

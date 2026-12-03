@@ -4,11 +4,11 @@ Stardust 是一个跨星核、跨渠道统一存在的单一主 Agent。系统�
 
 ## 统一全局感知与读取协议
 
-每次触发主 Agent 时，Core 不通过相关性筛选、向量检索或跨渠道授权表裁剪内容，而是按可信来源直接完整读取：
+每次触发主 Agent 时，Core 按可信来源完整读取有效短期与长期上下文，并根据本次剩余预算加载 Memory：
 
 1. 所有渠道的有效短期上下文记录（`<short-term>`）。
 2. 所有未处于短期综合暂停期的上下文域有效长期经历（`<long-term>`）。
-3. 独立沉淀的有效长期记忆与人物印象（`<memory>`，详见 [memory-m1.md](./memory-m1.md)）。
+3. 独立沉淀的有效长期记忆与人物印象（`<memory>`）。能完整装入时全量提供，较大时按人物、话题与预算检索。详见 [Memory M2](./memory-m2.md)。
 4. 由 Core 根据可信渠道事件生成的结构化触发环境（`<trigger-environment .../>`）。
 5. 独立提供的当前用户触发消息（不重复混入 `<context>`、`<memory>` 或触发环境描述）。
 
@@ -114,16 +114,16 @@ await host.ensureContextScope?.(
 取消原先按渠道硬编码拆分（Web `48000 B` / QQ `36000 B`）的组装上限，统一通过 `assemblyBudgetBytes`（默认 `48000 B`，支持用户在 `4096–1000000 B` 范围内配置）管理所有渠道主 Agent 请求的组装安全预算：
 
 - 长期整理阈值（`organizeThreshold`）仅用于触发后台长期整理，不作为主 Agent 硬性输入上限。
-- 当完整全局上下文超出 `assemblyBudgetBytes` 时，Core 显式返回 `CONTEXT_TOO_LARGE` 并附带当前实际输入字节数与安全预算字节数，提示用户调整上下文域容量或提高主 Agent 组装安全预算；**绝不静默截断某个渠道、擅自筛选相关性或自动删除长期经历**。
+- Core 先计算包括空 `<memory>` 槽位的完整消息数组 JSON 字节数。必需内容超出 `assemblyBudgetBytes` 时返回 `CONTEXT_TOO_LARGE`，附带实际输入字节数与安全预算。Memory 同时服从独立 XML 预算和总请求剩余 JSON 预算。没有空间容纳完整条目时，Memory 容器可以为空。
 
-## 生命周期隔离与 Schema 18 迁移
+## 生命周期隔离与 Schema 19 迁移
 
 全局感知不等于跨会话综合：
 
 - 综合模型与长期整理模型继续严格按真实来源会话边界工作，禁止跨真实会话合并经历或混用来源消息。
 - 单域进入短期综合周期（或综合异常待重试）时，**仅暂停该域的 `<long-term>` 读取**并保留该域有效 `<short-term>`；其他所有上下文域的短期与长期上下文以及独立 `<memory>` 均不受影响，综合完成后立即恢复该域长期上下文。
 
-应用启动时在单个事务内将旧版数据库版本化迁移至 **schema 18**（在 Schema 17 清理 `context_grants` 与统一组装预算的基础上，无损创建独立 `memory_*` 存储表与重验触发器，保留全部原始历史、上下文域与早期 `global_context_*` 数据；详见 [memory-m1.md](./memory-m1.md)）。
+应用启动时将旧版数据库版本化迁移至 **Schema 19**。Schema 17 清理 `context_grants` 并统一组装预算，Schema 18 引入独立 `memory_*` 主表和重验触发器，Schema 19 新增可重建的向量索引。迁移保留原始历史、上下文域、反思进度和早期 `global_context_*` 数据。见 [Memory M1](./memory-m1.md) 和 [Memory M2](./memory-m2.md)。
 
 ## WebUI 视图
 

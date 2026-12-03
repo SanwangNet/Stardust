@@ -275,7 +275,7 @@ test("Items 1–7, 13, 16: Web, QQ groups & QQ private chats perceive full globa
   assert.ok(webXml && webEnv);
 
   // Verify XML structure: <context><channel><conversation><long-term/><short-term/></conversation></channel></context>, zero <scope>, zero internal IDs
-  assert.doesNotMatch(webXml, /<scope|id="e|version="/);
+  assert.doesNotMatch(webXml, /<scope\b|<summary\b[^>]*\bid="|version="/);
   assert.match(webXml, /Web 会话沉淀长期里程碑/);
   assert.match(webXml, /确立研发群长期架构方向/);
   assert.match(webXml, /WebB 短期进展同步/);
@@ -660,7 +660,7 @@ test("Items 10, 12, 14, 15: Unified assembly budget reporting without truncation
   const msgCountBefore17 = rawDb.prepare("SELECT count(*) AS n FROM messages").get().n;
   migrateContextLibrary(rawDb);
   migrateContextLibrary(rawDb);
-  assert.equal(Number(rawDb.prepare("PRAGMA user_version").get().user_version), 18);
+  assert.equal(Number(rawDb.prepare("PRAGMA user_version").get().user_version), 19);
   assert.equal(
     rawDb.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name IN ('context_grants','context_grants_active','context_grants_conversation_removed')").get().n,
     0,

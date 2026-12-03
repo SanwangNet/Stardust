@@ -5,7 +5,7 @@ import type { ConversationContextMessage } from "./conversation-context.js";
 import { sharedContextRecord, type RecentMessage } from "./context-assembler.js";
 import { contextAlias, redactContextText } from "./context-common.js";
 import { ContextCapacityError, type ContextSelection } from "./context-observability.js";
-import { assembleLibraryContext, LibraryCapacityError, type TriggerEnvironment } from "./context-library-assembler.js";
+import { assembleAgentMemory, assembleLibraryContext, LibraryCapacityError, type TriggerEnvironment } from "./context-library-assembler.js";
 import { LibraryDiagnostics, librarySelection } from "./context-library-observability.js";
 import type { AuthorizedLibraryEntry } from "./context-library-access.js";
 import { builtInWebContextFlow, runWebContextFlow } from "./web-context-flow.js";
@@ -14,7 +14,8 @@ import type { ExecutableFlow } from "./executable-flow.js";
 import { ContextAccessPolicy } from "./context-access-policy.js";
 import { qqKeys } from "./history-provenance.js";
 import { historyContext, type ScopedHistorySearch } from "./scoped-history-search.js";
-import { prepareMemoryForAgent, type MemoryLoadStatus } from "./memory-store.js";
+import type { MemoryLoadStatus } from "./memory-store.js";
+import { memoryRecentMessages, type MemoryQueryInput } from "./memory-retrieval.js";
 
 /** A handle is created by Core from an admitted event, and exposes no source selector. */
 export interface StarcoreContextHandle {
@@ -68,6 +69,16 @@ function withGroupName<T extends { conversationId?: string; conversationType?: s
   return groupname ? { ...item, groupname } : item;
 }
 
+type ChannelInstructions = { system: string; person?: ConversationContextMessage };
+
+export function withChannelInstructions(messages: ConversationContextMessage[], instructions: ChannelInstructions) {
+  return [
+    { role: "system" as const, content: [instructions.system, ...messages.filter(item => item.role === "system").map(item => item.content)].join("\n") },
+    ...(instructions.person ? [instructions.person] : []),
+    ...messages.filter(item => item.role !== "system"),
+  ];
+}
+
 export class ContextService {
   readonly libraryDiagnostics = new LibraryDiagnostics();
   private readonly workers = new Set<Worker>();
@@ -84,8 +95,20 @@ export class ContextService {
     this.history = history;
   }
 
+  private withMemory(
+    base: ReturnType<typeof assembleLibraryContext>,
+    query: MemoryQueryInput,
+    budgetBytes: number,
+    signal?: AbortSignal,
+  ) {
+    return assembleAgentMemory(this.store["db"], base, query, budgetBytes, {
+      index: this.store.memoryIndex, sanitize: text => this.store.sanitizeEmbeddingText(text), signal,
+      privateTexts: this.store.memoryPrivateTexts(),
+    });
+  }
+
   /** Assembles unified global context for any non-QQ Starcore channel event. */
-  prepareForChannel(message: ChannelMessage): ContextSnapshot {
+  async prepareForChannel(message: ChannelMessage, instructions?: ChannelInstructions, signal?: AbortSignal): Promise<ContextSnapshot> {
     if (this.closed) throw new Error("CONTEXT_UNAVAILABLE");
     const library = this.store.library;
     const access = library.access;
@@ -124,9 +147,8 @@ export class ContextService {
       ...(currentSender ? { sender: currentSender } : {}),
       ...(currentName ? { senderName: currentName } : {}),
     };
-    const memoryPrepared = prepareMemoryForAgent(this.store["db"]);
     try {
-      const assembled = assembleLibraryContext(
+      const base = assembleLibraryContext(
         recent,
         entries,
         message.content,
@@ -136,12 +158,11 @@ export class ContextService {
         currentSender,
         currentName,
         triggerEnvironment,
-        memoryPrepared.xml,
       );
+      if (instructions) base.messages = withChannelInstructions(base.messages, instructions);
+      const assembled = await this.withMemory(base, { current: redactContextText(message.content, secrets) }, budgetBytes, signal);
       return {
         ...assembled,
-        selectedMemoryIds: memoryPrepared.selectedMemoryIds,
-        memoryStatus: memoryPrepared.loadStatus,
         persisted: false,
         budget: { maxMessages: library.settings().capacity, maxBytes: budgetBytes },
       };
@@ -154,7 +175,7 @@ export class ContextService {
   }
 
   /** The trusted caller binds channel/account/conversation once, before any model input. */
-  forQQ(input: ChannelMessage): StarcoreContextHandle {
+  forQQ(input: ChannelMessage, instructions?: ChannelInstructions): StarcoreContextHandle {
     const message = Object.freeze({ ...input });
     qqKeys(message);
     let snapshot: ContextSnapshot | undefined;
@@ -162,7 +183,10 @@ export class ContextService {
       observe: (signal?: AbortSignal) => this.execute(message, "observe", undefined, undefined, signal).then(() => {}),
       prepare: async (signal?: AbortSignal) => {
         try {
-          snapshot = (await this.execute(message, "prepare", undefined, undefined, signal)) as ContextSnapshot;
+          const { memoryQuery, ...base } = await this.execute(message, "prepare", undefined, undefined, signal) as
+            ReturnType<ConversationService["prepareQQContext"]>;
+          if (instructions) base.messages = withChannelInstructions(base.messages, instructions);
+          snapshot = { ...base, ...await this.withMemory(base, memoryQuery, base.budget.maxBytes, signal) };
           return snapshot;
         } catch (error) {
           if ((error instanceof ContextCapacityError || error instanceof LibraryCapacityError) && error.selection && this.store.library) {
@@ -262,9 +286,8 @@ export class ContextService {
             ),
             entries,
           );
-          const memoryPrepared = prepareMemoryForAgent(this.store["db"]);
           try {
-            const assembled = assembleLibraryContext(
+            const base = assembleLibraryContext(
               recent,
               entries,
               current,
@@ -274,13 +297,8 @@ export class ContextService {
               undefined,
               undefined,
               triggerEnvironment,
-              memoryPrepared.xml,
             );
-            return {
-              ...assembled,
-              selectedMemoryIds: memoryPrepared.selectedMemoryIds,
-              memoryStatus: memoryPrepared.loadStatus,
-            };
+            return this.withMemory(base, { current, recent: memoryRecentMessages(recent, id) }, budgetBytes, options.signal);
           } catch (error) {
             if (error instanceof LibraryCapacityError) {
               this.libraryDiagnostics.observe(access, id, "web", selection, budgetBytes)(error.bytes, error.message);
@@ -288,11 +306,14 @@ export class ContextService {
             throw error;
           }
         };
-        const snapshot = <T extends { selection?: ContextSelection }>(result: T) => ({
-          ...result,
-          persisted: false,
-          budget: { maxMessages: library.capacityForConversation(id), maxBytes: budgetBytes },
-        });
+        const snapshot = <T extends { selection?: ContextSelection }>(result: T | Promise<T>) => {
+          const finish = (value: T) => ({
+            ...value,
+            persisted: false,
+            budget: { maxMessages: library.capacityForConversation(id), maxBytes: budgetBytes },
+          });
+          return result instanceof Promise ? result.then(finish) : finish(result);
+        };
         if (graphEnabled) {
           return runWebContextFlow(
             options.flowDefinition ?? config.flowDefinition ?? builtInWebContextFlow(),
@@ -334,7 +355,7 @@ export class ContextService {
   ): Promise<unknown> {
     if (this.closed || signal?.aborted) throw new Error("CONTEXT_UNAVAILABLE");
     if (this.store.databasePath === ":memory:") {
-      return operation === "prepare" ? this.store.prepareQQContext(message) : this.store.recordQQ(message, reply, status);
+      return operation === "prepare" ? this.store.prepareQQContext(message, true) : this.store.recordQQ(message, reply, status);
     }
     if (this.workers.size >= 8) throw new Error("CONTEXT_UNAVAILABLE");
     const budgetBytes = this.store.library?.assemblyBudgetBytes();

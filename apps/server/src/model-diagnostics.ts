@@ -12,6 +12,14 @@ export interface ModelDiagnostic {
   retryAfterMs?: number;
 }
 
+export class ModelError extends Error {
+  readonly diagnostic: ModelDiagnostic;
+  constructor(readonly code: string, readonly status: number, diagnostic?: ModelDiagnostic) {
+    super(code);
+    this.diagnostic = diagnostic ?? { source: "stardust", category: code, code };
+  }
+}
+
 const maxErrorBytes = 16 * 1024;
 const maxText = 1024;
 const sensitiveHeader = /\b(?:authorization|proxy-authorization|cookie|set-cookie|www-authenticate|proxy-authenticate|headers|x-[a-z0-9-]*(?:auth|token|secret|api-key|signature|credential|session)[a-z0-9-]*)\b/i;
@@ -108,24 +116,35 @@ function statusCategory(status: number): string {
   return "UPSTREAM_ERROR";
 }
 
-async function readErrorBody(response: Response): Promise<string | undefined> {
+async function readErrorBody(response: Response, signal?: AbortSignal): Promise<string | undefined> {
   const type = (response.headers.get("content-type") ?? "").toLowerCase();
   if (type && !type.includes("json") && !type.startsWith("text/plain")) { await response.body?.cancel(); return undefined; }
   const reader = response.body?.getReader();
   if (!reader) return undefined;
   const chunks: Uint8Array[] = [];
   let size = 0;
-  for (;;) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    size += value.length;
-    if (size > maxErrorBytes) { await reader.cancel(); return undefined; }
-    chunks.push(value);
+  let ended = false;
+  const cancel = () => { void reader.cancel().catch(() => {}); };
+  signal?.addEventListener("abort", cancel, { once: true });
+  if (signal?.aborted) cancel();
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      signal?.throwIfAborted();
+      if (done) { ended = true; break; }
+      size += value.length;
+      if (size > maxErrorBytes) return undefined;
+      chunks.push(value);
+    }
+    return Buffer.concat(chunks).toString("utf8");
+  } finally {
+    signal?.removeEventListener("abort", cancel);
+    if (!ended) cancel();
+    reader.releaseLock();
   }
-  return Buffer.concat(chunks).toString("utf8");
 }
 
-export async function upstreamDiagnostic(response: Response, endpoint: string, secrets: string[], prompt: string): Promise<ModelDiagnostic> {
+export async function upstreamDiagnostic(response: Response, endpoint: string, secrets: string[], prompt: string, signal?: AbortSignal): Promise<ModelDiagnostic> {
   const category = statusCategory(response.status);
   const diagnostic: ModelDiagnostic = { source: "upstream", category, status: response.status, target: safeTarget(endpoint, secrets, prompt) };
   const retryAfter=response.headers.get("retry-after")?.trim();
@@ -137,7 +156,7 @@ export async function upstreamDiagnostic(response: Response, endpoint: string, s
   }
   diagnostic.requestId = safeIdentifier(response.headers.get("x-request-id") ?? response.headers.get("request-id"), secrets, prompt);
   let raw: string | undefined;
-  try { raw = await readErrorBody(response); } catch { raw = undefined; }
+  try { raw = await readErrorBody(response, signal); } catch { raw = undefined; }
   if (raw) {
     try {
       const parsed: unknown = JSON.parse(raw);

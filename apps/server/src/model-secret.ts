@@ -4,9 +4,10 @@ import { isAbsolute, join } from "node:path";
 import { parseEnv } from "node:util";
 import { projectConfigRoot, createEnvLoader } from "./env.js";
 
-const keyName = "STARDUST_MODEL_API_KEY";
+const keyNames = { chat: "STARDUST_MODEL_API_KEY", embedding: "STARDUST_EMBEDDING_API_KEY" } as const;
+type ModelCapability = keyof typeof keyNames;
 
-function encoded(value: string): string {
+function encoded(value: string, keyName: string): string {
   if (value.length > 4096 || /[^\x21-\x7e]/.test(value)) throw new Error("INVALID_KEY");
   for (const candidate of [value, `'${value}'`, `"${value}"`]) {
     if (parseEnv(`${keyName}=${candidate}`)[keyName] === value) return candidate;
@@ -15,8 +16,8 @@ function encoded(value: string): string {
 }
 
 // Replace only the selected variable, preserving other definitions and comments, including multiline values.
-function replaceKey(source: string, value: string): string {
-  const replacement = value ? encoded(value) : "";
+function replaceKey(source: string, value: string, keyName: string): string {
+  const replacement = value ? encoded(value, keyName) : "";
   const lines = source.match(/[^\r\n]*(?:\r\n|\n|\r|$)/g)?.filter(Boolean) ?? [];
   const eol = source.includes("\r\n") ? "\r\n" : "\n";
   const output: string[] = [];
@@ -70,16 +71,18 @@ function replaceKey(source: string, value: string): string {
 export function createSecretStore(root: string = projectConfigRoot, processEnv: NodeJS.ProcessEnv = process.env) {
   if (!isAbsolute(root)) throw new Error("INVALID_ROOT");
   const path = join(root, ".env");
-  function getKey(): { key: string; fileKey: string; source: "process" | "file" | "none"; fileConfigured: boolean } {
+  function getKey(capability: ModelCapability = "chat"): { key: string; fileKey: string; source: "process" | "file" | "none"; fileConfigured: boolean } {
+    const keyName = keyNames[capability];
     const values = createEnvLoader(root).loadCoreEnv();
     const fileKey = values[keyName] ?? values[`\uFEFF${keyName}`] ?? "";
     const fromProcess = processEnv[keyName];
     const key = fromProcess ?? fileKey;
     return { key, fileKey, source: fromProcess !== undefined ? "process" : fileKey ? "file" : "none", fileConfigured: Boolean(fileKey) };
   }
-  function saveKey(value: string): void {
+  function saveKey(value: string, capability: ModelCapability = "chat"): void {
+    const keyName = keyNames[capability];
     if (typeof value !== "string") throw new Error("INVALID_KEY");
-    if (value) encoded(value);
+    if (value) encoded(value, keyName);
     let source: string;
     try { source = fs.readFileSync(path, "utf8"); }
     catch (error) {
@@ -87,7 +90,7 @@ export function createSecretStore(root: string = projectConfigRoot, processEnv: 
       else throw new Error("SECRET_SAVE_FAILED");
     }
     let result: string;
-    try { result = replaceKey(source, value); }
+    try { result = replaceKey(source, value, keyName); }
     catch (error) { if (error instanceof Error && error.message === "INVALID_KEY") throw error; throw new Error("SECRET_SAVE_FAILED"); }
     if (result === source) return;
     const temporary = join(root, `.env.model.${randomUUID()}.tmp`);
@@ -103,6 +106,6 @@ export function createSecretStore(root: string = projectConfigRoot, processEnv: 
       if (created) { try { fs.unlinkSync(temporary); } catch {} }
     }
   }
-  function validateKey(value: string): void { if (value) encoded(value); }
+  function validateKey(value: string, capability: ModelCapability = "chat"): void { if (value) encoded(value, keyNames[capability]); }
   return { getKey, saveKey, validateKey };
 }

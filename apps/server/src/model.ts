@@ -1,19 +1,15 @@
-import { createConfigStore, ConfigValidationError, type StardustConfig } from "./config.js";
+import { createConfigStore, ConfigValidationError, type EmbeddingSettings, type StardustConfig } from "./config.js";
 import { createSecretStore } from "./model-secret.js";
-import { compressionDiagnostic, networkDiagnostic, safeTarget, upstreamDiagnostic, type ModelDiagnostic } from "./model-diagnostics.js";
+import { compressionDiagnostic, ModelError, networkDiagnostic, safeTarget, upstreamDiagnostic, type ModelDiagnostic } from "./model-diagnostics.js";
+import { canonicalEmbeddingBaseUrl, embeddingTarget, redactEmbeddingText, requestEmbeddings, type EmbeddingProfile, type EmbeddingResult } from "./model-embedding.js";
 import { collectModelStream, collectModelTurn } from "./model-stream.js";
 import { randomUUID } from "node:crypto";
 import { logger, type LogService } from "./logger.js";
 import { classifyModel, type ModelCategory } from "./model-classification.js";
 import type { ConversationContextMessage } from "./conversation-context.js";
 
-export class ModelError extends Error {
-  readonly diagnostic: ModelDiagnostic;
-  constructor(readonly code: string, readonly status: number, diagnostic?: ModelDiagnostic) {
-    super(code);
-    this.diagnostic = diagnostic ?? { source: "stardust", category: code, code };
-  }
-}
+export { ModelError } from "./model-diagnostics.js";
+export type { EmbeddingProfile, EmbeddingResult } from "./model-embedding.js";
 const compressionErrors = new WeakSet<ModelError>();
 const validatedCompressionModels = new WeakMap<object,string>();
 export function compressionFailureDiagnostic(error: unknown): ModelDiagnostic | undefined {
@@ -25,6 +21,19 @@ export type ToolCall = { id: string; name: string; arguments: string };
 export type ModelTurnMessage = { role: "system" | "user" | "assistant" | "tool"; content: string | null; tool_call_id?: string; tool_calls?: { id: string; type: "function"; function: { name: string; arguments: string } }[] };
 const maxMessage = 32 * 1024;
 const maxResponse = 1024 * 1024;
+
+function parseKeyChange(data: Record<string, unknown>, store: ReturnType<typeof createSecretStore>, capability: "chat" | "embedding") {
+  const action = data.keyAction;
+  if (action !== "keep" && action !== "set" && action !== "clear") throw new ModelError("INVALID_INPUT", 400);
+  if (action === "set" ? typeof data.apiKey !== "string" || !data.apiKey : data.apiKey !== undefined) throw new ModelError("INVALID_INPUT", 400);
+  const key = action === "set" ? data.apiKey as string : "";
+  try { store.validateKey(key, capability); } catch { throw new ModelError("INVALID_INPUT", 400); }
+  return { action, key };
+}
+
+function invalidConfig(error: ConfigValidationError): ModelError {
+  return new ModelError("INVALID_INPUT", 400, { source: "stardust", category: "INVALID_INPUT", code: "INVALID_INPUT", message: error.message });
+}
 
 export class ModelService {
   constructor(
@@ -45,31 +54,130 @@ export class ModelService {
     if (!input || typeof input !== "object" || Array.isArray(input)) throw new ModelError("INVALID_INPUT", 400);
     const data = input as Record<string, unknown>;
     if (Object.keys(data).some((key) => !["baseUrl", "modelId", "timeoutMs", "stream", "keyAction", "apiKey"].includes(key))) throw new ModelError("INVALID_INPUT", 400);
-    if (typeof data.baseUrl !== "string" || typeof data.modelId !== "string" || typeof data.timeoutMs !== "number" || !["keep", "set", "clear"].includes(data.keyAction as string)) throw new ModelError("INVALID_INPUT", 400);
-    if (data.keyAction === "set" && (typeof data.apiKey !== "string" || !data.apiKey || data.apiKey.length > 4096 || /[^\x21-\x7e]/.test(data.apiKey))) throw new ModelError("INVALID_INPUT", 400);
-    if (data.keyAction !== "set" && data.apiKey !== undefined) throw new ModelError("INVALID_INPUT", 400);
+    if (typeof data.baseUrl !== "string" || typeof data.modelId !== "string" || typeof data.timeoutMs !== "number") throw new ModelError("INVALID_INPUT", 400);
+    const { action, key: newKey } = parseKeyChange(data, this.secrets, "chat");
     if (data.stream !== undefined && typeof data.stream !== "boolean") throw new ModelError("INVALID_INPUT", 400);
     const current = this.store.loadConfig();
     const model: ModelSettings = { baseUrl: data.baseUrl.trim(), modelId: data.modelId.trim(), timeoutMs: data.timeoutMs, stream: data.stream === undefined ? current.model.stream : data.stream as boolean };
     const { key: active, fileKey } = this.secrets.getKey();
-    const newKey = data.keyAction === "set" ? data.apiKey as string : "";
     if ([active, fileKey, newKey].some((key) => key && (model.baseUrl.includes(key) || model.modelId.includes(key)))) throw new ModelError("INVALID_INPUT", 400);
-    try { this.secrets.validateKey(newKey); } catch { throw new ModelError("INVALID_INPUT", 400); }
     try {
       // Config schema validates all fields before either file is changed.
       this.store.validateConfig({ ...current, model });
     } catch (error) {
-      if (error instanceof ConfigValidationError) throw new ModelError("INVALID_INPUT", 400, { source: "stardust", category: "INVALID_INPUT", code: "INVALID_INPUT", message: error.message });
+      if (error instanceof ConfigValidationError) throw invalidConfig(error);
       throw error;
     }
     try {
       this.store.saveConfig({ ...current, model });
-      if (data.keyAction !== "keep") this.secrets.saveKey(data.keyAction === "set" ? newKey : "");
+      if (action !== "keep") this.secrets.saveKey(newKey);
     } catch {
       this.logs.write("ERROR", "model", "模型配置保存失败；部分修改可能已写入。");
       throw new ModelError("SAVE_FAILED", 500, { source: "stardust", category: "SAVE_FAILED", code: "SAVE_FAILED", message: "保存失败，部分修改可能已写入，请重新加载后检查。" });
     }
     return this.getConfig();
+  }
+
+  private embeddingKeys() {
+    const chat = this.secrets.getKey();
+    const embedding = this.secrets.getKey("embedding");
+    return { chat, embedding, all: [chat.key, chat.fileKey, embedding.key, embedding.fileKey] };
+  }
+
+  getEmbeddingProfile(): EmbeddingProfile | undefined {
+    const target = embeddingTarget(this.store.loadConfig());
+    return target.authorized ? target.profile : undefined;
+  }
+
+  sanitizeEmbeddingText(text: string): string {
+    return redactEmbeddingText(text, this.embeddingKeys().all);
+  }
+
+  getEmbeddingConfig() {
+    const config = this.store.loadConfig();
+    const target = embeddingTarget(config);
+    const { chat, embedding, all } = this.embeddingKeys();
+    const credential = target.settings.providerId === "shared" ? chat : embedding;
+    const redact = (value: string) => all.filter(Boolean).reduce((text, key) => text.replaceAll(key, "[REDACTED]"), value);
+    const { enabled, providerId, baseUrl, modelId, timeoutMs, batchSize, dimensions } = target.settings;
+    return {
+      enabled, providerId, baseUrl: redact(baseUrl), sharedBaseUrl: redact(canonicalEmbeddingBaseUrl(config.model.baseUrl)),
+      modelId: redact(modelId), timeoutMs, batchSize, dimensions,
+      state: !target.configured ? "not_configured" : target.authorized ? "enabled" : enabled ? "authorization_required" : "disabled",
+      keyConfigured: Boolean(credential.key), fileKeyConfigured: credential.fileConfigured, processOverride: credential.source === "process",
+      customKeyConfigured: Boolean(embedding.key), customFileKeyConfigured: embedding.fileConfigured, customProcessOverride: embedding.source === "process",
+    };
+  }
+
+  saveEmbeddingConfig(input: unknown) {
+    if (!input || typeof input !== "object" || Array.isArray(input)) throw new ModelError("INVALID_INPUT", 400);
+    const data = input as Record<string, unknown>;
+    if (Object.keys(data).some(key => !["enabled", "providerId", "baseUrl", "sharedBaseUrl", "modelId", "timeoutMs", "batchSize", "dimensions", "keyAction", "apiKey"].includes(key))) throw new ModelError("INVALID_INPUT", 400);
+    if (typeof data.enabled !== "boolean" || typeof data.baseUrl !== "string" || typeof data.modelId !== "string" ||
+        (data.providerId !== "shared" && data.providerId !== "custom") || typeof data.timeoutMs !== "number" ||
+        typeof data.batchSize !== "number" || (data.dimensions !== null && typeof data.dimensions !== "number") ||
+        (data.sharedBaseUrl !== undefined && typeof data.sharedBaseUrl !== "string")) throw new ModelError("INVALID_INPUT", 400);
+    const { action, key } = parseKeyChange(data, this.secrets, "embedding");
+    if (data.providerId === "shared" && action !== "keep") throw new ModelError("INVALID_INPUT", 400);
+    const current = this.store.loadConfig();
+    const keys = this.embeddingKeys();
+    const currentSharedBaseUrl = canonicalEmbeddingBaseUrl(current.model.baseUrl);
+    const settings: EmbeddingSettings = {
+      enabled: data.enabled, providerId: data.providerId, modelId: data.modelId.trim(),
+      baseUrl: data.providerId === "shared" ? current.embedding?.baseUrl ?? "" : data.baseUrl.trim(),
+      timeoutMs: data.timeoutMs, batchSize: data.batchSize, dimensions: data.dimensions,
+      authorizedBaseUrl: "",
+    };
+    const effectiveUrl = data.providerId === "shared" ? currentSharedBaseUrl : settings.baseUrl;
+    if ([...keys.all, key].some(secret => secret && [settings.baseUrl, settings.modelId, effectiveUrl].some(value => value.includes(secret)))) throw new ModelError("INVALID_INPUT", 400);
+    try { this.store.validateConfig({ ...current, embedding: settings }); }
+    catch (error) { if (error instanceof ConfigValidationError) throw invalidConfig(error); throw error; }
+    if (settings.enabled && (!effectiveUrl || !settings.modelId)) throw new ModelError("NOT_CONFIGURED", 400);
+    if (settings.enabled && settings.providerId === "shared" && data.sharedBaseUrl !== undefined && data.sharedBaseUrl !== currentSharedBaseUrl) throw new ModelError("EMBEDDING_CONFIG_CHANGED", 409);
+    const previousCustomUrl = canonicalEmbeddingBaseUrl(current.embedding?.baseUrl ?? "");
+    if (settings.providerId === "custom" && previousCustomUrl && canonicalEmbeddingBaseUrl(settings.baseUrl) !== previousCustomUrl &&
+        keys.embedding.fileConfigured && keys.embedding.source !== "process" && action === "keep") throw new ModelError("EMBEDDING_KEY_ACTION_REQUIRED", 400);
+    settings.authorizedBaseUrl = settings.enabled ? canonicalEmbeddingBaseUrl(effectiveUrl) : "";
+    try {
+      if (action !== "keep") {
+        // An interrupted two-file update leaves private Embedding dispatch disabled.
+        this.store.saveConfig({ ...current, embedding: { ...settings, baseUrl: "", enabled: false, authorizedBaseUrl: "" } });
+        this.secrets.saveKey(key, "embedding");
+      }
+      this.store.saveConfig({ ...current, embedding: settings });
+    } catch {
+      this.logs.write("ERROR", "model", "Embedding 配置保存失败，部分修改可能已写入。");
+      throw new ModelError("SAVE_FAILED", 500, { source: "stardust", category: "SAVE_FAILED", code: "SAVE_FAILED", message: "保存失败，部分修改可能已写入，请重新加载后检查。" });
+    }
+    return this.getEmbeddingConfig();
+  }
+
+  embed(input: string | readonly string[], cancellation?: AbortSignal, expectedIdentity?: string): Promise<EmbeddingResult> {
+    return this.runEmbedding(input, cancellation, expectedIdentity, false);
+  }
+
+  async testEmbeddingConnection(cancellation?: AbortSignal) {
+    const result = await this.runEmbedding("Stardust embedding connection check.", cancellation, undefined, true);
+    return { ok: true, capability: "available", dimensions: result.dimensions, durationMs: result.durationMs };
+  }
+
+  private async runEmbedding(input: string | readonly string[], cancellation: AbortSignal | undefined, expectedIdentity: string | undefined, connectionTest: boolean): Promise<EmbeddingResult> {
+    const target = embeddingTarget(this.store.loadConfig());
+    if (!target.configured || (!connectionTest && !target.authorized)) throw new ModelError("NOT_CONFIGURED", 400);
+    if (expectedIdentity !== undefined && expectedIdentity !== target.profile.identity) throw new ModelError("EMBEDDING_CONFIG_CHANGED", 409);
+    const { chat, embedding, all } = this.embeddingKeys();
+    if (all.some(secret => secret && (target.endpoint.includes(secret) || target.profile.modelId.includes(secret)))) throw new ModelError("INVALID_INPUT", 400);
+    const credential = target.profile.providerId === "shared" ? chat : embedding;
+    const inputCount = typeof input === "string" ? 1 : Array.isArray(input) ? input.length : 0;
+    const stage = connectionTest ? "embedding-test" : "embedding";
+    try {
+      const result = await requestEmbeddings(this.request, target.endpoint, target.profile, credential.key, all, input, cancellation, connectionTest);
+      this.logs.write("INFO", "model", "Embedding 请求完成。", { stage, inputCount, dimensions: result.dimensions, durationMs: result.durationMs });
+      return result;
+    } catch (error) {
+      if (error instanceof ModelError) this.logs.write("WARN", "model", "Embedding 请求未完成。", { stage, inputCount, code: error.code, durationMs: error.diagnostic.durationMs, status: error.diagnostic.status });
+      throw error;
+    }
   }
 
   async listModels(cancellation?: AbortSignal): Promise<{ models: string[]; categories: Record<string, ModelCategory> }> {

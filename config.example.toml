@@ -15,3 +15,13 @@ baseUrl = ""
 modelId = ""
 timeoutMs = 30000
 stream = false
+
+[embedding]
+enabled = false
+providerId = "shared"
+baseUrl = ""
+modelId = ""
+timeoutMs = 3000
+batchSize = 16
+# dimensions = 1536 # 仅在服务支持指定维度时使用。
+authorizedBaseUrl = "" # 由模型服务的 Embedding 配置保存授权地址；留空时只允许示例测试。

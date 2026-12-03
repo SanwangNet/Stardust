@@ -2,7 +2,7 @@ import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import type { ConversationContextMessage } from "./conversation-context.js";
 import type { ContextModelObserver } from "./context-observability.js";
 
-type QQProductionContext = { deliver:ChannelDeliver; personContext?:ConversationContextMessage; contextMessages?:ConversationContextMessage[];
+type QQProductionContext = { deliver:ChannelDeliver; contextMessages:ConversationContextMessage[];
   searchHistory?: (input:unknown,signal:AbortSignal)=>Promise<unknown>; modelObserver?:ContextModelObserver };
 import type { AgentCore } from "./agent-core.js";
 import type { ChannelMessage, ChannelDeliver } from "./channel.js";
@@ -73,8 +73,8 @@ export class QQToolRuns {
     }
     const owner = `qq:${randomUUID()}`;
     const source = { starcoreId: "qq-bot", channelId: "qq-bot", conversationId: this.ref(scope, message.conversationId) };
-    const contextMessages=production?.contextMessages ?? [{ role: "user" as const, content: message.content }];
-    const id = this.runs.start(owner, message.content, [{ role: "system", content: [core.instructions("qq-bot"),...contextMessages.filter(item=>item.role==="system").map(item=>item.content)].join("\n") }, ...(production?.personContext ? [production.personContext] : []), ...contextMessages.filter(item=>item.role!=="system")], {
+    const contextMessages = production?.contextMessages ?? [{ role: "system" as const, content: core.instructions("qq-bot") }, { role: "user" as const, content: message.content }];
+    const id = this.runs.start(owner, message.content, contextMessages, {
       searchHistory: (input, signal) => production?.searchHistory ? production.searchHistory(input,signal) : historySource && this.searchHistory ? this.searchHistory(historySource, input, signal) : Promise.reject(new Error("HISTORY_SOURCE_UNAVAILABLE")), scopedHistory: true, activity: () => {},
       allowTool: name => name === "search_history" ? historyAllowed() : allow(name) && !!tools.get(name) && snapshot.isEligible(tools.get(name)!.id),
       targetRef: message.targetRef ?? "",

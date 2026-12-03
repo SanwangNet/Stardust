@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
-import type { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync, SQLInputValue, SQLOutputValue } from "node:sqlite";
 import { contextAlias, redactContextText } from "./context-common.js";
 import { ContextLibraryAccess } from "./context-library-access.js";
 import { ELIGIBLE_CONTEXT_RECORD_SQL } from "./context-lifecycle.js";
 import { contextConversationId, escapeContextXml } from "./context-xml.js";
 import { logger, type LogService } from "./logger.js";
+import { memoryLexemes, memoryLexicalScore } from "./memory-lexical.js";
 import { compressionFailureDiagnostic } from "./model.js";
 import {
   MemoryPlanValidationError,
@@ -20,6 +21,7 @@ import {
 } from "./memory-plan.js";
 import {
   MEMORY_SETTINGS_KEY,
+  VALID_MEMORY_ENTRY_SQL,
   collectPlatformSecrets,
   correctMemoryEntryByUser,
   entryHasValidEvidence,
@@ -62,16 +64,41 @@ type CycleSnapshot = {
   retryAfter?: number;
   manualConsolidationDone?: boolean;
   failedPersonIds?: string[];
+  overviewCoverage?: { memories: number; totalMemories: number; impressions: number; totalImpressions: number };
 };
 
 const MAX_TIMER_MS = 2_147_483_647;
 const MAX_BATCH_MESSAGES = 60;
+const MAX_REFLECTION_CANDIDATES = 120;
+const MAX_CONTEXT_CONVERSATIONS = 24;
+const REFLECTION_SCAN_PAGE_SIZE = 256;
 const MAX_DIAGNOSTIC_PROMPT_BYTES = 32_768;
 const MAX_DIAGNOSTIC_INPUT_BYTES = 204_800;
 const MAX_DIAGNOSTIC_OUTPUT_BYTES = 65_536;
 
 const attr = (name: string, value: string | undefined | null) =>
   value ? ` ${name}="${escapeContextXml(value, true)}"` : "";
+
+const bytes = (text: string) => Buffer.byteLength(text, "utf8");
+const HISTORY_COLUMNS = `SELECT m.id, m.sequence, m.conversation_id AS conversationId, m.role, m.content,
+    m.created_at AS createdAt, c.channel_id AS channelId, p.conversation_type AS conversationType,
+    p.author_kind AS authorKind, p.account_key AS accountKey, p.sender_key AS senderKey, p.space_key AS spaceKey,
+    (SELECT name FROM context_message_names WHERE message_id = m.id) AS observedName
+  FROM messages m JOIN conversations c ON c.id = m.conversation_id
+  JOIN message_provenance p ON p.message_id = m.id`;
+
+function factText(content: string): string {
+  return content.replace(/\[\[person:[^\]]+\]\]/g, " ");
+}
+
+function protectionText(content: string): string {
+  return factText(content).normalize("NFKC").toLowerCase()
+    .replace(/[^\p{L}\p{N}]/gu, "");
+}
+
+function derivedMemoryRefs(content: string, register: (personId: string) => string): void {
+  for (const match of content.matchAll(/\[\[person:([^\]\[]+)\]\]/g)) register(match[1]!);
+}
 
 function clipUtf8(text: string, maxBytes: number): { text: string; clipped: boolean } {
   const buf = Buffer.from(text, "utf8");
@@ -399,7 +426,12 @@ export class MemoryCoordinator {
       .get();
     if (!state || state.nextAt === null || state.nextAt === undefined) return;
     const nextAt = Number(state.nextAt);
-    const delay = Math.max(0, Math.min(nextAt - this.now(), MAX_TIMER_MS));
+    const untilDue = nextAt - this.now();
+    const available = cfg.modelId && this.callModel && this.providerReady();
+    const hasOpenCycle = this.db.prepare("SELECT 1 FROM memory_cycles WHERE status IN ('pending','processing') LIMIT 1").get();
+    const service = this.db.prepare("SELECT service_state AS state, service_retry_at AS retryAt FROM memory_state WHERE id=1").get();
+    const blocked = !available || hasOpenCycle || (service?.state !== "idle" && Number(service?.retryAt ?? Infinity) > this.now());
+    const delay = Math.min(untilDue > 0 ? untilDue : blocked ? 60_000 : 0, MAX_TIMER_MS);
     this.scheduleTimer = setTimeout(() => {
       this.scheduleTimer = undefined;
       if (!this.active) return;
@@ -451,17 +483,31 @@ export class MemoryCoordinator {
     }
   }
 
-  private countActiveValidEntries(): number {
-    const rows = this.db
-      .prepare("SELECT id, version, source_count AS sourceCount FROM memory_entries WHERE status='active'")
-      .all();
-    let count = 0;
-    for (const row of rows) {
-      if (entryHasValidEvidence(this.db, String(row.id), Number(row.version), Number(row.sourceCount))) {
-        count++;
-      }
+  /** Scan queries must end in a deterministic ORDER BY with a unique tie-breaker. */
+  private *orderedRows(sql: string, ...parameters: SQLInputValue[]): Generator<Record<string, SQLOutputValue>> {
+    const statement = this.db.prepare(sql);
+    if (typeof statement.iterate === "function") {
+      yield* statement.iterate(...parameters);
+      return;
     }
-    return count;
+
+    // Node 22.12 has all() but not iterate(). Keep every page on the same SQLite snapshot.
+    const page = this.db.prepare(sql + " LIMIT ? OFFSET ?");
+    this.db.exec("SAVEPOINT memory_reflection_scan");
+    try {
+      for (let offset = 0; ; offset += REFLECTION_SCAN_PAGE_SIZE) {
+        const rows = page.all(...parameters, REFLECTION_SCAN_PAGE_SIZE, offset);
+        yield* rows;
+        if (rows.length < REFLECTION_SCAN_PAGE_SIZE) return;
+      }
+    } finally {
+      this.db.exec("RELEASE memory_reflection_scan");
+    }
+  }
+
+  private countActiveValidEntries(): number {
+    const row = this.db.prepare(`SELECT count(*) AS total FROM memory_entries e WHERE ${VALID_MEMORY_ENTRY_SQL}`).get();
+    return Number(row?.total ?? 0);
   }
 
   private cleanZeroMemoryImpressions(cycleId: string, nowIso: string): void {
@@ -469,7 +515,9 @@ export class MemoryCoordinator {
       .prepare(
         `SELECT imp.person_id AS personId
          FROM memory_person_impressions imp
-         WHERE (imp.status != 'empty' OR imp.needs_refresh = 1)`,
+         JOIN people p ON p.id=imp.person_id
+         WHERE imp.needs_refresh=1 OR imp.status='stale' OR
+           (p.merged_into_id IS NOT NULL AND imp.status!='invalid')`,
       )
       .all();
     for (const row of rows) {
@@ -482,8 +530,10 @@ export class MemoryCoordinator {
         this.db.prepare("DELETE FROM memory_impression_entries WHERE person_id=?").run(pid);
         continue;
       }
-      const activeMems = this.activeEntriesForPerson(pid);
-      if (activeMems.length === 0) {
+      const memories = this.activeEntriesForPerson(pid);
+      const noActiveMemory = memories.next().done;
+      memories.return(undefined);
+      if (noActiveMemory) {
         this.db
           .prepare("UPDATE memory_person_impressions SET content='', status='empty', needs_refresh=0, cycle_id=?, updated_at=? WHERE person_id=?")
           .run(cycleId, nowIso, pid);
@@ -492,332 +542,382 @@ export class MemoryCoordinator {
     }
   }
 
-  private activeEntriesForPerson(personId: string): Array<{ id: string; version: number; content: string }> {
-    const rows = this.db
-      .prepare(
-        `SELECT e.id, e.version, e.content, e.source_count AS sourceCount
+  private *activeEntriesForPerson(personId: string): Generator<{ id: string; version: number; content: string }> {
+    const rows = this.orderedRows(
+        `SELECT e.id, e.version, e.content
          FROM memory_entries e
          JOIN memory_entry_people mep ON mep.entry_id = e.id AND mep.version = e.version
-         WHERE e.status = 'active' AND mep.person_id = ?
-         ORDER BY e.created_at ASC, e.id ASC`,
-      )
-      .all(personId);
-    return rows
-      .filter(r => entryHasValidEvidence(this.db, String(r.id), Number(r.version), Number(r.sourceCount)))
-      .map(r => ({ id: String(r.id), version: Number(r.version), content: String(r.content) }));
+         WHERE ${VALID_MEMORY_ENTRY_SQL} AND mep.person_id = ?
+         ORDER BY e.origin='user_corrected' DESC, e.updated_at DESC, e.id ASC`,
+        personId,
+    );
+    for (const row of rows) {
+      yield { id: String(row.id), version: Number(row.version), content: String(row.content) };
+    }
   }
 
   private findNextPersonNeedingImpression(excludedIds: ReadonlySet<string>): string | null {
-    const candidates = this.db
-      .prepare(
+    const candidates = this.orderedRows(
         `SELECT DISTINCT p.id AS personId
          FROM people p
+         LEFT JOIN memory_person_impressions imp ON imp.person_id=p.id
          WHERE p.merged_into_id IS NULL AND (
-           EXISTS (
-             SELECT 1 FROM memory_person_impressions imp
-             WHERE imp.person_id = p.id AND (imp.needs_refresh = 1 OR imp.status = 'stale')
-           )
-           OR EXISTS (
+           imp.needs_refresh=1 OR imp.status='stale' OR (imp.person_id IS NULL AND EXISTS (
              SELECT 1 FROM memory_entry_people mep
              JOIN memory_entries e ON e.id = mep.entry_id AND e.version = mep.version
              WHERE e.status = 'active' AND mep.person_id = p.id
-           )
+           ))
          )
          ORDER BY p.id ASC`,
-      )
-      .all();
+    );
 
     for (const row of candidates) {
       const pid = String(row.personId);
       if (excludedIds.has(pid)) continue;
-      const activeMems = this.activeEntriesForPerson(pid);
-      if (!activeMems.length) continue;
-      const impRow = this.db
-        .prepare("SELECT status, needs_refresh AS needsRefresh FROM memory_person_impressions WHERE person_id=?")
-        .get(pid);
-      if (!impRow) return pid;
-      if (Number(impRow.needsRefresh) === 1 || impRow.status === "stale") return pid;
-      if (impRow.status === "empty") continue;
-      if (!isPersonImpressionValid(this.db, pid)) return pid;
+      const active = this.activeEntriesForPerson(pid);
+      const hasActiveMemory = !active.next().done;
+      active.return(undefined);
+      if (hasActiveMemory) return pid;
     }
     return null;
   }
 
-  private overviewNeedsRefresh(): boolean {
-    const state = this.db.prepare("SELECT revision FROM memory_state WHERE id=1").get();
-    const rev = Number(state?.revision ?? 0);
-    const activeCount = this.countActiveValidEntries();
+  private overviewNeedsRefresh(activeCount: number, revision = this.currentRevision()): boolean {
     const ov = this.db
       .prepare("SELECT status, based_on_revision AS basedRev FROM memory_overview WHERE id=1")
       .get();
     if (activeCount === 0) {
-      return ov?.status !== "empty" || Number(ov?.basedRev ?? 0) !== rev;
+      return ov?.status !== "empty" || Number(ov?.basedRev ?? 0) !== revision;
     }
-    return !ov || ov.status !== "active" || Number(ov.basedRev) !== rev;
+    return !ov || ov.status !== "active" || Number(ov.basedRev) !== revision;
   }
 
-  private selectHistoryBatch(afterSequence: number, upToSequence: number, maxHistoryBytes: number) {
+  private selectHistoryBatch(afterSequence: number, upToSequence: number) {
     if (afterSequence >= upToSequence) return [];
-    const rows = this.db
-      .prepare(
-        `SELECT m.id, m.sequence, m.conversation_id AS conversationId, m.role, m.content, m.created_at AS createdAt,
-                c.channel_id AS channelId, c.title AS conversationTitle,
-                p.conversation_type AS conversationType, p.author_kind AS authorKind,
-                p.account_key AS accountKey, p.sender_key AS senderKey, p.space_key AS spaceKey,
-                (SELECT name FROM context_message_names WHERE message_id = m.id) AS observedName
-         FROM messages m
-         JOIN conversations c ON c.id = m.conversation_id
-         JOIN message_provenance p ON p.message_id = m.id
-         WHERE m.sequence > ? AND m.sequence <= ? AND ${ELIGIBLE_CONTEXT_RECORD_SQL}
-         ORDER BY m.sequence ASC
-         LIMIT ?`,
-      )
-      .all(afterSequence, upToSequence, MAX_BATCH_MESSAGES);
+    return this.db.prepare(
+      HISTORY_COLUMNS + " WHERE m.sequence > ? AND m.sequence <= ? AND " + ELIGIBLE_CONTEXT_RECORD_SQL +
+      " ORDER BY m.sequence ASC LIMIT ?",
+    ).all(afterSequence, upToSequence, MAX_BATCH_MESSAGES);
+  }
 
-    const selected: typeof rows = [];
-    let usedBytes = 0;
-    for (const row of rows) {
-      const textBytes = Buffer.byteLength(String(row.content), "utf8") + 180;
-      if (selected.length > 0 && usedBytes + textBytes > maxHistoryBytes) break;
-      selected.push(row);
-      usedBytes += textBytes;
-    }
-    return selected;
+  private currentRevision(): number {
+    return Number(this.db.prepare("SELECT revision FROM memory_state WHERE id=1").get()?.revision ?? 0);
   }
 
   private buildSynthesisInput(
-    batchRows: ReturnType<MemoryCoordinator["selectHistoryBatch"]>,
-    inputBudgetBytes: number,
-  ): {
-    xml: string;
-    sources: MemoryBatchSource[];
-    existingItems: MemoryExistingItem[];
-    personIdByRef: Map<string, string>;
-    privateTexts: string[];
-  } {
+    candidateRows: ReturnType<MemoryCoordinator["selectHistoryBatch"]>,
+    cfg: MemorySettings,
+  ) {
+    const revision = this.currentRevision();
     const secrets = collectPlatformSecrets(this.db);
     const access = new ContextLibraryAccess(this.db);
     const personIdByRef = new Map<string, string>();
-    const knownPersonIds = new Set<string>();
+    const known = new Set<string>();
     const privateTexts: string[] = [];
-
-    const registerPerson = (personId: string): string => {
-      const ref = memoryPersonRef(personId);
-      personIdByRef.set(ref, personId);
-      knownPersonIds.add(personId);
-      return ref;
+    const sources: MemoryBatchSource[] = [];
+    const batchRows: typeof candidateRows = [];
+    const conversations = new Set<string>();
+    const batchPeople = new Set<string>();
+    const historyTopics = new Set<string>();
+    const sections = {
+      opening: "<memory-reflection>",
+      history: "<new-history></new-history>",
+      short: "<short-term-context></short-term-context>",
+      long: "<long-term-context></long-term-context>",
+      existing: "<existing-memories></existing-memories>",
+      people: "<known-people></known-people>",
+      closing: "</memory-reflection>",
     };
+    const fixedBytes = bytes(Object.values(sections).join(""));
+    let remaining = cfg.inputBudgetBytes - fixedBytes;
+    const name = (pid: string) => resolvePersonDisplayName(this.db, pid, secrets);
+    const personXml = (pid: string) => '<person' + attr("ref", memoryPersonRef(pid)) + attr("name", name(pid)) +
+      attr("status", String(this.db.prepare("SELECT status FROM people WHERE id=?").get(pid)?.status ?? "provisional")) + "/>";
 
-    const existingEntriesRaw = this.db
-      .prepare(
-        `SELECT id, version, content, origin, user_corrected_sequence AS userCorrectedSequence,
-                source_count AS sourceCount, updated_at AS updatedAt
-         FROM memory_entries
-         WHERE status = 'active'
-         ORDER BY created_at ASC, id ASC`,
-      )
-      .all();
+    const history: string[] = [];
+    const people: string[] = [];
+    const historyBytes = Math.max(1, Math.floor(remaining * 0.55));
+    let usedHistory = 0;
+    let currentGroup = "";
+    for (const row of candidateRows) {
+      const id = String(row.id);
+      const conversationId = String(row.conversationId);
+      const channelId = String(row.channelId);
+      const type = String(row.conversationType ?? (channelId === "web" ? "web" : "channel"));
+      const personId = resolveMessagePersonId(this.db, row);
+      const personRef = personId ? memoryPersonRef(personId) : null;
+      const sender = typeof row.senderKey === "string" ? contextAlias(conversationId, row.senderKey) : undefined;
+      const senderName = typeof row.observedName === "string" && row.observedName.trim()
+        ? redactContextText(row.observedName.trim(), secrets)
+        : personId ? name(personId) : undefined;
+      const body = redactContextText(String(row.content), secrets);
+      const description = personId && !known.has(personId) ? personXml(personId) : "";
+      const groupChanged = conversationId !== currentGroup;
+      const groupName = groupChanged && type === "group" ? access.groupName(conversationId) : undefined;
+      const groupOpening = groupChanged
+        ? '<channel' + attr("id", channelId) + '><conversation' + attr("id", contextConversationId(conversationId)) +
+          attr("type", type) + attr("groupname", groupName ? redactContextText(groupName, secrets) : undefined) + ">"
+        : "";
+      const message = '<message' + attr("id", id) + attr("role", String(row.role)) + attr("person", personRef) +
+        attr("sender", sender) + attr("name", senderName) + attr("time", String(row.createdAt)) + ">" +
+        escapeContextXml(body) + "</message>";
+      const size = bytes(message + description + (groupChanged ? groupOpening + "</conversation></channel>" : ""));
+      if (size > remaining || (batchRows.length > 0 && usedHistory + size > historyBytes)) break;
+      if (groupChanged) {
+        if (history.length) history.push("</conversation></channel>");
+        history.push(groupOpening);
+        currentGroup = conversationId;
+      }
+      history.push(message);
+      if (personId && personRef) {
+        batchPeople.add(personId);
+        personIdByRef.set(personRef, personId);
+        if (description) {
+          known.add(personId);
+          people.push(description);
+        }
+      }
+      remaining -= size;
+      usedHistory += size;
+      batchRows.push(row);
+      sources.push({ id, sequence: Number(row.sequence), personRef, personId });
+      privateTexts.push(String(row.content));
+      conversations.add(conversationId);
+      for (const lexeme of memoryLexemes(body)) historyTopics.add(lexeme);
+    }
+    if (candidateRows.length && !batchRows.length) throw new Error("MEMORY_REFLECTION_HISTORY_OVER_BUDGET");
+    if (history.length) history.push("</conversation></channel>");
 
     const existingItems: MemoryExistingItem[] = [];
-    let existingXml = "<existing-memories>";
-    for (const row of existingEntriesRaw) {
-      const id = String(row.id);
-      const version = Number(row.version);
-      const sourceCount = Number(row.sourceCount);
-      if (!entryHasValidEvidence(this.db, id, version, sourceCount)) continue;
-      const personIds = this.db
-        .prepare(
-          `SELECT mep.person_id AS personId
-           FROM memory_entry_people mep
-           JOIN people p ON p.id = mep.person_id AND p.merged_into_id IS NULL
-           WHERE mep.entry_id = ? AND mep.version = ?
-           ORDER BY mep.person_id ASC`,
-        )
-        .all(id, version)
-        .map(r => String(r.personId));
-      const personRefs = personIds.map(registerPerson);
-      const userCorrected = row.origin === "user_corrected";
-      existingItems.push({
-        id,
-        version,
-        personRefs,
-        userCorrected,
-        userCorrectedSequence: typeof row.userCorrectedSequence === "number" ? Number(row.userCorrectedSequence) : null,
-      });
-      const bodyText = String(row.content);
-      privateTexts.push(bodyText);
-      existingXml += `<memory-entry${attr("id", id)}${attr("version", String(version))}${attr("updated", String(row.updatedAt))}${personRefs.length ? attr("people", personRefs.join(",")) : ""}${userCorrected ? attr("user-corrected", "true") : ""}>${renderMemoryTextForXml(
-        this.db,
-        bodyText,
-        secrets,
-      )}</memory-entry>`;
-    }
-    existingXml += "</existing-memories>";
-
-    const userForgottenRows = this.db
-      .prepare(
-        `SELECT content, updated_at AS updatedAt
-         FROM memory_entries
-         WHERE status = 'forgotten' AND forgotten_by = 'user'
-         ORDER BY updated_at DESC
-         LIMIT 15`,
-      )
-      .all();
-    let forgottenXml = "";
-    if (userForgottenRows.length) {
-      forgottenXml = "<user-forgotten>";
-      for (const row of userForgottenRows) {
-        forgottenXml += `<item${attr("at", String(row.updatedAt))}>${escapeContextXml(
-          renderMemoryTextForDisplay(this.db, String(row.content), secrets),
-        )}</item>`;
-      }
-      forgottenXml += "</user-forgotten>";
-    }
-
-    const sources: MemoryBatchSource[] = [];
-    const batchMessageIds = new Set<string>();
-    const byChannel = new Map<
-      string,
-      Map<
-        string,
-        {
-          type: string;
-          groupname?: string;
-          messages: string[];
-        }
-      >
-    >();
-
-    const singleMessageClip = Math.max(1024, Math.floor(inputBudgetBytes * 0.6));
-    for (const row of batchRows) {
-      const msgId = String(row.id);
-      batchMessageIds.add(msgId);
-      const seq = Number(row.sequence);
-      const convId = String(row.conversationId);
-      const channelId = String(row.channelId);
-      const convType = typeof row.conversationType === "string" ? row.conversationType : channelId === "web" ? "web" : "channel";
-      const personId = resolveMessagePersonId(this.db, row);
-      const personRef = personId ? registerPerson(personId) : null;
-      sources.push({ id: msgId, sequence: seq, personRef, personId });
-
-      const senderAlias = typeof row.senderKey === "string" ? contextAlias(convId, row.senderKey) : undefined;
-      const senderName =
-        typeof row.observedName === "string" && row.observedName.trim()
-          ? redactContextText(row.observedName.trim(), secrets)
-          : personId
-            ? resolvePersonDisplayName(this.db, personId, secrets)
-            : undefined;
-      const rawBody = redactContextText(String(row.content), secrets);
-      privateTexts.push(String(row.content));
-      const clippedBody = clipUtf8(rawBody, singleMessageClip).text;
-
-      let chMap = byChannel.get(channelId);
-      if (!chMap) {
-        chMap = new Map();
-        byChannel.set(channelId, chMap);
-      }
-      let convGroup = chMap.get(convId);
-      if (!convGroup) {
-        const gname = convType === "group" ? access.groupName(convId) : undefined;
-        convGroup = { type: convType, ...(gname ? { groupname: redactContextText(gname, secrets) } : {}), messages: [] };
-        chMap.set(convId, convGroup);
-      }
-      convGroup.messages.push(
-        `<message${attr("id", msgId)}${attr("role", String(row.role))}${personRef ? attr("person", personRef) : ""}${senderAlias ? attr("sender", senderAlias) : ""}${senderName ? attr("name", senderName) : ""}${attr("time", String(row.createdAt))}>${escapeContextXml(
-          clippedBody,
-        )}</message>`,
+    const existing: string[] = [];
+    const personRows = this.db.prepare(
+      "SELECT mep.person_id AS personId FROM memory_entry_people mep " +
+      "JOIN people p ON p.id=mep.person_id AND p.merged_into_id IS NULL " +
+      "WHERE mep.entry_id=? AND mep.version=? ORDER BY mep.person_id",
+    );
+    let candidateBudget = Math.min(remaining, cfg.reflectionCandidateBudgetBytes);
+    if (candidateBudget > 0) {
+      const ranked = this.orderedRows(
+        "SELECT e.id, e.version, e.content, e.origin, e.user_corrected_sequence AS userCorrectedSequence, " +
+        "e.source_count AS sourceCount, e.updated_at AS updatedAt, EXISTS (" +
+        "SELECT 1 FROM memory_entry_people ep WHERE ep.entry_id=e.id AND ep.version=e.version " +
+        "AND ep.person_id IN (SELECT value FROM json_each(?))) AS samePerson, EXISTS (" +
+        "SELECT 1 FROM memory_sources ms JOIN messages m ON m.id=ms.message_id " +
+        "WHERE ms.entry_id=e.id AND ms.version=e.version AND m.conversation_id IN (SELECT value FROM json_each(?))) AS sameConversation " +
+        "FROM memory_entries e WHERE e.status='active' ORDER BY e.updated_at DESC, e.id",
+        JSON.stringify([...batchPeople]),
+        JSON.stringify([...conversations]),
       );
-    }
-
-    let newHistoryXml = "<new-history>";
-    for (const [channelId, convs] of byChannel) {
-      newHistoryXml += `<channel${attr("id", channelId)}>`;
-      for (const [convId, info] of convs) {
-        newHistoryXml += `<conversation${attr("id", contextConversationId(convId))}${attr("type", info.type)}${info.groupname ? attr("groupname", info.groupname) : ""}>${info.messages.join(
-          "",
-        )}</conversation>`;
+      const candidates: Array<{ row: Record<string, SQLOutputValue>; score: number }> = [];
+      for (const row of ranked) {
+        // Prioritize human corrections amongst topic/identity matches and keep a small recent fallback for consolidating newly changed facts.
+        const lexical = memoryLexicalScore(historyTopics, factText(String(row.content)));
+        const relevant = lexical > 0 || Number(row.samePerson) === 1 || Number(row.sameConversation) === 1;
+        const unresolved = /尚未|待完成|未解决|待确认|仍需|承诺|\b(?:pending|unresolved|commitment)\b/i.test(String(row.content));
+        const score = lexical * 4 + Number(row.samePerson) * 3 + Number(row.sameConversation) * 2 +
+          (relevant && row.origin === "user_corrected" ? 2 : 0) + (relevant && unresolved ? 1 : 0);
+        const place = candidates.findIndex(candidate => candidate.score < score);
+        if (place < 0 && candidates.length === MAX_REFLECTION_CANDIDATES) continue;
+        if (!entryHasValidEvidence(this.db, String(row.id), Number(row.version), Number(row.sourceCount))) continue;
+        candidates.splice(place < 0 ? candidates.length : place, 0, { row, score });
+        if (candidates.length > MAX_REFLECTION_CANDIDATES) candidates.pop();
       }
-      newHistoryXml += "</channel>";
-    }
-    newHistoryXml += "</new-history>";
-
-    let peopleXml = "<known-people>";
-    for (const pid of knownPersonIds) {
-      const ref = memoryPersonRef(pid);
-      const name = resolvePersonDisplayName(this.db, pid, secrets);
-      const pRow = this.db.prepare("SELECT status FROM people WHERE id=?").get(pid);
-      const status = typeof pRow?.status === "string" ? pRow.status : "provisional";
-      let impXml = "";
-      if (isPersonImpressionValid(this.db, pid)) {
-        const impRow = this.db
-          .prepare("SELECT content, updated_at AS updatedAt FROM memory_person_impressions WHERE person_id=?")
-          .get(pid);
-        if (impRow) {
-          impXml = `<impression${attr("updated", String(impRow.updatedAt))}>${renderMemoryTextForXml(
-            this.db,
-            String(impRow.content),
-            secrets,
-          )}</impression>`;
+      const recentFallbackLimit = 4;
+      let recentFallback = 0;
+      for (const { row, score } of candidates) {
+        if (batchRows.length && score === 0 && recentFallback >= recentFallbackLimit) break;
+        const id = String(row.id);
+        const version = Number(row.version);
+        const personIds = personRows.all(id, version).map(r => String(r.personId));
+        const personRefs = personIds.map(memoryPersonRef);
+        const newPeople = personIds.filter(pid => !known.has(pid)).map(pid => [pid, personXml(pid)] as const);
+        const userCorrected = row.origin === "user_corrected";
+        const content = String(row.content);
+        const fragment = '<memory-entry' + attr("id", id) + attr("version", String(version)) +
+          attr("updated", String(row.updatedAt)) + attr("people", personRefs.join(",")) +
+          attr("user-corrected", userCorrected ? "true" : null) + ">" +
+          renderMemoryTextForXml(this.db, content, secrets) + "</memory-entry>";
+        const size = bytes(fragment) + newPeople.reduce((total, [, description]) => total + bytes(description), 0);
+        if (size > candidateBudget) continue;
+        existing.push(fragment);
+        if (score === 0) recentFallback++;
+        for (const [pid, description] of newPeople) {
+          known.add(pid);
+          personIdByRef.set(memoryPersonRef(pid), pid);
+          people.push(description);
         }
+        existingItems.push({
+          id, version, personRefs, userCorrected,
+          userCorrectedSequence: typeof row.userCorrectedSequence === "number" ? row.userCorrectedSequence : null,
+        });
+        privateTexts.push(content);
+        candidateBudget -= size;
+        remaining -= size;
       }
-      peopleXml += `<person${attr("ref", ref)}${attr("name", name)}${attr("status", status)}>${impXml}</person>`;
     }
-    peopleXml += "</known-people>";
 
-    const coreBytes =
-      Buffer.byteLength(existingXml, "utf8") +
-      Buffer.byteLength(forgottenXml, "utf8") +
-      Buffer.byteLength(newHistoryXml, "utf8") +
-      Buffer.byteLength(peopleXml, "utf8") +
-      128;
-    let remainingBudget = Math.max(0, inputBudgetBytes - coreBytes);
-
-    // Background reflection reads active long-term context directly across ALL sources, unaffected by Main Agent synthesis pause!
-    let longTermXml = "<long-term-context>";
-    if (remainingBudget > 256) {
-      for (const src of access.sources()) {
-        for (const entry of access.entries(src.id)) {
-          let renderedBody = entry.content;
-          for (const [ref, name] of Object.entries(entry.persons ?? {})) {
-            renderedBody = renderedBody.split(`[[person:${ref}]]`).join(name);
+    const seenSources = new Set(sources.map(source => source.id));
+    const priorHistoryBoundary = sources[0]?.sequence;
+    const batchEndBoundary = sources.length ? sources.at(-1)!.sequence + 1 : undefined;
+    const short: string[] = [];
+    const long: string[] = [];
+    if (remaining > 100) {
+      const scoped = [...conversations].slice(0, MAX_CONTEXT_CONVERSATIONS);
+      // Use the current batch's trusted conversations. A manual cycle without new history samples the most recent Memory scope.
+      if (!scoped.length) {
+        const previous = this.db.prepare(
+          "SELECT m.conversation_id AS id FROM messages m JOIN conversations c ON c.id=m.conversation_id " +
+          "JOIN message_provenance p ON p.message_id=m.id WHERE " + ELIGIBLE_CONTEXT_RECORD_SQL +
+          " ORDER BY m.sequence DESC LIMIT 1",
+        ).get();
+        if (typeof previous?.id === "string") scoped.push(previous.id);
+      }
+      const experiences: Array<{ channel: "long" | "short"; text: string; score: number; sequence: number }> = [];
+      for (const conversationId of scoped) {
+        if (!access.hasSource(conversationId)) continue;
+        for (const entry of access.entries(conversationId, batchEndBoundary)) {
+          const text = redactContextText(entry.content.replace(/\[\[person:([^\]]+)\]\]/g, (_match, ref: string) =>
+            entry.persons?.[ref] ?? ""), secrets);
+          const fragment = '<episode' + attr("channel", entry.channelId) +
+            attr("conversation", contextConversationId(entry.conversationId)) + ">" + escapeContextXml(text) + "</episode>";
+          if (bytes(fragment) <= remaining) {
+            experiences.push({ channel: "long", text: fragment, score: memoryLexicalScore(historyTopics, text), sequence: entry.lastSequence });
           }
-          const itemXml = `<episode${attr("channel", entry.channelId)}${attr("conversation", contextConversationId(entry.conversationId))}>${escapeContextXml(
-            redactContextText(renderedBody, secrets),
-          )}</episode>`;
-          const b = Buffer.byteLength(itemXml, "utf8");
-          if (b + 32 > remainingBudget) break;
-          longTermXml += itemXml;
-          remainingBudget -= b;
+        }
+        for (const rec of access.records(conversationId, priorHistoryBoundary)) {
+          if (seenSources.has(rec.id)) continue;
+          const text = redactContextText(rec.safeContent ?? rec.content, secrets);
+          const fragment = '<message' + attr("channel", rec.channelId) + attr("conversation", contextConversationId(rec.conversationId)) +
+            attr("role", rec.role) + attr("time", rec.createdAt) + ">" + escapeContextXml(text) + "</message>";
+          if (bytes(fragment) <= remaining) {
+            experiences.push({ channel: "short", text: fragment, score: memoryLexicalScore(historyTopics, text), sequence: rec.sequence });
+          }
+        }
+      }
+      experiences.sort((a, b) => b.score - a.score || Number(b.channel === "long") - Number(a.channel === "long") || b.sequence - a.sequence);
+      for (const experience of experiences) {
+        const size = bytes(experience.text);
+        if (size > remaining) continue;
+        (experience.channel === "long" ? long : short).push(experience.text);
+        remaining -= size;
+      }
+    }
+
+    const xml = "<memory-reflection><new-history>" + history.join("") + "</new-history><short-term-context>" +
+      short.join("") + "</short-term-context><long-term-context>" + long.join("") + "</long-term-context><existing-memories>" +
+      existing.join("") + "</existing-memories><known-people>" + people.join("") + "</known-people></memory-reflection>";
+    return { xml, sources, existingItems, personIdByRef, privateTexts, batchRows, revision };
+  }
+
+  private validateProtectedWrites(
+    operations: ReturnType<typeof validateMemorySynthesisPlan>,
+    built: ReturnType<MemoryCoordinator["buildSynthesisInput"]>,
+    secrets: readonly string[],
+  ): void {
+    const history = new Map(built.batchRows.map((row, idx) => [
+      String(row.id),
+      { conversationId: String(row.conversationId), personId: built.sources[idx]!.personId, sequence: Number(row.sequence) },
+    ]));
+    const writes = operations.flatMap((op, operationIndex) => {
+      if (op.type === "omit" || op.type === "forget") return [];
+      const content = redactMemoryStorageText(op.content, secrets);
+      return [{
+        op, operationIndex, content, normalized: protectionText(content), terms: memoryLexemes(factText(content)),
+        conversations: op.sources.flatMap(id => history.has(id) ? [history.get(id)!.conversationId] : []),
+        people: new Set([...op.personIds, ...op.sources.flatMap(id => {
+          const personId = history.get(id)?.personId;
+          return personId ? [personId] : [];
+        })]),
+      }];
+    });
+    if (!writes.length) return;
+
+    const provenance = this.db.prepare(
+      "SELECT DISTINCT ms.message_id AS messageId, m.conversation_id AS conversationId " +
+      "FROM memory_sources ms JOIN messages m ON m.id=ms.message_id WHERE ms.entry_id=?",
+    );
+    const people = this.db.prepare(
+      "SELECT DISTINCT coalesce(p.merged_into_id, p.id) AS personId FROM memory_entry_people mp " +
+      "JOIN people p ON p.id=mp.person_id WHERE mp.entry_id=?",
+    );
+    const protectedVersions = this.orderedRows(
+      "SELECT e.id, v.content, e.forgotten_by AS forgottenBy, e.origin, e.user_corrected_sequence AS correctedAt " +
+      "FROM memory_entries e JOIN memory_versions v ON v.entry_id=e.id " +
+      "WHERE e.forgotten_by='user' OR e.origin='user_corrected' OR v.actor='user' ORDER BY e.id, v.version",
+    );
+    let currentEntry = "";
+    let protectedSources = new Set<string>();
+    let protectedConversations = new Set<string>();
+    let protectedPeople = new Set<string>();
+    for (const row of protectedVersions) {
+      const id = String(row.id);
+      if (id !== currentEntry) {
+        currentEntry = id;
+        const sources = provenance.all(id);
+        protectedSources = new Set(sources.map(source => String(source.messageId)));
+        protectedConversations = new Set(sources.map(source => String(source.conversationId)));
+        protectedPeople = new Set(people.all(id).map(person => String(person.personId)));
+      }
+      const previous = protectionText(String(row.content));
+      const terms = memoryLexemes(factText(String(row.content)));
+      const forgotten = row.forgottenBy === "user";
+      for (const { op, operationIndex, normalized, terms: outgoingTerms, conversations, people: outgoingPeople } of writes) {
+        const exact = Boolean(previous && normalized && (previous === normalized ||
+          (previous.length >= 8 && normalized.includes(previous))));
+        let shared = 0;
+        for (const term of terms) if (outgoingTerms.has(term)) shared++;
+        const topicalMatch = shared >= 2 && shared >= Math.ceil(terms.size * 0.6);
+        const sameEvidence = op.sources.some(source => protectedSources.has(source));
+        const samePerson = [...outgoingPeople].some(pid => protectedPeople.has(pid));
+        const sameConversation = conversations.some(conversation => protectedConversations.has(conversation));
+        const unverifiableScope = protectedPeople.size ? samePerson || (!outgoingPeople.size && sameConversation) : sameConversation;
+        const distinctPeople = protectedPeople.size > 0 && outgoingPeople.size > 0 && !samePerson;
+        const relatedText = !distinctPeople && (exact || topicalMatch);
+        if (forgotten && (relatedText || sameEvidence || unverifiableScope)) {
+          throw new MemoryPlanValidationError({
+            code: "USER_FORGET_PROTECTED", operationIndex, operationType: op.type,
+            message: "拟写入的记忆与用户遗忘记录存在正文、证据或可信来源范围重合，已保留本批游标。",
+          });
+        }
+        const directTarget = (op.type === "update" && op.target === id) ||
+          (op.type === "merge" && op.targets.some(target => target.id === id));
+        if (!forgotten && !directTarget && (relatedText || sameEvidence ||
+          (unverifiableScope && row.origin === "user_corrected" && op.sources.some(id =>
+            (history.get(id)?.sequence ?? 0) <= Number(row.correctedAt ?? 0))))) {
+          throw new MemoryPlanValidationError({
+            code: "USER_CORRECTION_PROTECTED", operationIndex, operationType: op.type,
+            message: "拟写入的记忆与人工纠正记录重合，须使用已展示的目标及较新的消息证据。",
+          });
         }
       }
     }
-    longTermXml += "</long-term-context>";
 
-    let shortTermXml = "<short-term-context>";
-    if (remainingBudget > 256) {
-      for (const src of access.sources()) {
-        for (const rec of access.records(src.id)) {
-          if (batchMessageIds.has(rec.id)) continue;
-          const itemXml = `<message${attr("channel", rec.channelId)}${attr("conversation", contextConversationId(rec.conversationId))}${attr("role", rec.role)}${attr("time", rec.createdAt)}>${escapeContextXml(
-            redactContextText(rec.safeContent ?? rec.content, secrets),
-          )}</message>`;
-          const b = Buffer.byteLength(itemXml, "utf8");
-          if (b + 32 > remainingBudget) break;
-          shortTermXml += itemXml;
-          remainingBudget -= b;
-        }
+    const existing = this.db.prepare(
+      "SELECT e.id, e.version FROM memory_entries e WHERE e.status='active' AND e.content=?",
+    );
+    const entryPeople = this.db.prepare("SELECT person_id AS personId FROM memory_entry_people WHERE entry_id=? AND version=? ORDER BY person_id");
+    const created = new Set<string>();
+    for (const { op, operationIndex, content, normalized } of writes) {
+      if (op.type !== "create") continue;
+      const peopleKey = JSON.stringify([...op.personIds].sort());
+      const factKey = JSON.stringify([normalized, peopleKey]);
+      const duplicate = existing.all(content).some(row =>
+        JSON.stringify(entryPeople.all(row.id!, row.version!).map(person => person.personId)) === peopleKey);
+      if (created.has(factKey) || duplicate) {
+        throw new MemoryPlanValidationError({
+          code: "DUPLICATE_MEMORY_CONTENT", operationIndex, operationType: op.type,
+          message: "拟新增的正文已经存在，请更新已展示的原条目或返回无操作。",
+        });
       }
+      created.add(factKey);
     }
-    shortTermXml += "</short-term-context>";
-
-    const xml = `<memory-reflection>${newHistoryXml}${shortTermXml}${longTermXml}${existingXml}${forgottenXml}${peopleXml}</memory-reflection>`;
-    return { xml, sources, existingItems, personIdByRef, privateTexts };
   }
 
   private commitSynthesisBatch(
     cycleId: string,
     operations: ReturnType<typeof validateMemorySynthesisPlan>,
-    batchEndSequence: number | null,
+    built: ReturnType<MemoryCoordinator["buildSynthesisInput"]>,
+    attemptId: string,
     markManualConsolidationDone = false,
   ): void {
     const nowIso = new Date(this.now()).toISOString();
@@ -831,6 +931,17 @@ export class MemoryCoordinator {
       if (!cycleRow || cycleRow.status !== "processing") {
         throw new Error("MEMORY_CYCLE_CHANGED");
       }
+      if (this.currentRevision() !== built.revision) throw new Error("MEMORY_VERSION_CONFLICT");
+      const batchEndSequence = built.sources.at(-1)?.sequence ?? null;
+      if (batchEndSequence !== null) {
+        const fresh = this.selectHistoryBatch(Number(cycleRow.currentCursor), batchEndSequence);
+        if (fresh.length !== built.batchRows.length || fresh.some((row, idx) =>
+          JSON.stringify(row) !== JSON.stringify(built.batchRows[idx]) ||
+          resolveMessagePersonId(this.db, row) !== built.sources[idx]!.personId)) {
+          throw new Error("MEMORY_SOURCE_CHANGED");
+        }
+      }
+      this.validateProtectedWrites(operations, built, secrets);
 
       const dirtyPersons = new Set<string>();
       let mutatedMemories = false;
@@ -1106,8 +1217,7 @@ export class MemoryCoordinator {
       }
 
       const targetSeq = Number(cycleRow.targetSeq);
-      const remainingAfter = this.selectHistoryBatch(nextCursor, targetSeq, 4096);
-      const nextPhase = remainingAfter.length === 0 ? "impressions" : "synthesize";
+      const nextPhase = nextCursor < targetSeq ? "synthesize" : "impressions";
 
       this.db
         .prepare(
@@ -1123,6 +1233,7 @@ export class MemoryCoordinator {
         )
         .run(nextCursor, nextPhase, JSON.stringify(snap), cycleId);
 
+      this.completeAttempt(attemptId);
       this.db.exec("COMMIT");
     } catch (error) {
       try {
@@ -1132,13 +1243,14 @@ export class MemoryCoordinator {
     }
   }
 
-  private finishCycle(cycleId: string, finalStatus: "done" | "skipped"): void {
+  private finishCycle(cycleId: string, finalStatus: "done" | "skipped", commitDerived?: () => void): void {
     const nowMs = this.now();
     const nowIso = new Date(nowMs).toISOString();
     const cfg = this.settings();
     const nextAt = cfg.autoReflect ? nowMs + cfg.intervalHours * 3_600_000 : null;
     this.db.exec("BEGIN IMMEDIATE");
     try {
+      commitDerived?.();
       this.db
         .prepare(
           `UPDATE memory_cycles
@@ -1223,8 +1335,7 @@ export class MemoryCoordinator {
       let phase = String(cycle.phase) as "synthesize" | "impressions" | "overview" | "done";
 
       if (phase === "synthesize") {
-        const historyBudget = Math.max(2048, Math.floor(cfg.inputBudgetBytes * 0.55));
-        const batchRows = this.selectHistoryBatch(currentCursor, targetSeq, historyBudget);
+        const batchRows = this.selectHistoryBatch(currentCursor, targetSeq);
 
         if (batchRows.length === 0) {
           // Advance current_cursor to targetSeq if gaps had only ineligible messages
@@ -1242,8 +1353,8 @@ export class MemoryCoordinator {
 
           this.cleanZeroMemoryImpressions(cycleId, nowIso);
           const nextPerson = this.findNextPersonNeedingImpression(new Set(snap.failedPersonIds ?? []));
-          const needsOverview = this.overviewNeedsRefresh();
           const activeCount = this.countActiveValidEntries();
+          const needsOverview = this.overviewNeedsRefresh(activeCount);
 
           if (
             Number(cycle.batchCount) === 0 &&
@@ -1257,7 +1368,7 @@ export class MemoryCoordinator {
 
           if (triggerKind === "manual" && Number(cycle.batchCount) === 0 && activeCount > 0 && !snap.manualConsolidationDone) {
             // Run a manual consolidation reflection pass over existing memories & context
-            const built = this.buildSynthesisInput([], cfg.inputBudgetBytes);
+            const built = this.buildSynthesisInput([], cfg);
             const promptText = memoryReflectionPrompt(cfg.prompt);
             attemptId = this.startAttempt(cycleId, "synthesize", null, cfg.modelId, promptText, built.xml, secrets);
             const response = await this.invokeModel(cfg, cycleId, promptText, built.xml, built.privateTexts, attemptId, secrets);
@@ -1265,8 +1376,7 @@ export class MemoryCoordinator {
               { sources: built.sources, entries: built.existingItems, personIdByRef: built.personIdByRef },
               response,
             );
-            this.completeAttempt(attemptId);
-            this.commitSynthesisBatch(cycleId, validated, null, true);
+            this.commitSynthesisBatch(cycleId, validated, built, attemptId, true);
             nextDelay = 0;
             return;
           }
@@ -1276,8 +1386,7 @@ export class MemoryCoordinator {
           return;
         }
 
-        const batchEndSeq = Number(batchRows.at(-1)!.sequence);
-        const built = this.buildSynthesisInput(batchRows, cfg.inputBudgetBytes);
+        const built = this.buildSynthesisInput(batchRows, cfg);
         const promptText = memoryReflectionPrompt(cfg.prompt);
         attemptId = this.startAttempt(cycleId, "synthesize", null, cfg.modelId, promptText, built.xml, secrets);
         const response = await this.invokeModel(cfg, cycleId, promptText, built.xml, built.privateTexts, attemptId, secrets);
@@ -1285,8 +1394,7 @@ export class MemoryCoordinator {
           { sources: built.sources, entries: built.existingItems, personIdByRef: built.personIdByRef },
           response,
         );
-        this.completeAttempt(attemptId);
-        this.commitSynthesisBatch(cycleId, validated, batchEndSeq);
+        this.commitSynthesisBatch(cycleId, validated, built, attemptId);
         nextDelay = 0;
         return;
       }
@@ -1297,202 +1405,175 @@ export class MemoryCoordinator {
         const personId = this.findNextPersonNeedingImpression(failedSet);
         if (!personId) {
           this.db.prepare("UPDATE memory_cycles SET status='pending', phase='overview' WHERE id=?").run(cycleId);
-          nextDelay = 0;
           return;
         }
 
-        const activeMems = this.activeEntriesForPerson(personId);
+        const revision = this.currentRevision();
         const personRef = memoryPersonRef(personId);
         const personName = resolvePersonDisplayName(this.db, personId, secrets);
         const personIdByRef = new Map<string, string>([[personRef, personId]]);
-        const allowedRefs = new Set<string>([personRef]);
-        for (const mem of activeMems) {
-          for (const m of mem.content.matchAll(/\[\[person:([^\]\[]+)\]\]/g)) {
-            const pid = m[1]!;
-            const r = memoryPersonRef(pid);
-            personIdByRef.set(r, pid);
-            allowedRefs.add(r);
-          }
+        const person = '<person' + attr("ref", personRef) + attr("name", personName) + "/>";
+        const selected: Array<{ id: string; version: number; content: string }> = [];
+        const fragments: string[] = [];
+        let count = 0;
+        let remaining = cfg.inputBudgetBytes - bytes("<person-impression-reflection>" + person +
+          "</memories></person-impression-reflection>") - 96;
+        for (const mem of this.activeEntriesForPerson(personId)) {
+          count++;
+          if (remaining <= 0) continue;
+          const fragment = '<entry' + attr("id", mem.id) + attr("version", String(mem.version)) + ">" +
+            renderMemoryTextForXml(this.db, mem.content, secrets) + "</entry>";
+          const size = bytes(fragment);
+          if (size > remaining) continue;
+          fragments.push(fragment);
+          selected.push(mem);
+          remaining -= size;
+          derivedMemoryRefs(mem.content, pid => {
+            const ref = memoryPersonRef(pid);
+            personIdByRef.set(ref, pid);
+            return ref;
+          });
         }
-
-        const prevImp = this.db
-          .prepare("SELECT content, status FROM memory_person_impressions WHERE person_id=?")
-          .get(personId);
-        const privateTexts = activeMems.map(m => m.content);
-        let inputXml = `<person-impression-reflection><person${attr("ref", personRef)}${attr("name", personName)}/><memories>`;
-        for (const mem of activeMems) {
-          inputXml += `<entry${attr("id", mem.id)}${attr("version", String(mem.version))}>${renderMemoryTextForXml(
-            this.db,
-            mem.content,
-            secrets,
-          )}</entry>`;
-        }
-        inputXml += "</memories>";
-        if (prevImp && typeof prevImp.content === "string" && prevImp.content.trim()) {
-          inputXml += `<previous-impression>${renderMemoryTextForXml(this.db, String(prevImp.content), secrets)}</previous-impression>`;
-        }
-        inputXml += "</person-impression-reflection>";
+        if (!selected.length) throw new Error("MEMORY_REFLECTION_DERIVATION_OVER_BUDGET");
+        const inputXml = "<person-impression-reflection>" + person + '<memories' +
+          attr("included", String(selected.length)) + attr("total", String(count)) + ">" + fragments.join("") +
+          "</memories></person-impression-reflection>";
 
         const promptText = personImpressionPrompt(cfg.prompt);
         attemptId = this.startAttempt(cycleId, "impression", personId, cfg.modelId, promptText, inputXml, secrets);
-        const response = await this.invokeModel(cfg, cycleId, promptText, inputXml, privateTexts, attemptId, secrets);
-        const result = validatePersonImpressionOutput(response, allowedRefs, personIdByRef);
-        this.completeAttempt(attemptId);
+        const response = await this.invokeModel(cfg, cycleId, promptText, inputXml, selected.map(m => m.content), attemptId, secrets);
+        const result = validatePersonImpressionOutput(response, new Set(personIdByRef.keys()), personIdByRef);
 
         const commitIso = new Date(this.now()).toISOString();
         this.db.exec("BEGIN IMMEDIATE");
         try {
-          // Verify the underlying memories have not changed in flight
-          const freshMems = this.activeEntriesForPerson(personId);
-          if (
-            freshMems.length !== activeMems.length ||
-            freshMems.some((m, idx) => m.id !== activeMems[idx]!.id || m.version !== activeMems[idx]!.version)
-          ) {
-            throw new Error("MEMORY_VERSION_CONFLICT");
-          }
-
-          if (result.status === "insufficient_evidence") {
-            this.db
-              .prepare(
-                `INSERT INTO memory_person_impressions(person_id, content, status, needs_refresh, cycle_id, updated_at)
-                 VALUES(?, '', 'empty', 0, ?, ?)
-                 ON CONFLICT(person_id) DO UPDATE SET
-                   content = '', status = 'empty', needs_refresh = 0, cycle_id = excluded.cycle_id, updated_at = excluded.updated_at`,
-              )
-              .run(personId, cycleId, commitIso);
-            this.db.prepare("DELETE FROM memory_impression_entries WHERE person_id=?").run(personId);
-          } else {
-            const safeImp = redactMemoryStorageText(result.content, secrets);
-            this.db
-              .prepare(
-                `INSERT INTO memory_person_impressions(person_id, content, status, needs_refresh, cycle_id, updated_at)
-                 VALUES(?, ?, 'active', 0, ?, ?)
-                 ON CONFLICT(person_id) DO UPDATE SET
-                   content = excluded.content, status = 'active', needs_refresh = 0, cycle_id = excluded.cycle_id, updated_at = excluded.updated_at`,
-              )
-              .run(personId, safeImp, cycleId, commitIso);
-            this.db.prepare("DELETE FROM memory_impression_entries WHERE person_id=?").run(personId);
-            const insBound = this.db.prepare(
+          if (this.currentRevision() !== revision) throw new Error("MEMORY_VERSION_CONFLICT");
+          const commitStatus = result.status === "insufficient_evidence" ? "empty" : "active";
+          const safeContent = result.status === "insufficient_evidence" ? "" : redactMemoryStorageText(result.content, secrets);
+          this.db.prepare(
+            "INSERT INTO memory_person_impressions(person_id, content, status, needs_refresh, cycle_id, updated_at) " +
+            "VALUES(?, ?, ?, 0, ?, ?) ON CONFLICT(person_id) DO UPDATE SET " +
+            "content=excluded.content, status=excluded.status, needs_refresh=0, cycle_id=excluded.cycle_id, updated_at=excluded.updated_at",
+          ).run(personId, safeContent, commitStatus, cycleId, commitIso);
+          this.db.prepare("DELETE FROM memory_impression_entries WHERE person_id=?").run(personId);
+          if (commitStatus === "active") {
+            const bindEvidence = this.db.prepare(
               "INSERT INTO memory_impression_entries(person_id, entry_id, entry_version) VALUES(?, ?, ?)",
             );
-            for (const m of freshMems) insBound.run(personId, m.id, m.version);
+            for (const mem of selected) bindEvidence.run(personId, mem.id, mem.version);
           }
 
           delete snap.retryAfter;
-          this.db
-            .prepare(
-              `UPDATE memory_cycles
-               SET status = 'pending',
-                   updated_impressions = updated_impressions + 1,
-                   failures = 0,
-                   error = NULL,
-                   snapshot = ?
-               WHERE id = ?`,
-            )
-            .run(JSON.stringify(snap), cycleId);
+          this.db.prepare(
+            "UPDATE memory_cycles SET status='pending', updated_impressions=updated_impressions+1, failures=0, error=NULL, snapshot=? WHERE id=?",
+          ).run(JSON.stringify(snap), cycleId);
+          this.completeAttempt(attemptId);
           this.db.exec("COMMIT");
         } catch (err) {
-          try {
-            this.db.exec("ROLLBACK");
-          } catch {}
+          try { this.db.exec("ROLLBACK"); } catch {}
           throw err;
         }
-        nextDelay = 0;
         return;
       }
 
       if (phase === "overview") {
-        const stateRow = this.db.prepare("SELECT revision FROM memory_state WHERE id=1").get();
-        const rev = Number(stateRow?.revision ?? 0);
-        const activeRows = this.db
-          .prepare("SELECT id, version, content, source_count AS sourceCount FROM memory_entries WHERE status='active' ORDER BY created_at ASC, id ASC")
-          .all()
-          .filter(r => entryHasValidEvidence(this.db, String(r.id), Number(r.version), Number(r.sourceCount)));
+        const revision = this.currentRevision();
+        const validMemories = this.countActiveValidEntries();
 
-        if (activeRows.length === 0) {
-          this.db
-            .prepare(
-              "UPDATE memory_overview SET content='', status='empty', based_on_revision=?, cycle_id=?, updated_at=? WHERE id=1",
-            )
-            .run(rev, cycleId, nowIso);
-          this.finishCycle(cycleId, "done");
+        if (validMemories === 0) {
+          this.finishCycle(cycleId, "done", () => this.db.prepare(
+            "UPDATE memory_overview SET content='', status='empty', based_on_revision=?, cycle_id=?, updated_at=? WHERE id=1",
+          ).run(revision, cycleId, nowIso));
           return;
         }
-
-        if (!this.overviewNeedsRefresh()) {
+        if (!this.overviewNeedsRefresh(validMemories, revision)) {
           this.finishCycle(cycleId, "done");
           return;
         }
 
         const personIdByRef = new Map<string, string>();
-        const allowedRefs = new Set<string>();
-        const privateTexts: string[] = [];
-        let inputXml = "<memory-overview-reflection><memories>";
-        for (const r of activeRows) {
-          const content = String(r.content);
-          privateTexts.push(content);
-          const pIds = this.db
-            .prepare("SELECT person_id AS personId FROM memory_entry_people WHERE entry_id=? AND version=?")
-            .all(String(r.id), Number(r.version))
-            .map(p => String(p.personId));
-          const refs = pIds.map(pid => {
-            const ref = memoryPersonRef(pid);
-            personIdByRef.set(ref, pid);
-            allowedRefs.add(ref);
-            return ref;
-          });
-          for (const m of content.matchAll(/\[\[person:([^\]\[]+)\]\]/g)) {
-            const pid = m[1]!;
-            const ref = memoryPersonRef(pid);
-            personIdByRef.set(ref, pid);
-            allowedRefs.add(ref);
-          }
-          inputXml += `<entry${refs.length ? attr("people", refs.join(",")) : ""}>${renderMemoryTextForXml(
-            this.db,
-            content,
-            secrets,
-          )}</entry>`;
-        }
-        inputXml += "</memories><impressions>";
-        for (const impRow of this.db
-          .prepare("SELECT person_id AS personId, content FROM memory_person_impressions WHERE status='active' AND needs_refresh=0 ORDER BY person_id")
-          .all()) {
-          const pid = String(impRow.personId);
-          if (!isPersonImpressionValid(this.db, pid)) continue;
+        const register = (pid: string) => {
           const ref = memoryPersonRef(pid);
-          const name = resolvePersonDisplayName(this.db, pid, secrets);
           personIdByRef.set(ref, pid);
-          allowedRefs.add(ref);
-          inputXml += `<person${attr("ref", ref)}${attr("name", name)}>${renderMemoryTextForXml(
-            this.db,
-            String(impRow.content),
-            secrets,
-          )}</person>`;
+          return ref;
+        };
+        const privateTexts: string[] = [];
+        const memories: string[] = [];
+        const impressions: string[] = [];
+        const evidencePeople = this.db.prepare(
+          "SELECT mp.person_id AS personId FROM memory_entry_people mp JOIN people p ON p.id=mp.person_id AND p.merged_into_id IS NULL " +
+          "WHERE mp.entry_id=? AND mp.version=? ORDER BY mp.person_id",
+        );
+        const header = "<memory-overview-reflection>";
+        const ending = "</impressions></memory-overview-reflection>";
+        let remaining = cfg.inputBudgetBytes - bytes(header + "</memories>" + ending) - 160;
+        // Preserve part of a 32 kB overview for impressions when the memories alone can fill it.
+        let memoryBudget = Math.floor(remaining * 0.8);
+        for (const row of this.orderedRows(
+          `SELECT e.id, e.version, e.content FROM memory_entries e WHERE ${VALID_MEMORY_ENTRY_SQL}
+           ORDER BY e.origin='user_corrected' DESC, e.updated_at DESC, e.id`,
+        )) {
+          const id = String(row.id);
+          const version = Number(row.version);
+          const content = String(row.content);
+          if (bytes(content) > remaining) continue;
+          const people = evidencePeople.all(id, version).map(p => String(p.personId));
+          const refs = people.map(memoryPersonRef);
+          const fragment = '<entry' + attr("people", refs.join(",")) + ">" + renderMemoryTextForXml(this.db, content, secrets) + "</entry>";
+          const size = bytes(fragment);
+          if (size > remaining || (memories.length > 0 && size > memoryBudget)) continue;
+          memories.push(fragment);
+          privateTexts.push(content);
+          remaining -= size;
+          memoryBudget -= size;
+          people.forEach(register);
+          derivedMemoryRefs(content, register);
+          if (memoryBudget <= 0) break;
         }
-        inputXml += "</impressions></memory-overview-reflection>";
+        if (!memories.length) throw new Error("MEMORY_REFLECTION_DERIVATION_OVER_BUDGET");
+        let validImpressions = 0;
+        for (const row of this.orderedRows(
+          "SELECT person_id AS personId, content FROM memory_person_impressions WHERE status='active' AND needs_refresh=0 " +
+          "ORDER BY updated_at DESC, person_id",
+        )) {
+          const pid = String(row.personId);
+          if (!isPersonImpressionValid(this.db, pid)) continue;
+          validImpressions++;
+          const content = String(row.content);
+          const fragment = '<person' + attr("ref", memoryPersonRef(pid)) +
+            attr("name", resolvePersonDisplayName(this.db, pid, secrets)) + ">" + renderMemoryTextForXml(this.db, content, secrets) + "</person>";
+          const size = bytes(fragment);
+          if (size > remaining) continue;
+          impressions.push(fragment);
+          privateTexts.push(content);
+          remaining -= size;
+          register(pid);
+          derivedMemoryRefs(content, register);
+        }
+        const coverage = (name: string, included: number, total: number) =>
+          "<" + name + attr("included", String(included)) + attr("total", String(total)) + ">";
+        const inputXml = header + coverage("memories", memories.length, validMemories) + memories.join("") + "</memories>" +
+          coverage("impressions", impressions.length, validImpressions) + impressions.join("") + ending;
 
         const promptText = memoryOverviewPrompt(cfg.prompt);
         attemptId = this.startAttempt(cycleId, "overview", null, cfg.modelId, promptText, inputXml, secrets);
         const response = await this.invokeModel(cfg, cycleId, promptText, inputXml, privateTexts, attemptId, secrets);
-        const overviewContent = validateMemoryOverviewOutput(response, allowedRefs, personIdByRef);
-        this.completeAttempt(attemptId);
-
+        const overviewContent = validateMemoryOverviewOutput(response, new Set(personIdByRef.keys()), personIdByRef);
         const safeOverview = redactMemoryStorageText(overviewContent, secrets);
-        const commitIso = new Date(this.now()).toISOString();
-        const latestRev = Number(this.db.prepare("SELECT revision FROM memory_state WHERE id=1").get()?.revision ?? rev);
-        if (latestRev !== rev) {
-          // Another user edit happened concurrently while generating overview -> re-run overview cleanly
-          this.db.prepare("UPDATE memory_cycles SET status='pending', phase='overview' WHERE id=?").run(cycleId);
-          nextDelay = 0;
-          return;
-        }
-        this.db
-          .prepare(
+        const finishedAttemptId = attemptId;
+        this.finishCycle(cycleId, "done", () => {
+          if (this.currentRevision() !== revision) throw new Error("MEMORY_VERSION_CONFLICT");
+          const committedAt = new Date(this.now()).toISOString();
+          this.db.prepare(
             "UPDATE memory_overview SET content=?, status='active', based_on_revision=?, cycle_id=?, updated_at=? WHERE id=1",
-          )
-          .run(safeOverview, rev, cycleId, commitIso);
-        this.db.prepare("UPDATE memory_cycles SET overview_updated=1 WHERE id=?").run(cycleId);
-        this.finishCycle(cycleId, "done");
+          ).run(safeOverview, revision, cycleId, committedAt);
+          snap.overviewCoverage = {
+            memories: memories.length, totalMemories: validMemories,
+            impressions: impressions.length, totalImpressions: validImpressions,
+          };
+          this.db.prepare("UPDATE memory_cycles SET overview_updated=1, snapshot=? WHERE id=?").run(JSON.stringify(snap), cycleId);
+          this.completeAttempt(finishedAttemptId);
+        });
         return;
       }
 
@@ -1509,6 +1590,9 @@ export class MemoryCoordinator {
         "MEMORY_VERSION_CONFLICT",
         "MEMORY_SOURCE_CHANGED",
         "MEMORY_CYCLE_CHANGED",
+        "MEMORY_REFLECTION_HISTORY_OVER_BUDGET",
+        "MEMORY_REFLECTION_DERIVATION_OVER_BUDGET",
+        "MEMORY_REFLECTION_INPUT_OVER_BUDGET",
         "REFLECTION_TIMEOUT",
         "INTERRUPTED",
       ]);
@@ -1675,6 +1759,7 @@ export class MemoryCoordinator {
     attemptId: string,
     secrets: readonly string[],
   ): Promise<string> {
+    if (bytes(inputXml) > cfg.inputBudgetBytes) throw new Error("MEMORY_REFLECTION_INPUT_OVER_BUDGET");
     this.controller = new AbortController();
     const timeout = AbortSignal.timeout(90_000);
     const signal = AbortSignal.any([this.controller.signal, timeout]);
@@ -1769,7 +1854,8 @@ export class MemoryCoordinator {
 
     const ovRow = this.db
       .prepare(
-        "SELECT content, status, based_on_revision AS basedRev, updated_at AS updatedAt FROM memory_overview WHERE id = 1",
+        "SELECT o.content, o.status, o.based_on_revision AS basedRev, o.updated_at AS updatedAt, c.snapshot " +
+        "FROM memory_overview o LEFT JOIN memory_cycles c ON c.id=o.cycle_id WHERE o.id=1",
       )
       .get();
     const currentRev = Number(stateRow?.revision ?? 0);
@@ -1848,6 +1934,7 @@ export class MemoryCoordinator {
         status: ovStatus,
         content: ovContent,
         updatedAt: ovUpdatedAt,
+        coverage: ovStatus === "active" ? parseSnapshot(ovRow?.snapshot).overviewCoverage ?? null : null,
       },
       entries,
       cycles,

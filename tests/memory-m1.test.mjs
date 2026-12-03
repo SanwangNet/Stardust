@@ -621,9 +621,11 @@ test("Items 14, 15, 16, 17, 18, 19: Same-nickname isolation, person rename prese
           type: "create",
           sources: [m[1]],
           people: [m[2]],
-          content: m[3].includes("Rust")
-            ? `[[person:${m[2]}]]熟悉 Rust 异步服务端开发。`
-            : `[[person:${m[2]}]]热爱水彩插画与胶片摄影。`,
+          content: m[3].includes("Tokio")
+            ? `[[person:${m[2]}]]正在优化 Rust Tokio 调度延迟。`
+            : m[3].includes("Rust")
+              ? `[[person:${m[2]}]]熟悉 Rust 异步服务端开发。`
+              : `[[person:${m[2]}]]热爱水彩插画与胶片摄影。`,
         }));
         return JSON.stringify({ operations: ops });
       }
@@ -1031,7 +1033,7 @@ test("Items 20, 22, 23, 24: Main Agent 5-part <memory> injection (Web & QQ), loa
   assert.ok(qqMemMsg);
   assert.match(qqMemMsg.content, new RegExp(`<person ref="${qingRef}">小青</person>负责星尘网关压测`));
 
-  // Item 22: loadBudgetBytes over-budget protection (pauses <memory> injection without deleting or randomly truncating memories!)
+  // M2 retrieves whole entries when the Memory load budget cannot hold the full library.
   store.memory.configure({ loadBudgetBytes: 512 });
   // Add a long correction so <memory> exceeds 512 bytes
   const activeMem = store.memory.overview({ status: "active" }).entries[0];
@@ -1040,13 +1042,13 @@ test("Items 20, 22, 23, 24: Main Agent 5-part <memory> injection (Web & QQ), loa
     expectedVersion: activeMem.version,
   });
   const overBudgetOv = store.memory.overview();
-  assert.equal(overBudgetOv.loadStatus.state, "over_budget_paused");
-  assert.ok(overBudgetOv.loadStatus.warning.includes("超出记忆加载预算"));
+  assert.equal(overBudgetOv.loadStatus.state, "retrieved");
+  assert.ok(overBudgetOv.loadStatus.warning.includes("按当前话题和人物检索"));
   assert.equal(overBudgetOv.runtime.activeEntryCount, 1, "Item 22: Over-budget must NOT delete memories");
 
-  const pausedSnap = await store.context.forWeb(webConv.id).prepare("预算超限时的对话");
-  assert.equal(pausedSnap.memoryStatus.state, "over_budget_paused");
-  assert.equal(pausedSnap.messages[2].content, "<memory></memory>");
+  const smallBudget = await store.context.forWeb(webConv.id).prepare("详细性能指标");
+  assert.equal(smallBudget.memoryStatus.state, "retrieved");
+  assert.equal(smallBudget.messages[2].content, "<memory></memory>", "the only candidate is too large to include whole");
 
   // Restore loadBudgetBytes -> full <memory> immediately resumes!
   store.memory.configure({ loadBudgetBytes: 12000 });
@@ -1105,6 +1107,10 @@ test("Item 26: Temporary DB migration from Schema 16/17 with legacy global_conte
     DROP TRIGGER IF EXISTS memory_message_deleted;
     DROP TRIGGER IF EXISTS memory_message_changed;
     DROP TRIGGER IF EXISTS memory_provenance_changed;
+    DROP TRIGGER IF EXISTS memory_vector_entry_insert;
+    DROP TRIGGER IF EXISTS memory_vector_entry_change;
+    DROP TABLE IF EXISTS memory_vectors;
+    DROP TABLE IF EXISTS memory_vector_state;
     DROP TABLE IF EXISTS memory_attempts;
     DROP TABLE IF EXISTS memory_cycles;
     DROP TABLE IF EXISTS memory_overview;
@@ -1129,7 +1135,7 @@ test("Item 26: Temporary DB migration from Schema 16/17 with legacy global_conte
   // Run migrateContextLibrary twice for idempotency!
   migrateContextLibrary(db);
   migrateContextLibrary(db);
-  assert.equal(Number(db.prepare("PRAGMA user_version").get().user_version), 18);
+  assert.equal(Number(db.prepare("PRAGMA user_version").get().user_version), 19);
   assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
   for (const [tbl, n] of Object.entries(preCounts)) {
     assert.equal(db.prepare(`SELECT count(*) AS n FROM ${tbl}`).get().n, n, `Table ${tbl} row count must be preserved`);

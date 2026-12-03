@@ -273,6 +273,18 @@
 
               <div id="memory-runtime-overview" class="context-overview" aria-label="记忆运行概览"></div>
 
+              <section class="context-section" aria-labelledby="memory-index-heading">
+                <div class="context-section-heading">
+                  <div class="context-section-copy">
+                    <h2 id="memory-index-heading">语义索引</h2>
+                    <p id="memory-index-status" role="status"></p>
+                  </div>
+                  <div class="model-actions">
+                    <button class="setup-secondary" type="button" data-memory-open="memory-retrieval-dialog">检索测试</button>
+                  </div>
+                </div>
+              </section>
+
               <section class="context-section memory-overview-section" aria-labelledby="memory-overview-heading">
                 <div class="context-section-heading">
                   <div class="context-section-copy">
@@ -377,13 +389,86 @@
                           <label for="memory-output-tokens">单次输出上限（256–16,384 Tokens）</label>
                           <input id="memory-output-tokens" name="maxOutputTokens" type="number" min="256" max="16384" step="1" value="3000" required>
                         </div>
+                        <div class="context-field">
+                          <label for="memory-reflection-candidates">反思候选预算（B）</label>
+                          <input id="memory-reflection-candidates" name="reflectionCandidateBudgetBytes" type="number" min="0" max="200000" step="1" required>
+                        </div>
                       </div>
+                    </div>
+
+                    <div class="context-form-section">
+                      <h3>记忆检索</h3>
+                      <label class="model-check context-check-row">
+                        <input id="memory-semantic-enabled" name="semanticEnabled" type="checkbox">
+                        <span>开启语义检索<small>模型配置授权后，当前有效记忆正文和有界查询文本会发送到选定的 Embedding 服务商。关闭后仍可通过人物和文字检索记忆。</small></span>
+                      </label>
+                      <div class="context-field-grid is-three">
+                        <div class="context-field">
+                          <label for="memory-candidate-limit">候选数量</label>
+                          <input id="memory-candidate-limit" name="candidateLimit" type="number" min="1" max="64" step="1" required>
+                        </div>
+                        <div class="context-field">
+                          <label for="memory-minimum-similarity">最低相似度（−1 至 1）</label>
+                          <input id="memory-minimum-similarity" name="minimumSimilarity" type="number" min="-1" max="1" step="any" required>
+                        </div>
+                        <div class="context-field">
+                          <label for="memory-query-budget">查询长度预算（B）</label>
+                          <input id="memory-query-budget" name="queryBudgetBytes" type="number" min="128" max="8000" step="1" required>
+                        </div>
+                      </div>
+                      <div class="model-actions">
+                        <button id="memory-rebuild-index" class="setup-secondary" type="button">重建语义索引</button>
+                      </div>
+                      <p class="context-note">重建会在后台重新向量化有效记忆，可能产生服务商费用。</p>
                     </div>
 
                     <div class="context-dialog-foot">
                       <button class="setup-primary" type="submit">保存设置</button>
                     </div>
                   </form>
+                </div>
+              </dialog>
+
+              <dialog id="memory-retrieval-dialog" class="context-dialog" aria-labelledby="memory-retrieval-title">
+                <header class="context-dialog-head">
+                  <h2 id="memory-retrieval-title">记忆检索测试</h2>
+                  <button class="setup-secondary" type="button" data-memory-close>关闭</button>
+                </header>
+                <div class="context-dialog-body">
+                  <form id="memory-retrieval-form" class="context-settings-form">
+                    <div class="context-field">
+                      <label for="memory-retrieval-query">查询文本</label>
+                      <textarea id="memory-retrieval-query" rows="3" maxlength="8000" aria-describedby="memory-retrieval-query-limit" required></textarea>
+                      <span id="memory-retrieval-query-limit" class="field-hint">最多 8,000 UTF-8 字节。</span>
+                    </div>
+                    <div class="context-field context-scope-form">
+                      <label for="memory-retrieval-person-search">搜索人物姓名</label>
+                      <div class="context-input-row">
+                        <input id="memory-retrieval-person-search" type="search" maxlength="100">
+                        <button id="memory-retrieval-person-find" class="setup-secondary" type="button">查找人物</button>
+                      </div>
+                      <label for="memory-retrieval-person">关联人物（可选）</label>
+                      <select id="memory-retrieval-person" aria-describedby="memory-retrieval-person-status"><option value="">不指定</option></select>
+                      <div class="model-actions">
+                        <button id="memory-retrieval-person-previous" class="setup-secondary" type="button" disabled>上一页</button>
+                        <button id="memory-retrieval-person-next" class="setup-secondary" type="button" disabled>下一页</button>
+                        <span id="memory-retrieval-person-status" class="field-hint" role="status"></span>
+                      </div>
+                    </div>
+                    <label class="model-check context-check-row">
+                      <input id="memory-force-retrieval" type="checkbox">
+                      <span>即使记忆能全部装入预算，也按相关性检索</span>
+                    </label>
+                    <label class="model-check context-check-row">
+                      <input id="memory-test-embedding" type="checkbox">
+                      <span>允许本次测试调用 Embedding<small>查询会发往已启用的服务商，可能产生费用。</small></span>
+                    </label>
+                    <div class="context-dialog-foot">
+                      <p id="memory-retrieval-feedback" class="context-dialog-feedback" role="status"></p>
+                      <button class="setup-primary" type="submit">运行检索测试</button>
+                    </div>
+                  </form>
+                  <div id="memory-retrieval-result" class="memory-detail-content"></div>
                 </div>
               </dialog>
 
@@ -449,10 +534,32 @@
               </div></div>
               <div class="form-footer"><p id="model-status" class="model-feedback" role="status" aria-live="polite"></p><div class="model-actions"><a class="text-link" href="#/model/service/test">前往连接测试 <span aria-hidden="true">↗</span></a><button class="setup-primary" type="submit" id="model-save">保存配置</button></div></div>
             </form>
+            <form id="embedding-form">
+              <div class="form-section">
+                <div class="form-section-heading"><h2>Embedding 模型</h2><p>为记忆索引与语义检索配置向量模型。</p><p id="embedding-state" class="model-note" role="status"></p></div>
+                <div class="form-fields">
+                  <label>Embedding Provider<select id="embedding-provider"><option value="shared">复用对话模型服务</option><option value="custom">自定义兼容服务</option></select><span id="embedding-shared-url" class="field-hint"></span></label>
+                  <div id="embedding-custom-fields" hidden>
+                    <label>Embedding API Base URL<input id="embedding-url" type="url" placeholder="https://example.com/v1"><span class="field-hint">填写服务的 API 地址，通常以 /v1 结尾。</span></label>
+                    <label>Embedding API Key<input id="embedding-key" type="password" autocomplete="new-password" placeholder="留空以保留已保存的密钥"><span id="embedding-key-status" class="field-hint"></span></label>
+                    <label class="model-check"><input id="embedding-clear-key" type="checkbox">清除文件中保存的 Embedding API Key</label>
+                  </div>
+                  <label>Embedding 模型 ID<input id="embedding-model-id" maxlength="256" placeholder="输入服务商提供的向量模型 ID"></label>
+                  <div class="embedding-request-fields">
+                    <label>请求超时（毫秒）<input id="embedding-timeout" type="number" min="1000" max="120000" step="1" value="3000" required></label>
+                    <label>每批最多文本数<input id="embedding-batch-size" type="number" min="1" max="64" step="1" value="16" required></label>
+                    <label>指定向量维度<input id="embedding-dimensions" type="number" min="1" max="8192" step="1" placeholder="默认维度"><span class="field-hint">仅在服务商支持指定维度时填写。</span></label>
+                  </div>
+                  <label class="model-check check-panel"><input id="embedding-enabled" type="checkbox"><span>允许向此 Provider 发送记忆和检索文本<small>索引会发送经过凭据清理的有效记忆正文。检索可能发送当前消息、当前会话的部分近期话题和相关人物显示名称。请求可能产生费用。</small></span></label>
+                </div>
+              </div>
+              <div class="form-footer"><p id="embedding-config-status" class="model-feedback" role="status" aria-live="polite"></p><div class="model-actions"><button class="setup-primary" type="submit" id="embedding-save" disabled>保存 Embedding 配置</button></div></div>
+            </form>
           </section>
 
           <section class="nav-page content-section" data-page="/model/service/test" hidden>
             <div class="test-layout"><div class="test-intro"><span class="small-label">CONNECTION CHECK</span><span class="test-symbol" aria-hidden="true">◇</span><h2>检查模型是否准备就绪</h2><p class="section-copy">使用已保存的配置发起一次模型请求，确认服务可以正常响应。</p><p class="model-note">连接测试可能产生模型调用费用。</p><div class="model-actions"><button class="setup-primary" type="button" id="model-test">测试连接 <span aria-hidden="true">↗</span></button><a class="text-link" href="#/model/service/config">修改配置</a></div></div><div class="test-result"><span class="small-label">TEST RESULT / 测试结果</span><p id="model-test-status" class="model-test-status model-feedback" role="status" aria-live="polite"></p></div></div>
+            <div class="test-layout embedding-test-layout"><div class="test-intro"><h2>Embedding 连接测试</h2><p class="section-copy">使用已保存的配置向 Provider 发送固定示例文本。测试可能产生模型调用费用。</p><button class="setup-primary" type="button" id="embedding-test">测试 Embedding 连接</button></div><div class="test-result"><h3 class="small-label">Embedding 测试结果</h3><p id="embedding-test-status" class="model-feedback" role="status" aria-live="polite">等待测试</p></div></div>
           </section>
           <section class="nav-page extensions-section" data-page="/extensions/installed" hidden>
             <div class="starcore-summary-bar" aria-label="星核工作台概览">

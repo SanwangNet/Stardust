@@ -17,7 +17,7 @@ import { backupId, createManagement, managementRequest } from "./management.js";
 import { pipeline } from "node:stream/promises";
 import { ToolRuns } from "./tool-runs.js";
 import { ScopedHistorySearch } from "./scoped-history-search.js";
-import { ContextService, deliveryStatus } from "./context-service.js";
+import { ContextService, deliveryStatus, withChannelInstructions } from "./context-service.js";
 import { qqKeys } from "./history-provenance.js";
 import { ContextCapacityError, formatContextBudgetExceededMessage, type ContextModelObserver } from "./context-observability.js";
 import { LibraryCapacityError } from "./context-library-assembler.js";
@@ -304,34 +304,21 @@ export function createStardustServer(options: AppOptions = {}): Server {
       const resolution = identityInput ? await identityResolver.resolve(store.databasePath, store.people, identityInput) : undefined;
       if (resolution?.kind === "unavailable") logs.write("WARN", "people", "人物身份解析暂不可用。", { code: "IDENTITY_UNAVAILABLE" });
       const personContext = identityInput && resolution ? scopedPersonContext(identityInput, resolution) : undefined;
-      let contextMessages: import("./conversation-context.js").ConversationContextMessage[] = [{ role:"user", content:message.content }];
+      const channelInstructions = { system: core.instructions(message.channelId), person: personContext };
+      let contextMessages = withChannelInstructions([{ role:"user", content:message.content }], channelInstructions);
       let handle: import("./context-service.js").StarcoreContextHandle | undefined;
       let modelObserver:ContextModelObserver | undefined;
       const conversationId = createHash("sha256").update(JSON.stringify([message.channelId, message.conversationType, message.conversationId])).digest("hex");
       const channelBudgetBytes = store.library ? store.library.assemblyBudgetBytes() : 48_000;
       try {
         if (identityInput) {
-          handle=contextService!.forQQ(message);
+          handle=contextService!.forQQ(message, channelInstructions);
           const snapshot=await handle.prepare(signal);
           contextMessages=snapshot.messages;
-          if (snapshot.memoryStatus?.state === "over_budget_paused" && snapshot.memoryStatus.warning) {
-            logs.write("WARN", "memory", "有效记忆大小超出加载预算，已暂停向主 Agent 加载。", {
-              channel: "qq-bot",
-              code: "MEMORY_OVER_BUDGET",
-              message: snapshot.memoryStatus.warning,
-            });
-          }
           if (store.library && snapshot.selection) modelObserver=contextService!.libraryDiagnostics.observe(store.library.access,qqKeys(message).conversationId,"qq-bot",snapshot.selection,snapshot.budget?.maxBytes ?? channelBudgetBytes);
         } else if (contextService && store.library) {
-          const snapshot=contextService.prepareForChannel(message);
+          const snapshot=await contextService.prepareForChannel(message, channelInstructions, signal);
           contextMessages=snapshot.messages;
-          if (snapshot.memoryStatus?.state === "over_budget_paused" && snapshot.memoryStatus.warning) {
-            logs.write("WARN", "memory", "有效记忆大小超出加载预算，已暂停向主 Agent 加载。", {
-              channel: message.channelId,
-              code: "MEMORY_OVER_BUDGET",
-              message: snapshot.memoryStatus.warning,
-            });
-          }
           if (snapshot.selection) modelObserver=contextService.libraryDiagnostics.observe(store.library.access,conversationId,message.channelId,snapshot.selection,snapshot.budget?.maxBytes ?? channelBudgetBytes);
         }
       }
@@ -352,7 +339,7 @@ export function createStardustServer(options: AppOptions = {}): Server {
         await save(deliveryStatus(result)); return result;
       };
       if (message.channelId === "qq-bot" && qqEnabled && typeof model.chatWithTools === "function" && deliver && qqRuns.productionAllowed(message)) {
-        const runId = await qqRuns.start(message, signal, { deliver: deliverAndRecord, personContext, contextMessages, modelObserver, ...(handle ? {searchHistory: handle.search} : {}) });
+        const runId = await qqRuns.start(message, signal, { deliver: deliverAndRecord, contextMessages, modelObserver, ...(handle ? {searchHistory: handle.search} : {}) });
         if (runId) return { kind: "deferred" as const };
       }
       // ExtensionManager verifies the channel against the running extension; QQ has
@@ -360,7 +347,7 @@ export function createStardustServer(options: AppOptions = {}): Server {
       const result = await agent.execute({
         source: { starcoreId: message.channelId, channelId: message.channelId, conversationId },
         current: message.content,
-        messages: [{ role: "system", content: [core.instructions(message.channelId),...contextMessages.filter(item=>item.role==="system").map(item=>item.content)].join("\n") }, ...(personContext ? [personContext] : []), ...contextMessages.filter(item=>item.role!=="system")],
+        messages: contextMessages,
         signal, modelContext: { eventId: message.eventId }, modelObserver, maxBytes: channelBudgetBytes + 48_000,
       }, { mode: "model-only" });
       if (message.channelId === "qq-bot" && deliver) { await deliverAndRecord(result.content,signal); return {kind:"deferred" as const}; }
@@ -601,13 +588,22 @@ export function createStardustServer(options: AppOptions = {}): Server {
         if (!setup.getInitializationState().initialized) { sendJson(response, 403, { error: "SETUP_REQUIRED" }); return; }
         if (!trusted(false) || !isSameOrigin(request) || (request.method !== "GET" && !request.headers.origin)) { sendJson(response, 403, { error: "INVALID_ORIGIN" }); return; }
         const store = await openConversations();
-        const result = await routeMemoryApi({
-          request,
-          pathname,
-          query: new URL(request.url ?? "/", "http://localhost").searchParams,
-          memory: store.memory,
-          readBody: () => readSetupBody(request, 32 * 1024),
-        });
+        response.setHeader("Cache-Control", "no-store");
+        const controller = new AbortController();
+        const onClose = () => { if (!response.writableEnded) controller.abort(); };
+        response.once("close", onClose);
+        let result;
+        try {
+          result = await routeMemoryApi({
+            request,
+            pathname,
+            query: new URL(request.url ?? "/", "http://localhost").searchParams,
+            memory: store.memory,
+            index: store.memoryIndex,
+            testRetrieval: input => store.testMemoryRetrieval(input, controller.signal),
+            readBody: () => readSetupBody(request, 32 * 1024),
+          });
+        } finally { response.off("close", onClose); }
         if (result) sendJson(response, result.status, result.body);
         else sendJson(response, 404, { error: "NOT_FOUND" });
       } catch (error) {
@@ -1093,10 +1089,11 @@ export function createStardustServer(options: AppOptions = {}): Server {
       return;
     }
 
-    if (["/api/v1/model/config", "/api/v1/model/test", "/api/v1/model/chat", "/api/v1/model/chat-stream", "/api/v1/model/list"].includes(pathname)) {
+    if (["/api/v1/model/config", "/api/v1/model/test", "/api/v1/model/chat", "/api/v1/model/chat-stream", "/api/v1/model/list", "/api/v1/model/embedding/config", "/api/v1/model/embedding/test"].includes(pathname)) {
       try {
         if (!setup.getInitializationState().initialized) throw new ModelError("SETUP_REQUIRED", 403);
         if (pathname === "/api/v1/model/config" && request.method === "GET") { sendJson(response, 200, model.getConfig()); return; }
+        if (pathname === "/api/v1/model/embedding/config" && request.method === "GET") { sendJson(response, 200, model.getEmbeddingConfig()); return; }
         if (request.method !== "POST") { response.setHeader("Allow", pathname.endsWith("/config") ? "GET, POST" : "POST"); throw new ModelError("METHOD_NOT_ALLOWED", 405); }
         if (!isSameOrigin(request)) throw new ModelError("INVALID_ORIGIN", 403);
         if (!/^application\/json(?:\s*;|\s*$)/i.test(request.headers["content-type"] ?? "")) throw new ModelError("INVALID_INPUT", 400);
@@ -1104,6 +1101,7 @@ export function createStardustServer(options: AppOptions = {}): Server {
         try { body = await readSetupBody(request, 64 * 1024); }
         catch (error) { throw error instanceof RangeError ? new ModelError("BODY_TOO_LARGE", 413) : new ModelError("INVALID_INPUT", 400); }
         if (pathname === "/api/v1/model/config") { sendJson(response, 200, model.saveConfig(body)); return; }
+        if (pathname === "/api/v1/model/embedding/config") { sendJson(response, 200, model.saveEmbeddingConfig(body)); return; }
         if (!body || typeof body !== "object" || Array.isArray(body)) throw new ModelError("INVALID_INPUT", 400);
         const fields = body as Record<string, unknown>;
         const cancellation = new AbortController();
@@ -1119,6 +1117,10 @@ export function createStardustServer(options: AppOptions = {}): Server {
             if (Object.keys(fields).length) throw new ModelError("INVALID_INPUT", 400);
             await model.testConnection(cancellation.signal);
             if (!response.destroyed) sendJson(response, 200, { ok: true });
+          } else if (pathname === "/api/v1/model/embedding/test") {
+            if (Object.keys(fields).length) throw new ModelError("INVALID_INPUT", 400);
+            const result = await model.testEmbeddingConnection(cancellation.signal);
+            if (!response.destroyed) sendJson(response, 200, result);
           } else if (pathname === "/api/v1/model/chat-stream") {
             if (Object.keys(fields).some((key) => key !== "message")) throw new ModelError("INVALID_INPUT", 400);
             response.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no" });

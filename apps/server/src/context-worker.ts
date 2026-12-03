@@ -15,7 +15,7 @@ try {
     }
     const value =
       workerData.operation === "prepare"
-        ? prepareLibraryQQContext(db, workerData.message, workerData.capacity, workerData.budgetBytes)
+        ? prepareLibraryQQContext(db, workerData.message, workerData.capacity, workerData.budgetBytes, true)
         : recordQQ(db, workerData.message, workerData.reply, workerData.status);
     parentPort?.postMessage({ ok: true, value });
   } finally {

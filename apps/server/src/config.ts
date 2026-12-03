@@ -10,7 +10,24 @@ export interface StardustConfig {
   server: { host: string; port: number };
   web: { title: string };
   model: { baseUrl: string; modelId: string; timeoutMs: number; stream: boolean };
+  embedding?: EmbeddingSettings;
 }
+
+export type EmbeddingSettings = {
+  enabled: boolean;
+  providerId: "shared" | "custom";
+  baseUrl: string;
+  modelId: string;
+  timeoutMs: number;
+  batchSize: number;
+  dimensions: number | null;
+  authorizedBaseUrl: string;
+};
+
+export const defaultEmbeddingSettings: Readonly<EmbeddingSettings> = Object.freeze({
+  enabled: false, providerId: "shared", baseUrl: "", modelId: "", timeoutMs: 3_000,
+  batchSize: 16, dimensions: null, authorizedBaseUrl: "",
+});
 
 export type ConfigUpdate = {
   service?: Partial<StardustConfig["service"]>;
@@ -55,8 +72,42 @@ function stringValue(value: unknown, fallback: string, label: string, allowEmpty
   return value;
 }
 
+function validateProviderUrl(baseUrl: string, label: string): void {
+  if (!baseUrl) return;
+  try {
+    const url = new URL(baseUrl);
+    const local = url.hostname === "localhost" || url.hostname === "[::1]" || /^127(?:\.\d{1,3}){3}$/.test(url.hostname);
+    if (url.username || url.password || url.search || url.hash || (url.protocol !== "https:" && !(url.protocol === "http:" && local))) throw new Error();
+  } catch { throw new ConfigValidationError(`${label} 必须是 HTTPS 或本机 HTTP 地址，且不能包含凭据、查询参数或片段`); }
+}
+
+function validateModelId(modelId: string, label: string): void {
+  if (modelId.length > 256 || /[\x00-\x1f\x7f]/.test(modelId)) throw new ConfigValidationError(`${label} 无效`);
+}
+
+function validateModelTimeout(timeoutMs: unknown, label: string): asserts timeoutMs is number {
+  if (typeof timeoutMs !== "number" || !Number.isInteger(timeoutMs) || timeoutMs < 1000 || timeoutMs > 120000) throw new ConfigValidationError(`${label} 必须是 1000–120000 之间的整数`);
+}
+
+function validateEmbeddingSettings(value: unknown): EmbeddingSettings {
+  const fields = table(value, "embedding", Object.keys(defaultEmbeddingSettings));
+  const settings = { ...defaultEmbeddingSettings, ...fields };
+  if (typeof settings.enabled !== "boolean") throw new ConfigValidationError("embedding.enabled 必须是布尔值");
+  if (settings.providerId !== "shared" && settings.providerId !== "custom") throw new ConfigValidationError("embedding.providerId 必须为 shared 或 custom");
+  const baseUrl = stringValue(settings.baseUrl, "", "embedding.baseUrl", true).trim();
+  const authorizedBaseUrl = stringValue(settings.authorizedBaseUrl, "", "embedding.authorizedBaseUrl", true).trim();
+  const modelId = stringValue(settings.modelId, "", "embedding.modelId", true).trim();
+  validateProviderUrl(baseUrl, "embedding.baseUrl");
+  validateProviderUrl(authorizedBaseUrl, "embedding.authorizedBaseUrl");
+  validateModelId(modelId, "embedding.modelId");
+  validateModelTimeout(settings.timeoutMs, "embedding.timeoutMs");
+  if (!Number.isInteger(settings.batchSize) || settings.batchSize < 1 || settings.batchSize > 64) throw new ConfigValidationError("embedding.batchSize 必须是 1–64 之间的整数");
+  if (settings.dimensions !== null && (!Number.isInteger(settings.dimensions) || settings.dimensions < 1 || settings.dimensions > 8192)) throw new ConfigValidationError("embedding.dimensions 必须是 1–8192 之间的整数");
+  return { ...settings, baseUrl, authorizedBaseUrl, modelId };
+}
+
 function validateConfig(value: unknown, allowLegacyName = false): StardustConfig {
-  const config = table(value, "config.toml", ["initialized", "service", "server", "web", "model"]);
+  const config = table(value, "config.toml", ["initialized", "service", "server", "web", "model", "embedding"]);
   const service = table(config.service === undefined ? {} : config.service, "service", allowLegacyName ? ["name", "description"] : ["description"]);
   const server = table(config.server === undefined ? {} : config.server, "server", ["host", "port"]);
   const web = table(config.web === undefined ? {} : config.web, "web", ["title"]);
@@ -73,15 +124,9 @@ function validateConfig(value: unknown, allowLegacyName = false): StardustConfig
   const timeoutMs = model.timeoutMs === undefined ? fallback.model.timeoutMs : model.timeoutMs;
   const stream = model.stream === undefined ? fallback.model.stream : model.stream;
   if (typeof stream !== "boolean") throw new ConfigValidationError("model.stream 必须是布尔值");
-  if (modelId.length > 256 || /[\x00-\x1f\x7f]/.test(modelId)) throw new ConfigValidationError("model.modelId 无效");
-  if (typeof timeoutMs !== "number" || !Number.isInteger(timeoutMs) || timeoutMs < 1000 || timeoutMs > 120000) throw new ConfigValidationError("model.timeoutMs 必须是 1000–120000 之间的整数");
-  if (baseUrl) {
-    try {
-      const url = new URL(baseUrl);
-      const local = url.hostname === "localhost" || url.hostname === "[::1]" || /^127(?:\.\d{1,3}){3}$/.test(url.hostname);
-      if (url.username || url.password || url.search || url.hash || (url.protocol !== "https:" && !(url.protocol === "http:" && local))) throw new Error();
-    } catch { throw new ConfigValidationError("model.baseUrl 必须是 HTTPS 或本机 HTTP 地址，且不能包含凭据、查询参数或片段"); }
-  }
+  validateModelId(modelId, "model.modelId");
+  validateModelTimeout(timeoutMs, "model.timeoutMs");
+  validateProviderUrl(baseUrl, "model.baseUrl");
   return {
     initialized,
     service: {
@@ -90,6 +135,7 @@ function validateConfig(value: unknown, allowLegacyName = false): StardustConfig
     server: { host: stringValue(server.host, fallback.server.host, "server.host"), port },
     web: { title: stringValue(web.title, fallback.web.title, "web.title") },
     model: { baseUrl, modelId, timeoutMs, stream },
+    ...(config.embedding !== undefined ? { embedding: validateEmbeddingSettings(config.embedding) } : {}),
   };
 }
 
@@ -106,6 +152,7 @@ function mergeUpdate(current: StardustConfig, value: ConfigUpdate): StardustConf
     server: { ...current.server, ...defined(server) },
     web: { ...current.web, ...defined(web) },
     model: current.model,
+    embedding: current.embedding,
   });
 }
 
@@ -136,7 +183,14 @@ export function createConfigStore(configRoot: string = projectConfigRoot) {
   }
 
   function writeConfig(config: StardustConfig): void {
-    const serialized = TOML.stringify({ initialized: config.initialized, service: { ...config.service }, server: { ...config.server }, web: { ...config.web }, model: { ...config.model } });
+    const { embedding, ...core } = config;
+    let serialized: string;
+    if (embedding) {
+      const { dimensions, ...fields } = embedding;
+      const embeddingTable: Record<string, string | number | boolean> = fields;
+      if (dimensions !== null) embeddingTable.dimensions = dimensions;
+      serialized = TOML.stringify({ ...core, embedding: embeddingTable });
+    } else serialized = TOML.stringify(core);
     const temporaryPath = join(configRoot, `.config.toml.${randomUUID()}.tmp`);
     let fd: number | undefined;
     let temporaryCreated = false;
@@ -165,7 +219,7 @@ export function createConfigStore(configRoot: string = projectConfigRoot) {
     if (value.initialized !== undefined && candidate.initialized !== current.initialized) {
       throw new Error("普通设置不能修改 initialized");
     }
-    writeConfig({ ...candidate, initialized: current.initialized });
+    writeConfig({ ...candidate, initialized: current.initialized, embedding: candidate.embedding ?? current.embedding });
   }
 
   function initializeConfig(input: ConfigUpdate): StardustConfig {

@@ -1,7 +1,10 @@
+import type { MemoryRetrievalSummary } from "./memory-retrieval.js";
+
 export type ContextSelection = {
   short: { id: string; channelId: string; conversationId: string }[];
   long: { id: string; channelId: string; conversationId: string }[];
   triggerOccurrences: number;
+  memory?: MemoryRetrievalSummary;
 };
 export type ContextModelObserver = (bytes: number, error?: string, runId?: string) => void;
 
