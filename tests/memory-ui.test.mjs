@@ -714,3 +714,326 @@ test("retrieval test dialog uses openModal and modalNotice with persistent summa
   assert.equal(noticeText(retrievalFeedback), "");
   assert.equal(retrievalFeedback.dataset.tone, undefined);
 });
+
+test("semantic index, retrieval diagnostics, and reflection cycle detail render structured errors and legacy notices", async t => {
+  const retryAtIso = "2026-12-03T12:15:00.000Z";
+  let overviewPayload = {
+    ...makeOverview({
+      enabled: true,
+      providerId: "custom",
+      modelId: "@cf/baai/bge-m3",
+      dimensions: null,
+      total: 3,
+      indexed: 0,
+      pending: 1,
+      failed: 2,
+      state: "degraded",
+      lastError: "UPSTREAM_BAD_REQUEST",
+      retryAt: Date.parse(retryAtIso),
+      lastDurationMs: 142,
+      availability: {
+        searchable: false,
+        code: "index_build_failed",
+        providerState: "enabled",
+        providerId: "custom",
+        modelId: "@cf/baai/bge-m3",
+        total: 3,
+        indexed: 0,
+        pending: 1,
+        failed: 2,
+        dimensions: null,
+        expectedDimensions: 512,
+      },
+      lastDiagnostic: {
+        stage: "background_index",
+        providerId: "custom",
+        modelId: "@cf/baai/bge-m3",
+        category: "UPSTREAM_BAD_REQUEST",
+        httpStatus: 400,
+        providerCode: "5006",
+        providerType: "invalid_request_error",
+        providerMessage: "Model @cf/baai/bge-m3 does not support matryoshka representation",
+        durationMs: 142,
+        attempts: 2,
+        retryAt: retryAtIso,
+        recordedAt: "2026-12-03T12:10:00.000Z",
+      },
+      lastSearchDiagnostic: {
+        stage: "realtime_search",
+        providerId: "custom",
+        modelId: "@cf/baai/bge-m3",
+        category: "RATE_LIMITED",
+        httpStatus: 429,
+        providerCode: "2001",
+        providerType: "rate_limit_exceeded",
+        providerMessage: "Too many embedding requests",
+        durationMs: 88,
+        attempts: 1,
+        retryAt: "2026-12-03T12:10:30.000Z",
+        recordedAt: "2026-12-03T12:10:05.000Z",
+      },
+    }),
+    cycles: [
+      {
+        id: "cycle-diag-1",
+        triggerKind: "scheduled",
+        status: "failed",
+        startCursor: 1,
+        currentCursor: 8,
+        targetSequence: 12,
+        phase: "overview",
+        batchCount: 1,
+        updatedImpressions: 1,
+        overviewUpdated: false,
+        failures: 2,
+        error: "UPSTREAM_ERROR",
+        attemptCount: 4,
+        createdAt: "2026-12-03T11:00:00.000Z",
+        startedAt: "2026-12-03T11:00:01.000Z",
+        finishedAt: "2026-12-03T11:01:00.000Z",
+      },
+    ],
+  };
+
+  const failedIndex = overviewPayload.index;
+
+  const ui = createMemoryFixture(t, url => {
+    if (url.pathname === "/api/v1/memory") return overviewPayload;
+    if (url.pathname === "/api/v1/memory/index") return { index: overviewPayload.index };
+    if (url.pathname === "/api/v1/control-session") return { token: "tok-diag" };
+    if (url.pathname === "/api/v1/people") return { items: [], offset: 0, hasMore: false };
+    if (url.pathname === "/api/v1/memory/retrieval-test") {
+      return {
+        query: "猫",
+        xml: "<memory><entries><entry>用户有一只名叫“小白”的猫。</entry></entries></memory>",
+        summary: {
+          strategy: "fallback",
+          embeddingCalled: false,
+          modelId: null,
+          embeddingDurationMs: 0,
+          durationMs: 4,
+          fallbackReason: "index_build_failed",
+          indexAvailability: failedIndex.availability,
+          embeddingDiagnostic: failedIndex.lastDiagnostic,
+        },
+        candidates: [
+          {
+            id: "mem-cat",
+            version: 1,
+            content: "用户有一只名叫“小白”的猫。",
+            reasons: ["text"],
+            similarity: null,
+            rank: 1,
+            result: "selected",
+          },
+        ],
+      };
+    }
+    if (url.pathname === "/api/v1/memory/cycles/cycle-diag-1") {
+      return {
+        cycle: overviewPayload.cycles[0],
+        attempts: [
+          {
+            id: "att-4",
+            attemptNumber: 4,
+            stage: "overview",
+            targetPerson: null,
+            modelId: "gpt-6.2-sol",
+            requestStream: false,
+            durationMs: 3180,
+            status: "failed",
+            inputBytes: 6400,
+            outputBytes: null,
+            promptText: "overview prompt",
+            inputText: "<memory-overview-reflection/>",
+            rawOutput: null,
+            rawOutputClipped: false,
+            finishReason: null,
+            outputTruncated: false,
+            validationError: null,
+            errorDiagnostic: {
+              source: "upstream",
+              category: "TIMEOUT",
+              status: 524,
+              code: "origin_timeout",
+              type: "gateway_error",
+              message: "Upstream origin timed out while generating overview",
+              networkCategory: "TIMEOUT",
+              stream: false,
+              modelId: "gpt-6.2-sol",
+              durationMs: 3180,
+              retryAfterMs: null,
+            },
+            legacyErrorWithoutDiagnostic: false,
+            error: "TIMEOUT",
+            startedAt: "2026-12-03T11:00:55.000Z",
+            finishedAt: "2026-12-03T11:00:58.000Z",
+          },
+          {
+            id: "att-3",
+            attemptNumber: 3,
+            stage: "impression",
+            targetPerson: { personId: "person-1", displayName: "小白" },
+            modelId: "gpt-6.2-sol",
+            requestStream: true,
+            durationMs: 920,
+            status: "failed",
+            inputBytes: 4200,
+            outputBytes: null,
+            promptText: "impression prompt",
+            inputText: "<person-impression/>",
+            rawOutput: null,
+            rawOutputClipped: false,
+            finishReason: null,
+            outputTruncated: false,
+            validationError: null,
+            errorDiagnostic: {
+              source: "upstream",
+              category: "RATE_LIMITED",
+              status: 429,
+              code: "insufficient_quota",
+              type: "tokens",
+              message: "Rate limit reached for gpt-6.2-sol",
+              networkCategory: null,
+              stream: true,
+              modelId: "gpt-6.2-sol",
+              durationMs: 920,
+              retryAfterMs: 5000,
+            },
+            legacyErrorWithoutDiagnostic: false,
+            error: "RATE_LIMITED",
+            startedAt: "2026-12-03T11:00:30.000Z",
+            finishedAt: "2026-12-03T11:00:31.000Z",
+          },
+          {
+            id: "att-1",
+            attemptNumber: 1,
+            stage: "synthesize",
+            targetPerson: null,
+            modelId: "gpt-6.2-sol",
+            requestStream: null,
+            durationMs: null,
+            status: "failed",
+            inputBytes: 21070,
+            outputBytes: null,
+            promptText: "legacy prompt",
+            inputText: "<memory-reflection/>",
+            rawOutput: null,
+            rawOutputClipped: false,
+            finishReason: null,
+            outputTruncated: false,
+            validationError: null,
+            errorDiagnostic: null,
+            legacyErrorWithoutDiagnostic: true,
+            error: "UPSTREAM_ERROR",
+            startedAt: "2026-12-01T09:00:00.000Z",
+            finishedAt: "2026-12-01T09:00:12.000Z",
+          },
+        ],
+      };
+    }
+    assert.fail(`unexpected request: ${url.pathname}`);
+  });
+
+  await flush();
+
+  // 1. Semantic Index section distinguishes background vs realtime diagnostics with full sanitized fields
+  const indexStatusText = ui.ids.get("memory-index-status").textContent;
+  assert.match(indexStatusText, /索引构建失败/);
+  assert.match(indexStatusText, /自定义兼容服务 \(custom\)/);
+  assert.match(indexStatusText, /@cf\/baai\/bge-m3/);
+  assert.match(indexStatusText, /请求参数被服务商拒绝（UPSTREAM_BAD_REQUEST）/);
+
+  const indexDiag = ui.ids.get("memory-index-diagnostics");
+  assert.equal(indexDiag.hidden, false);
+  assert.match(indexDiag.textContent, /后台索引请求异常/);
+  assert.match(indexDiag.textContent, /HTTP 状态码：400/);
+  assert.match(indexDiag.textContent, /5006（类型：invalid_request_error）/);
+  assert.match(indexDiag.textContent, /does not support matryoshka representation/);
+  assert.match(indexDiag.textContent, /142 ms/);
+  assert.match(indexDiag.textContent, /已尝试 2 次/);
+  assert.match(indexDiag.textContent, /实时检索请求异常/);
+  assert.match(indexDiag.textContent, /HTTP 状态码：429/);
+  assert.match(indexDiag.textContent, /Too many embedding requests/);
+
+  // 2. Unauthorized provider state is explicitly distinguished under "未启用"
+  overviewPayload = {
+    ...overviewPayload,
+    index: makeIndexStatus({
+      enabled: false,
+      providerId: "custom",
+      modelId: "@cf/baai/bge-m3",
+      dimensions: null,
+      total: 3,
+      indexed: 0,
+      pending: 3,
+      failed: 0,
+      state: "disabled",
+      lastDurationMs: null,
+      availability: {
+        searchable: false,
+        code: "provider_unauthorized",
+        providerState: "disabled",
+        providerId: "custom",
+        modelId: "@cf/baai/bge-m3",
+        total: 3,
+        indexed: 0,
+        pending: 3,
+        failed: 0,
+        dimensions: null,
+        expectedDimensions: null,
+      },
+      lastDiagnostic: null,
+      lastSearchDiagnostic: null,
+    }),
+  };
+  ui.ids.get("memory-refresh").click();
+  await flush();
+  assert.match(ui.ids.get("memory-index-status").textContent, /未启用 · 未授权向 Embedding Provider 发送数据/);
+  assert.equal(ui.ids.get("memory-index-diagnostics").hidden, true);
+
+  // 3. Retrieval Test renders structured fallback label and diagnostic disclosure while recalling "猫"
+  ui.docRoot.querySelector('[data-memory-open="memory-retrieval-dialog"]').click();
+  await flush();
+  ui.ids.get("memory-retrieval-query").value = "猫";
+  ui.ids.get("memory-retrieval-form").dispatch("submit");
+  await flush();
+
+  const retrievalNotice = noticeText(ui.ids.get("memory-retrieval-feedback"));
+  assert.match(retrievalNotice, /降级检索/);
+  assert.match(retrievalNotice, /未调用 Embedding/);
+  assert.match(retrievalNotice, /后台向量索引构建失败/);
+  assert.doesNotMatch(retrievalNotice, /index_unavailable/);
+
+  const retrievalResultText = ui.ids.get("memory-retrieval-result").textContent;
+  assert.match(retrievalResultText, /向量索引与 Embedding 诊断/);
+  assert.match(retrievalResultText, /索引可用性：索引构建失败/);
+  assert.match(retrievalResultText, /does not support matryoshka representation/);
+  assert.match(retrievalResultText, /用户有一只名叫“小白”的猫。/);
+  ui.ids.get("memory-retrieval-dialog").querySelector("[data-memory-close]").click();
+
+  // 4. Cycle Detail renders structured diagnostics for all 3 stages and explicit notice for legacy UPSTREAM_ERROR
+  const cycleRow = ui.ids.get("memory-cycles-list").querySelector(".memory-cycle-row");
+  assert.match(cycleRow.textContent, /上游模型网关或服务内部错误（UPSTREAM_ERROR）/);
+  cycleRow.click();
+  await flush();
+
+  const detailText = ui.ids.get("memory-detail-content").textContent;
+  // Overview stage (non-streaming)
+  assert.match(detailText, /记忆概览/);
+  assert.match(detailText, /非流式 \(stream=false\)/);
+  assert.match(detailText, /HTTP 状态码：524/);
+  assert.match(detailText, /origin_timeout（类型：gateway_error）/);
+  assert.match(detailText, /Upstream origin timed out while generating overview/);
+  assert.match(detailText, /3,180 ms/);
+  // Impression stage (streaming + retryAfter)
+  assert.match(detailText, /人物印象 · 目标人物：小白/);
+  assert.match(detailText, /流式 \(stream=true\)/);
+  assert.match(detailText, /HTTP 状态码：429/);
+  assert.match(detailText, /insufficient_quota（类型：tokens）/);
+  assert.match(detailText, /服务商建议重试等待：5,000 ms/);
+  // Synthesize stage (historical pre-M2 UPSTREAM_ERROR without detailed diagnostics)
+  assert.match(detailText, /记忆综合/);
+  assert.match(detailText, /21,070 B/);
+  assert.match(detailText, /历史记录缺少详细诊断信息/);
+});

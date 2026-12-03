@@ -165,8 +165,10 @@ export async function upstreamDiagnostic(response: Response, endpoint: string, s
         const firstError = Array.isArray(top.errors) ? top.errors[0] : undefined;
         const nested = top.error && typeof top.error === "object" && !Array.isArray(top.error) ? top.error : firstError;
         const error = nested && typeof nested === "object" && !Array.isArray(nested) ? nested as Record<string, unknown> : undefined;
-        diagnostic.code = safeIdentifier(error?.code ?? top.code, secrets, prompt);
-        diagnostic.type = safeIdentifier(error?.type ?? top.type, secrets, prompt);
+        const rawCode = error?.code ?? top.code;
+        const rawType = error?.type ?? top.type;
+        diagnostic.code = safeIdentifier(typeof rawCode === "number" && Number.isFinite(rawCode) ? String(rawCode) : rawCode, secrets, prompt);
+        diagnostic.type = safeIdentifier(typeof rawType === "number" && Number.isFinite(rawType) ? String(rawType) : rawType, secrets, prompt);
         diagnostic.message = safeText(error?.message ?? (typeof top.error === "string" ? top.error : top.message ?? top.detail), secrets, prompt);
         if (!diagnostic.requestId) diagnostic.requestId = safeIdentifier(top.request_id ?? top.requestId, secrets, prompt);
       } else if (typeof parsed === "string") diagnostic.message = safeText(parsed, secrets, prompt);

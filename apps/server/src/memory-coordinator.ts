@@ -6,6 +6,7 @@ import { ELIGIBLE_CONTEXT_RECORD_SQL } from "./context-lifecycle.js";
 import { contextConversationId, escapeContextXml } from "./context-xml.js";
 import { logger, type LogService } from "./logger.js";
 import { memoryLexemes, memoryLexicalScore } from "./memory-lexical.js";
+import { compressionDiagnostic, ModelError, type ModelDiagnostic } from "./model-diagnostics.js";
 import { compressionFailureDiagnostic } from "./model.js";
 import {
   MemoryPlanValidationError,
@@ -24,6 +25,7 @@ import {
   VALID_MEMORY_ENTRY_SQL,
   collectPlatformSecrets,
   correctMemoryEntryByUser,
+  ensureMemoryDiagnosticColumns,
   entryHasValidEvidence,
   forgetMemoryEntryByUser,
   getMemoryEntryDetailForAdmin,
@@ -129,6 +131,57 @@ function parseSnapshot(raw: unknown): CycleSnapshot {
   }
 }
 
+export type MemoryAttemptErrorDiagnostic = {
+  source: "stardust" | "upstream";
+  category: string;
+  status: number | null;
+  code: string | null;
+  type: string | null;
+  message: string | null;
+  networkCategory: string | null;
+  stream: boolean;
+  modelId: string | null;
+  durationMs: number;
+  retryAfterMs: number | null;
+};
+
+const NETWORK_FAILURE_CATEGORIES = new Set([
+  "TIMEOUT",
+  "REFLECTION_TIMEOUT",
+  "NETWORK_ERROR",
+  "DNS_ERROR",
+  "CONNECTION_REFUSED",
+  "CONNECTION_INTERRUPTED",
+  "CONNECTION_FAILED",
+  "TLS_ERROR",
+  "STREAM_INCOMPLETE",
+]);
+
+function parseAttemptErrorDiagnostic(raw: unknown): MemoryAttemptErrorDiagnostic | null {
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  try {
+    const parsed = JSON.parse(raw) as Partial<MemoryAttemptErrorDiagnostic>;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || typeof parsed.category !== "string") {
+      return null;
+    }
+    return {
+      source: parsed.source === "upstream" ? "upstream" : "stardust",
+      category: parsed.category,
+      status: typeof parsed.status === "number" && Number.isInteger(parsed.status) ? parsed.status : null,
+      code: typeof parsed.code === "string" ? parsed.code : null,
+      type: typeof parsed.type === "string" ? parsed.type : null,
+      message: typeof parsed.message === "string" ? parsed.message : null,
+      networkCategory: typeof parsed.networkCategory === "string" ? parsed.networkCategory : null,
+      stream: parsed.stream === true,
+      modelId: typeof parsed.modelId === "string" ? parsed.modelId : null,
+      durationMs: typeof parsed.durationMs === "number" && Number.isFinite(parsed.durationMs) ? parsed.durationMs : 0,
+      retryAfterMs: typeof parsed.retryAfterMs === "number" && Number.isFinite(parsed.retryAfterMs) ? parsed.retryAfterMs : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
 function parseValidationError(raw: unknown): MemoryValidationDiagnostic | null {
   if (typeof raw !== "string" || !raw.trim()) return null;
   try {
@@ -182,6 +235,8 @@ export class MemoryCoordinator {
   ) {
     if (!hasMemoryTables(this.db)) {
       installMemoryTables(this.db, this.now());
+    } else {
+      ensureMemoryDiagnosticColumns(this.db);
     }
   }
 
@@ -1321,6 +1376,8 @@ export class MemoryCoordinator {
     this.running = true;
     let nextDelay = 0;
     let attemptId: string | undefined;
+    let attemptStartedPerf: number | undefined;
+    let attemptPrivateTexts: string[] = [];
     const secrets = collectPlatformSecrets(this.db);
 
     try {
@@ -1370,7 +1427,9 @@ export class MemoryCoordinator {
             // Run a manual consolidation reflection pass over existing memories & context
             const built = this.buildSynthesisInput([], cfg);
             const promptText = memoryReflectionPrompt(cfg.prompt);
-            attemptId = this.startAttempt(cycleId, "synthesize", null, cfg.modelId, promptText, built.xml, secrets);
+            attemptPrivateTexts = [promptText, built.xml, ...built.privateTexts];
+            attemptStartedPerf = performance.now();
+            attemptId = this.startAttempt(cycleId, "synthesize", null, cfg.modelId, cfg.stream, promptText, built.xml, secrets);
             const response = await this.invokeModel(cfg, cycleId, promptText, built.xml, built.privateTexts, attemptId, secrets);
             const validated = validateMemorySynthesisPlan(
               { sources: built.sources, entries: built.existingItems, personIdByRef: built.personIdByRef },
@@ -1388,7 +1447,9 @@ export class MemoryCoordinator {
 
         const built = this.buildSynthesisInput(batchRows, cfg);
         const promptText = memoryReflectionPrompt(cfg.prompt);
-        attemptId = this.startAttempt(cycleId, "synthesize", null, cfg.modelId, promptText, built.xml, secrets);
+        attemptPrivateTexts = [promptText, built.xml, ...built.privateTexts];
+        attemptStartedPerf = performance.now();
+        attemptId = this.startAttempt(cycleId, "synthesize", null, cfg.modelId, cfg.stream, promptText, built.xml, secrets);
         const response = await this.invokeModel(cfg, cycleId, promptText, built.xml, built.privateTexts, attemptId, secrets);
         const validated = validateMemorySynthesisPlan(
           { sources: built.sources, entries: built.existingItems, personIdByRef: built.personIdByRef },
@@ -1440,8 +1501,11 @@ export class MemoryCoordinator {
           "</memories></person-impression-reflection>";
 
         const promptText = personImpressionPrompt(cfg.prompt);
-        attemptId = this.startAttempt(cycleId, "impression", personId, cfg.modelId, promptText, inputXml, secrets);
-        const response = await this.invokeModel(cfg, cycleId, promptText, inputXml, selected.map(m => m.content), attemptId, secrets);
+        const impressionPrivates = selected.map(m => m.content);
+        attemptPrivateTexts = [promptText, inputXml, ...impressionPrivates];
+        attemptStartedPerf = performance.now();
+        attemptId = this.startAttempt(cycleId, "impression", personId, cfg.modelId, cfg.stream, promptText, inputXml, secrets);
+        const response = await this.invokeModel(cfg, cycleId, promptText, inputXml, impressionPrivates, attemptId, secrets);
         const result = validatePersonImpressionOutput(response, new Set(personIdByRef.keys()), personIdByRef);
 
         const commitIso = new Date(this.now()).toISOString();
@@ -1556,7 +1620,9 @@ export class MemoryCoordinator {
           coverage("impressions", impressions.length, validImpressions) + impressions.join("") + ending;
 
         const promptText = memoryOverviewPrompt(cfg.prompt);
-        attemptId = this.startAttempt(cycleId, "overview", null, cfg.modelId, promptText, inputXml, secrets);
+        attemptPrivateTexts = [promptText, inputXml, ...privateTexts];
+        attemptStartedPerf = performance.now();
+        attemptId = this.startAttempt(cycleId, "overview", null, cfg.modelId, cfg.stream, promptText, inputXml, secrets);
         const response = await this.invokeModel(cfg, cycleId, promptText, inputXml, privateTexts, attemptId, secrets);
         const overviewContent = validateMemoryOverviewOutput(response, new Set(personIdByRef.keys()), personIdByRef);
         const safeOverview = redactMemoryStorageText(overviewContent, secrets);
@@ -1582,7 +1648,17 @@ export class MemoryCoordinator {
       if (!this.active) return;
       const errNowMs = this.now();
       const errNowIso = new Date(errNowMs).toISOString();
-      const diagnostic = compressionFailureDiagnostic(error);
+      const elapsedMs = attemptStartedPerf !== undefined ? Math.max(0, Math.round(performance.now() - attemptStartedPerf)) : 0;
+      const trackedDiagnostic = compressionFailureDiagnostic(error);
+      const diagnostic: ModelDiagnostic | undefined =
+        trackedDiagnostic ??
+        (error instanceof ModelError
+          ? compressionDiagnostic(
+              { ...error.diagnostic, modelId: cfg.modelId, durationMs: error.diagnostic.durationMs ?? elapsedMs },
+              [...secrets],
+              attemptPrivateTexts,
+            )
+          : undefined);
       const planDiag = error instanceof MemoryPlanValidationError ? error.diagnostic : null;
       const rawMessage = error instanceof Error ? error.message : "";
       const knownCodes = new Set([
@@ -1599,11 +1675,45 @@ export class MemoryCoordinator {
       const category = diagnostic?.category ?? (knownCodes.has(rawMessage) ? rawMessage : "MEMORY_REFLECTION_FAILED");
 
       if (attemptId) {
+        const postCommitConflict = [
+          "INVALID_MEMORY_PLAN",
+          "MEMORY_VERSION_CONFLICT",
+          "MEMORY_SOURCE_CHANGED",
+          "MEMORY_CYCLE_CHANGED",
+        ].includes(category);
+        const safeModel = sanitizeDiagnostic(diagnostic?.modelId ?? cfg.modelId, secrets, 128).text.trim() || null;
+        const safeMessage = diagnostic?.message
+          ? sanitizeDiagnostic(diagnostic.message, [...secrets, ...attemptPrivateTexts], 1024).text.trim() || null
+          : null;
+        const errorDiag: MemoryAttemptErrorDiagnostic | null =
+          !planDiag && !postCommitConflict
+            ? {
+                source: diagnostic?.source === "upstream" ? "upstream" : "stardust",
+                category,
+                status: typeof diagnostic?.status === "number" && Number.isInteger(diagnostic.status) ? diagnostic.status : null,
+                code: typeof diagnostic?.code === "string" ? diagnostic.code : null,
+                type: typeof diagnostic?.type === "string" ? diagnostic.type : null,
+                message: safeMessage && !safeMessage.includes("[REDACTED]") ? safeMessage : diagnostic?.message ?? null,
+                networkCategory: NETWORK_FAILURE_CATEGORIES.has(category) ? category : null,
+                stream: cfg.stream,
+                modelId: safeModel && !safeModel.includes("[REDACTED]") ? safeModel : null,
+                durationMs: typeof diagnostic?.durationMs === "number" && Number.isFinite(diagnostic.durationMs)
+                  ? Math.round(diagnostic.durationMs)
+                  : elapsedMs,
+                retryAfterMs: typeof diagnostic?.retryAfterMs === "number" && Number.isFinite(diagnostic.retryAfterMs)
+                  ? Math.round(diagnostic.retryAfterMs)
+                  : null,
+              }
+            : null;
+        const recordedDuration = errorDiag?.durationMs ?? elapsedMs;
+
         this.db
           .prepare(
             `UPDATE memory_attempts
              SET status = 'failed',
                  error = ?,
+                 duration_ms = coalesce(duration_ms, ?),
+                 error_diagnostic = coalesce(?, error_diagnostic),
                  validation_error = coalesce(?, validation_error),
                  output_truncated = CASE WHEN ? = 1 THEN 1 ELSE output_truncated END,
                  finished_at = ?
@@ -1611,6 +1721,8 @@ export class MemoryCoordinator {
           )
           .run(
             category,
+            recordedDuration,
+            errorDiag ? JSON.stringify(errorDiag) : null,
             planDiag ? JSON.stringify(planDiag) : null,
             planDiag?.likelyTruncated ? 1 : 0,
             errNowIso,
@@ -1714,6 +1826,7 @@ export class MemoryCoordinator {
     stage: "synthesize" | "impression" | "overview",
     targetPersonId: string | null,
     modelId: string,
+    stream: boolean,
     promptText: string,
     inputXml: string,
     secrets: readonly string[],
@@ -1731,9 +1844,9 @@ export class MemoryCoordinator {
     this.db
       .prepare(
         `INSERT INTO memory_attempts(
-          id, cycle_id, attempt_number, stage, target_person_id, model_id, status,
+          id, cycle_id, attempt_number, stage, target_person_id, model_id, request_stream, status,
           input_bytes, prompt_text, input_text, started_at
-        ) VALUES(?, ?, ?, ?, ?, ?, 'processing', ?, ?, ?, ?)`,
+        ) VALUES(?, ?, ?, ?, ?, ?, ?, 'processing', ?, ?, ?, ?)`,
       )
       .run(
         attemptId,
@@ -1742,6 +1855,7 @@ export class MemoryCoordinator {
         stage,
         targetPersonId,
         safeModel,
+        stream ? 1 : 0,
         Buffer.byteLength(inputXml, "utf8"),
         safePrompt,
         safeInput,
@@ -1776,10 +1890,12 @@ export class MemoryCoordinator {
       maxOutputTokens: cfg.maxOutputTokens,
     };
 
+    const callStarted = performance.now();
     const rawResponse = await abortable(
       this.callModel!(cfg.modelId, promptText, inputXml, signal, callCtx),
       signal,
     );
+    const callDurationMs = Math.max(0, Math.round(performance.now() - callStarted));
     const outputBytes = typeof rawResponse === "string" ? Buffer.byteLength(rawResponse, "utf8") : 0;
     const sanitizedOut =
       typeof rawResponse === "string"
@@ -1791,10 +1907,10 @@ export class MemoryCoordinator {
     this.db
       .prepare(
         `UPDATE memory_attempts
-         SET output_bytes = ?, raw_output = ?, raw_output_clipped = ?, finish_reason = ?, output_truncated = ?
+         SET duration_ms = ?, output_bytes = ?, raw_output = ?, raw_output_clipped = ?, finish_reason = ?, output_truncated = ?
          WHERE id = ?`,
       )
-      .run(outputBytes, sanitizedOut.text, sanitizedOut.clipped ? 1 : 0, finishReason, truncated, attemptId);
+      .run(callDurationMs, outputBytes, sanitizedOut.text, sanitizedOut.clipped ? 1 : 0, finishReason, truncated, attemptId);
 
     return rawResponse;
   }
@@ -1970,42 +2086,55 @@ export class MemoryCoordinator {
     const attempts = this.db
       .prepare(
         `SELECT id, attempt_number AS attemptNumber, stage, target_person_id AS targetPersonId,
-                model_id AS modelId, status, input_bytes AS inputBytes, output_bytes AS outputBytes,
+                model_id AS modelId, request_stream AS requestStream, duration_ms AS durationMs,
+                status, input_bytes AS inputBytes, output_bytes AS outputBytes,
                 prompt_text AS promptText, input_text AS inputText, raw_output AS rawOutput,
                 raw_output_clipped AS rawOutputClipped, finish_reason AS finishReason,
                 output_truncated AS outputTruncated, validation_error AS validationError,
-                error, started_at AS startedAt, finished_at AS finishedAt
+                error_diagnostic AS errorDiagnostic, error, started_at AS startedAt, finished_at AS finishedAt
          FROM memory_attempts
          WHERE cycle_id = ?
          ORDER BY attempt_number DESC`,
       )
       .all(cycleId)
-      .map(a => ({
-        id: String(a.id),
-        attemptNumber: Number(a.attemptNumber),
-        stage: String(a.stage),
-        targetPerson:
-          typeof a.targetPersonId === "string"
-            ? {
-                personId: a.targetPersonId,
-                displayName: resolvePersonDisplayName(this.db, a.targetPersonId, secrets),
-              }
-            : null,
-        modelId: typeof a.modelId === "string" ? a.modelId : null,
-        status: String(a.status),
-        inputBytes: typeof a.inputBytes === "number" ? Number(a.inputBytes) : null,
-        outputBytes: typeof a.outputBytes === "number" ? Number(a.outputBytes) : null,
-        promptText: typeof a.promptText === "string" ? a.promptText : null,
-        inputText: typeof a.inputText === "string" ? a.inputText : null,
-        rawOutput: typeof a.rawOutput === "string" ? a.rawOutput : null,
-        rawOutputClipped: Number(a.rawOutputClipped) === 1,
-        finishReason: typeof a.finishReason === "string" ? a.finishReason : null,
-        outputTruncated: Number(a.outputTruncated) === 1,
-        validationError: parseValidationError(a.validationError),
-        error: typeof a.error === "string" ? a.error : null,
-        startedAt: String(a.startedAt),
-        finishedAt: typeof a.finishedAt === "string" ? a.finishedAt : null,
-      }));
+      .map(a => {
+        const validationError = parseValidationError(a.validationError);
+        const errorDiagnostic = parseAttemptErrorDiagnostic(a.errorDiagnostic);
+        const requestStream = a.requestStream === 1 ? true : a.requestStream === 0 ? false : null;
+        const error = typeof a.error === "string" ? a.error : null;
+        return {
+          id: String(a.id),
+          attemptNumber: Number(a.attemptNumber),
+          stage: String(a.stage),
+          targetPerson:
+            typeof a.targetPersonId === "string"
+              ? {
+                  personId: a.targetPersonId,
+                  displayName: resolvePersonDisplayName(this.db, a.targetPersonId, secrets),
+                }
+              : null,
+          modelId: typeof a.modelId === "string" ? a.modelId : null,
+          requestStream,
+          durationMs: typeof a.durationMs === "number" ? Number(a.durationMs) : null,
+          status: String(a.status),
+          inputBytes: typeof a.inputBytes === "number" ? Number(a.inputBytes) : null,
+          outputBytes: typeof a.outputBytes === "number" ? Number(a.outputBytes) : null,
+          promptText: typeof a.promptText === "string" ? a.promptText : null,
+          inputText: typeof a.inputText === "string" ? a.inputText : null,
+          rawOutput: typeof a.rawOutput === "string" ? a.rawOutput : null,
+          rawOutputClipped: Number(a.rawOutputClipped) === 1,
+          finishReason: typeof a.finishReason === "string" ? a.finishReason : null,
+          outputTruncated: Number(a.outputTruncated) === 1,
+          validationError,
+          errorDiagnostic,
+          legacyErrorWithoutDiagnostic: Boolean(
+            String(a.status) === "failed" && error && !validationError && !errorDiagnostic && requestStream === null,
+          ),
+          error,
+          startedAt: String(a.startedAt),
+          finishedAt: typeof a.finishedAt === "string" ? a.finishedAt : null,
+        };
+      });
 
     return {
       cycle: {

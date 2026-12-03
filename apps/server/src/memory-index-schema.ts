@@ -5,6 +5,19 @@ export function hasMemoryIndexTables(db: DatabaseSync): boolean {
   return Number(row?.count) === 2;
 }
 
+export function hasMemoryIndexDiagnosticColumns(db: DatabaseSync): boolean {
+  if (!hasMemoryIndexTables(db)) return false;
+  const cols = new Set(db.prepare("PRAGMA table_info(memory_vector_state)").all().map(r => String(r.name)));
+  return cols.has("last_diagnostic");
+}
+
+export function ensureMemoryIndexDiagnosticColumns(db: DatabaseSync): void {
+  const cols = new Set(db.prepare("PRAGMA table_info(memory_vector_state)").all().map(r => String(r.name)));
+  if (!cols.has("last_diagnostic")) {
+    db.exec("ALTER TABLE memory_vector_state ADD COLUMN last_diagnostic TEXT;");
+  }
+}
+
 export function installMemoryIndexTables(db: DatabaseSync): void {
   db.exec(`
     CREATE TABLE IF NOT EXISTS memory_vector_state (
@@ -21,6 +34,7 @@ export function installMemoryIndexTables(db: DatabaseSync): void {
       failure_streak INTEGER NOT NULL DEFAULT 0 CHECK(failure_streak >= 0),
       retry_at INTEGER,
       last_error TEXT,
+      last_diagnostic TEXT,
       request_count INTEGER NOT NULL DEFAULT 0 CHECK(request_count >= 0),
       last_duration_ms INTEGER CHECK(last_duration_ms >= 0),
       updated_at TEXT NOT NULL
@@ -69,4 +83,5 @@ export function installMemoryIndexTables(db: DatabaseSync): void {
       FROM memory_vector_state WHERE id = 1 AND NEW.status = 'active';
     END;
   `);
+  ensureMemoryIndexDiagnosticColumns(db);
 }

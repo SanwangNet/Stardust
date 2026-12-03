@@ -93,6 +93,26 @@ export function hasMemoryTables(db: DatabaseSync): boolean {
   );
 }
 
+export function hasMemoryDiagnosticColumns(db: DatabaseSync): boolean {
+  if (!hasMemoryTables(db)) return false;
+  const cols = new Set(db.prepare("PRAGMA table_info(memory_attempts)").all().map(r => String(r.name)));
+  return ["request_stream", "duration_ms", "error_diagnostic"].every(col => cols.has(col));
+}
+
+export function ensureMemoryDiagnosticColumns(db: DatabaseSync): void {
+  const cols = new Set(db.prepare("PRAGMA table_info(memory_attempts)").all().map(r => String(r.name)));
+  const additions: [string, string][] = [
+    ["request_stream", "INTEGER CHECK(request_stream IN (0, 1))"],
+    ["duration_ms", "INTEGER CHECK(duration_ms >= 0)"],
+    ["error_diagnostic", "TEXT"],
+  ];
+  for (const [col, def] of additions) {
+    if (!cols.has(col)) {
+      db.exec(`ALTER TABLE memory_attempts ADD COLUMN ${col} ${def};`);
+    }
+  }
+}
+
 export function installMemoryTriggers(db: DatabaseSync): void {
   db.exec(`
     DROP TRIGGER IF EXISTS memory_message_deleted;
@@ -347,6 +367,8 @@ export function installMemoryTables(db: DatabaseSync, nowMs = Date.now()): void 
       stage TEXT NOT NULL CHECK(stage IN ('synthesize', 'impression', 'overview')),
       target_person_id TEXT REFERENCES people(id) ON DELETE SET NULL,
       model_id TEXT,
+      request_stream INTEGER CHECK(request_stream IN (0, 1)),
+      duration_ms INTEGER CHECK(duration_ms >= 0),
       status TEXT NOT NULL CHECK(status IN ('processing', 'done', 'failed', 'cancelled')),
       input_bytes INTEGER,
       output_bytes INTEGER,
@@ -357,6 +379,7 @@ export function installMemoryTables(db: DatabaseSync, nowMs = Date.now()): void 
       finish_reason TEXT,
       output_truncated INTEGER,
       validation_error TEXT,
+      error_diagnostic TEXT,
       error TEXT,
       started_at TEXT NOT NULL,
       finished_at TEXT,
@@ -364,6 +387,7 @@ export function installMemoryTables(db: DatabaseSync, nowMs = Date.now()): void 
     );
     CREATE INDEX IF NOT EXISTS memory_attempts_cycle ON memory_attempts(cycle_id, attempt_number DESC);
   `);
+  ensureMemoryDiagnosticColumns(db);
   installMemoryTriggers(db);
 
   const settings = readMemorySettingsFromDb(db);

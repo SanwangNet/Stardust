@@ -64,6 +64,7 @@ export async function routeMemoryApi(input: Input): Promise<Result | null> {
     if (pathname === "/api/v1/memory/settings" && method === "PUT") {
       if (!isJson(request)) return bad();
       const updated = memory.configure(await input.readBody());
+      if (updated.semanticEnabled) index.wake();
       return { status: 200, body: { settings: updated } };
     }
 

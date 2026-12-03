@@ -1100,8 +1100,18 @@ export function createStardustServer(options: AppOptions = {}): Server {
         let body: unknown;
         try { body = await readSetupBody(request, 64 * 1024); }
         catch (error) { throw error instanceof RangeError ? new ModelError("BODY_TOO_LARGE", 413) : new ModelError("INVALID_INPUT", 400); }
-        if (pathname === "/api/v1/model/config") { sendJson(response, 200, model.saveConfig(body)); return; }
-        if (pathname === "/api/v1/model/embedding/config") { sendJson(response, 200, model.saveEmbeddingConfig(body)); return; }
+        if (pathname === "/api/v1/model/config") {
+          const saved = model.saveConfig(body);
+          conversations?.onEmbeddingConfigSaved();
+          sendJson(response, 200, saved);
+          return;
+        }
+        if (pathname === "/api/v1/model/embedding/config") {
+          const saved = model.saveEmbeddingConfig(body);
+          conversations?.onEmbeddingConfigSaved();
+          sendJson(response, 200, saved);
+          return;
+        }
         if (!body || typeof body !== "object" || Array.isArray(body)) throw new ModelError("INVALID_INPUT", 400);
         const fields = body as Record<string, unknown>;
         const cancellation = new AbortController();

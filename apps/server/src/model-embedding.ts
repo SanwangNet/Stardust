@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { defaultEmbeddingSettings, type EmbeddingSettings, type StardustConfig } from "./config.js";
-import { ModelError, networkDiagnostic, upstreamDiagnostic } from "./model-diagnostics.js";
+import { compressionDiagnostic, ModelError, networkDiagnostic, upstreamDiagnostic } from "./model-diagnostics.js";
 
 export type EmbeddingProfile = {
   identity: string;
@@ -92,9 +92,10 @@ function validateVectors(payload: unknown, count: number, expectedDimensions: nu
   if (!Array.isArray(data) || data.length !== count) throw new ModelError("EMBEDDING_BATCH_MISMATCH", 502);
   const vectors = new Array<number[]>(count);
   let dimensions = expectedDimensions;
-  for (const row of data) {
-    const entry = row as { index?: unknown; embedding?: unknown } | null;
-    const index = entry?.index;
+  const positional = data.every(row => row && typeof row === "object" && (row as { index?: unknown }).index === undefined);
+  for (let pos = 0; pos < data.length; pos++) {
+    const entry = data[pos] as { index?: unknown; embedding?: unknown } | null;
+    const index = positional ? pos : entry?.index;
     if (typeof index !== "number" || !Number.isInteger(index) || index < 0 || index >= count || vectors[index]) throw new ModelError("EMBEDDING_BATCH_MISMATCH", 502);
     const vector = entry?.embedding;
     if (!Array.isArray(vector) || !vector.length || vector.length > maxDimensions) throw new ModelError("INVALID_EMBEDDING_VECTOR", 502);
@@ -108,6 +109,29 @@ function validateVectors(payload: unknown, count: number, expectedDimensions: nu
 }
 
 const unsupportedErrors = new Set(["unsupported_endpoint", "unsupported_model", "model_not_supported", "unsupported_operation", "not_implemented", "embedding_not_supported", "embeddings_not_supported"]);
+
+function echoesPrivateInput(message: string | undefined, items: readonly string[], rawBodyText?: string): boolean {
+  const candidates = [message, rawBodyText].filter((v): v is string => typeof v === "string" && v.length > 0);
+  if (!candidates.length || !items.length) return false;
+  for (const raw of candidates) {
+    const lowerRaw = raw.toLowerCase();
+    for (const item of items) {
+      if (!item) continue;
+      const lowerItem = item.toLowerCase();
+      if (lowerItem.length >= 2 && lowerRaw.includes(lowerItem)) return true;
+      for (let i = 0; i + 8 <= lowerItem.length; i++) {
+        if (lowerRaw.includes(lowerItem.slice(i, i + 8))) return true;
+      }
+      for (const hanRun of item.matchAll(/\p{Script=Han}{3,}/gu)) {
+        const seg = hanRun[0];
+        for (let i = 0; i + 3 <= seg.length; i++) {
+          if (raw.includes(seg.slice(i, i + 3))) return true;
+        }
+      }
+    }
+  }
+  return false;
+}
 
 export async function requestEmbeddings(
   request: typeof fetch,
@@ -139,15 +163,77 @@ export async function requestEmbeddings(
     });
     signal.throwIfAborted();
     if (!response.ok) {
-      const diagnostic = await upstreamDiagnostic(response, endpoint, secrets, connectionTest ? items[0]! : "", signal);
+      const privatePrompt = connectionTest ? "" : items.join("\n");
+      const rawErrorClone = !connectionTest ? await response.clone().text().catch(() => "") : "";
+      const diagnostic = await upstreamDiagnostic(response, endpoint, secrets, privatePrompt, signal);
       signal.throwIfAborted();
       const category = response.status === 405 || response.status === 501 || [diagnostic.code, diagnostic.type].some(value => value && unsupportedErrors.has(value.toLowerCase()))
         ? "EMBEDDING_UNSUPPORTED" : diagnostic.category;
-      // Private requests never surface untrusted error fields, which can echo individual words or encode the input.
-      const details = connectionTest ? diagnostic : { source: diagnostic.source, status: diagnostic.status, retryAfterMs: diagnostic.retryAfterMs };
-      throw new ModelError(category, 502, { ...details, category, durationMs: elapsedMs() });
+      const sanitized = compressionDiagnostic(
+        { ...diagnostic, category, modelId: profile.modelId, durationMs: elapsedMs() },
+        secrets,
+        connectionTest ? [] : [privatePrompt],
+      );
+      const safeMessage = !connectionTest && echoesPrivateInput(sanitized.message, items, rawErrorClone)
+        ? undefined
+        : sanitized.message;
+      const details = connectionTest
+        ? { ...diagnostic, category, modelId: sanitized.modelId, durationMs: sanitized.durationMs }
+        : {
+            source: sanitized.source,
+            category,
+            status: sanitized.status,
+            code: sanitized.code,
+            type: sanitized.type,
+            message: safeMessage,
+            modelId: sanitized.modelId,
+            retryAfterMs: sanitized.retryAfterMs,
+            durationMs: sanitized.durationMs,
+          };
+      throw new ModelError(category, 502, details);
     }
-    const result = validateVectors(await readEmbeddingJson(response, signal), items.length, profile.dimensions);
+    const payload = await readEmbeddingJson(response, signal);
+    if (
+      payload && typeof payload === "object" && !Array.isArray(payload) &&
+      !Array.isArray((payload as { data?: unknown }).data) &&
+      ((payload as { error?: unknown }).error != null ||
+        ((payload as { success?: unknown }).success === false && Array.isArray((payload as { errors?: unknown }).errors)))
+    ) {
+      const privatePrompt = connectionTest ? "" : items.join("\n");
+      const serializedPayload = JSON.stringify(payload);
+      const diagnostic = await upstreamDiagnostic(
+        new Response(serializedPayload, { status: response.status, headers: { "content-type": "application/json" } }),
+        endpoint,
+        secrets,
+        privatePrompt,
+        signal,
+      );
+      const category = [diagnostic.code, diagnostic.type].some(value => value && unsupportedErrors.has(value.toLowerCase()))
+        ? "EMBEDDING_UNSUPPORTED" : diagnostic.category;
+      const sanitized = compressionDiagnostic(
+        { ...diagnostic, category, modelId: profile.modelId, durationMs: elapsedMs() },
+        secrets,
+        connectionTest ? [] : [privatePrompt],
+      );
+      const safeMessage = !connectionTest && echoesPrivateInput(sanitized.message, items, serializedPayload)
+        ? undefined
+        : sanitized.message;
+      const details = connectionTest
+        ? { ...diagnostic, category, modelId: sanitized.modelId, durationMs: sanitized.durationMs }
+        : {
+            source: sanitized.source,
+            category,
+            status: sanitized.status,
+            code: sanitized.code,
+            type: sanitized.type,
+            message: safeMessage,
+            modelId: sanitized.modelId,
+            retryAfterMs: sanitized.retryAfterMs,
+            durationMs: sanitized.durationMs,
+          };
+      throw new ModelError(category, 502, details);
+    }
+    const result = validateVectors(payload, items.length, profile.dimensions);
     return { ...result, durationMs: elapsedMs() };
   } catch (error) {
     if (cancellation?.aborted) throw new ModelError("REQUEST_CANCELLED", 499, { source: "stardust", category: "REQUEST_CANCELLED", durationMs: elapsedMs() });

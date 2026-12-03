@@ -1,8 +1,8 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { RecentMessage } from "./context-assembler.js";
 import { ELIGIBLE_CONTEXT_RECORD_SQL } from "./context-lifecycle.js";
-import type { MemoryIndex } from "./memory-index.js";
-import { memoryLexemes } from "./memory-lexical.js";
+import type { MemoryEmbeddingDiagnostic, MemoryIndex, MemoryIndexAvailability } from "./memory-index.js";
+import { memoryExactMatchBonus, memoryLexemes, memoryLexicalScore } from "./memory-lexical.js";
 import {
   collectPlatformSecrets, EMPTY_MEMORY_XML, hasMemoryTables, memoryXmlSerializer,
   readAgentMemoryEntries, readAgentMemoryImpressions, readMemorySettingsFromDb,
@@ -34,6 +34,8 @@ export type MemoryRetrievalSummary = {
   fallbackReason: string | null;
   candidateCount: number;
   selectedCount: number;
+  indexAvailability?: MemoryIndexAvailability | null;
+  embeddingDiagnostic?: MemoryEmbeddingDiagnostic | null;
 };
 
 type Candidate = {
@@ -77,11 +79,13 @@ function queryText(input: MemoryQueryInput, budget: number, clean: (text: string
     }
   }
   if (currentHasTerms) add("当前消息\n", current, previous.length ? Math.floor(budget * 0.65) : budget);
+  const currentSurface = currentHasTerms ? (parts[0] ?? "") : "";
   for (const content of previous.reverse()) add("同会话近期消息\n", content, Math.floor(budget * 0.35));
   return {
     text,
+    currentSurface,
     terms: memoryLexemes(parts.join("\n")),
-    currentTerms: currentHasTerms ? memoryLexemes(parts[0] ?? "") : new Set<string>(),
+    currentTerms: currentHasTerms ? memoryLexemes(currentSurface) : new Set<string>(),
   };
 }
 
@@ -127,9 +131,10 @@ function rankEntries(
   if (query.terms.size) {
     entries.map(entry => {
       const content = entry.content.replace(/\[\[person:[^\]]+\]\]/g, " ");
-      const terms = memoryLexemes(content);
-      let score = 0;
-      for (const term of terms) score += Number(query.terms.has(term)) + Number(query.currentTerms.has(term));
+      const score =
+        memoryLexicalScore(query.terms, content) +
+        memoryLexicalScore(query.currentTerms, content) +
+        memoryExactMatchBonus(query.currentSurface, content);
       return { entry, score };
     }).filter(item => item.score > 0)
       .sort((a, b) => b.score - a.score || stable(a.entry, b.entry))
@@ -200,7 +205,15 @@ function retrieveFromSnapshot(db: DatabaseSync, input: MemoryQueryInput, options
     usedJsonBytes += jsonSize;
     return true;
   }
-  function report(candidates: Candidate[], strategy: MemoryRetrievalSummary["strategy"], query: string, semantic?: SemanticResult, fallbackReason?: string) {
+  function report(
+    candidates: Candidate[],
+    strategy: MemoryRetrievalSummary["strategy"],
+    query: string,
+    semantic?: SemanticResult,
+    fallbackReason?: string,
+    indexAvailability?: MemoryIndexAvailability | null,
+    embeddingDiagnostic?: MemoryEmbeddingDiagnostic | null,
+  ) {
     const xml = `<memory>${entryXml.join("")}${impressionXml.join("")}</memory>`;
     const loaded = usedBytes > 0;
     const loadedBytes = loaded ? bytes(xml) : 0;
@@ -212,9 +225,13 @@ function retrieveFromSnapshot(db: DatabaseSync, input: MemoryQueryInput, options
       pressureRatio: Math.round(100 * totalBytes / settings.loadBudgetBytes), warning: null,
     };
     const summary: MemoryRetrievalSummary = {
-      strategy, embeddingCalled: semantic?.called ?? false, modelId: semantic?.modelId ?? null,
+      strategy, embeddingCalled: semantic?.called ?? false, modelId: semantic?.modelId ?? indexAvailability?.modelId ?? null,
       embeddingDurationMs: semantic?.embeddingDurationMs ?? 0, durationMs: Math.round(performance.now() - start),
       fallbackReason: fallbackReason ?? null, candidateCount: candidates.length, selectedCount: selectedMemoryIds.length,
+      ...(options.diagnostic ? {
+        indexAvailability: indexAvailability ?? null,
+        embeddingDiagnostic: embeddingDiagnostic ?? semantic?.diagnostic ?? null,
+      } : {}),
     };
     return { xml, loaded, selectedMemoryIds, loadStatus, summary, query, candidates: diagnostics };
   }
@@ -265,7 +282,12 @@ function retrieveFromSnapshot(db: DatabaseSync, input: MemoryQueryInput, options
   usedBytes = 0;
   usedJsonBytes = 0;
 
-  function select(semantic?: SemanticResult, reason?: string) {
+  function select(
+    semantic?: SemanticResult,
+    reason?: string,
+    availability?: MemoryIndexAvailability | null,
+    embeddingDiagnostic?: MemoryEmbeddingDiagnostic | null,
+  ) {
     options.signal?.throwIfAborted();
     if (!allFit) data = snapshot();
     if (semantic && !readMemorySettingsFromDb(db).semanticEnabled) {
@@ -302,23 +324,37 @@ function retrieveFromSnapshot(db: DatabaseSync, input: MemoryQueryInput, options
     for (const id of relatedPeople) {
       if (id !== people.current && selectImpression(id) && ++otherImpressions === 2) break;
     }
-    return report(ranked, fallback ? "fallback" : "hybrid", semantic?.queryText ?? query.text, semantic, fallback ?? undefined);
+    return report(
+      ranked,
+      fallback ? "fallback" : "hybrid",
+      semantic?.queryText ?? query.text,
+      semantic,
+      fallback ?? undefined,
+      availability,
+      embeddingDiagnostic,
+    );
   }
 
   options.signal?.throwIfAborted();
-  if (options.allowEmbedding === false) return select(undefined, "embedding_not_requested");
-  if (!settings.semanticEnabled) return select(undefined, "disabled");
-  if (!query.terms.size) return select(undefined, "empty_query");
-  if (jsonBudget < bytes("<entry></entry>")) return select(undefined, "insufficient_budget");
-  if (!options.index?.canSearch()) return select(undefined, "index_unavailable");
+  const availability = options.index ? options.index.diagnoseAvailability() : null;
+  const indexLastFailure = options.diagnostic && options.index ? options.index.status().lastDiagnostic : null;
+  if (options.allowEmbedding === false) return select(undefined, "embedding_not_requested", availability, indexLastFailure);
+  if (!settings.semanticEnabled) return select(undefined, "disabled", availability);
+  if (!query.terms.size) return select(undefined, "empty_query", availability);
+  if (jsonBudget < bytes("<entry></entry>")) return select(undefined, "insufficient_budget", availability);
+  if (!options.index) return select(undefined, "index_unavailable", null);
+  if (!availability?.searchable) {
+    return select(undefined, availability?.code ?? "index_unavailable", availability, indexLastFailure);
+  }
   return options.index.search(query.text, {
     limit: settings.candidateLimit, minimumSimilarity: settings.minimumSimilarity, signal: options.signal,
   }).then(semantic => withReadSnapshot(db, () => {
     // Never commit a pre-HTTP snapshot to a main request. Current versions, sources and people are read again.
     if (allFit) data = snapshot();
-    return select(semantic);
+    const freshAvailability = options.diagnostic && options.index ? options.index.diagnoseAvailability() : availability;
+    return select(semantic, undefined, freshAvailability, semantic.diagnostic ?? indexLastFailure);
   }), () => withReadSnapshot(db, () => {
     if (allFit) data = snapshot();
-    return select(undefined, "embedding_failed");
+    return select(undefined, "embedding_failed", availability, indexLastFailure);
   }));
 }

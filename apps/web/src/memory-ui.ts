@@ -17,8 +17,53 @@ type MemorySettings = {
   reflectionCandidateBudgetBytes: number;
 };
 
+type IndexAvailabilityReason =
+  | "ready"
+  | "building_partial"
+  | "degraded_available"
+  | "empty_memories"
+  | "semantic_disabled"
+  | "model_not_configured"
+  | "provider_unauthorized"
+  | "not_started"
+  | "building_empty"
+  | "index_build_failed"
+  | "config_mismatch"
+  | "dimension_mismatch"
+  | "database_error";
+
+type IndexAvailability = {
+  searchable: boolean;
+  code: IndexAvailabilityReason;
+  providerState: "not_configured" | "disabled" | "authorization_required" | "enabled" | null;
+  providerId: string | null;
+  modelId: string | null;
+  total: number;
+  indexed: number;
+  pending: number;
+  failed: number;
+  dimensions: number | null;
+  expectedDimensions: number | null;
+};
+
+type EmbeddingDiagnostic = {
+  stage: "background_index" | "realtime_search";
+  providerId: string | null;
+  modelId: string | null;
+  category: string;
+  httpStatus: number | null;
+  providerCode: string | null;
+  providerType: string | null;
+  providerMessage: string | null;
+  durationMs: number | null;
+  attempts: number;
+  retryAt: string | null;
+  recordedAt: string;
+};
+
 type IndexStatus = {
   enabled: boolean;
+  providerId?: string | null;
   modelId: string | null;
   dimensions: number | null;
   total: number;
@@ -29,6 +74,9 @@ type IndexStatus = {
   lastError: string | null;
   retryAt: number | null;
   lastDurationMs: number | null;
+  availability?: IndexAvailability;
+  lastDiagnostic?: EmbeddingDiagnostic | null;
+  lastSearchDiagnostic?: EmbeddingDiagnostic | null;
 };
 
 type RetrievalTest = {
@@ -41,6 +89,8 @@ type RetrievalTest = {
     embeddingDurationMs: number;
     durationMs: number;
     fallbackReason: string | null;
+    indexAvailability?: IndexAvailability | null;
+    embeddingDiagnostic?: EmbeddingDiagnostic | null;
   };
   candidates: Array<{
     id: string; version: number; content: string;
@@ -162,6 +212,20 @@ type EntryDetailPayload = {
   }>;
 };
 
+type AttemptErrorDiagnostic = {
+  source: "stardust" | "upstream";
+  category: string;
+  status: number | null;
+  code: string | null;
+  type: string | null;
+  message: string | null;
+  networkCategory: string | null;
+  stream: boolean;
+  modelId: string | null;
+  durationMs: number;
+  retryAfterMs: number | null;
+};
+
 type CycleDetailPayload = {
   cycle: MemoryCycle;
   attempts: Array<{
@@ -170,6 +234,8 @@ type CycleDetailPayload = {
     stage: string;
     targetPerson: { personId: string; displayName: string } | null;
     modelId: string | null;
+    requestStream?: boolean | null;
+    durationMs?: number | null;
     status: string;
     inputBytes: number | null;
     outputBytes: number | null;
@@ -180,6 +246,8 @@ type CycleDetailPayload = {
     finishReason: string | null;
     outputTruncated: boolean;
     validationError: { code: string; message: string } | null;
+    errorDiagnostic?: AttemptErrorDiagnostic | null;
+    legacyErrorWithoutDiagnostic?: boolean;
     error: string | null;
     startedAt: string;
     finishedAt: string | null;
@@ -218,6 +286,8 @@ function statusLabel(status: string): string {
       return "已完成";
     case "skipped":
       return "无变更跳过";
+    case "cancelled":
+      return "已取消";
     case "failed":
       return "执行失败";
     default:
@@ -244,6 +314,195 @@ function actorLabel(actor: string): string {
   return "系统重验";
 }
 
+function providerLabel(providerId: string | null | undefined): string {
+  if (providerId === "shared" || providerId === "primary") return `复用对话模型服务 (${providerId})`;
+  if (providerId === "custom") return "自定义兼容服务 (custom)";
+  return providerId?.trim() ? providerId : "未记录";
+}
+
+function failureCategoryLabel(category: string | null | undefined): string {
+  if (!category) return "未知异常";
+  switch (category) {
+    case "AUTH_FAILED":
+      return "服务商鉴权失败（API Key 无效或权限不足 · AUTH_FAILED）";
+    case "UPSTREAM_FORBIDDEN":
+      return "服务商拒绝访问（权限或配额受限 · UPSTREAM_FORBIDDEN）";
+    case "RATE_LIMITED":
+      return "触发服务商速率或配额限制（RATE_LIMITED）";
+    case "MODEL_NOT_FOUND":
+      return "模型不存在或无权调用（MODEL_NOT_FOUND）";
+    case "UPSTREAM_BAD_REQUEST":
+      return "请求参数被服务商拒绝（UPSTREAM_BAD_REQUEST）";
+    case "UPSTREAM_PAYLOAD_TOO_LARGE":
+      return "请求内容超出服务商上限（UPSTREAM_PAYLOAD_TOO_LARGE）";
+    case "UPSTREAM_UNAVAILABLE":
+      return "上游模型服务暂时不可用（UPSTREAM_UNAVAILABLE）";
+    case "UPSTREAM_ERROR":
+      return "上游模型网关或服务内部错误（UPSTREAM_ERROR）";
+    case "UPSTREAM_HTTP_ERROR":
+      return "上游返回非预期 HTTP 错误（UPSTREAM_HTTP_ERROR）";
+    case "TIMEOUT":
+      return "请求超时（TIMEOUT）";
+    case "REFLECTION_TIMEOUT":
+      return "单次反思任务超时（REFLECTION_TIMEOUT）";
+    case "NETWORK_ERROR":
+      return "网络连接异常（NETWORK_ERROR）";
+    case "DNS_ERROR":
+      return "域名解析失败（DNS_ERROR）";
+    case "TLS_ERROR":
+      return "TLS/SSL 握手失败（TLS_ERROR）";
+    case "CONNECTION_REFUSED":
+      return "连接被目标地址拒绝（CONNECTION_REFUSED）";
+    case "CONNECTION_INTERRUPTED":
+      return "传输连接意外中断（CONNECTION_INTERRUPTED）";
+    case "CONNECTION_FAILED":
+      return "建立网络连接失败（CONNECTION_FAILED）";
+    case "STREAM_INCOMPLETE":
+      return "流式响应未完整结束即中断（STREAM_INCOMPLETE）";
+    case "EMPTY_RESPONSE":
+    case "EMPTY_EMBEDDING_RESPONSE":
+      return `服务商返回空响应（${category}）`;
+    case "INVALID_RESPONSE":
+    case "INVALID_EMBEDDING_RESPONSE":
+      return `服务商响应格式不符合兼容协议（${category}）`;
+    case "INVALID_EMBEDDING_VECTOR":
+      return "返回的向量包含非法数值或为空（INVALID_EMBEDDING_VECTOR）";
+    case "EMBEDDING_DIMENSION_MISMATCH":
+      return "返回的向量维度与期望维度不一致（EMBEDDING_DIMENSION_MISMATCH）";
+    case "EMBEDDING_BATCH_MISMATCH":
+      return "批量 Embedding 返回条数或索引不匹配（EMBEDDING_BATCH_MISMATCH）";
+    case "EMBEDDING_UNSUPPORTED":
+      return "接口不支持 OpenAI 兼容 Embeddings 协议（EMBEDDING_UNSUPPORTED）";
+    case "EMBEDDING_CONFIG_CHANGED":
+      return "请求期间 Embedding 配置已变更（EMBEDDING_CONFIG_CHANGED）";
+    case "EMBEDDING_SENSITIVE_INPUT":
+      return "输入触发本地敏感凭据保护，已跳过外发（EMBEDDING_SENSITIVE_INPUT）";
+    case "NOT_CONFIGURED":
+      return "模型服务未配置或未完成授权（NOT_CONFIGURED）";
+    case "REQUEST_CANCELLED":
+    case "INTERRUPTED":
+      return `请求已取消或因服务重启中断（${category}）`;
+    case "INVALID_MEMORY_PLAN":
+      return "模型输出未通过记忆协议校验（INVALID_MEMORY_PLAN）";
+    case "MEMORY_VERSION_CONFLICT":
+      return "提交时记忆版本发生并发更新，将自动重试（MEMORY_VERSION_CONFLICT）";
+    case "MEMORY_SOURCE_CHANGED":
+      return "反思期间来源消息发生变更，将重新对齐（MEMORY_SOURCE_CHANGED）";
+    case "MEMORY_CYCLE_CHANGED":
+      return "反思周期状态已变更（MEMORY_CYCLE_CHANGED）";
+    case "MEMORY_REFLECTION_HISTORY_OVER_BUDGET":
+      return "单条历史消息超出反思输入预算（MEMORY_REFLECTION_HISTORY_OVER_BUDGET）";
+    case "MEMORY_REFLECTION_DERIVATION_OVER_BUDGET":
+      return "单条有效记忆超出概览推导预算（MEMORY_REFLECTION_DERIVATION_OVER_BUDGET）";
+    case "MEMORY_REFLECTION_INPUT_OVER_BUDGET":
+      return "反思输入总大小超出预算限制（MEMORY_REFLECTION_INPUT_OVER_BUDGET）";
+    default:
+      return `调用异常（${category}）`;
+  }
+}
+
+function formatCodeAndType(code: string | null | undefined, type: string | null | undefined): string {
+  if (code && type && code !== type) return `${code}（类型：${type}）`;
+  return code || type || "无";
+}
+
+function availabilityReasonLabel(av: IndexAvailability): string {
+  switch (av.code) {
+    case "ready":
+      return "就绪";
+    case "building_partial":
+      return "正在构建（已有部分向量可检索）";
+    case "degraded_available":
+      return "部分索引异常（已建向量仍可检索）";
+    case "empty_memories":
+      return "等待有效记忆";
+    case "semantic_disabled":
+      return "记忆设置已关闭语义检索";
+    case "model_not_configured":
+      return "未配置 Embedding 模型";
+    case "provider_unauthorized":
+      return av.providerState === "authorization_required"
+        ? "服务商地址已变更，需重新授权 Provider"
+        : "未授权向 Embedding Provider 发送数据";
+    case "not_started":
+      return "尚未开始构建";
+    case "building_empty":
+      return "正在构建，暂无有效向量";
+    case "index_build_failed":
+      return "索引构建失败";
+    case "config_mismatch":
+      return "模型配置不匹配（待切换至当前配置重建）";
+    case "dimension_mismatch":
+      return av.expectedDimensions
+        ? `向量维度异常（期望 ${av.expectedDimensions} 维${av.dimensions ? `，实际 ${av.dimensions} 维` : ""}）`
+        : "向量维度异常";
+    case "database_error":
+      return "数据库异常";
+  }
+}
+
+function fallbackReasonLabel(reason: string, av?: IndexAvailability | null): string {
+  switch (reason) {
+    case "disabled":
+    case "semantic_disabled":
+      return "语义检索已关闭";
+    case "embedding_not_requested":
+      return "本次未授权调用";
+    case "empty_query":
+      return "查询缺少可检索文字";
+    case "insufficient_budget":
+      return "组装剩余预算不足";
+    case "model_not_configured":
+      return "未配置 Embedding 模型";
+    case "provider_unauthorized":
+      return av?.providerState === "authorization_required"
+        ? "服务商地址已变更，需重新授权 Provider"
+        : "未授权向 Embedding Provider 发送数据";
+    case "empty_memories":
+      return "当前暂无有效记忆";
+    case "not_started":
+      return "向量索引尚未开始构建";
+    case "building_empty":
+      return "向量索引正在构建，暂无有效向量";
+    case "index_build_failed":
+      return "后台向量索引构建失败";
+    case "config_mismatch":
+      return "向量索引与当前模型配置不匹配";
+    case "dimension_mismatch":
+      return av ? availabilityReasonLabel(av) : "向量维度异常";
+    case "database_error":
+      return "向量索引数据库访问异常";
+    case "index_unavailable":
+      return "当前无可用向量索引";
+    case "embedding_failed":
+      return "实时 Embedding 调用失败";
+    default:
+      return `实时检索请求失败：${failureCategoryLabel(reason)}`;
+  }
+}
+
+function renderEmbeddingDiagnosticCard(diag: EmbeddingDiagnostic): HTMLElement {
+  const stageText = diag.stage === "background_index" ? "后台索引请求" : "实时检索请求";
+  const box = el("div", "", "context-validation-box");
+  box.append(
+    el("strong", `${stageText}异常 · ${failureCategoryLabel(diag.category)}`),
+    el(
+      "p",
+      `请求阶段：${stageText} · Provider：${providerLabel(diag.providerId)} · 模型 ID：${diag.modelId ?? "未记录"}`,
+    ),
+    el(
+      "p",
+      `HTTP 状态码：${diag.httpStatus !== null ? String(diag.httpStatus) : "未返回（连接阶段或超时）"} · Provider 错误码：${formatCodeAndType(diag.providerCode, diag.providerType)} · 请求耗时：${diag.durationMs !== null ? `${fmtNum(diag.durationMs)} ms` : "未记录"}`,
+    ),
+    el("p", `Provider 错误信息：${diag.providerMessage ?? "服务商未返回可读错误说明（或因包含敏感上下文已脱敏省略）"}`),
+    el(
+      "p",
+      `重试次数：已尝试 ${fmtNum(diag.attempts)} 次 · 下次重试时间：${diag.retryAt ? fmtTime(diag.retryAt) : diag.stage === "realtime_search" ? "实时检索不自动后台重试" : "已达单条自动重试上限，保存修复后的配置或点击“重建语义索引”可立即恢复"}`,
+    ),
+  );
+  return box;
+}
+
 export function initializeMemoryUI(): void {
   const root = document.getElementById("memory-content");
   if (!root) return;
@@ -255,6 +514,7 @@ export function initializeMemoryUI(): void {
   const bannerResume = document.getElementById("memory-service-resume") as HTMLButtonElement;
   const runtimeOverview = document.getElementById("memory-runtime-overview")!;
   const indexStatus = document.getElementById("memory-index-status")!;
+  const indexDiagnostics = document.getElementById("memory-index-diagnostics");
   const rebuildIndex = document.getElementById("memory-rebuild-index") as HTMLButtonElement;
   const retrieval = document.getElementById("memory-retrieval-dialog") as HTMLDialogElement;
   const retrievalForm = document.getElementById("memory-retrieval-form") as HTMLFormElement;
@@ -454,7 +714,13 @@ export function initializeMemoryUI(): void {
       banner.hidden = false;
       banner.dataset.tone = svc.state === "auth_failed" || svc.state === "config_error" ? "error" : "warn";
       bannerTitle.textContent = "记忆反思服务退避中";
-      bannerDesc.textContent = `最近异常类别：${svc.category}${svc.retryAt ? ` · 预计重试：${fmtTime(svc.retryAt)}` : " · 请检查模型配置后恢复服务"}`;
+      bannerDesc.textContent = [
+        `最近异常类别：${failureCategoryLabel(svc.category)}`,
+        svc.failures > 0 ? `连续失败 ${fmtNum(svc.failures)} 次` : null,
+        svc.retryAt ? `预计重试：${fmtTime(svc.retryAt)}` : "请检查反思任务诊断或模型配置后恢复服务",
+      ]
+        .filter(Boolean)
+        .join(" · ");
       bannerResume.hidden = false;
       return;
     }
@@ -536,17 +802,67 @@ export function initializeMemoryUI(): void {
     if (currentData) currentData.index = index;
     indexEnabled = index.enabled;
     syncRebuildButton();
-    const state = { disabled: "未启用", empty: "等待有效记忆", building: "正在构建", ready: "就绪", degraded: "部分索引异常" }[index.state];
-    const coverage = index.total ? Math.round(100 * index.indexed / index.total) : 0;
-    indexStatus.textContent = [
-      state,
-      index.enabled ? index.modelId : "使用人物关联与文字检索",
-      index.dimensions ? `${index.dimensions} 维` : null,
-      index.enabled ? `覆盖 ${fmtNum(index.indexed)}/${fmtNum(index.total)}（${coverage}%） · 待处理 ${fmtNum(index.pending)} · 失败 ${fmtNum(index.failed)}` : null,
-      index.lastError ? `最近异常 ${index.lastError}` : null,
-      index.retryAt ? `下次重试 ${fmtTime(new Date(index.retryAt).toISOString())}` : null,
-      index.lastDurationMs !== null ? `最近请求 ${index.lastDurationMs} ms` : null,
-    ].filter(Boolean).join(" · ");
+    const av = index.availability;
+    const coverage = index.total ? Math.round((100 * index.indexed) / index.total) : 0;
+    if (av?.code === "database_error") {
+      indexStatus.textContent = "数据库异常 · 无法访问向量索引表或读取记忆状态 · 使用人物关联与文字检索";
+    } else if (!index.enabled) {
+      indexStatus.textContent = [
+        "未启用",
+        av ? availabilityReasonLabel(av) : null,
+        index.providerId ? providerLabel(index.providerId) : null,
+        index.modelId ? `模型 ${index.modelId}` : null,
+        "使用人物关联与文字检索",
+      ]
+        .filter(Boolean)
+        .join(" · ");
+    } else {
+      const state = av
+        ? availabilityReasonLabel(av)
+        : { disabled: "未启用", empty: "等待有效记忆", building: "正在构建", ready: "就绪", degraded: "部分索引异常" }[index.state];
+      indexStatus.textContent = [
+        state,
+        index.providerId ? providerLabel(index.providerId) : null,
+        index.modelId,
+        index.dimensions ? `${index.dimensions} 维` : null,
+        `覆盖 ${fmtNum(index.indexed)}/${fmtNum(index.total)}（${coverage}%） · 待处理 ${fmtNum(index.pending)} · 失败 ${fmtNum(index.failed)}`,
+        index.lastError ? `最近异常 ${failureCategoryLabel(index.lastError)}` : null,
+        index.retryAt ? `下次重试 ${fmtTime(new Date(index.retryAt).toISOString())}` : null,
+        index.lastDurationMs !== null ? `最近请求 ${index.lastDurationMs} ms` : null,
+      ]
+        .filter(Boolean)
+        .join(" · ");
+    }
+
+    if (indexDiagnostics) {
+      indexDiagnostics.replaceChildren();
+      if (av?.code === "database_error") {
+        const box = el("div", "", "context-validation-box");
+        box.append(
+          el("strong", "数据库异常 · 无法读取或更新向量索引状态"),
+          el("p", "当前已自动回退到人物关联与文字检索；请检查数据库迁移状态与读写权限。"),
+        );
+        indexDiagnostics.append(box);
+      } else if (av?.code === "dimension_mismatch" && !index.lastDiagnostic) {
+        const box = el("div", "", "context-validation-box");
+        box.append(
+          el("strong", availabilityReasonLabel(av)),
+          el(
+            "p",
+            `Provider：${providerLabel(av.providerId ?? index.providerId)} · 模型 ID：${av.modelId ?? index.modelId ?? "未记录"} · 请检查模型服务中的“指定向量维度”配置，或在记忆设置中点击“重建语义索引”。`,
+          ),
+        );
+        indexDiagnostics.append(box);
+      }
+      if (index.lastDiagnostic) {
+        indexDiagnostics.append(renderEmbeddingDiagnosticCard(index.lastDiagnostic));
+      }
+      if (index.lastSearchDiagnostic) {
+        indexDiagnostics.append(renderEmbeddingDiagnosticCard(index.lastSearchDiagnostic));
+      }
+      indexDiagnostics.hidden = indexDiagnostics.children.length === 0;
+    }
+
     if (index.enabled && index.pending > 0 && location.hash === "#/model/memory") {
       indexTimer = window.setTimeout(async () => {
         if (location.hash !== "#/model/memory") return;
@@ -689,7 +1005,7 @@ export function initializeMemoryUI(): void {
 
         const right = el(
           "small",
-          cycle.error ? `错误：${cycle.error}` : fmtTime(cycle.finishedAt ?? cycle.createdAt),
+          cycle.error ? `错误：${failureCategoryLabel(cycle.error)}` : fmtTime(cycle.finishedAt ?? cycle.createdAt),
           `context-job-time${cycle.status === "failed" ? " is-error" : ""}`,
         );
         row.append(main, right);
@@ -900,7 +1216,7 @@ export function initializeMemoryUI(): void {
         ),
       );
       if (cycle.error) {
-        headSec.append(el("p", `最近错误：${cycle.error}`, "context-note"));
+        headSec.append(el("p", `最近错误：${failureCategoryLabel(cycle.error)}`, "context-note"));
       }
       if (cycle.status === "failed") {
         const retryBtn = el("button", "重试该反思周期", "setup-primary");
@@ -932,6 +1248,13 @@ export function initializeMemoryUI(): void {
         for (const a of attempts) {
           const card = el("article", "", "memory-source-item");
           const personNote = a.targetPerson ? ` · 目标人物：${a.targetPerson.displayName}` : "";
+          const streamNote =
+            a.requestStream === true
+              ? "流式 (stream=true)"
+              : a.requestStream === false
+                ? "非流式 (stream=false)"
+                : "历史未记录";
+          const durationNote = typeof a.durationMs === "number" ? `${fmtNum(a.durationMs)} ms` : "历史未记录";
           card.append(
             el(
               "header",
@@ -940,16 +1263,51 @@ export function initializeMemoryUI(): void {
             ),
             el(
               "p",
-              `输入：${a.inputBytes !== null ? fmtBytes(a.inputBytes) : "—"} · 输出：${a.outputBytes !== null ? fmtBytes(a.outputBytes) : "—"} · 结束原因：${a.finishReason ?? "—"} · 时间：${fmtTime(a.startedAt)} → ${fmtTime(a.finishedAt)}`,
+              `请求协议：${streamNote} · 耗时：${durationNote} · 输入：${a.inputBytes !== null ? fmtBytes(a.inputBytes) : "—"} · 输出：${a.outputBytes !== null ? fmtBytes(a.outputBytes) : "—"} · 结束原因：${a.finishReason ?? "—"} · 时间：${fmtTime(a.startedAt)} → ${fmtTime(a.finishedAt)}`,
               "context-note",
             ),
           );
           if (a.validationError) {
             const vbox = el("div", "", "context-validation-box");
-            vbox.append(el("p", `协议校验失败 [${a.validationError.code}]：${a.validationError.message}`));
+            vbox.append(
+              el("strong", `协议校验失败 [${a.validationError.code}]`),
+              el("p", a.validationError.message),
+            );
+            card.append(vbox);
+          } else if (a.errorDiagnostic) {
+            const d = a.errorDiagnostic;
+            const vbox = el("div", "", "context-validation-box");
+            vbox.append(
+              el("strong", `模型请求失败 · ${failureCategoryLabel(d.category)}`),
+              el(
+                "p",
+                `模型 ID：${d.modelId ?? a.modelId ?? "未记录"} · 请求协议：${d.stream ? "流式 (stream=true)" : "非流式 (stream=false)"} · 请求耗时：${fmtNum(d.durationMs)} ms`,
+              ),
+              el(
+                "p",
+                `HTTP 状态码：${d.status !== null ? String(d.status) : "未返回（连接阶段或超时）"} · 网络错误类别：${d.networkCategory ? failureCategoryLabel(d.networkCategory) : "无（已建立 HTTP 响应或非网络层故障）"}`,
+              ),
+              el("p", `Provider 错误码/类型：${formatCodeAndType(d.code, d.type)}`),
+              el("p", `Provider 错误信息：${d.message ?? "服务商未返回可读错误说明（或因包含敏感上下文已脱敏省略）"}`),
+            );
+            if (d.retryAfterMs !== null) {
+              vbox.append(el("p", `服务商建议重试等待：${fmtNum(d.retryAfterMs)} ms`));
+            }
+            card.append(vbox);
+          } else if (a.legacyErrorWithoutDiagnostic || (a.status === "failed" && a.error)) {
+            const vbox = el("div", "", "context-validation-box");
+            vbox.append(
+              el("strong", `调用异常 · ${failureCategoryLabel(a.error)}`),
+              el(
+                "p",
+                a.legacyErrorWithoutDiagnostic
+                  ? `历史记录缺少详细诊断信息：该失败记录产生于详细错误诊断启用之前，数据库仅保留了顶层失败类别（${a.error ?? "未知"}），未记录 HTTP 状态码、Provider 错误码/错误信息、网络错误类别、流式协议标记与单次请求耗时。点击上方“重试该反思周期”可从当前游标恢复执行并采集完整诊断。`
+                  : "本次执行未产生上游协议错误详情，将按周期状态重试或等待人工检查。",
+              ),
+            );
             card.append(vbox);
           } else if (a.error) {
-            card.append(el("p", `调用异常：${a.error}`, "context-note"));
+            card.append(el("p", `调用异常：${failureCategoryLabel(a.error)}`, "context-note"));
           }
 
           const disclosures = el("div", "", "context-attempt-disclosures");
@@ -1064,20 +1422,47 @@ export function initializeMemoryUI(): void {
       const { summary } = data;
       const strategy = { empty: "没有有效记忆", full: "全量加载", hybrid: "混合检索", fallback: "降级检索" }[summary.strategy];
       const labels = { person: "人物关联", semantic: "语义向量", text: "文字匹配", full: "全量加载", fallback: "降级加载" };
-      const fallbackLabels: Record<string, string> = {
-        disabled: "语义检索已关闭", embedding_not_requested: "本次未授权调用", empty_query: "查询缺少可检索文字",
-        index_unavailable: "当前无可用向量索引", insufficient_budget: "组装剩余预算不足", embedding_failed: "Embedding 调用失败",
-      };
+      const reasonText = summary.fallbackReason
+        ? fallbackReasonLabel(summary.fallbackReason, summary.indexAvailability)
+        : null;
       target.show([
         strategy, `共 ${summary.durationMs} ms`,
         summary.embeddingCalled ? `Embedding ${summary.modelId ?? ""} · ${summary.embeddingDurationMs} ms` : "未调用 Embedding",
-        summary.fallbackReason ? fallbackLabels[summary.fallbackReason] ?? summary.fallbackReason : null,
+        reasonText,
       ].filter(Boolean).join(" · "));
       const formatted = (title: string, content: string) => {
         const section = el("details", "", "context-attempt-disclosure");
         section.append(el("summary", title), el("pre", content, "context-attempt-pre"));
         return section;
       };
+      const av = summary.indexAvailability;
+      if (summary.embeddingDiagnostic || (av && !av.searchable && summary.fallbackReason !== "embedding_not_requested")) {
+        const diagSec = el("details", "", "context-attempt-disclosure");
+        diagSec.open = true;
+        diagSec.append(el("summary", "向量索引与 Embedding 诊断"));
+        const diagBody = el("div", "", "context-tech-body");
+        if (av) {
+          diagBody.append(
+            el(
+              "p",
+              [
+                `索引可用性：${availabilityReasonLabel(av)}`,
+                av.providerId ? `Provider：${providerLabel(av.providerId)}` : null,
+                av.modelId ? `模型 ID：${av.modelId}` : null,
+                av.dimensions ? `索引维度：${av.dimensions} 维` : null,
+                `覆盖 ${fmtNum(av.indexed)}/${fmtNum(av.total)} · 待处理 ${fmtNum(av.pending)} · 失败 ${fmtNum(av.failed)}`,
+              ]
+                .filter(Boolean)
+                .join(" · "),
+            ),
+          );
+        }
+        if (summary.embeddingDiagnostic) {
+          diagBody.append(renderEmbeddingDiagnosticCard(summary.embeddingDiagnostic));
+        }
+        diagSec.append(diagBody);
+        retrievalResult.append(diagSec);
+      }
       retrievalResult.append(formatted("实际查询文本", data.query || "（无）"), formatted("最终 Memory XML", data.xml));
       for (const item of data.candidates) {
         const row = el("article", "", "memory-source-item");

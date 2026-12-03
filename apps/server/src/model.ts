@@ -89,6 +89,21 @@ export class ModelService {
     return target.authorized ? target.profile : undefined;
   }
 
+  getEmbeddingConfigState(): {
+    state: "not_configured" | "disabled" | "authorization_required" | "enabled";
+    providerId: "shared" | "custom";
+    modelId: string | null;
+    dimensions: number | null;
+  } {
+    const view = this.getEmbeddingConfig();
+    return {
+      state: view.state,
+      providerId: view.providerId,
+      modelId: view.modelId || null,
+      dimensions: view.dimensions,
+    };
+  }
+
   sanitizeEmbeddingText(text: string): string {
     return redactEmbeddingText(text, this.embeddingKeys().all);
   }
@@ -100,10 +115,17 @@ export class ModelService {
     const credential = target.settings.providerId === "shared" ? chat : embedding;
     const redact = (value: string) => all.filter(Boolean).reduce((text, key) => text.replaceAll(key, "[REDACTED]"), value);
     const { enabled, providerId, baseUrl, modelId, timeoutMs, batchSize, dimensions } = target.settings;
+    const state: "not_configured" | "disabled" | "authorization_required" | "enabled" = !target.configured
+      ? "not_configured"
+      : target.authorized
+        ? "enabled"
+        : enabled
+          ? "authorization_required"
+          : "disabled";
     return {
       enabled, providerId, baseUrl: redact(baseUrl), sharedBaseUrl: redact(canonicalEmbeddingBaseUrl(config.model.baseUrl)),
       modelId: redact(modelId), timeoutMs, batchSize, dimensions,
-      state: !target.configured ? "not_configured" : target.authorized ? "enabled" : enabled ? "authorization_required" : "disabled",
+      state,
       keyConfigured: Boolean(credential.key), fileKeyConfigured: credential.fileConfigured, processOverride: credential.source === "process",
       customKeyConfigured: Boolean(embedding.key), customFileKeyConfigured: embedding.fileConfigured, customProcessOverride: embedding.source === "process",
     };
@@ -458,6 +480,41 @@ export class ModelService {
           diagnostic.status = response.status;
           return new ModelError(diagnostic.category, 502, diagnostic);
         };
+        const contentType = response.headers.get("content-type") ?? "";
+        if (!/^text\/event-stream(?:\s*;|\s*$)/i.test(contentType) && /^application\/json(?:\s*;|\s*$)/i.test(contentType)) {
+          const errReader = response.body?.getReader();
+          if (!errReader) throw invalidResponse();
+          const errChunks: Uint8Array[] = [];
+          let errSize = 0;
+          try {
+            for (;;) {
+              const part = await errReader.read();
+              if (signal.aborted) throw signal.reason;
+              if (part.done) break;
+              errSize += part.value.byteLength;
+              if (errSize > 65_536) { void errReader.cancel().catch(() => {}); throw invalidResponse(); }
+              errChunks.push(part.value);
+            }
+          } finally {
+            try { errReader.releaseLock(); } catch {}
+          }
+          const errRaw = Buffer.concat(errChunks).toString("utf8");
+          let parsedErr: Record<string, unknown> | undefined;
+          try {
+            const val = JSON.parse(errRaw) as unknown;
+            if (val && typeof val === "object" && !Array.isArray(val)) parsedErr = val as Record<string, unknown>;
+          } catch {
+            throw invalidResponse();
+          }
+          if (
+            parsedErr &&
+            ((parsedErr.error !== null && parsedErr.error !== undefined) ||
+              (Array.isArray(parsedErr.errors) && parsedErr.errors.length > 0))
+          ) {
+            throw await streamError(errRaw);
+          }
+          throw invalidResponse();
+        }
         const secrets = [key, fileKey].filter(Boolean);
         let pending = "";
         const emit = (chunk: string, final = false) => {
@@ -514,6 +571,19 @@ export class ModelService {
       let data: unknown;
       try { data = JSON.parse(Buffer.concat(chunks).toString("utf8")); }
       catch { throw invalidResponse(); }
+      if (
+        data && typeof data === "object" && !Array.isArray(data) &&
+        !Array.isArray((data as { choices?: unknown }).choices) &&
+        ((data as { error?: unknown }).error != null ||
+          (Array.isArray((data as { errors?: unknown }).errors) && (data as { errors: unknown[] }).errors.length > 0))
+      ) {
+        const errorHeaders = new Headers({ "content-type": "application/json" });
+        const reqId = response.headers.get("x-request-id") ?? response.headers.get("request-id");
+        if (reqId) errorHeaders.set("x-request-id", reqId);
+        const diagnostic = await upstreamDiagnostic(new Response(JSON.stringify(data), { status: response.status, headers: errorHeaders }), endpoint, [key, fileKey], privateText);
+        diagnostic.status = response.status;
+        throw new ModelError(diagnostic.category, 502, diagnostic);
+      }
       const choices = (data as { choices?: unknown })?.choices;
       const firstChoice = Array.isArray(choices) ? choices[0] : undefined;
       if (!firstChoice || typeof firstChoice !== "object") throw invalidResponse();

@@ -170,6 +170,9 @@ export class ConversationService {
     this.memory.start();
     this.memoryIndex.start();
   }
+  onEmbeddingConfigSaved(): void {
+    this.memoryIndex.notifyConfigSaved();
+  }
   sanitizeEmbeddingText(text: string): string { return this.model.sanitizeEmbeddingText?.(text) ?? text; }
   memoryPrivateTexts(): readonly string[] {
     const { agentPrompt, webPrompt } = this.agent.settings();
