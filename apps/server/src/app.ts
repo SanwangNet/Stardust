@@ -27,6 +27,8 @@ import type { ConversationService } from "./conversation.js";
 import { WEB_CONTEXT_OWNER } from "./global-context.js";
 import { routeContextLibrary } from "./context-library-api.js";
 import { routeMemoryApi } from "./memory-api.js";
+import { routeLifecycleApi } from "./lifecycle-api.js";
+import { LifecycleCoordinator } from "./lifecycle-coordinator.js";
 import type { StarcoreContextContract } from "./context-library-coordinator.js";
 import { webChatExtension } from "./extensions/web-chat.js";
 import { WebContextFlowError } from "./web-context-flow.js";
@@ -81,6 +83,8 @@ export interface AppOptions {
   /** In-process test seam; never configured by browser requests. */
   management?: ReturnType<typeof createManagement>;
   qqToolCalling?: { enabled: boolean; policy: QQToolPolicy; maxActive?: number };
+  lifecycleClock?: () => number;
+  onLifecycleReady?: (coordinator: LifecycleCoordinator) => void;
 }
 
 const defaultStaticDir = fileURLToPath(new URL("../../web/dist/", import.meta.url));
@@ -176,6 +180,7 @@ const staticFiles: Readonly<Record<string, { filename: string; contentType: stri
   "/modal-ui.js": { filename: "modal-ui.js", contentType: "text/javascript; charset=utf-8" },
   "/ui-primitives.js": { filename: "ui-primitives.js", contentType: "text/javascript; charset=utf-8" },
   "/memory-ui.js": { filename: "memory-ui.js", contentType: "text/javascript; charset=utf-8" },
+  "/lifecycle-ui.js": { filename: "lifecycle-ui.js", contentType: "text/javascript; charset=utf-8" },
   "/flow-board.js": { filename: "flow-board.js", contentType: "text/javascript; charset=utf-8" },
   "/flow-project-board.js": { filename: "flow-project-board.js", contentType: "text/javascript; charset=utf-8" },
   "/flow-project.js": { filename: "flow-project.js", contentType: "text/javascript; charset=utf-8" },
@@ -205,6 +210,7 @@ export function createStardustServer(options: AppOptions = {}): Server {
   const streams = new Set<ServerResponse>();
   let conversations = options.conversationService;
   let contextService: ContextService | undefined;
+  let lifecycleCoordinator: LifecycleCoordinator | undefined;
   let conversationOpening: Promise<ConversationService> | undefined;
   const conversationRuns = new Map<string, string>();
   const conversationOwner = (id: string) => `web:${id}`;
@@ -257,6 +263,11 @@ export function createStardustServer(options: AppOptions = {}): Server {
     }
     conversations.startContext();
     if (!contextService) { contextService = conversations.context; contextService.setHistorySearch(scopedHistory); }
+    if (!lifecycleCoordinator) {
+      lifecycleCoordinator = new LifecycleCoordinator(conversations, extensions, model, logs, options.lifecycleClock);
+      lifecycleCoordinator.start();
+      options.onLifecycleReady?.(lifecycleCoordinator);
+    }
     return conversations;
   }
   const peopleObserver = new PeopleObserver(async () => (await openConversations()).databasePath, logs);
@@ -265,6 +276,43 @@ export function createStardustServer(options: AppOptions = {}): Server {
   const controlToken = randomBytes(32).toString("base64url");
   const peoplePreviewKey = randomBytes(32);
   if (typeof extensions.setChannelObserver === "function") extensions.setChannelObserver((observation, signal) => peopleObserver.submit(observation, signal));
+  if (typeof (extensions as { setLifecycleStateListener?: unknown }).setLifecycleStateListener === "function") {
+    extensions.setLifecycleStateListener((starcoreId, event) => {
+      lifecycleCoordinator?.onStarcoreEvent(starcoreId, event);
+    });
+  }
+  if (typeof (extensions as { setLifecycleHost?: unknown }).setLifecycleHost === "function") {
+    extensions.setLifecycleHost((starcoreId, instanceFingerprint, getSignal) => ({
+      ensureTask: async (req, sig) => {
+        await openConversations();
+        return lifecycleCoordinator!.hostFor(starcoreId, instanceFingerprint, getSignal).ensureTask(req, sig);
+      },
+      getTask: async (taskId) => {
+        await openConversations();
+        return lifecycleCoordinator!.hostFor(starcoreId, instanceFingerprint, getSignal).getTask(taskId);
+      },
+      listTasks: async (opts) => {
+        await openConversations();
+        return lifecycleCoordinator!.hostFor(starcoreId, instanceFingerprint, getSignal).listTasks(opts);
+      },
+      updateTask: async (taskId, req) => {
+        await openConversations();
+        return lifecycleCoordinator!.hostFor(starcoreId, instanceFingerprint, getSignal).updateTask(taskId, req);
+      },
+      cancelTask: async (taskId) => {
+        await openConversations();
+        return lifecycleCoordinator!.hostFor(starcoreId, instanceFingerprint, getSignal).cancelTask(taskId);
+      },
+      listPendingResults: async (opts) => {
+        await openConversations();
+        return lifecycleCoordinator!.hostFor(starcoreId, instanceFingerprint, getSignal).listPendingResults(opts);
+      },
+      acknowledgeResult: async (runId) => {
+        await openConversations();
+        return lifecycleCoordinator!.hostFor(starcoreId, instanceFingerprint, getSignal).acknowledgeResult(runId);
+      },
+    }));
+  }
   const approvalToken = options.qqApprovalToken ?? process.env.STARDUST_QQ_APPROVAL_TOKEN ?? "";
   const validApprovalToken = /^[A-Za-z0-9_-]{43}$/.test(approvalToken);
   const envList = (name: string) => (process.env[name] ?? "").split(",").map(value => value.trim()).filter(Boolean);
@@ -575,6 +623,26 @@ export function createStardustServer(options: AppOptions = {}): Server {
         sendJson(response, 200, { entries });
       }
       catch { sendJson(response, 500, { error: "FLOW_CATALOG_UNAVAILABLE" }); }
+      return;
+    }
+
+    if (pathname === "/api/v1/lifecycle" || pathname.startsWith("/api/v1/lifecycle/")) {
+      try {
+        if (!setup.getInitializationState().initialized) { sendJson(response, 403, { error: "SETUP_REQUIRED" }); return; }
+        if (!trusted(false) || !isSameOrigin(request) || (request.method !== "GET" && !request.headers.origin)) { sendJson(response, 403, { error: "INVALID_ORIGIN" }); return; }
+        await openConversations();
+        response.setHeader("Cache-Control", "no-store");
+        const result = await routeLifecycleApi({
+          request,
+          pathname,
+          query: new URL(request.url ?? "/", "http://localhost").searchParams,
+          lifecycle: lifecycleCoordinator!,
+        });
+        if (result) sendJson(response, result.status, result.body);
+        else sendJson(response, 404, { error: "NOT_FOUND" });
+      } catch {
+        sendJson(response, 500, { error: "LIFECYCLE_UNAVAILABLE" });
+      }
       return;
     }
 
@@ -1196,8 +1264,19 @@ export function createStardustServer(options: AppOptions = {}): Server {
       sendJson(response, 500, { error: "STATIC_FILE_UNAVAILABLE" });
     }
   });
-  server.on("listening", () => { try { if (setup.getInitializationState().initialized) { void extensions.restore().catch(() => logs.write("ERROR", "extensions", "恢复已启用扩展失败。")); if (options.startConversations || options.conversationService) void openConversations().catch(() => logs.write("ERROR", "global-context", "无法打开会话数据库。")); } } catch { logs.write("ERROR", "server", "读取初始化状态失败。"); } });
-  server.on("close", () => { serverClosing = true; peopleObserver.shutdown(); peopleReader.shutdown(); scopedHistory.shutdown(); contextService?.shutdown(); qqRuns.shutdown(); toolRuns.shutdown(); void extensions.shutdown(); try { conversations?.close(); } catch { logs.write("ERROR", "server", "会话数据库关闭失败。"); } });
+  server.on("listening", () => {
+    try {
+      if (setup.getInitializationState().initialized) {
+        void (async () => {
+          try { await extensions.restore(); } catch { logs.write("ERROR", "extensions", "恢复已启用扩展失败。"); }
+          if (!serverClosing && (options.startConversations || options.conversationService)) {
+            try { await openConversations(); } catch { logs.write("ERROR", "global-context", "无法打开会话数据库。"); }
+          }
+        })();
+      }
+    } catch { logs.write("ERROR", "server", "读取初始化状态失败。"); }
+  });
+  server.on("close", () => { serverClosing = true; lifecycleCoordinator?.stopSync(); peopleObserver.shutdown(); peopleReader.shutdown(); scopedHistory.shutdown(); contextService?.shutdown(); qqRuns.shutdown(); toolRuns.shutdown(); void extensions.shutdown(); try { conversations?.close(); } catch { logs.write("ERROR", "server", "会话数据库关闭失败。"); } });
   const closeServer = server.close.bind(server);
   server.close = ((callback?: (error?: Error) => void) => { for (const stream of streams) stream.end(); return closeServer(callback); }) as typeof server.close;
   return server;

@@ -13,7 +13,7 @@ export function validSkill(owner: string, value: SkillDeclaration): boolean {
   return !!value && value.owner === owner && typeof value.id === "string" && value.id.startsWith(`${owner}:`) && /^[a-z0-9-]+:[a-z0-9-]+$/.test(value.id) && value.id.length <= 128
     && typeof value.name === "string" && !!value.name.trim() && value.name.length <= 100 && typeof value.description === "string" && !!value.description.trim() && value.description.length <= 300
     && typeof value.version === "string" && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(value.version) && /^[a-f0-9]{64}$/.test(value.contentHash)
-    && Array.isArray(value.channels) && value.channels.length > 0 && value.channels.every(channel => channel === "web" || channel === "qq")
+    && Array.isArray(value.channels) && value.channels.length > 0 && value.channels.every(channel => channel === "web" || channel === "qq" || channel === "lifecycle")
     && Array.isArray(value.keywords) && value.keywords.length > 0 && value.keywords.length <= 20 && value.keywords.every(word => typeof word === "string" && !!word.trim() && word.length <= 100)
     && typeof value.defaultEnabled === "boolean" && Array.isArray(value.requiredCapabilities) && value.requiredCapabilities.every(item => typeof item === "string" && item.length <= 100);
 }
@@ -33,7 +33,7 @@ export function builtInSkillFlow(skills: readonly SkillSnapshot[]): ExecutableFl
 export class SkillFlowError extends Error { constructor(readonly code: "SKILL_FLOW_INVALID" | "SKILL_FLOW_FAILED" | "SKILL_FLOW_CANCELLED") { super(code); } }
 
 /** No filesystem, Tool host, context database or evaluator is supplied to this registry. */
-export async function runSkillFlow(definition: ExecutableFlow, snapshot: readonly SkillSnapshot[], current: string, context: ConversationContextMessage[], budgetBytes: number, signal?: AbortSignal, explicit: readonly string[] = []): Promise<SkillFlowResult> {
+export async function runSkillFlow(definition: ExecutableFlow, snapshot: readonly SkillSnapshot[], current: string, context: ConversationContextMessage[], budgetBytes: number, signal?: AbortSignal, explicit: readonly string[] = [], channel: "web" | "qq" | "lifecycle" = "web"): Promise<SkillFlowResult> {
   const flow = structuredClone(definition), candidates = [...snapshot], ids = new Map(candidates.map(item => [item.declaration.id, item]));
   if (ids.size !== candidates.length || explicit.some(id => !ids.has(id))) throw new SkillFlowError("SKILL_FLOW_INVALID");
   const registry = new FlowRegistry(), core = createFlowRegistry();
@@ -57,7 +57,7 @@ export async function runSkillFlow(definition: ExecutableFlow, snapshot: readonl
     selected = candidates.filter(item => eligible.has(item.declaration.id) && (explicit.includes(item.declaration.id) || words.has(`@${item.declaration.id}`.toLocaleLowerCase()) || item.declaration.keywords.some(word => text.includes(word.toLocaleLowerCase())))).map(item => item.declaration.id);
     return { value: selected };
   } });
-  registry.register("skill-scope", { role: "node", inputs: { value: inputJson }, outputs: { value: json }, execute: (i, _c, nodeSignal) => { stage("scope"); return { value: (i.value as string[]).filter(id => { const item = ids.get(id)!; check(item, nodeSignal); return item.declaration.channels.includes("web") && item.declaration.requiredCapabilities.length === 0; }) }; } });
+  registry.register("skill-scope", { role: "node", inputs: { value: inputJson }, outputs: { value: json }, execute: (i, _c, nodeSignal) => { stage("scope"); return { value: (i.value as string[]).filter(id => { const item = ids.get(id)!; check(item, nodeSignal); return item.declaration.channels.includes(channel) && item.declaration.requiredCapabilities.length === 0; }) }; } });
   registry.register("skill-load", { role: "node", inputs: { value: inputJson }, outputs: { value: json }, execute: async (i, _c, nodeSignal) => {
     stage("load");
     const loaded: { id: string; name: string; content: string }[] = [];

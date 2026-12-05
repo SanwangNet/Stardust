@@ -921,7 +921,7 @@ test("Item 17: Schema 14 -> 15 migration converges lossless archives safely with
 
   // Run Schema 14 -> 19 migration!
   migrateContextLibrary(db);
-  assert.equal(Number(db.prepare("PRAGMA user_version").get().user_version), 19);
+  assert.equal(Number(db.prepare("PRAGMA user_version").get().user_version), 20);
 
   // 1) context_archived_records converged to 0
   assert.equal(db.prepare("SELECT count(*) AS n FROM context_archived_records").get().n, 0);

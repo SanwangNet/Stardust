@@ -141,7 +141,7 @@ test("version 5 upgrades without changing existing conversations or global conte
   const migrated = f.open(); assert.deepEqual(migrated.messages(conversation.id).map(item => item.content),["原始消息","测试回复"]);
   assert.equal(migrated.globalContext.entries("web:default")[0].content,"旧内容");
   const result = migrated.people.observeIdentity(identity("persistent",{displayName:"持久化"})); migrated.close();
-  db = new DatabaseSync(f.path); db.exec("PRAGMA foreign_keys=ON"); assert.equal(db.prepare("PRAGMA user_version").get().user_version,19); db.exec("PRAGMA user_version=11"); migratePeople(db); db.exec("PRAGMA user_version=19"); assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(),[]); db.close();
+  db = new DatabaseSync(f.path); db.exec("PRAGMA foreign_keys=ON"); assert.equal(db.prepare("PRAGMA user_version").get().user_version,20); db.exec("PRAGMA user_version=11"); migratePeople(db); db.exec("PRAGMA user_version=20"); assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(),[]); db.close();
   const reopened = f.open(); assert.equal(reopened.people.getPerson(result.personId).displayName,"持久化"); assert.equal(reopened.people.getPersonIdentities(result.personId)[0].id,result.id);
 });
 
@@ -150,7 +150,7 @@ test("failed migration rolls back and newer versions are rejected without cleari
   let db = new DatabaseSync(f.path); removeContextSchemaForFixture(db); db.exec("PRAGMA foreign_keys=ON; DROP TRIGGER global_context_scope_default; DROP TRIGGER global_context_source_removed; DROP TABLE global_context_message_sources; DROP TABLE global_context_revisions; DROP TABLE global_context_scope; DROP TRIGGER message_provenance_default; DROP TABLE message_provenance; DROP TABLE people_audit; DROP TABLE memberships; DROP TABLE identities; DROP TABLE spaces; DROP TABLE people; CREATE TABLE identities(existing TEXT); INSERT INTO identities VALUES('preserve'); PRAGMA user_version=5;"); db.close();
   assert.throws(() => f.open(),/already exists/);
   db = new DatabaseSync(f.path); assert.equal(db.prepare("PRAGMA user_version").get().user_version,5); assert.equal(db.prepare("SELECT existing FROM identities").get().existing,"preserve"); assert.equal(db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name='people'").get().n,0);
-  db.exec("PRAGMA user_version=20"); db.close();
+  db.exec("PRAGMA user_version=21"); db.close();
   assert.throws(() => f.open(),/UNSUPPORTED_SCHEMA/);
   db = new DatabaseSync(f.path); assert.equal(db.prepare("SELECT existing FROM identities").get().existing,"preserve"); db.close();
 });

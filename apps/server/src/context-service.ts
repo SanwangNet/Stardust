@@ -3,9 +3,15 @@ import type { ChannelMessage, ChannelDeliveryResult } from "./channel.js";
 import type { ConversationService, ConversationMessage, WebSubmitExecute, WebSubmitOptions } from "./conversation.js";
 import type { ConversationContextMessage } from "./conversation-context.js";
 import { sharedContextRecord, type RecentMessage } from "./context-assembler.js";
-import { contextAlias, redactContextText } from "./context-common.js";
+import { contextAlias, personRef, redactContextText } from "./context-common.js";
 import { ContextCapacityError, type ContextSelection } from "./context-observability.js";
-import { assembleAgentMemory, assembleLibraryContext, LibraryCapacityError, type TriggerEnvironment } from "./context-library-assembler.js";
+import {
+  assembleAgentMemory,
+  assembleLibraryContext,
+  LibraryCapacityError,
+  serializeLifecycleEnvironment,
+  type TriggerEnvironment,
+} from "./context-library-assembler.js";
 import { LibraryDiagnostics, librarySelection } from "./context-library-observability.js";
 import type { AuthorizedLibraryEntry } from "./context-library-access.js";
 import { builtInWebContextFlow, runWebContextFlow } from "./web-context-flow.js";
@@ -14,7 +20,7 @@ import type { ExecutableFlow } from "./executable-flow.js";
 import { ContextAccessPolicy } from "./context-access-policy.js";
 import { qqKeys } from "./history-provenance.js";
 import { historyContext, type ScopedHistorySearch } from "./scoped-history-search.js";
-import type { MemoryLoadStatus } from "./memory-store.js";
+import { EMPTY_MEMORY_XML, resolvePersonSummary, type MemoryLoadStatus } from "./memory-store.js";
 import { memoryRecentMessages, type MemoryQueryInput } from "./memory-retrieval.js";
 
 /** A handle is created by Core from an admitted event, and exposes no source selector. */
@@ -35,6 +41,29 @@ export type ContextSnapshot = {
   memoryStatus?: MemoryLoadStatus;
   budget?: ContextBudget;
   selection?: ContextSelection;
+};
+export type LifecycleCognitionInput = {
+  starcoreId: string;
+  starcoreName: string;
+  definitionName: string;
+  definitionDescription: string;
+  lifecyclePrompt: string;
+  taskName: string;
+  trigger: "scheduled" | "manual" | "recovery";
+  scheduledAt: string;
+  executedAt: string;
+  taskData: Record<string, unknown>;
+  personId?: string | null;
+  conversationId?: string | null;
+  prepareSkills?: (
+    context: ConversationContextMessage[],
+    budgetBytes: number,
+  ) => Promise<{ message?: ConversationContextMessage; loaded: string[]; assertAvailable: () => void }>;
+  signal?: AbortSignal;
+};
+export type LifecycleCognitionSnapshot = ContextSnapshot & {
+  loadedSkills: string[];
+  assertSkills: () => void;
 };
 export interface WebContextHandle {
   shortTerm(current: string): ConversationContextMessage[];
@@ -171,6 +200,123 @@ export class ContextService {
       }
       throw error;
     }
+  }
+
+  /**
+   * Read-only cognition assembly for Lifecycle executions.
+   * Reads active short-term context, non-paused long-term episodes and retrieved Memory
+   * without writing messages, advancing cursors, or waking Context/Memory background workers.
+   */
+  async prepareForLifecycle(input: LifecycleCognitionInput): Promise<LifecycleCognitionSnapshot> {
+    if (this.closed) throw new Error("CONTEXT_UNAVAILABLE");
+    const library = this.store.library;
+    const access = library.access;
+    const nameFor = groupNames(access);
+    const budgetBytes = library.assemblyBudgetBytes();
+    const allSources = access.sources();
+    const rawRecords = allSources.flatMap(source => access.records(source.id)).sort((a, b) => a.sequence - b.sequence);
+    const recent = rawRecords.map(record => ({
+      ...withGroupName(sharedContextRecord(record), nameFor),
+      content: record.safeContent ?? record.content,
+    }));
+    const entries = allSources
+      .flatMap(source => access.agentEntries(source.id))
+      .map(entry => withGroupName(entry, nameFor))
+      .sort((a, b) => a.firstSequence - b.firstSequence);
+    const selectionKey = input.conversationId ?? `lifecycle:${input.starcoreId}`;
+    const selection = librarySelection(
+      access,
+      selectionKey,
+      rawRecords.map(({ id, channelId, conversationId }) => ({ id, channelId, conversationId })),
+      entries,
+    );
+
+    let verifiedPersonId: string | undefined;
+    let verifiedPersonRef: string | undefined;
+    let personNote: string | undefined;
+    if (typeof input.personId === "string" && input.personId.trim()) {
+      const person = resolvePersonSummary(this.store["db"], input.personId.trim());
+      if (person && person.status !== "merged") {
+        verifiedPersonId = person.personId;
+        verifiedPersonRef = personRef(person.personId);
+        personNote = `本次生命周期任务已验证关联人物：${JSON.stringify(person.displayName)}（person=${verifiedPersonRef}，仅作任务背景参考，并非该人物正在实时发言）。`;
+      }
+    }
+
+    const taskDataJson = JSON.stringify(input.taskData ?? {});
+    const lifecycleCarrier = serializeLifecycleEnvironment({
+      name: input.taskName,
+      owner: input.starcoreName,
+      trigger: input.trigger,
+      scheduledAt: input.scheduledAt,
+      executedAt: input.executedAt,
+      ...(verifiedPersonRef ? { personRef: verifiedPersonRef } : {}),
+      taskDataJson,
+    });
+
+    const systemInstructions = [
+      this.store.agent.instructions("lifecycle"),
+      `\n生命周期专用指令（所属星核：${input.starcoreName} · 生命周期定义：${input.definitionName}）：\n${input.lifecyclePrompt}`,
+      personNote,
+    ]
+      .filter(Boolean)
+      .join("\n");
+
+    const base = assembleLibraryContext(
+      recent,
+      entries,
+      lifecycleCarrier,
+      budgetBytes,
+      systemInstructions,
+      selection,
+      undefined,
+      undefined,
+      undefined,
+      EMPTY_MEMORY_XML,
+    );
+
+    const safeDataPreview = taskDataJson.length <= 800 ? taskDataJson : taskDataJson.slice(0, 800);
+    const memoryQueryText = [
+      input.taskName,
+      input.definitionName,
+      input.definitionDescription,
+      safeDataPreview !== "{}" ? safeDataPreview : "",
+    ]
+      .filter(Boolean)
+      .join("\n");
+
+    const assembled = await this.withMemory(
+      base,
+      { current: memoryQueryText, ...(verifiedPersonId ? { personId: verifiedPersonId } : {}) },
+      budgetBytes,
+      input.signal,
+    );
+
+    let messages = assembled.messages;
+    let loadedSkills: string[] = [];
+    let assertSkills = () => {};
+    if (input.prepareSkills) {
+      const preparedSkills = await input.prepareSkills(messages, budgetBytes);
+      loadedSkills = preparedSkills.loaded;
+      assertSkills = preparedSkills.assertAvailable;
+      if (preparedSkills.message) {
+        messages = [...messages.slice(0, -1), preparedSkills.message, ...messages.slice(-1)];
+        const totalBytes = Buffer.byteLength(JSON.stringify(messages), "utf8");
+        if (totalBytes > budgetBytes) {
+          throw new LibraryCapacityError(totalBytes, assembled.selection, budgetBytes);
+        }
+      }
+      assertSkills();
+    }
+
+    return {
+      ...assembled,
+      messages,
+      loadedSkills,
+      assertSkills,
+      persisted: false,
+      budget: { maxMessages: library.settings().capacity, maxBytes: budgetBytes },
+    };
   }
 
   /** The trusted caller binds channel/account/conversation once, before any model input. */

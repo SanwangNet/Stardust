@@ -660,7 +660,7 @@ test("Items 10, 12, 14, 15: Unified assembly budget reporting without truncation
   const msgCountBefore17 = rawDb.prepare("SELECT count(*) AS n FROM messages").get().n;
   migrateContextLibrary(rawDb);
   migrateContextLibrary(rawDb);
-  assert.equal(Number(rawDb.prepare("PRAGMA user_version").get().user_version), 19);
+  assert.equal(Number(rawDb.prepare("PRAGMA user_version").get().user_version), 20);
   assert.equal(
     rawDb.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name IN ('context_grants','context_grants_active','context_grants_conversation_removed')").get().n,
     0,

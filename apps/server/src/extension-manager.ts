@@ -10,11 +10,19 @@ import { WEB_STARCORE_ID } from "./agent-core.js";
 import { qqInputDeclaration, resolveStarcoreInterfaces, StarcoreFlowRegistry, validateStarcoreFlow } from "./starcore-flow.js";
 import { runQQInputFlow } from "./qq-input-flow.js";
 import { skillContractHash, validSkill, type SkillBinding, type SkillSnapshot } from "./skill-flow.js";
+import {
+  computeStarcoreInstanceFingerprint,
+  normalizeLifecycleDefinition,
+  scrubSecrets,
+  type LifecycleExecutionResult,
+  type LifecycleHost,
+  type NormalizedLifecycleDefinition,
+} from "./lifecycle-store.js";
 
 type InstalledEntry = { enabled: boolean; installed?: boolean; tools?: Record<string, boolean>; skills?: Record<string, boolean>; [key: string]: unknown };
 type Installed = Record<string, InstalledEntry>;
 const isInstalled = (entry: InstalledEntry | undefined): boolean => Boolean(entry && entry.installed !== false);
-type Runtime = { state: ExtensionStatus; error?: string; instance?: ChannelInstance; controller?: AbortController; qqFlowEnabled?: boolean };
+type Runtime = { state: ExtensionStatus; error?: string; instance?: ChannelInstance; controller?: AbortController; qqFlowEnabled?: boolean; instanceFingerprint?: string };
 export class ExtensionError extends Error {
   constructor(readonly code: string, readonly status = 400) { super(code); }
 }
@@ -38,6 +46,16 @@ export class ExtensionManager {
     signal?: AbortSignal,
   ) => Promise<ContextScopeHandle>;
   private channelObserver?: (observation: ChannelObservation, signal: AbortSignal) => void;
+  private lifecycleHostBinder?: (
+    starcoreId: string,
+    instanceFingerprint: string,
+    getSignal: () => AbortSignal | undefined,
+  ) => LifecycleHost;
+  private lifecycleStateListener?: (
+    starcoreId: string,
+    event: "connected" | "disconnected" | "disabled" | "uninstalled" | "reconfigured",
+  ) => void;
+  private readonly lifecycleDefinitions = new Map<string, Map<string, NormalizedLifecycleDefinition>>();
   constructor(private readonly root = projectConfigRoot, private readonly model: Pick<ModelService, "chat"> = modelService, packages: ExtensionPackage[] = [], private readonly logs: LogService = logger, bindings: readonly SkillBinding[] = []) {
     if (!isAbsolute(root)) throw new Error("INVALID_ROOT");
     if (new Set(packages.map(item => item.manifest.id)).size !== packages.length) throw new Error("DUPLICATE_EXTENSION");
@@ -46,7 +64,19 @@ export class ExtensionManager {
       if (!binding || this.skillBindings.has(binding.id) || typeof binding.load !== "function" || !binding.id.startsWith(`${binding.owner}:`) || !/^[a-f0-9]{64}$/.test(binding.contentHash) || !/^[a-f0-9]{64}$/.test(binding.contractHash)) throw new Error("INVALID_SKILL_BINDING");
       this.skillBindings.set(binding.id, Object.freeze({ ...binding }));
     }
-    for (const id of this.packages.keys()) this.validateId(id);
+    for (const [id, pkg] of this.packages.entries()) {
+      this.validateId(id);
+      if (pkg.manifest.lifecycles !== undefined) {
+        if (!Array.isArray(pkg.manifest.lifecycles)) throw new Error("INVALID_LIFECYCLE_DEFINITION");
+        const defs = new Map<string, NormalizedLifecycleDefinition>();
+        for (const rawDef of pkg.manifest.lifecycles) {
+          const normalized = normalizeLifecycleDefinition(id, rawDef);
+          if (defs.has(normalized.id)) throw new Error("DUPLICATE_LIFECYCLE_DEFINITION");
+          defs.set(normalized.id, Object.freeze(normalized));
+        }
+        this.lifecycleDefinitions.set(id, defs);
+      }
+    }
     const names = new Set<string>();
     for (const item of this.packages.values()) for (const tool of this.packageTools(item)) {
       if (names.has(tool.name)) throw new Error("DUPLICATE_TOOL");
@@ -171,7 +201,7 @@ export class ExtensionManager {
     }
     return [...new Set(warnings)];
   }
-  skillSnapshot(): SkillSnapshot[] {
+  skillSnapshot(channel: "web" | "qq" | "lifecycle" = "web"): SkillSnapshot[] {
     const state = this.readInstalled(), result: SkillSnapshot[] = [], counts = new Map<string, number>();
     for (const item of this.packages.values()) for (const skill of item.manifest.skills ?? []) if (skill && typeof skill.id === "string") counts.set(skill.id, (counts.get(skill.id) ?? 0) + 1);
     for (const item of this.packages.values()) for (const raw of item.manifest.skills ?? []) {
@@ -180,7 +210,7 @@ export class ExtensionManager {
       const declaration = structuredClone(raw), runtime = this.runtimes.get(owner), binding = this.skillBindings.get(raw.id), entry = state[owner];
       const enabled = entry?.skills?.[raw.id] ?? raw.defaultEnabled;
       const compatible = binding?.owner === owner && binding.contentHash === raw.contentHash && binding.contractHash === skillContractHash(raw);
-      const available = Boolean(!this.closed && isInstalled(entry) && entry?.enabled && runtime?.state === "connected" && !runtime.controller?.signal.aborted && enabled && compatible && raw.channels.includes("web") && raw.requiredCapabilities.length === 0);
+      const available = Boolean(!this.closed && isInstalled(entry) && entry?.enabled && runtime?.state === "connected" && !runtime.controller?.signal.aborted && enabled && compatible && raw.channels.includes(channel) && raw.requiredCapabilities.length === 0);
       let controller = this.skillControllers.get(raw.id);
       if (!controller || controller.signal.aborted) { controller = new AbortController(); this.skillControllers.set(raw.id, controller); }
       const identity = JSON.stringify(raw), capturedController = controller;
@@ -189,7 +219,7 @@ export class ExtensionManager {
         isAvailable: () => {
           const current = this.readInstalled()[owner], latest = this.packages.get(owner)?.manifest.skills?.find(skill => skill.id === declaration.id);
           const unique = [...this.packages.values()].flatMap(item => item.manifest.skills ?? []).filter(skill => skill?.id === declaration.id).length === 1;
-          return unique && !!compatible && declaration.channels.includes("web") && declaration.requiredCapabilities.length === 0 && !this.closed && !capturedController.signal.aborted && this.runtimes.get(owner) === runtime && runtime?.state === "connected" && !runtime.controller?.signal.aborted && isInstalled(current) && !!current?.enabled && (current.skills?.[declaration.id] ?? declaration.defaultEnabled) && !!latest && JSON.stringify(latest) === identity;
+          return unique && !!compatible && declaration.channels.includes(channel) && declaration.requiredCapabilities.length === 0 && !this.closed && !capturedController.signal.aborted && this.runtimes.get(owner) === runtime && runtime?.state === "connected" && !runtime.controller?.signal.aborted && isInstalled(current) && !!current?.enabled && (current.skills?.[declaration.id] ?? declaration.defaultEnabled) && !!latest && JSON.stringify(latest) === identity;
         } });
     }
     return result;
@@ -300,6 +330,159 @@ export class ExtensionManager {
     this.channelContextScope = handler;
   }
   setChannelObserver(handler: (observation: ChannelObservation, signal: AbortSignal) => void): void { this.channelObserver = handler; }
+  setLifecycleHost(
+    binder: (
+      starcoreId: string,
+      instanceFingerprint: string,
+      getSignal: () => AbortSignal | undefined,
+    ) => LifecycleHost,
+  ): void {
+    this.lifecycleHostBinder = binder;
+  }
+  setLifecycleStateListener(
+    listener: (
+      starcoreId: string,
+      event: "connected" | "disconnected" | "disabled" | "uninstalled" | "reconfigured",
+    ) => void,
+  ): void {
+    this.lifecycleStateListener = listener;
+  }
+  starcoreLifecycleState(starcoreId: string): {
+    exists: boolean;
+    name: string;
+    installed: boolean;
+    enabled: boolean;
+    connected: boolean;
+    instanceFingerprint: string | null;
+    definitions: ReadonlyMap<string, NormalizedLifecycleDefinition>;
+    secrets: string[];
+  } {
+    const pkg = this.packages.get(starcoreId);
+    if (!pkg) {
+      return {
+        exists: false,
+        name: starcoreId,
+        installed: false,
+        enabled: false,
+        connected: false,
+        instanceFingerprint: null,
+        definitions: new Map(),
+        secrets: [],
+      };
+    }
+    const state = this.readInstalled();
+    const entry = state[starcoreId];
+    const installed = pkg.manifest.builtin === true || starcoreId === WEB_STARCORE_ID || isInstalled(entry);
+    const enabled = installed && Boolean(entry?.enabled);
+    const runtime = this.runtimes.get(starcoreId);
+    const connected = !this.closed && enabled && runtime?.state === "connected" && !runtime.controller?.signal.aborted;
+    let values: Record<string, string> = {};
+    if (installed) {
+      try { values = this.values(starcoreId); } catch {}
+    }
+    const nonSensitive = Object.fromEntries(
+      pkg.manifest.fields.filter(f => !f.sensitive).map(f => [f.key, values[f.env] ?? ""]),
+    );
+    const secrets = pkg.manifest.fields
+      .filter(f => f.sensitive)
+      .map(f => values[f.env])
+      .filter((v): v is string => Boolean(v));
+    const instanceFingerprint =
+      runtime?.instanceFingerprint ?? (installed ? computeStarcoreInstanceFingerprint(starcoreId, nonSensitive) : null);
+    return {
+      exists: true,
+      name: pkg.manifest.name,
+      installed,
+      enabled,
+      connected,
+      instanceFingerprint,
+      definitions: this.lifecycleDefinitions.get(starcoreId) ?? new Map(),
+      secrets,
+    };
+  }
+  inspectLifecycleTool(
+    starcoreId: string,
+    toolName: string,
+  ): {
+    definition?: ToolDefinition;
+    available: boolean;
+    reason?: string;
+  } {
+    const owner = this.ownerOfTool(toolName);
+    const tool = owner && this.packageTools(owner).find(candidate => candidate.name === toolName);
+    if (!owner || !tool) return { available: false, reason: "TOOL_NOT_INSTALLED" };
+    if (owner.manifest.id !== starcoreId && owner.manifest.type !== "tool") {
+      return { available: false, reason: "STARCORE_TOOL_FORBIDDEN" };
+    }
+    const state = this.readInstalled();
+    const entry = state[owner.manifest.id];
+    if (!isInstalled(entry)) return { available: false, reason: "TOOL_UNINSTALLED" };
+    if (!entry?.enabled || !this.toolEnabled(owner, tool, state)) return { available: false, reason: "TOOL_DISABLED" };
+    const runtime = this.runtimes.get(owner.manifest.id);
+    if (this.closed || runtime?.state !== "connected" || runtime.controller?.signal.aborted) {
+      return { available: false, reason: "TOOL_DISCONNECTED" };
+    }
+    if (typeof tool.prepareLifecycle !== "function") {
+      return { definition: tool, available: false, reason: "APPROVAL_REQUIRED_UNSUPPORTED" };
+    }
+    return { definition: tool, available: true };
+  }
+  async executeLifecycleTool(
+    starcoreId: string,
+    toolName: string,
+    input: Readonly<ToolInput>,
+    signal: AbortSignal,
+    onBeforeSideEffect?: () => void,
+  ): Promise<ToolResult> {
+    const check = this.inspectLifecycleTool(starcoreId, toolName);
+    if (!check.available || !check.definition) {
+      return { status: "unavailable", code: check.reason ?? "TOOL_UNAVAILABLE" };
+    }
+    const lease = this.toolSignal(toolName);
+    if (!lease || lease.aborted) return { status: "unavailable", code: "TOOL_DISABLED" };
+    const validated = check.definition.validate(input);
+    if (!validated) return { status: "unavailable", code: "INVALID_ARGUMENTS" };
+    const prepared = check.definition.prepareLifecycle!(validated, this.toolHost());
+    if ("error" in prepared) return { status: "unavailable", code: prepared.error };
+    if (prepared.externalSideEffect) onBeforeSideEffect?.();
+    return check.definition.execute(validated, this.toolHost(), AbortSignal.any([signal, lease]));
+  }
+  async deliverLifecycleResult(
+    starcoreId: string,
+    expectedFingerprint: string,
+    result: LifecycleExecutionResult,
+    signal: AbortSignal,
+  ): Promise<"acknowledged" | "no_handler" | "unavailable" | { failed: string }> {
+    const pkg = this.packages.get(starcoreId);
+    const entry = this.readInstalled()[starcoreId];
+    const runtime = this.runtimes.get(starcoreId);
+    if (
+      this.closed ||
+      !pkg ||
+      !(pkg.manifest.builtin === true || starcoreId === WEB_STARCORE_ID || isInstalled(entry)) ||
+      !entry?.enabled ||
+      runtime?.state !== "connected" ||
+      !runtime.controller ||
+      runtime.controller.signal.aborted ||
+      runtime.instanceFingerprint !== expectedFingerprint
+    ) {
+      return "unavailable";
+    }
+    if (typeof runtime.instance?.onLifecycleResult !== "function") {
+      return "no_handler";
+    }
+    const secrets = this.starcoreLifecycleState(starcoreId).secrets;
+    try {
+      await runtime.instance.onLifecycleResult(
+        structuredClone(result),
+        AbortSignal.any([runtime.controller.signal, signal]),
+      );
+      return "acknowledged";
+    } catch (error) {
+      const rawMessage = error instanceof Error ? error.message : "RESULT_HANDLER_FAILED";
+      return { failed: scrubSecrets(rawMessage.slice(0, 500), secrets) };
+    }
+  }
   toolSignal(name: string): AbortSignal | undefined {
     const item = this.ownerOfTool(name);
     const tool = item && this.packageTools(item).find((candidate) => candidate.name === name);
@@ -363,6 +546,7 @@ export class ExtensionManager {
     if (!this.packageTools(item).some((tool) => tool.name === name)) throw new ExtensionError("TOOL_NOT_FOUND", 404);
     entry!.tools = { ...entry!.tools, [name]: enabled }; this.writeInstalled(state);
     if (!enabled) { const key = `${id}:${name}`; this.toolControllers.get(key)?.abort(); this.toolControllers.delete(key); }
+    this.lifecycleStateListener?.(id, "reconfigured");
   }); }
   setSkillEnabled(id: string, skillId: string, enabled: boolean): Promise<void> { return this.operation(id, "Skill 设置", () => {
     const item = this.item(id), state = this.readInstalled(), entry = state[id];
@@ -370,6 +554,7 @@ export class ExtensionManager {
     if (!item.manifest.skills?.some(skill => validSkill(id, skill) && skill.id === skillId)) throw new ExtensionError("SKILL_NOT_FOUND", 404);
     entry!.skills = { ...entry!.skills, [skillId]: enabled }; this.writeInstalled(state);
     if (!enabled) { this.skillControllers.get(skillId)?.abort(); this.skillControllers.delete(skillId); }
+    this.lifecycleStateListener?.(id, "reconfigured");
   }); }
   private exclusive<T>(action: () => T | Promise<T>): Promise<T> {
     const next = this.queue.then(() => { if (this.closed) throw new ExtensionError("SHUTTING_DOWN", 503); return action(); });
@@ -397,6 +582,7 @@ export class ExtensionManager {
     try { const env = this.directory(this.root, "env", true)!; const dir = this.directory(env, id, true)!; this.writeAtomic(dir, ".env", contents); }
     catch (error) { if (error instanceof ExtensionError) throw error; throw new ExtensionError("SAVE_FAILED", 500); }
     if (state[id]!.enabled) { await this.stop(id); if (!this.closed) this.launch(item); }
+    this.lifecycleStateListener?.(id, "reconfigured");
   }); }
   enable(id: string): Promise<void> { return this.operation(id, "启用", () => {
     const item = this.item(id); const state = this.readInstalled(); if (!isInstalled(state[id])) throw new ExtensionError("NOT_INSTALLED", 404);
@@ -411,7 +597,7 @@ export class ExtensionManager {
     if (!state[id]!.enabled || item.flow) { state[id]!.enabled = true; this.writeInstalled(state); }
     if (!this.runtimes.get(id)?.instance) this.launch(item);
   }); }
-  disable(id: string): Promise<void> { return this.operation(id, "停用", async () => { this.item(id); const state = this.readInstalled(); if (!isInstalled(state[id])) throw new ExtensionError("NOT_INSTALLED", 404); state[id]!.enabled = false; this.writeInstalled(state); await this.stop(id); }); }
+  disable(id: string): Promise<void> { return this.operation(id, "停用", async () => { this.item(id); const state = this.readInstalled(); if (!isInstalled(state[id])) throw new ExtensionError("NOT_INSTALLED", 404); state[id]!.enabled = false; this.writeInstalled(state); await this.stop(id); this.lifecycleStateListener?.(id, "disabled"); }); }
   uninstall(id: string, deleteConfig: boolean): Promise<void> { return this.operation(id, "卸载", async () => {
     const item = this.item(id); if (item.manifest.builtin || id === WEB_STARCORE_ID) throw new ExtensionError("BUILTIN_UNINSTALL_FORBIDDEN", 403);
     const state = this.readInstalled(); if (!isInstalled(state[id])) throw new ExtensionError("NOT_INSTALLED", 404);
@@ -421,6 +607,7 @@ export class ExtensionManager {
     }
     if (deleteConfig) delete state[id]; else state[id] = { ...state[id]!, installed: false, enabled: false };
     this.writeInstalled(state); await this.stop(id); this.runtimes.delete(id);
+    this.lifecycleStateListener?.(id, "uninstalled");
   }); }
   restore(): Promise<void> { return this.exclusive(() => {
     const state = this.readInstalled(); let changed = false;
@@ -445,11 +632,16 @@ export class ExtensionManager {
     try { values = this.values(id); } catch { this.logs.write("ERROR", "extensions", "扩展配置读取失败。", { code: id }); this.runtimes.set(id, { state: "error", error: "无法读取扩展配置。" }); return; }
     if (item.manifest.fields.some((field) => field.required && !values[field.env])) { this.logs.write("WARN", "extensions", "扩展配置不完整，未启动。", { code: id }); this.runtimes.set(id, { state: "error", error: "扩展配置不完整。" }); return; }
     const config = Object.fromEntries(item.manifest.fields.map((field) => [field.key, values[field.env] ?? ""]));
+    const nonSensitive = Object.fromEntries(item.manifest.fields.filter((field) => !field.sensitive).map((field) => [field.key, values[field.env] ?? ""]));
+    const instanceFingerprint = computeStarcoreInstanceFingerprint(id, nonSensitive);
     const controller = new AbortController();
-    const runtime: Runtime = { state: "connecting", controller, qqFlowEnabled: id === "qq-bot" && process.env.STARDUST_QQ_INPUT_FLOW === "1" };
+    const runtime: Runtime = { state: "connecting", controller, qqFlowEnabled: id === "qq-bot" && process.env.STARDUST_QQ_INPUT_FLOW === "1", instanceFingerprint };
     this.runtimes.set(id, runtime);
     try {
+      const getLifecycleSignal = () =>
+        !this.closed && this.runtimes.get(id) === runtime && !controller.signal.aborted ? controller.signal : undefined;
       runtime.instance = item.create(config, {
+        ...(this.lifecycleHostBinder ? { lifecycle: this.lifecycleHostBinder(id, instanceFingerprint, getLifecycleSignal) } : {}),
         observe: (observation, signal) => {
           try {
             if (this.closed || this.runtimes.get(id) !== runtime || runtime.state !== "connected" || controller.signal.aborted || signal.aborted || !this.channelObserver) return;
@@ -468,12 +660,15 @@ export class ExtensionManager {
           return runQQInputFlow(group.flow, request, controller.signal);
         } } : {}),
         status: (state, error) => { if (this.runtimes.get(id) === runtime && !controller.signal.aborted) {
-          if (runtime.state === "connected" && state !== "connected") {
+          const wasConnected = runtime.state === "connected";
+          if (wasConnected && state !== "connected") {
             this.channelControllers.get(id)?.abort(); this.channelControllers.delete(id);
             for (const tool of this.packageTools(item)) { const key = `${id}:${tool.name}`; this.toolControllers.get(key)?.abort(); this.toolControllers.delete(key); }
             for (const skill of item.manifest.skills ?? []) { this.skillControllers.get(skill.id)?.abort(); this.skillControllers.delete(skill.id); }
           }
           runtime.state = state; if (error) runtime.error = "扩展连接失败，请检查配置、网络和平台权限。";
+          if (!wasConnected && state === "connected") this.lifecycleStateListener?.(id, "connected");
+          else if (wasConnected && state !== "connected") this.lifecycleStateListener?.(id, "disconnected");
         } },
         log: (level, message, details) => { if (this.runtimes.get(id) === runtime && !controller.signal.aborted) this.logs.write(level, id, message, details, item.manifest.fields.filter((field) => field.sensitive).map((field) => config[field.key] ?? "")); },
         reportError: (code) => { if (this.runtimes.get(id) === runtime && !controller.signal.aborted) runtime.error = code === "MODEL_FAILED" ? runtime.error ?? "模型请求失败，请检查模型配置和服务状态。" : "渠道发送失败，请检查平台权限和连接状态。"; },

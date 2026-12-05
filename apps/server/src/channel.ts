@@ -3,6 +3,29 @@ import type { StarcoreFlowContract } from "./starcore-flow.js";
 import type { QQInputRequest } from "./qq-input-flow.js";
 import type { SkillDeclaration } from "./skill-flow.js";
 import type { IdentityObservation, SpaceMemberObservation } from "./people.js";
+import type {
+  LifecycleDefinition,
+  LifecycleExecutionResult,
+  LifecycleHost,
+  LifecycleSchedule,
+  LifecycleTaskHandle,
+  LifecycleTaskRequest,
+  LifecycleTaskStatus,
+  LifecycleTaskUpdate,
+  LifecycleTaskView,
+} from "./lifecycle-store.js";
+
+export type {
+  LifecycleDefinition,
+  LifecycleExecutionResult,
+  LifecycleHost,
+  LifecycleSchedule,
+  LifecycleTaskHandle,
+  LifecycleTaskRequest,
+  LifecycleTaskStatus,
+  LifecycleTaskUpdate,
+  LifecycleTaskView,
+};
 
 export interface ChannelMessage {
   channelId: string;
@@ -70,11 +93,12 @@ export interface ChannelContextDefinition extends ContextPolicyDefaults {
   /** Scope partitioning strategy owned by this starcore. Omit or "channel" means default channel scope unless dynamic scopes are requested. */
   scopeStrategy?: "channel" | "instance" | "conversation";
 }
-export interface ExtensionManifest { id: string; name: string; version: string; description: string; type: "channel" | "tool"; fields: ExtensionField[]; builtin?: boolean; managementPages?: ManagementPage[]; skills?: SkillDeclaration[]; context?: ChannelContextDefinition }
+export interface ExtensionManifest { id: string; name: string; version: string; description: string; type: "channel" | "tool"; fields: ExtensionField[]; builtin?: boolean; managementPages?: ManagementPage[]; skills?: SkillDeclaration[]; context?: ChannelContextDefinition; lifecycles?: LifecycleDefinition[] }
 export interface ChannelHost {
   message(message: ChannelMessage, signal: AbortSignal, deliver?: ChannelDeliver): Promise<ChannelResponse>;
   observeMessage?(message: ChannelMessage, signal: AbortSignal): Promise<void>;
   ensureContextScope?(request: ContextScopeRequest, signal?: AbortSignal): Promise<ContextScopeHandle>;
+  lifecycle?: LifecycleHost;
   observe?(observation: ChannelObservation, signal: AbortSignal): void;
   qqInputFlow?(request: QQInputRequest): Promise<"allow" | "skip">;
   status(state: ExtensionStatus, error?: string): void;
@@ -103,6 +127,7 @@ export interface ChannelInstance {
   runCapabilityTest?(input: CapabilityTestInput): Promise<CapabilityTestResult>;
   listMessageTargets?(): MessageTarget[];
   sendMessage?(target: string, content: string, signal: AbortSignal): Promise<ChannelSendResult>;
+  onLifecycleResult?(result: LifecycleExecutionResult, signal: AbortSignal): void | Promise<void>;
 }
 export interface MessageTarget { id: string; description: string; scope: "private" | "group"; expiresAt: string }
 export interface ChannelSendResult { status: "sent" | "rejected" | "unknown_outcome" | "unavailable"; code?: string; httpStatus?: number; message?: string }
@@ -120,6 +145,8 @@ export interface ToolDefinition {
   legacyExtensionId?: string;
   validate(input: unknown): ToolInput | null;
   prepare(input: Readonly<ToolInput>, host: ToolHost): { approval: ToolApproval } | { error: string };
+  /** Opt-in check for unattended Lifecycle execution; tools requiring interactive human approval omit this. */
+  prepareLifecycle?(input: Readonly<ToolInput>, host: ToolHost): { allow: true; externalSideEffect?: boolean } | { error: string };
   execute(input: Readonly<ToolInput>, host: ToolHost, signal: AbortSignal): Promise<ToolResult>;
 }
 /** Public metadata only: no runtime adapters, parameters, targets or Skill content. */
@@ -137,7 +164,7 @@ export interface CapabilityDescriptor {
 }
 /** Supplied by trusted server code, never derived from AgentSource or request text. */
 export interface CapabilityPolicy {
-  channel: "web" | "qq";
+  channel: "web" | "qq" | "lifecycle";
   allowTool(name: string): boolean;
   allowSkill(id: string): boolean;
 }

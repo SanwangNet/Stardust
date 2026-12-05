@@ -2,6 +2,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { installContextLibraryTables, installContextLibraryTriggers } from "./context-library.js";
 import { ensureMemoryDiagnosticColumns, hasMemoryDiagnosticColumns, hasMemoryTables, installMemoryTables } from "./memory-store.js";
 import { ensureMemoryIndexDiagnosticColumns, hasMemoryIndexDiagnosticColumns, hasMemoryIndexTables, installMemoryIndexTables } from "./memory-index-schema.js";
+import { hasLifecycleTables, installLifecycleTables } from "./lifecycle-store.js";
 import { ensureDynamicContextScope } from "./context-library-bindings.js";
 import { contextScopeId } from "./context-scope.js";
 import {
@@ -550,6 +551,7 @@ export function migrateContextLibrary(db: DatabaseSync): void {
     db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='context_library_attempts'").get() &&
     hasMemoryTables(db) &&
     hasMemoryIndexTables(db) &&
+    hasLifecycleTables(db) &&
     hasMemoryDiagnosticColumns(db) &&
     hasMemoryIndexDiagnosticColumns(db) &&
     hasAllSchema16Columns(db) &&
@@ -577,13 +579,27 @@ export function migrateContextLibrary(db: DatabaseSync): void {
       installMemoryIndexTables(db);
       ensureMemoryDiagnosticColumns(db);
       ensureMemoryIndexDiagnosticColumns(db);
+      installLifecycleTables(db);
       db.exec("COMMIT");
+      return;
+    }
+
+    if (version === 19) {
+      if (!hasMemoryTables(db)) installMemoryTables(db);
+      installMemoryIndexTables(db);
+      ensureMemoryDiagnosticColumns(db);
+      ensureMemoryIndexDiagnosticColumns(db);
+      installLifecycleTables(db);
+      db.exec(`PRAGMA user_version=${CONTEXT_LIBRARY_SCHEMA}; COMMIT`);
       return;
     }
 
     if (version === 18) {
       if (!hasMemoryTables(db)) installMemoryTables(db);
       installMemoryIndexTables(db);
+      ensureMemoryDiagnosticColumns(db);
+      ensureMemoryIndexDiagnosticColumns(db);
+      installLifecycleTables(db);
       db.exec(`PRAGMA user_version=${CONTEXT_LIBRARY_SCHEMA}; COMMIT`);
       return;
     }
@@ -667,6 +683,7 @@ export function migrateContextLibrary(db: DatabaseSync): void {
       ensureAssemblyBudgetSetting(db);
       installMemoryTables(db);
       installMemoryIndexTables(db);
+      installLifecycleTables(db);
 
       db.exec(`PRAGMA user_version=${CONTEXT_LIBRARY_SCHEMA}; COMMIT`);
       return;
@@ -708,6 +725,7 @@ export function migrateContextLibrary(db: DatabaseSync): void {
     migrateQQSharedScopesToGroupScopes(db);
     installMemoryTables(db);
     installMemoryIndexTables(db);
+    installLifecycleTables(db);
     db.exec(`PRAGMA user_version=${CONTEXT_LIBRARY_SCHEMA}; COMMIT`);
   } catch (error) {
     db.exec("ROLLBACK");

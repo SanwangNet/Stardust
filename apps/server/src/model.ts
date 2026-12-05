@@ -270,13 +270,21 @@ export class ModelService {
       throw error;
     }
   }
-  async chatContext(messages: ConversationContextMessage[], cancellation?: AbortSignal, context?: { eventId?: string }): Promise<string> {
+  async chatContext(messages: ConversationContextMessage[], cancellation?: AbortSignal, context?: { eventId?: string; responseMeta?: { finishReason?: string; truncated?: boolean } }): Promise<string> {
     if (!Array.isArray(messages) || !messages.length || messages.some((entry) => !entry || !["system", "user", "assistant"].includes(entry.role) || typeof entry.content !== "string" || !entry.content.trim()) || messages.at(-1)?.role !== "user") throw new ModelError("INVALID_INPUT", 400);
     const last = messages.at(-1)!;
     const requestId = randomUUID(), started = Date.now();
     this.logs.write("DEBUG", "model", "模型请求开始。", { requestId, eventId: context?.eventId });
     try {
-      const reply = await this.performChat(last.content, cancellation, undefined, messages);
+      let rawFinishReason: string | undefined;
+      const reply = await this.performChat(last.content, cancellation, undefined, messages, undefined, undefined, undefined, {
+        onFinishReason: (reason) => { rawFinishReason = reason; },
+      });
+      if (context) {
+        const cleanReason = typeof rawFinishReason === "string" && /^[\w.:/-]{1,64}$/.test(rawFinishReason) ? rawFinishReason : undefined;
+        const truncated = cleanReason !== undefined && ["length", "max_tokens", "model_context_window_exceeded", "incomplete"].includes(cleanReason.toLowerCase());
+        context.responseMeta = { ...(cleanReason !== undefined ? { finishReason: cleanReason } : {}), truncated };
+      }
       this.logs.write("INFO", "model", "模型请求完成。", { requestId, eventId: context?.eventId, durationMs: Date.now() - started });
       return reply;
     } catch (error) {
@@ -410,6 +418,35 @@ export class ModelService {
       if (Number(response.headers.get("content-length")) > maxResponse) { await response.body?.cancel(); throw invalid(); }
       let turn: { content: string; toolCalls: ToolCall[] };
       if (stream) {
+        const contentType = response.headers.get("content-type") ?? "";
+        if (!/^text\/event-stream(?:\s*;|\s*$)/i.test(contentType) && /^application\/json(?:\s*;|\s*$)/i.test(contentType)) {
+          const errReader = response.body?.getReader();
+          if (!errReader) throw invalid();
+          const errChunks: Uint8Array[] = [];
+          let errSize = 0;
+          try {
+            for (;;) {
+              const part = await errReader.read();
+              if (signal.aborted) throw signal.reason;
+              if (part.done) break;
+              errSize += part.value.byteLength;
+              if (errSize > 65_536) { void errReader.cancel().catch(() => {}); throw invalid(); }
+              errChunks.push(part.value);
+            }
+          } finally { try { errReader.releaseLock(); } catch {} }
+          const errRaw = Buffer.concat(errChunks).toString("utf8");
+          let parsedErr: Record<string, unknown> | undefined;
+          try {
+            const val = JSON.parse(errRaw) as unknown;
+            if (val && typeof val === "object" && !Array.isArray(val)) parsedErr = val as Record<string, unknown>;
+          } catch { throw invalid(); }
+          if (parsedErr && ((parsedErr.error !== null && parsedErr.error !== undefined) || (Array.isArray(parsedErr.errors) && parsedErr.errors.length > 0))) {
+            const diagnostic = await upstreamDiagnostic(new Response(errRaw, { status: response.status, headers: { "content-type": "application/json" } }), endpoint, [key, fileKey], privateText);
+            diagnostic.status = response.status;
+            throw new ModelError(diagnostic.category, 502, diagnostic);
+          }
+          throw invalid();
+        }
         turn = await collectModelTurn(response, signal, maxResponse, invalid, () => new ModelError("STREAM_INCOMPLETE", 502), async (data) => {
           const diagnostic = await upstreamDiagnostic(new Response(data, { status: 200, headers: { "content-type": "application/json" } }), endpoint, [key, fileKey], privateText);
           return new ModelError(diagnostic.category, 502, diagnostic);
@@ -422,8 +459,13 @@ export class ModelService {
         try {
           for (;;) { const part = await reader.read(); if (signal.aborted) throw signal.reason; if (part.done) { ended = true; break; } size += part.value.length; if (size > maxResponse) throw invalid(); chunks.push(part.value); }
         } finally { signal.removeEventListener("abort", cancel); if (!ended) cancel(); try { reader.releaseLock(); } catch {} }
-        let data: { choices?: { message?: { content?: unknown; tool_calls?: unknown } }[] };
+        let data: { choices?: { message?: { content?: unknown; tool_calls?: unknown } }[]; error?: unknown; errors?: unknown };
         try { data = JSON.parse(Buffer.concat(chunks).toString("utf8")) as typeof data; } catch { throw invalid(); }
+        if (data && typeof data === "object" && !Array.isArray(data) && !Array.isArray(data.choices) && (data.error != null || (Array.isArray(data.errors) && data.errors.length > 0))) {
+          const diagnostic = await upstreamDiagnostic(new Response(JSON.stringify(data), { status: response.status, headers: { "content-type": "application/json" } }), endpoint, [key, fileKey], privateText);
+          diagnostic.status = response.status;
+          throw new ModelError(diagnostic.category, 502, diagnostic);
+        }
         const msg = Array.isArray(data?.choices) ? data.choices[0]?.message : undefined;
         if (!msg || (msg.content != null && typeof msg.content !== "string") || (msg.tool_calls != null && !Array.isArray(msg.tool_calls))) throw invalid();
         const calls = (msg.tool_calls ?? []) as { id?: unknown; type?: unknown; function?: { name?: unknown; arguments?: unknown } }[];

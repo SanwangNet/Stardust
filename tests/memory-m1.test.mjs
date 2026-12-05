@@ -1135,7 +1135,7 @@ test("Item 26: Temporary DB migration from Schema 16/17 with legacy global_conte
   // Run migrateContextLibrary twice for idempotency!
   migrateContextLibrary(db);
   migrateContextLibrary(db);
-  assert.equal(Number(db.prepare("PRAGMA user_version").get().user_version), 19);
+  assert.equal(Number(db.prepare("PRAGMA user_version").get().user_version), 20);
   assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
   for (const [tbl, n] of Object.entries(preCounts)) {
     assert.equal(db.prepare(`SELECT count(*) AS n FROM ${tbl}`).get().n, n, `Table ${tbl} row count must be preserved`);

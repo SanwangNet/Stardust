@@ -3,7 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 import type { ContextTriggerPolicy } from "./channel.js";
 import { bindBuiltInLibraryConversation } from "./context-library-bindings.js";
 
-export const CONTEXT_LIBRARY_SCHEMA = 19;
+export const CONTEXT_LIBRARY_SCHEMA = 20;
 export const CONTEXT_LIBRARY_SETTINGS_KEY = "context.library.v1";
 export const CONTEXT_STARCORE_DEFAULTS_KEY = "context.starcores.v1";
 export const CONTEXT_STARCORE_OVERRIDES_KEY = "context.starcore_overrides.v1";

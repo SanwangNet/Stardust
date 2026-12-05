@@ -637,7 +637,7 @@ test("Items 15, 16, 17, 18, 19, 20: Schema 15 -> 16 migration fidelity, inactive
   // Run Schema 15 -> 19 migration + idempotent repeat!
   migrateContextLibrary(db);
   migrateContextLibrary(db);
-  assert.equal(Number(db.prepare("PRAGMA user_version").get().user_version), 19);
+  assert.equal(Number(db.prepare("PRAGMA user_version").get().user_version), 20);
   assert.equal(db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name='context_grants'").get().n, 0);
   assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
   db.close();

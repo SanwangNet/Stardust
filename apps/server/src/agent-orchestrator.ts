@@ -4,7 +4,17 @@ import { ModelError, type ModelService, type ModelTurnMessage, type ToolCall } f
 import { formatContextBudgetExceededMessage, type ContextModelObserver } from "./context-observability.js";
 
 /** Source is server-supplied provenance. It does not grant capabilities. */
-export type AgentSource = { starcoreId: string; channelId: string; conversationId: string };
+export type ChatAgentSource = { kind?: "chat"; starcoreId: string; channelId: string; conversationId: string };
+export type LifecycleAgentSource = {
+  kind: "lifecycle";
+  starcoreId: string;
+  definitionId: string;
+  taskId: string;
+  runId: string;
+  conversationId?: string;
+  personId?: string;
+};
+export type AgentSource = ChatAgentSource | LifecycleAgentSource;
 export type AgentRequest = {
   source: AgentSource;
   current: string;

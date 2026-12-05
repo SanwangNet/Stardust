@@ -40,6 +40,9 @@
                 <button class="setup-secondary context-header-btn" type="button" data-memory-open="memory-settings-dialog">记忆设置</button>
                 <button id="memory-refresh" class="setup-primary context-header-btn" type="button">刷新</button>
               </div>
+              <div id="lifecycle-header-actions" class="context-header-actions" hidden>
+                <button id="lifecycle-refresh" class="setup-primary context-header-btn" type="button">刷新</button>
+              </div>
             </div>
           </div>
 
@@ -556,6 +559,64 @@
                 <p class="context-dialog-feedback" role="status"></p>
                 <div class="context-dialog-body">
                   <div id="memory-detail-content" class="context-detail-list"></div>
+                </div>
+              </dialog>
+            </div>
+          </section>
+          <section class="nav-page content-section context-page lifecycle-page" data-page="/model/lifecycle" aria-label="生命周期" hidden>
+            <div class="global-context-panel" id="lifecycle-content">
+              <p id="lifecycle-feedback" class="context-feedback" role="status" aria-live="polite"></p>
+
+              <div id="lifecycle-overview" class="context-overview" aria-label="生命周期运行统计"></div>
+
+              <section class="context-section lifecycle-list-section" aria-labelledby="lifecycle-list-heading">
+                <div class="context-section-heading">
+                  <div class="context-section-copy">
+                    <h2 id="lifecycle-list-heading">生命周期任务</h2>
+                    <p>由星核通过受控 Host 注册的持久化计时任务，点击任意任务查看专用指令、能力交集与执行历史。</p>
+                  </div>
+                  <div class="memory-filter-bar" role="group" aria-label="生命周期任务筛选">
+                    <button type="button" class="memory-filter-btn" data-lifecycle-filter="all" aria-pressed="true">全部</button>
+                    <button type="button" class="memory-filter-btn" data-lifecycle-filter="once" aria-pressed="false">单次</button>
+                    <button type="button" class="memory-filter-btn" data-lifecycle-filter="recurring" aria-pressed="false">循环</button>
+                    <button type="button" class="memory-filter-btn" data-lifecycle-filter="paused" aria-pressed="false">暂停</button>
+                    <button type="button" class="memory-filter-btn" data-lifecycle-filter="attention" aria-pressed="false">异常</button>
+                  </div>
+                </div>
+                <div id="lifecycle-task-list" class="memory-entries-list lifecycle-task-list"></div>
+              </section>
+
+              <dialog id="lifecycle-detail-dialog" class="context-dialog sd-dialog-preview" aria-labelledby="lifecycle-detail-title">
+                <header class="context-dialog-head">
+                  <div>
+                    <h2 id="lifecycle-detail-title">生命周期详情</h2>
+                    <p id="lifecycle-detail-subtitle" class="context-reader-subtitle" hidden></p>
+                  </div>
+                  <div class="sd-dialog-head-right">
+                    <span id="lifecycle-detail-head-badge" class="sd-tag" hidden></span>
+                    <button class="setup-secondary" type="button" data-lifecycle-detail-close>关闭</button>
+                  </div>
+                </header>
+                <p class="context-dialog-feedback" role="status"></p>
+                <div class="context-dialog-body">
+                  <div id="lifecycle-detail-content" class="context-detail-list"></div>
+                </div>
+              </dialog>
+
+              <dialog id="lifecycle-diagnostics-dialog" class="context-dialog sd-dialog-wide is-diag-workbench" aria-labelledby="lifecycle-diagnostics-title">
+                <header class="context-dialog-head">
+                  <div>
+                    <h2 id="lifecycle-diagnostics-title">执行诊断</h2>
+                    <p id="lifecycle-diagnostics-subtitle" class="context-reader-subtitle" hidden></p>
+                  </div>
+                  <div class="sd-dialog-head-right">
+                    <span id="lifecycle-diagnostics-head-badge" class="sd-tag" hidden></span>
+                    <button class="setup-secondary" type="button" data-lifecycle-diag-close>关闭</button>
+                  </div>
+                </header>
+                <p class="context-dialog-feedback" role="status"></p>
+                <div class="context-dialog-body">
+                  <div id="lifecycle-diagnostics-content"></div>
                 </div>
               </dialog>
             </div>

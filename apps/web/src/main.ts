@@ -5,6 +5,7 @@ import { initializeConversationUI } from "./conversation-ui.js";
 import { initializePeopleUI } from "./people-ui.js";
 import { initializeContextLibraryUI } from "./context-library-ui.js";
 import { initializeMemoryUI } from "./memory-ui.js";
+import { initializeLifecycleUI } from "./lifecycle-ui.js";
 import { initializeFlowBoard } from "./flow-board.js";
 import { categoryForNavigation, deferredNavigationOrigin, usesRootPageTransition, waitsForExtensionRoutes } from "./navigation-transition.js";
 import { createNavigationDiagnostics } from "./navigation-diagnostics.js";
@@ -31,6 +32,7 @@ function getElement<T extends HTMLElement>(id: string): T {
 const refreshButton = getElement<HTMLButtonElement>("refresh-button");
 const contextHeaderActions = document.getElementById("context-header-actions");
 const memoryHeaderActions = document.getElementById("memory-header-actions");
+const lifecycleHeaderActions = document.getElementById("lifecycle-header-actions");
 const statusLabel = getElement<HTMLElement>("connection-label");
 const statusDot = getElement<HTMLElement>("connection-dot");
 const serverVersion = getElement<HTMLElement>("server-version");
@@ -59,6 +61,7 @@ const menu: MenuCategory[] = [
       { label: "可视化流程", path: "/model/flow" },
       { label: "全局上下文", path: "/model/context" },
       { label: "记忆", path: "/model/memory" },
+      { label: "生命周期", path: "/model/lifecycle" },
       { label: "日志", path: "/model/logs" },
     ],
   },
@@ -79,6 +82,7 @@ const pageDescriptions: Record<string, string> = {
   "/settings/agent": "设置星尘在各渠道共享的主体提示词。",
   "/model/context": "查看各渠道的短期活跃记录与长期上下文状态。",
   "/model/memory": "查看星尘从经历中沉淀的长期认知、人物印象与定期反思任务。",
+  "/model/lifecycle": "查看与管理各星核注册的持久化定时任务、主 Agent 唤起状态与执行诊断。",
   "/model/service/config": "连接模型，调整请求方式与访问凭证。",
   "/model/service/test": "确认当前模型配置可以正常响应。",
   "/model/logs": "观察服务、模型与扩展的实时运行记录。",
@@ -943,6 +947,7 @@ function renderNavigation(origin: "click" | "history" | "programmatic" | "initia
   refreshButton.hidden = path !== "/overview/status";
   if (contextHeaderActions) contextHeaderActions.hidden = path !== "/model/context";
   if (memoryHeaderActions) memoryHeaderActions.hidden = path !== "/model/memory";
+  if (lifecycleHeaderActions) lifecycleHeaderActions.hidden = path !== "/model/lifecycle";
   primaryLinks.forEach((link, item) => {
     const targetPath = lastVisited.get(item.label) ?? pages(item)[0]!.path;
     link.href = `#${targetPath}`;
@@ -1570,6 +1575,7 @@ initializeConversationUI();
 initializePeopleUI();
 initializeContextLibraryUI();
 initializeMemoryUI();
+initializeLifecycleUI();
 initializeFlowBoard();
 
 type ExtensionFieldView = { key: string; label: string; sensitive: boolean; required: boolean; configured: boolean; value?: string };
