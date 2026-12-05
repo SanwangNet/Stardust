@@ -1,5 +1,3 @@
-import { IdentityResolver, type IdentityInput } from "./identity-resolver.js";
-import { scopedPersonContext } from "./context-access-policy.js";
 import { readFile } from "node:fs/promises";
 import { readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
@@ -262,7 +260,6 @@ export function createStardustServer(options: AppOptions = {}): Server {
   }
   const peopleObserver = new PeopleObserver(async () => (await openConversations()).databasePath, logs);
   const peopleReader = new PeopleManagementReader();
-  const identityResolver = new IdentityResolver();
   const scopedHistory = new ScopedHistorySearch();
   const controlToken = randomBytes(32).toString("base64url");
   const peoplePreviewKey = randomBytes(32);
@@ -300,18 +297,15 @@ export function createStardustServer(options: AppOptions = {}): Server {
     extensions.setChannelChat(async (message, signal, deliver) => {
       const store = await openConversations();
       const core = store.agent;
-      const identityInput: IdentityInput | undefined = message.channelId === "qq-bot" && message.identityAccountId ? { channelId: "qq-bot", accountId: message.identityAccountId, senderId: message.senderId, conversationType: message.conversationType, ...(message.conversationType === "group" ? { groupId: message.conversationId } : {}) } : undefined;
-      const resolution = identityInput ? await identityResolver.resolve(store.databasePath, store.people, identityInput) : undefined;
-      if (resolution?.kind === "unavailable") logs.write("WARN", "people", "人物身份解析暂不可用。", { code: "IDENTITY_UNAVAILABLE" });
-      const personContext = identityInput && resolution ? scopedPersonContext(identityInput, resolution) : undefined;
-      const channelInstructions = { system: core.instructions(message.channelId), person: personContext };
+      const isQQ = message.channelId === "qq-bot" && Boolean(message.identityAccountId);
+      const channelInstructions = { system: core.instructions(message.channelId) };
       let contextMessages = withChannelInstructions([{ role:"user", content:message.content }], channelInstructions);
       let handle: import("./context-service.js").StarcoreContextHandle | undefined;
       let modelObserver:ContextModelObserver | undefined;
       const conversationId = createHash("sha256").update(JSON.stringify([message.channelId, message.conversationType, message.conversationId])).digest("hex");
       const channelBudgetBytes = store.library ? store.library.assemblyBudgetBytes() : 48_000;
       try {
-        if (identityInput) {
+        if (isQQ) {
           handle=contextService!.forQQ(message, channelInstructions);
           const snapshot=await handle.prepare(signal);
           contextMessages=snapshot.messages;
@@ -754,15 +748,10 @@ export function createStardustServer(options: AppOptions = {}): Server {
           const execute = async (context: import("./conversation-context.js").ConversationContextMessage[], activity: (event: Omit<import("./history-agent.js").ModelActivity, "requestId">) => void, evidence: (item: import("./history-search.js").HistoryEvidence) => void,modelObserver?:ContextModelObserver) => {
             const key = `${id}/${requestId}`;
             const conversation = store.getWeb(id);
-            // Web has no authenticated account binding yet; the shared resolver returns unresolved.
-            const webIdentity: IdentityInput = { channelId: "web-chat" };
-            const webResolution = await identityResolver.resolve(store.databasePath, store.people, webIdentity);
-            const webPersonContext = scopedPersonContext(webIdentity, webResolution);
-            const scopedContext = webPersonContext ? [...context.slice(0, -1), webPersonContext, ...context.slice(-1)] : context;
             const webMaxStepBytes = store.webContextSettings().budgetBytes + 48_000;
             const result = await agent.execute({
               source: { starcoreId: conversation.starcoreId, channelId: conversation.channelId, conversationId: conversation.id },
-              current: content, messages: scopedContext, signal: controller.signal, modelObserver, maxBytes: webMaxStepBytes,
+              current: content, messages: context, signal: controller.signal, modelObserver, maxBytes: webMaxStepBytes,
             }, async request => {
               const coreAllows = (name: string) => webChannelAvailable() && store.agent.toolAllowed(name);
               const capabilitySnapshot = typeof extensions.requestCapabilities === "function" ? extensions.requestCapabilities({ channel: "web", allowTool: coreAllows, allowSkill: () => false }) : undefined;
@@ -1207,7 +1196,7 @@ export function createStardustServer(options: AppOptions = {}): Server {
     }
   });
   server.on("listening", () => { try { if (setup.getInitializationState().initialized) { void extensions.restore().catch(() => logs.write("ERROR", "extensions", "恢复已启用扩展失败。")); if (options.startConversations || options.conversationService) void openConversations().catch(() => logs.write("ERROR", "global-context", "无法打开会话数据库。")); } } catch { logs.write("ERROR", "server", "读取初始化状态失败。"); } });
-  server.on("close", () => { serverClosing = true; peopleObserver.shutdown(); peopleReader.shutdown(); identityResolver.shutdown(); scopedHistory.shutdown(); contextService?.shutdown(); qqRuns.shutdown(); toolRuns.shutdown(); void extensions.shutdown(); try { conversations?.close(); } catch { logs.write("ERROR", "server", "会话数据库关闭失败。"); } });
+  server.on("close", () => { serverClosing = true; peopleObserver.shutdown(); peopleReader.shutdown(); scopedHistory.shutdown(); contextService?.shutdown(); qqRuns.shutdown(); toolRuns.shutdown(); void extensions.shutdown(); try { conversations?.close(); } catch { logs.write("ERROR", "server", "会话数据库关闭失败。"); } });
   const closeServer = server.close.bind(server);
   server.close = ((callback?: (error?: Error) => void) => { for (const stream of streams) stream.end(); return closeServer(callback); }) as typeof server.close;
   return server;

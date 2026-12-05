@@ -2,8 +2,37 @@ import { Worker } from "node:worker_threads";
 import type { PeopleRepository } from "./people.js";
 
 /** Only channel adapters and Core construct these keys. Never derived from model output. */
-export type IdentityInput = { channelId: "qq-bot"; accountId: string; senderId: string; conversationType: "private" | "group"; groupId?: string } | { channelId: "web-chat" };
-export type IdentityResult = { kind: "resolved"; identityId: string; personId: string; spaceId?: string; identityType: string; observedName?: string; observedAt: string } | { kind: "unresolved" } | { kind: "unavailable" };
+export type IdentityInput =
+  | {
+      channelId: "qq-bot";
+      accountId: string;
+      senderId: string;
+      conversationType: "private" | "group";
+      groupId?: string;
+      senderName?: string;
+    }
+  | { channelId: "web-chat" };
+export type IdentityResult =
+  | {
+      kind: "resolved";
+      identityId: string;
+      personId: string;
+      personRef: string;
+      spaceId?: string;
+      identityType: string;
+      observedName?: string;
+      displayName: string;
+      observedAt: string;
+    }
+  | { kind: "unresolved" }
+  | { kind: "unavailable" };
+
+function validSceneName(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || Buffer.byteLength(trimmed, "utf8") > 512 || /[\u0000-\u001f\u007f]/.test(trimmed)) return undefined;
+  return trimmed;
+}
 
 /** Executes against a consistent SQLite read snapshot. It never observes or links identities. */
 export function resolveIdentity(repo: PeopleRepository, input: IdentityInput): IdentityResult {
@@ -11,12 +40,30 @@ export function resolveIdentity(repo: PeopleRepository, input: IdentityInput): I
   if (!input.accountId || !input.senderId || (input.conversationType === "group" && !input.groupId)) return { kind: "unresolved" };
   const space = input.conversationType === "group" ? repo.findSpace("qq", input.accountId, "group", input.groupId!) : null;
   if (input.conversationType === "group" && !space) return { kind: "unresolved" };
-  const identity = repo.findIdentity({ providerId: "qq", accountId: input.accountId, identityType: space ? "qq_group_member" : "qq_c2c_user", scope: space ? { kind: "space", spaceId: space.id } : { kind: "account" }, externalId: input.senderId });
+  const identity = repo.findIdentity({
+    providerId: "qq",
+    accountId: input.accountId,
+    identityType: space ? "qq_group_member" : "qq_c2c_user",
+    scope: space ? { kind: "space", spaceId: space.id } : { kind: "account" },
+    externalId: input.senderId,
+  });
   if (!identity) return { kind: "unresolved" };
   const person = repo.getPerson(identity.personId);
   if (!person || person.mergedIntoId) return { kind: "unavailable" };
   const member = space ? repo.getMembership(space.id, identity.id) : null;
-  return { kind: "resolved", identityId: identity.id, personId: person.id, ...(space ? { spaceId: space.id } : {}), identityType: identity.identityType, ...(member?.displayName ? { observedName: member.displayName } : {}), observedAt: identity.lastSeenAt };
+  const currentSceneName = validSceneName(input.senderName) ?? member?.displayName ?? identity.displayName ?? null;
+  const resolvedName = repo.resolveDisplayName(person.id, currentSceneName, [input.accountId, input.senderId, input.groupId]);
+  return {
+    kind: "resolved",
+    identityId: identity.id,
+    personId: person.id,
+    personRef: resolvedName.personRef,
+    ...(space ? { spaceId: space.id } : {}),
+    identityType: identity.identityType,
+    ...(resolvedName.named ? { observedName: resolvedName.named } : {}),
+    displayName: resolvedName.displayName,
+    observedAt: identity.lastSeenAt,
+  };
 }
 
 /** Bounded worker pool: failure and timeout disclose no identity data. */

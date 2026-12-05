@@ -3,6 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { redactContextText, type ContextRecord } from "./context-common.js";
 import { ELIGIBLE_CONTEXT_RECORD_SQL, isScopeLongTermPaused, type StarcoreDeclaredDefaults } from "./context-lifecycle.js";
 import { readLibraryEntries, type LibraryEntryView } from "./context-library-reader.js";
+import { resolveMessageIdentityAndPerson, resolvePersonNameInfo } from "./memory-store.js";
 
 export type ContextSource = { id: string; channelId: string; conversationType: string | null };
 export type LibraryAudience = { accountKey: string; conversationType: string; spaceKey: string | null };
@@ -102,6 +103,10 @@ export class ContextLibraryAccess {
     ]);
   }
 
+  private hasPeopleTable(): boolean {
+    return Boolean(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='people'").get());
+  }
+
   senderDisplayName(
     accountKey: string,
     senderKey: string,
@@ -109,6 +114,23 @@ export class ContextLibraryAccess {
     spaceKey: string | null,
     extraSecrets: (string | null | undefined)[] = [],
   ): string | undefined {
+    const allSecrets = [accountKey, senderKey, spaceKey, ...extraSecrets];
+    if (this.hasPeopleTable()) {
+      const resolved = resolveMessageIdentityAndPerson(this.db, {
+        channelId: "qq-bot",
+        authorKind: "platform_user",
+        accountKey,
+        senderKey,
+        spaceKey,
+        conversationType,
+      });
+      if (resolved) {
+        return resolvePersonNameInfo(this.db, resolved.personId, {
+          currentSceneName: resolved.currentSceneName,
+          secrets: allSecrets,
+        }).named;
+      }
+    }
     const row = this.db
       .prepare(
         `SELECT coalesce(mem.display_name, ident.display_name) AS name
@@ -122,39 +144,74 @@ export class ContextLibraryAccess {
       )
       .get(accountKey, senderKey, conversationType, spaceKey, conversationType);
     if (typeof row?.name !== "string" || !row.name.trim()) return undefined;
-    return redactContextText(row.name.trim(), [accountKey, senderKey, spaceKey, ...extraSecrets]);
+    return redactContextText(row.name.trim(), allSecrets);
   }
 
   records(conversationId: string, before?: number): ContextRecord[] {
-    const records = this.db
+    const hasPeople = this.hasPeopleTable();
+    const rawRows = this.db
       .prepare(
         `SELECT m.id,m.sequence,m.conversation_id AS conversationId,c.channel_id AS channelId,c.starcore_id AS starcoreId,
-          m.role,m.status,m.content,m.created_at AS createdAt,p.sender_key AS senderKey,p.account_key AS accountKey,p.space_key AS spaceKey,
-          p.identity_id AS identityId,i.person_id AS personId,p.space_id AS spaceId,p.conversation_type AS conversationType,r.admitted_status AS admittedStatus,
+          m.role,m.status,m.content,m.created_at AS createdAt,p.author_kind AS authorKind,
+          p.sender_key AS senderKey,p.account_key AS accountKey,p.space_key AS spaceKey,
+          p.identity_id AS identityId,p.space_id AS spaceId,p.conversation_type AS conversationType,r.admitted_status AS admittedStatus,
           (SELECT name FROM context_message_names WHERE message_id=m.id) AS observedName,
           (SELECT coalesce(mem.display_name,ident.display_name) FROM identities ident
             LEFT JOIN memberships mem ON mem.identity_id=ident.id AND mem.space_id=ident.scope_space_id LEFT JOIN spaces s ON s.id=ident.scope_space_id
             WHERE ident.provider_id='qq' AND ident.account_id=p.account_key AND ident.external_id=p.sender_key AND
               ((p.conversation_type='group' AND ident.identity_type='qq_group_member' AND ident.scope_kind='space' AND s.space_type='group' AND s.external_id=p.space_key)
-                OR (p.conversation_type='private' AND ident.identity_type='qq_c2c_user' AND ident.scope_kind='account')) LIMIT 1) AS currentName
+                OR (p.conversation_type='private' AND ident.identity_type='qq_c2c_user' AND ident.scope_kind='account')) LIMIT 1) AS fallbackName
          FROM context_records r JOIN messages m ON m.id=r.message_id AND m.conversation_id=r.conversation_id JOIN conversations c ON c.id=m.conversation_id
-         JOIN message_provenance p ON p.message_id=m.id LEFT JOIN identities i ON i.id=p.identity_id
+         JOIN message_provenance p ON p.message_id=m.id
          WHERE r.conversation_id=? AND r.active=1 AND (? IS NULL OR m.sequence<?) AND ${eligible} ORDER BY m.sequence`,
       )
-      .all(conversationId, before ?? null, before ?? null) as unknown as ContextRecord[];
-    const secrets = this.db
-      .prepare(
-        `SELECT DISTINCT p.account_key AS accountKey,p.space_key AS spaceKey,p.sender_key AS senderKey FROM messages m
-         JOIN message_provenance p ON p.message_id=m.id WHERE m.conversation_id=? AND p.provenance_kind='trusted_channel'`,
-      )
-      .all(conversationId)
-      .flatMap(row => [row.accountKey, row.spaceKey, row.senderKey].filter((value): value is string => typeof value === "string"));
-    return records.map(record => ({
-      ...record,
-      safeContent: redactContextText(record.content, secrets),
-      observedName: record.observedName ? redactContextText(record.observedName, secrets) : null,
-      currentName: record.currentName ? redactContextText(record.currentName, secrets) : null,
-    }));
+      .all(conversationId, before ?? null, before ?? null) as Array<ContextRecord & { authorKind?: string | null; fallbackName?: string | null }>;
+    const resolvedByRow = rawRows.map(row =>
+      hasPeople
+        ? resolveMessageIdentityAndPerson(this.db, {
+            channelId: row.channelId,
+            authorKind: row.authorKind,
+            accountKey: row.accountKey,
+            senderKey: row.senderKey,
+            spaceKey: row.spaceKey,
+            conversationType: row.conversationType,
+          })
+        : null,
+    );
+    const secrets = [
+      ...this.db
+        .prepare(
+          `SELECT DISTINCT p.account_key AS accountKey,p.space_key AS spaceKey,p.sender_key AS senderKey FROM messages m
+           JOIN message_provenance p ON p.message_id=m.id WHERE m.conversation_id=? AND p.provenance_kind='trusted_channel'`,
+        )
+        .all(conversationId)
+        .flatMap(row => [row.accountKey, row.spaceKey, row.senderKey].filter((value): value is string => typeof value === "string")),
+      ...resolvedByRow.map(item => item?.personId).filter((value): value is string => typeof value === "string"),
+    ];
+    return rawRows.map((row, idx) => {
+      const resolved = resolvedByRow[idx];
+      const personId = resolved?.personId ?? null;
+      const identityId = resolved?.identityId ?? row.identityId ?? null;
+      const spaceId = resolved?.spaceId ?? row.spaceId ?? null;
+      const resolvedCurrentName = resolved
+        ? (resolvePersonNameInfo(this.db, resolved.personId, {
+            currentSceneName: resolved.currentSceneName,
+            secrets,
+          }).named ?? null)
+        : row.fallbackName
+          ? redactContextText(row.fallbackName, secrets)
+          : null;
+      const { authorKind: _authorKind, fallbackName: _fallbackName, ...record } = row;
+      return {
+        ...record,
+        identityId,
+        personId,
+        spaceId,
+        safeContent: redactContextText(record.content, secrets),
+        observedName: record.observedName ? redactContextText(record.observedName, secrets) : null,
+        currentName: resolvedCurrentName,
+      };
+    });
   }
 
   entries(conversationId: string, before?: number, audience?: LibraryAudience): AuthorizedLibraryEntry[] {

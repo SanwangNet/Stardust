@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 
 /** Values supplied here have already passed the source and authorization checks. */
-export type XmlContextMessage = { channelId:string; conversationId:string; conversationType?:string|null; groupname?:string|null; role:string; name?:string; sender?:string; time?:string; status?:string; nameSource?:"current"; content:string; sequence:number };
+export type XmlContextMessage = { channelId:string; conversationId:string; conversationType?:string|null; groupname?:string|null; role:string; name?:string; sender?:string; person?:string; time?:string; status?:string; nameSource?:"current"; content:string; sequence:number };
 export const contextConversationId = (id:string) => createHash("sha256").update(id).digest("hex").slice(0,24);
 
 /** XML 1.0 rejects control characters and lone surrogates. Replace only those

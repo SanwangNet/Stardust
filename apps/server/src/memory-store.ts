@@ -1,6 +1,6 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
-import { contextAlias, redactContextText } from "./context-common.js";
+import { contextAlias, personRef, redactContextText } from "./context-common.js";
 import { ELIGIBLE_CONTEXT_RECORD_SQL } from "./context-lifecycle.js";
 import { contextConversationId, escapeContextXml } from "./context-xml.js";
 
@@ -77,12 +77,7 @@ export type MemoryEntryView = {
   updatedAt: string;
 };
 
-export function memoryPersonRef(personId: string): string {
-  return `人物-${createHash("sha256")
-    .update(JSON.stringify(["stardust-person-ref", personId]))
-    .digest("hex")
-    .slice(0, 16)}`;
-}
+export const memoryPersonRef = personRef;
 
 const attr = (name: string, value: string | undefined | null) =>
   value ? ` ${name}="${escapeContextXml(value, true)}"` : "";
@@ -548,23 +543,58 @@ export function collectPlatformSecrets(db: DatabaseSync): string[] {
   return [...secrets];
 }
 
-export function resolvePersonDisplayName(db: DatabaseSync, personId: string, extraSecrets: readonly string[] = []): string {
+export type PersonNameInfo = {
+  personRef: string;
+  displayName: string;
+  named?: string;
+};
+
+export function resolvePersonNameInfo(
+  db: DatabaseSync,
+  personId: string,
+  options: { currentSceneName?: string | null; secrets?: readonly (string | null | undefined)[] } = {},
+): PersonNameInfo {
+  const ref = personRef(personId);
+  const hasAudit = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='people_audit'").get());
   const row = db
     .prepare(
-      `SELECT coalesce(
-        p.manual_name,
-        (SELECT m.display_name FROM identities i JOIN memberships m ON m.identity_id = i.id
-          WHERE i.person_id = p.id AND m.display_name IS NOT NULL ORDER BY m.display_name_observed_at DESC, m.id LIMIT 1),
-        (SELECT i.display_name FROM identities i
-          WHERE i.person_id = p.id AND i.display_name IS NOT NULL ORDER BY i.display_name_observed_at DESC, i.id LIMIT 1),
-        CASE WHEN p.display_name_source != 'manual' THEN p.display_name END
-      ) AS name
+      `SELECT p.manual_name AS manualName,
+        CASE WHEN p.display_name_source != 'manual'
+          AND NOT EXISTS (SELECT 1 FROM identities i0 WHERE i0.person_id = p.id)
+          ${hasAudit ? "AND NOT EXISTS (SELECT 1 FROM people_audit a WHERE (a.source_person_id = p.id OR a.target_person_id = p.id) AND a.operation IN ('person_split','identity_reassign','identity_detach'))" : ""}
+          THEN p.display_name END AS fallbackUnboundName,
+        (SELECT cand.name FROM (
+          SELECT m.display_name AS name, m.display_name_observed_at AS observed_at, 0 AS kind_rank, m.id AS tie_id
+            FROM identities i JOIN memberships m ON m.identity_id = i.id
+            WHERE i.person_id = p.id AND m.display_name IS NOT NULL AND trim(m.display_name) != ''
+          UNION ALL
+          SELECT i.display_name AS name, i.display_name_observed_at AS observed_at, 1 AS kind_rank, i.id AS tie_id
+            FROM identities i
+            WHERE i.person_id = p.id AND i.display_name IS NOT NULL AND trim(i.display_name) != ''
+        ) cand ORDER BY cand.observed_at DESC, cand.kind_rank ASC, cand.tie_id ASC LIMIT 1) AS otherIdentityName
       FROM people p WHERE p.id = ?`,
     )
     .get(personId);
-  const raw = typeof row?.name === "string" && row.name.trim() ? row.name.trim() : "";
-  if (!raw) return memoryPersonRef(personId);
-  return redactContextText(raw, [...extraSecrets]);
+  const candidates = [
+    typeof row?.manualName === "string" ? row.manualName.trim() : "",
+    typeof options.currentSceneName === "string" ? options.currentSceneName.trim() : "",
+    typeof row?.otherIdentityName === "string" ? row.otherIdentityName.trim() : "",
+    typeof row?.fallbackUnboundName === "string" ? row.fallbackUnboundName.trim() : "",
+  ];
+  const raw = candidates.find(Boolean) ?? "";
+  if (!raw) return { personRef: ref, displayName: ref };
+  const safe = redactContextText(raw, [personId, ...(options.secrets ?? [])]).trim();
+  if (!safe) return { personRef: ref, displayName: ref };
+  return { personRef: ref, displayName: safe, named: safe };
+}
+
+export function resolvePersonDisplayName(
+  db: DatabaseSync,
+  personId: string,
+  extraSecrets: readonly string[] = [],
+  currentSceneName?: string | null,
+): string {
+  return resolvePersonNameInfo(db, personId, { currentSceneName, secrets: extraSecrets }).displayName;
 }
 
 export function resolvePersonSummary(db: DatabaseSync, personId: string, secrets: readonly string[] = []): MemoryPersonSummary | null {
@@ -664,7 +694,7 @@ export function memorySourceStillValid(db: DatabaseSync, messageId: string): boo
   return Boolean(db.prepare(VALID_MEMORY_SOURCE_SQL).get(messageId));
 }
 
-export function resolveMessagePersonId(
+export function resolveMessageIdentityAndPerson(
   db: DatabaseSync,
   row: {
     channelId?: unknown;
@@ -674,7 +704,7 @@ export function resolveMessagePersonId(
     spaceKey?: unknown;
     conversationType?: unknown;
   },
-): string | null {
+): { identityId: string; personId: string; spaceId?: string; currentSceneName?: string } | null {
   if (
     row.channelId !== "qq-bot" ||
     row.authorKind !== "platform_user" ||
@@ -686,22 +716,30 @@ export function resolveMessagePersonId(
   if (row.conversationType === "group" && typeof row.spaceKey === "string") {
     const found = db
       .prepare(
-        `SELECT p.id AS personId
+        `SELECT i.id AS identityId, p.id AS personId, s.id AS spaceId,
+                coalesce(m.display_name, i.display_name) AS currentSceneName
          FROM spaces s
          JOIN identities i ON i.provider_id = 'qq' AND i.account_id = s.account_id
            AND i.identity_type = 'qq_group_member' AND i.scope_kind = 'space' AND i.scope_space_id = s.id
            AND i.external_id = ?
          JOIN people p ON p.id = i.person_id AND p.merged_into_id IS NULL
+         LEFT JOIN memberships m ON m.space_id = s.id AND m.identity_id = i.id
          WHERE s.provider_id = 'qq' AND s.account_id = ? AND s.space_type = 'group' AND s.external_id = ?
          LIMIT 1`,
       )
       .get(row.senderKey, row.accountKey, row.spaceKey);
-    return typeof found?.personId === "string" ? found.personId : null;
+    if (typeof found?.identityId !== "string" || typeof found?.personId !== "string") return null;
+    return {
+      identityId: found.identityId,
+      personId: found.personId,
+      ...(typeof found.spaceId === "string" ? { spaceId: found.spaceId } : {}),
+      ...(typeof found.currentSceneName === "string" && found.currentSceneName.trim() ? { currentSceneName: found.currentSceneName.trim() } : {}),
+    };
   }
   if (row.conversationType === "private") {
     const found = db
       .prepare(
-        `SELECT p.id AS personId
+        `SELECT i.id AS identityId, p.id AS personId, i.display_name AS currentSceneName
          FROM identities i
          JOIN people p ON p.id = i.person_id AND p.merged_into_id IS NULL
          WHERE i.provider_id = 'qq' AND i.account_id = ? AND i.identity_type = 'qq_c2c_user'
@@ -709,9 +747,21 @@ export function resolveMessagePersonId(
          LIMIT 1`,
       )
       .get(row.accountKey, row.senderKey);
-    return typeof found?.personId === "string" ? found.personId : null;
+    if (typeof found?.identityId !== "string" || typeof found?.personId !== "string") return null;
+    return {
+      identityId: found.identityId,
+      personId: found.personId,
+      ...(typeof found.currentSceneName === "string" && found.currentSceneName.trim() ? { currentSceneName: found.currentSceneName.trim() } : {}),
+    };
   }
   return null;
+}
+
+export function resolveMessagePersonId(
+  db: DatabaseSync,
+  row: Parameters<typeof resolveMessageIdentityAndPerson>[1],
+): string | null {
+  return resolveMessageIdentityAndPerson(db, row)?.personId ?? null;
 }
 
 /** SQL predicate for current active entries aliased as `e`. */
@@ -741,11 +791,12 @@ export function entryHasValidEvidence(db: DatabaseSync, entryId: string, version
 export function revalidateMemoryOnPeopleChange(
   db: DatabaseSync,
   change:
-    | { kind: "merge"; sourcePersonId: string; targetPersonId: string }
-    | { kind: "identity_change"; personIds: readonly string[] },
+    | { kind: "merge"; sourcePersonId: string; targetPersonId: string; mergedAt?: string }
+    | { kind: "undo_merge"; sourcePersonId: string; targetPersonId: string; movedIdentityIds: readonly string[]; mergedAt?: string | null }
+    | { kind: "identity_change"; personIds: readonly string[]; movedIdentityIds?: readonly string[] },
 ): void {
   if (!hasMemoryTables(db)) return;
-  const now = new Date().toISOString();
+  const now = change.kind === "merge" && change.mergedAt ? change.mergedAt : new Date().toISOString();
   if (change.kind === "merge") {
     const { sourcePersonId, targetPersonId } = change;
     const affectedEntries = db
@@ -810,7 +861,63 @@ export function revalidateMemoryOnPeopleChange(
     return;
   }
 
-  const uniquePersons = [...new Set(change.personIds.filter(Boolean))];
+  let changedAny = false;
+  if (change.kind === "undo_merge") {
+    const { sourcePersonId, targetPersonId, mergedAt } = change;
+    const candidateEntries = db
+      .prepare(
+        `SELECT e.id, e.version, e.content, e.updated_at AS updatedAt
+         FROM memory_entries e
+         JOIN memory_entry_people mep ON mep.entry_id = e.id AND mep.version = e.version
+         WHERE e.status = 'active' AND mep.person_id = ?`,
+      )
+      .all(targetPersonId);
+    for (const entry of candidateEntries) {
+      const entryId = String(entry.id);
+      const version = Number(entry.version);
+      if (mergedAt && String(entry.updatedAt) > mergedAt) continue;
+      const linkedRows = db
+        .prepare("SELECT person_id AS personId FROM memory_entry_people WHERE entry_id=? AND version=?")
+        .all(entryId, version);
+      if (linkedRows.length !== 1 || String(linkedRows[0]?.personId) !== targetPersonId) continue;
+      const sources = db
+        .prepare(
+          `SELECT c.channel_id AS channelId, p.author_kind AS authorKind, p.account_key AS accountKey,
+                  p.sender_key AS senderKey, p.space_key AS spaceKey, p.conversation_type AS conversationType
+           FROM memory_sources s
+           JOIN messages m ON m.id = s.message_id
+           JOIN conversations c ON c.id = m.conversation_id
+           JOIN message_provenance p ON p.message_id = m.id
+           WHERE s.entry_id = ? AND s.version = ?`,
+        )
+        .all(entryId, version);
+      const resolvedIds = sources
+        .map(src => resolveMessageIdentityAndPerson(db, src)?.personId)
+        .filter((pid): pid is string => Boolean(pid));
+      if (resolvedIds.length > 0 && resolvedIds.every(pid => pid === sourcePersonId)) {
+        const restoredContent = String(entry.content).split(`[[person:${targetPersonId}]]`).join(`[[person:${sourcePersonId}]]`);
+        db.prepare("INSERT OR IGNORE INTO memory_entry_people(entry_id, version, person_id) VALUES(?, ?, ?)").run(
+          entryId,
+          version,
+          sourcePersonId,
+        );
+        db.prepare("DELETE FROM memory_entry_people WHERE entry_id=? AND version=? AND person_id=?").run(
+          entryId,
+          version,
+          targetPersonId,
+        );
+        if (restoredContent !== String(entry.content)) {
+          db.prepare("UPDATE memory_entries SET content=?, updated_at=? WHERE id=?").run(restoredContent, now, entryId);
+          db.prepare("UPDATE memory_versions SET content=? WHERE entry_id=? AND version=?").run(restoredContent, entryId, version);
+        }
+        changedAny = true;
+      }
+    }
+  }
+
+  const personIds = change.kind === "undo_merge" ? [change.targetPersonId, change.sourcePersonId] : change.personIds;
+  const movedSet = new Set((change.movedIdentityIds ?? []).filter(Boolean));
+  const uniquePersons = [...new Set(personIds.filter(Boolean))];
   if (!uniquePersons.length) return;
   let invalidatedAny = false;
 
@@ -839,28 +946,55 @@ export function revalidateMemoryOnPeopleChange(
         )
         .all(entryId, version);
 
-      const resolvedPersons = new Set<string>();
-      for (const src of sources) {
-        const resolved = resolveMessagePersonId(db, src);
-        if (resolved) resolvedPersons.add(resolved);
-      }
       const linkedRows = db
         .prepare("SELECT person_id AS personId FROM memory_entry_people WHERE entry_id=? AND version=?")
         .all(entryId, version);
       const linkedIds = linkedRows.map(r => String(r.personId));
-      const allStillMatch = linkedIds.every(linkedId => resolvedPersons.has(linkedId));
+      const linkedSet = new Set(linkedIds);
+      const resolvedPersons = new Set<string>();
+      let movedSourceMismatch = false;
+      for (const src of sources) {
+        const resolved = resolveMessageIdentityAndPerson(db, src);
+        if (resolved) {
+          resolvedPersons.add(resolved.personId);
+          if (movedSet.has(resolved.identityId) && !linkedSet.has(resolved.personId)) {
+            movedSourceMismatch = true;
+          }
+        }
+      }
+      const allStillMatch = !movedSourceMismatch && linkedIds.every(linkedId => resolvedPersons.has(linkedId));
       if (!allStillMatch) {
         db.prepare("UPDATE memory_entries SET status='invalid', updated_at=? WHERE id=? AND status='active'").run(now, entryId);
         invalidatedAny = true;
       }
     }
 
-    db.prepare(
-      "UPDATE memory_person_impressions SET status = CASE WHEN status='active' THEN 'stale' ELSE status END, needs_refresh = 1, updated_at = ? WHERE person_id = ?",
-    ).run(now, pid);
+    const hasMemories = Boolean(
+      db
+        .prepare(
+          `SELECT 1 FROM memory_entry_people mep
+           JOIN memory_entries e ON e.id = mep.entry_id AND e.version = mep.version
+           WHERE e.status = 'active' AND mep.person_id = ? LIMIT 1`,
+        )
+        .get(pid),
+    );
+    if (hasMemories) {
+      db.prepare(
+        `INSERT INTO memory_person_impressions(person_id, content, status, needs_refresh, updated_at)
+         VALUES(?, '', 'stale', 1, ?)
+         ON CONFLICT(person_id) DO UPDATE SET
+           status = CASE WHEN status IN ('active', 'invalid') THEN 'stale' ELSE status END,
+           needs_refresh = 1,
+           updated_at = excluded.updated_at`,
+      ).run(pid, now);
+    } else {
+      db.prepare(
+        "UPDATE memory_person_impressions SET status = CASE WHEN status='active' THEN 'stale' ELSE status END, needs_refresh = 1, updated_at = ? WHERE person_id = ?",
+      ).run(now, pid);
+    }
   }
 
-  if (invalidatedAny) {
+  if (invalidatedAny || changedAny) {
     db.prepare("UPDATE memory_overview SET status='stale', updated_at=? WHERE id=1 AND status='active'").run(now);
   }
   db.prepare("UPDATE memory_state SET revision = revision + 1, updated_at = ? WHERE id = 1").run(now);

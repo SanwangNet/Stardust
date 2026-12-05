@@ -9,7 +9,7 @@ import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 
 import { createStardustServer } from "../apps/server/dist/app.js";
-import { contextAlias } from "../apps/server/dist/context-common.js";
+import { contextAlias, personRef } from "../apps/server/dist/context-common.js";
 import { captureLibraryRecord, commitContextLibraryPlan } from "../apps/server/dist/context-library.js";
 import { migrateContextLibrary } from "../apps/server/dist/context-library-migration.js";
 import { contextConversationId } from "../apps/server/dist/context-xml.js";
@@ -181,7 +181,7 @@ test("Items 1–7, 13, 16: Web, QQ groups & QQ private chats perceive full globa
     },
     membership: { displayName: "阿青", ...meta },
   });
-  store.people.observeIdentity({
+  const linObs = store.people.observeIdentity({
     providerId: "qq",
     accountId: "bot-secret-id",
     identityType: "qq_c2c_user",
@@ -336,7 +336,7 @@ test("Items 1–7, 13, 16: Web, QQ groups & QQ private chats perceive full globa
   assert.match(qqPrivXml, /确立研发群长期架构方向/);
   assert.equal(
     qqPrivEnv,
-    `<trigger-environment channel="qq-bot" conversation="${contextConversationId(convPriv)}" type="private" sender="${contextAlias(convPriv, "u-lin")}" name="小林"/>`,
+    `<trigger-environment channel="qq-bot" conversation="${contextConversationId(convPriv)}" type="private" sender="${contextAlias(convPriv, "u-lin")}" person="${personRef(linObs.personId)}" name="小林"/>`,
   );
   assert.equal(qqPrivMsgs.filter(m => m.content === qqPrivTrigger).length, 1);
 });

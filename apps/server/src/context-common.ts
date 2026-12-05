@@ -8,6 +8,7 @@ export type ContextRecord = {
   conversationType:string|null; admittedStatus:string; observedName?:string|null; currentName?:string|null; safeContent?:string;
 };
 export const contextAlias=(conversationId:string,sender:string)=>`成员-${createHash("sha256").update(JSON.stringify([conversationId,sender])).digest("hex").slice(0,16)}`;
+export const personRef=(personId:string)=>`人物-${createHash("sha256").update(JSON.stringify(["stardust-person-ref",personId])).digest("hex").slice(0,16)}`;
 
 export function redactContextText(content:string,secrets:(string|null|undefined)[]):string {
   const keys=[...new Set(secrets.filter((key):key is string=>!!key))].sort((a,b)=>b.length-a.length);

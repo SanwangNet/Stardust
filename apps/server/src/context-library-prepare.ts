@@ -8,7 +8,9 @@ import { assembleAgentMemory, assembleLibraryContext, type LibrarySelection, typ
 import { librarySelection } from "./context-library-observability.js";
 import { admitContextRecords, resolveAssemblyBudgetBytesFromDb } from "./context-lifecycle.js";
 import { qqKeys, recordQQ } from "./history-provenance.js";
+import { resolveIdentity, type IdentityInput } from "./identity-resolver.js";
 import { memoryRecentMessages, type MemoryQueryInput } from "./memory-retrieval.js";
+import { PeopleRepository } from "./people.js";
 
 /** Builds the unified global context snapshot for QQ under one transaction after admitting the trusted event. */
 export function prepareLibraryQQContext(
@@ -39,7 +41,8 @@ export function prepareLibraryQQContext(
         message.conversationType === "group" ? message.conversationId : null,
         message.senderId,
       );
-    if (!current || new ContextAccessPolicy().evaluateHistory(request, request, "CURRENT_CONVERSATION") !== "allow") {
+    const policy = new ContextAccessPolicy();
+    if (!current || policy.evaluateHistory(request, request, "CURRENT_CONVERSATION") !== "allow") {
       throw new Error("CONTEXT_SOURCE_UNAVAILABLE");
     }
     const boundary = Number(current.sequence),
@@ -49,6 +52,27 @@ export function prepareLibraryQQContext(
         ? explicitBudgetBytes
         : resolveAssemblyBudgetBytesFromDb(db);
 
+    const eventRawName =
+      typeof message.senderName === "string" &&
+      message.senderName.trim() &&
+      Buffer.byteLength(message.senderName, "utf8") <= 512 &&
+      !/[\u0000-\u001f\u007f]/.test(message.senderName)
+        ? message.senderName.trim()
+        : undefined;
+    const identityInput: IdentityInput = {
+      channelId: "qq-bot",
+      accountId: message.identityAccountId!,
+      senderId: message.senderId,
+      conversationType: message.conversationType,
+      ...(message.conversationType === "group" ? { groupId: message.conversationId } : {}),
+      ...(eventRawName ? { senderName: eventRawName } : {}),
+    };
+    const resolvedIdentity = resolveIdentity(new PeopleRepository(db), identityInput);
+    const authorizedIdentity =
+      resolvedIdentity.kind === "resolved" && policy.evaluate(identityInput, resolvedIdentity, "current_identity") === "allow"
+        ? resolvedIdentity
+        : undefined;
+
     const localRecords = access
       .records(keys.conversationId, boundary)
       .filter(
@@ -57,12 +81,6 @@ export function prepareLibraryQQContext(
           record.conversationType === message.conversationType &&
           record.spaceKey === (message.conversationType === "group" ? message.conversationId : null),
       );
-    const secrets = [
-      message.identityAccountId,
-      message.conversationId,
-      message.senderId,
-      ...localRecords.map(record => record.senderKey),
-    ];
 
     const groupNames = new Map<string, string | undefined>();
     const groupName = (id: string, type: string | null | undefined) => {
@@ -74,12 +92,25 @@ export function prepareLibraryQQContext(
     const otherSources = access.sources().filter(source => source.id !== keys.conversationId);
     const otherRecords = otherSources.flatMap(source => access.records(source.id, boundary));
     const allRawRecords = [...otherRecords, ...localRecords].sort((a, b) => a.sequence - b.sequence);
+    const personIdSecrets = [
+      authorizedIdentity?.personId,
+      ...allRawRecords.map(record => record.personId),
+    ];
+    const secrets = [
+      message.identityAccountId,
+      message.conversationId,
+      message.senderId,
+      ...localRecords.map(record => record.senderKey),
+      ...personIdSecrets,
+    ];
     const recent = allRawRecords.map(record => ({
       ...sharedContextRecord(record),
       groupname: groupName(record.conversationId, record.conversationType),
       content: redactContextText(
         record.safeContent ?? record.content,
-        record.conversationId === keys.conversationId ? secrets : [message.identityAccountId, message.conversationId, message.senderId],
+        record.conversationId === keys.conversationId
+          ? secrets
+          : [message.identityAccountId, message.conversationId, message.senderId, ...personIdSecrets],
       ),
     }));
 
@@ -103,22 +134,20 @@ export function prepareLibraryQQContext(
     );
 
     const currentSender = contextAlias(keys.conversationId, message.senderId);
-    const eventName =
-      typeof message.senderName === "string" &&
-      message.senderName.trim() &&
-      Buffer.byteLength(message.senderName, "utf8") <= 512 &&
-      !/[\u0000-\u001f\u007f]/.test(message.senderName)
-        ? redactContextText(message.senderName.trim(), secrets)
-        : undefined;
-    const currentName =
-      eventName ??
-      access.senderDisplayName(
-        message.identityAccountId!,
-        message.senderId,
-        message.conversationType,
-        message.conversationType === "group" ? message.conversationId : null,
-        secrets,
-      );
+    const currentPersonRef = authorizedIdentity?.personRef;
+    const currentName = authorizedIdentity
+      ? authorizedIdentity.displayName === authorizedIdentity.personRef
+        ? authorizedIdentity.personRef
+        : redactContextText(authorizedIdentity.displayName, secrets).trim() || authorizedIdentity.personRef
+      : eventRawName
+        ? redactContextText(eventRawName, secrets)
+        : access.senderDisplayName(
+            message.identityAccountId!,
+            message.senderId,
+            message.conversationType,
+            message.conversationType === "group" ? message.conversationId : null,
+            secrets,
+          );
     const currentGroupName = message.conversationType === "group" ? groupName(keys.conversationId, "group") : undefined;
 
     const triggerEnvironment: TriggerEnvironment = {
@@ -126,6 +155,7 @@ export function prepareLibraryQQContext(
       conversationId: keys.conversationId,
       conversationType: message.conversationType,
       sender: currentSender,
+      ...(currentPersonRef ? { personRef: currentPersonRef } : {}),
       ...(currentName ? { senderName: currentName } : {}),
       ...(currentGroupName ? { groupName: currentGroupName } : {}),
     };

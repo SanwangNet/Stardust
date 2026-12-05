@@ -62,7 +62,7 @@ export function searchScopedHistory(db: DatabaseSync, context: HistoryRunContext
     let author = row.authorKind === "agent" ? "Agent（已生成并进入回复流程，送达未确认）" : "未知用户";
     if (row.senderKey) {
       const identity = resolveIdentity(repo, { channelId:"qq-bot", accountId:context.accountId, senderId:row.senderKey, conversationType:context.conversationType, ...(context.spaceKey ? { groupId:context.spaceKey } : {}) });
-      if (identity.kind === "resolved" && identity.observedName) author = identity.observedName;
+      if (identity.kind === "resolved") author = identity.observedName ?? identity.displayName;
       else { if (!aliases.has(row.senderKey)) aliases.set(row.senderKey, `未知用户 ${aliases.size + 1}`); author = aliases.get(row.senderKey)!; }
     }
     const pos = row.content.toLowerCase().indexOf(hits[0]!), start = Math.max(0,pos-160);

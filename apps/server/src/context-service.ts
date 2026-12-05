@@ -69,12 +69,11 @@ function withGroupName<T extends { conversationId?: string; conversationType?: s
   return groupname ? { ...item, groupname } : item;
 }
 
-type ChannelInstructions = { system: string; person?: ConversationContextMessage };
+type ChannelInstructions = { system: string };
 
 export function withChannelInstructions(messages: ConversationContextMessage[], instructions: ChannelInstructions) {
   return [
     { role: "system" as const, content: [instructions.system, ...messages.filter(item => item.role === "system").map(item => item.content)].join("\n") },
-    ...(instructions.person ? [instructions.person] : []),
     ...messages.filter(item => item.role !== "system"),
   ];
 }

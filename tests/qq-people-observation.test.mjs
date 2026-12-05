@@ -12,6 +12,7 @@ import { createQQBotExtension } from "../apps/server/dist/extensions/qq-bot.js";
 import { LogService } from "../apps/server/dist/logger.js";
 import { qqKeys } from "../apps/server/dist/history-provenance.js";
 import { PeopleObserver } from "../apps/server/dist/people-observer.js";
+import { personRef } from "../apps/server/dist/context-common.js";
 
 const until = async fn => { for (let i = 0; i < 500; i++) { const value = await fn(); if (value) return value; await new Promise(resolve => setTimeout(resolve, 10)); } throw new Error("timed out"); };
 const message = (kind, id, sender, target, extra = {}) => ({ kind, rawEventType: kind === "c2c" ? "C2C_MESSAGE_CREATE" : "GROUP_AT_MESSAGE_CREATE", senderId: sender, messageId: id, timestamp: new Date().toISOString(), content: `private text ${id}`, ...(kind === "group" ? { groupOpenid: target } : {}), replyTarget: { scope: kind, targetId: target, msgId: id }, ...extra });
@@ -146,9 +147,11 @@ test("accepted QQ messages deliver only current scoped identity to the real orch
   await f.bot.emit(message("group", "ctx-b", "openid-secret", "group-b"));
   await until(() => f.model.calls.length === 2);
   const callsB = f.model.calls[1], triggerB = callsB.find(m => m.content.startsWith("<trigger-environment")).content, contextB = callsB.find(m => m.content.startsWith("<context>")).content, promptB = JSON.stringify(callsB);
+  assert.equal(callsB.length, 5);
+  assert.match(triggerB, new RegExp(`person="${personRef(first.identity.personId)}"`));
   assert.match(triggerB, /群乙秘密/); assert.ok(!triggerB.includes("群甲名称"));
-  assert.match(callsB[1].content, /群乙秘密/); assert.ok(!callsB[1].content.includes("群甲名称"));
   assert.match(contextB, /群甲名称/);
+  assert.match(contextB, new RegExp(`person="${personRef(first.identity.personId)}"`));
   for (const secret of ["openid-secret", first.identity.personId, "group-a", "group-b"]) assert.ok(!promptB.includes(secret));
 });
 

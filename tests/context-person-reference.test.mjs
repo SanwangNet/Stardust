@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { ConversationService } from "../apps/server/dist/conversation.js";
-import { contextAlias } from "../apps/server/dist/context-common.js";
+import { contextAlias, personRef } from "../apps/server/dist/context-common.js";
 import { qqKeys } from "../apps/server/dist/history-provenance.js";
 import { serializeLibraryXml } from "../apps/server/dist/context-library-xml.js";
 
@@ -39,19 +39,19 @@ test("unknown names fall back to the stable alias and later observations do not 
 test("identifiers embedded inside names and summaries are redacted while verified references remain intact",async t=>{
  const inputs=[],model={chatContext:async()=>"ok",compressContext:async(_id,_prompt,xml)=>{inputs.push(xml);const ref=/sender="([^"]+)"/.exec(xml)?.[1];return response(xml,`[[person:${ref}]]参与项目讨论，附加xsender-secret-ay。`);}};
  const store=new ConversationService(model,":memory:");t.after(()=>store.close());const name="昵称xsender-secret-ay",id=qqKeys(event(1)).conversationId,ref=contextAlias(id,"sender-secret-a");
- observeName(store,"sender-secret-a","room-secret-a",name,"2025-01-01T00:00:00.000Z");configure(store);await store.context.forQQ(event(1,"sender-secret-a","room-secret-a",name)).observe();await store.context.forQQ(event(2,"sender-secret-a","room-secret-a",name)).observe();
+ const obs=observeName(store,"sender-secret-a","room-secret-a",name,"2025-01-01T00:00:00.000Z");configure(store);await store.context.forQQ(event(1,"sender-secret-a","room-secret-a",name)).observe();await store.context.forQQ(event(2,"sender-secret-a","room-secret-a",name)).observe();
  const first=await until(()=>store.library.entriesForConversation(id)[0]);assert.ok(!inputs[0].includes("sender-secret-a"));assert.match(inputs[0],/昵称x\[已隐藏\]y/);assert.ok(!first.content.includes("sender-secret-a"));assert.ok(first.content.includes(`[[person:${ref}]]`));assert.equal(first.persons[ref],"昵称x[已隐藏]y");
- const xml=xmlOf(await store.context.forQQ(event(3,"sender-secret-a","room-secret-a",name)).prepare());assert.ok(!xml.includes("sender-secret-a"));assert.match(xml,new RegExp(`<person ref="${ref}">昵称x\\[已隐藏\\]y</person>`));
+ const xml=xmlOf(await store.context.forQQ(event(3,"sender-secret-a","room-secret-a",name)).prepare());assert.ok(!xml.includes("sender-secret-a"));assert.match(xml,new RegExp(`<person ref="${personRef(obs.identity.personId)}" sender="${ref}">昵称x\\[已隐藏\\]y</person>`));
 });
 
 test("verified references survive repeated updates and resolve the latest scoped name",async t=>{
  const inputs=[],model={chatContext:async()=>"ok",compressContext:async(_id,_prompt,xml)=>{inputs.push(xml);const ref=/<(?:message[^>]*sender|person[^>]*ref)="([^"]+)"/.exec(xml)?.[1];assert.ok(ref);return response(xml,`[[person:${ref}]]参与项目讨论。`);}};
- const store=new ConversationService(model,":memory:");t.after(()=>store.close());observeName(store,"sender-secret-a","room-secret-a","旧名称","2025-01-01T00:00:00.000Z");configure(store);
+ const store=new ConversationService(model,":memory:");t.after(()=>store.close());const obs=observeName(store,"sender-secret-a","room-secret-a","旧名称","2025-01-01T00:00:00.000Z");configure(store);
  const id=qqKeys(event(1)).conversationId,ref=contextAlias(id,"sender-secret-a");for(let n=1;n<=2;n++)await store.context.forQQ(event(n,"sender-secret-a","room-secret-a","旧名称")).observe();
  let current=await until(()=>store.library.entriesForConversation(id)[0]);const entryId=current.id;assert.match(inputs[0],new RegExp(`name="旧名称" sender="${ref}"`));
  observeName(store,"sender-secret-a","room-secret-a",'新<&名称',"2025-02-01T00:00:00.000Z");assert.equal(store.library.entriesForConversation(id)[0].persons[ref],"新<&名称");
  for(let version=2;version<=4;version++){for(let n=version*2-1;n<=version*2;n++)await store.context.forQQ(event(n,"sender-secret-a","room-secret-a",'新<&名称')).observe();current=await until(()=>{const entry=store.library.entriesForConversation(id)[0];return entry?.version===version && entry;});assert.equal(current.id,entryId);assert.equal(current.persons[ref],"新<&名称");}
- assert.ok(inputs.some(xml=>xml.includes(`<person ref="${ref}">新&lt;&amp;名称</person>`)));const xml=xmlOf(await store.context.forQQ(event(9)).prepare());assert.match(xml,new RegExp(`<person ref="${ref}">新&lt;&amp;名称</person>`));assert.doesNotMatch(xml,/sender-secret-a|room-secret-a|bot-secret/);
+ assert.ok(inputs.some(xml=>xml.includes(`<person ref="${ref}">新&lt;&amp;名称</person>`)));const xml=xmlOf(await store.context.forQQ(event(9)).prepare());assert.match(xml,new RegExp(`<person ref="${personRef(obs.identity.personId)}" sender="${ref}">新&lt;&amp;名称</person>`));assert.doesNotMatch(xml,/sender-secret-a|room-secret-a|bot-secret/);
 });
 
 test("validated references and their source names survive database restart",async t=>{

@@ -4,18 +4,23 @@ export type LibraryXmlRecord = XmlContextMessage & {id:string};
 export type LibraryXmlEntry = {
   id:string; version:number; conversationId:string; channelId:string;
   conversationType?:string|null; groupname?:string|null;
-  content:string; persons?:Readonly<Record<string,string>>;
+  content:string; persons?:Readonly<Record<string,string>>; personBySender?:Readonly<Record<string,string>>;
 };
 const attr=(name:string,value:string|undefined|null)=>value ? ` ${name}="${escapeContextXml(value,true)}"` : "";
 
-function safeSummary(entry:LibraryXmlEntry):string {
+function safeSummary(entry:LibraryXmlEntry, planning=false):string {
   let output="",offset=0;
   for(const match of entry.content.matchAll(/\[\[person:([^\]\[]+)\]\]/g)) {
     const ref=match[1]!;
     output+=escapeContextXml(entry.content.slice(offset,match.index));
-    output+=entry.persons && Object.hasOwn(entry.persons,ref)
-      ? `<person${attr("ref",ref)}>${escapeContextXml(entry.persons[ref]!)}</person>`
-      : escapeContextXml(match[0]);
+    if (entry.persons && Object.hasOwn(entry.persons,ref)) {
+      const unified=!planning && entry.personBySender && Object.hasOwn(entry.personBySender,ref) ? entry.personBySender[ref] : undefined;
+      output+=unified
+        ? `<person${attr("ref",unified)}${attr("sender",ref)}>${escapeContextXml(entry.persons[ref]!)}</person>`
+        : `<person${attr("ref",ref)}>${escapeContextXml(entry.persons[ref]!)}</person>`;
+    } else {
+      output+=escapeContextXml(match[0]);
+    }
     offset=match.index!+match[0].length;
   }
   return output+escapeContextXml(entry.content.slice(offset));
@@ -43,14 +48,14 @@ export function serializeLibraryXml(records:LibraryXmlRecord[],entries:LibraryXm
         result+="<long-term>";
         for(const entry of conversation.entries) {
           if(!Number.isSafeInteger(entry.version) || entry.version<1) throw new Error("CONTEXT_SOURCE_UNAVAILABLE");
-          result+=`<summary${planning ? attr("id",entry.id)+attr("version",String(entry.version)) : ""}>${safeSummary(entry)}</summary>`;
+          result+=`<summary${planning ? attr("id",entry.id)+attr("version",String(entry.version)) : ""}>${safeSummary(entry,planning)}</summary>`;
         }
         result+="</long-term>";
       }
       if(conversation.records.length) {
         result+="<short-term>";
         for(const record of [...conversation.records].sort((a,b)=>a.sequence-b.sequence)) {
-          result+=`<message${attr("role",record.role)}${attr("name",record.name)}${attr("sender",record.sender)}${attr("time",record.time)}${attr("status",record.status)}${attr("name-source",record.nameSource)}${planning ? attr("id",record.id) : ""}>${escapeContextXml(record.content)}</message>`;
+          result+=`<message${attr("role",record.role)}${attr("name",record.name)}${attr("sender",record.sender)}${!planning ? attr("person",record.person) : ""}${attr("time",record.time)}${attr("status",record.status)}${attr("name-source",record.nameSource)}${planning ? attr("id",record.id) : ""}>${escapeContextXml(record.content)}</message>`;
         }
         result+="</short-term>";
       }
