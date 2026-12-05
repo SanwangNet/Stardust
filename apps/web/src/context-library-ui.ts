@@ -1,4 +1,14 @@
-import { closeModal, inlineNotice, modalNotice, openModal } from "./modal-ui.js";
+import {
+  closeModal,
+  createAttrTag,
+  createCollapsiblePayload,
+  createStatusTag,
+  createThinBar,
+  inlineNotice,
+  modalNotice,
+  openModal,
+  type StatusTagTone,
+} from "./modal-ui.js";
 type Planning = {
   minRecords: number;
   minBytes: number;
@@ -452,6 +462,10 @@ export function initializeContextLibraryUI(): void {
   let pendingGlobalReset = false;
   let showCompletedJobs = false;
   let detailGeneration = 0;
+  let savingSettings = false;
+  let loadingModels = false;
+  let resumingService = false;
+  const expandedScopes = new Set<string>();
 
   const syncGlobalTriggerFieldUI = () => {
     const mode = triggerModeInput?.value === "count" ? "count" : "ratio";
@@ -1036,35 +1050,6 @@ export function initializeContextLibraryUI(): void {
     CROSS_CONVERSATION_OPERATION: "禁止跨会话合并或写入",
   };
 
-  function copyPlainText(text: string, triggerBtn: HTMLButtonElement): void {
-    const restore = (label: string) => {
-      triggerBtn.textContent = label;
-      setTimeout(() => {
-        triggerBtn.textContent = "复制";
-      }, 1600);
-    };
-    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-      void navigator.clipboard.writeText(text).then(
-        () => restore("已复制"),
-        () => restore("复制失败"),
-      );
-      return;
-    }
-    try {
-      const ta = document.createElement("textarea");
-      ta.value = text;
-      ta.style.position = "fixed";
-      ta.style.opacity = "0";
-      document.body?.append(ta);
-      ta.select?.();
-      const ok = typeof document.execCommand === "function" ? document.execCommand("copy") : false;
-      ta.remove();
-      restore(ok ? "已复制" : "复制失败");
-    } catch {
-      restore("复制失败");
-    }
-  }
-
   function buildCollapsiblePayload(
     title: string,
     payload: string | null | undefined,
@@ -1073,40 +1058,12 @@ export function initializeContextLibraryUI(): void {
     missingText: string,
     clipped = false,
   ): HTMLElement {
-    const disclosure = node("details", "", "context-attempt-disclosure");
-    disclosure.append(node("summary", title));
-    const body = node("div", "", "context-attempt-payload");
-
-    if (!payloadsLoaded && hasRecorded && payload === undefined) {
-      body.append(node("p", "正在读取诊断内容…", "context-note"));
-    } else if (payload === null || payload === undefined) {
-      body.append(node("p", missingText, "context-note"));
-    } else {
-      const bar = node("div", "", "context-attempt-payload-bar");
-      const byteLen = new TextEncoder().encode(payload).byteLength;
-      bar.append(
-        node(
-          "span",
-          payload.length === 0 ? "空字符串（0 B）" : `纯文本 · ${bytes(byteLen)}`,
-          "context-note",
-        ),
-      );
-      const copyBtn = button("复制", () => copyPlainText(payload, copyBtn), "setup-secondary context-copy-btn");
-      bar.append(copyBtn);
-      body.append(bar);
-
-      const pre = node(
-        "pre",
-        payload.length === 0 ? "（模型返回了空字符串：0 B）" : payload,
-        "context-attempt-pre",
-      );
-      body.append(pre);
-      if (clipped) {
-        body.append(node("p", "诊断正文超出单次持久化上限（64 KB），以上为安全截断后的前段内容。", "context-note"));
-      }
-    }
-    disclosure.append(body);
-    return disclosure;
+    return createCollapsiblePayload(title, payload, {
+      payloadsLoaded,
+      hasRecorded,
+      missingText,
+      clipped,
+    });
   }
 
   function buildValidationDiagnosticBox(ve: PlanValidationDiagnostic): HTMLElement {
@@ -1345,14 +1302,14 @@ export function initializeContextLibraryUI(): void {
     const statusText = el("context-service-status");
     const resumeBtn = el<HTMLButtonElement>("context-service-resume");
     const modelLink = el<HTMLAnchorElement>("context-banner-model-link");
-    const settingsBtn = el<HTMLButtonElement>("context-banner-settings");
-    if (!banner || !title || !statusText || !resumeBtn || !modelLink || !settingsBtn) return;
+    if (!banner || !title || !statusText || !resumeBtn || !modelLink) return;
 
     const state = data.service;
     const failedJobs = data.jobs.filter((j) => j.status === "failed").length;
     const overBudget = Boolean(data.agentContext?.overBudget);
     const canResume = state.state !== "ready" && state.state !== "not_configured";
     resumeBtn.hidden = !canResume;
+    resumeBtn.disabled = resumingService;
 
     if (state.state === "ready" && data.configured && failedJobs === 0 && !overBudget) {
       banner.hidden = true;
@@ -1366,37 +1323,28 @@ export function initializeContextLibraryUI(): void {
       banner.hidden = false;
       banner.dataset.tone = "error";
       title.textContent = "全局有效上下文超出主 Agent 组装安全预算";
-      statusText.textContent = `当前预计组装输入 ${bytes(ac.estimatedInputBytes)}（全局 XML ${bytes(ac.xmlBytes)}）超出安全预算 ${bytes(ac.assemblyBudgetBytes)}；系统不会静默截断任何渠道，请调低上下文域容量或提高组装安全预算。`;
+      statusText.textContent = `预计组装输入 ${bytes(ac.estimatedInputBytes)} 超出总预算 ${bytes(ac.assemblyBudgetBytes)}；系统不会静默截断，请在右上角“上下文设置”中调低域容量或提高组装预算。`;
       modelLink.hidden = true;
-      settingsBtn.hidden = false;
-      settingsBtn.textContent = "调整容量与预算";
-      settingsBtn.className = "setup-primary";
       return;
     }
 
     banner.hidden = false;
-    const retryNote = state.retryAt ? `预计 ${new Date(state.retryAt).toLocaleString()} 自动重试，` : "";
+    const retryNote = state.retryAt ? `计划 ${new Date(state.retryAt).toLocaleString()} 自动重试 · ` : "";
 
     if (state.state === "not_configured" && !data.settings.modelId) {
       banner.dataset.tone = "warn";
-      title.textContent = "注意：尚未设置上下文模型";
-      statusText.textContent = "短期窗口将在容量上限内滚动保留最新记录，暂不自动综合与整理。";
+      title.textContent = "尚未设置上下文模型";
+      statusText.textContent = "短期窗口将在容量上限内滚动保留最新记录，可在右上角“上下文设置”中指定综合与整理模型。";
       modelLink.hidden = true;
-      settingsBtn.hidden = false;
-      settingsBtn.textContent = "设置上下文模型";
-      settingsBtn.className = "setup-primary";
       return;
     }
 
     if (state.state === "not_configured") {
       banner.dataset.tone = "warn";
-      title.textContent = "注意：模型服务连接未就绪";
-      statusText.textContent = `后台任务暂缓执行，短期窗口按容量上限滚动保留（已指定模型：${data.settings.modelId}）`;
+      title.textContent = "模型服务连接未就绪";
+      statusText.textContent = `后台任务暂缓派发，短期窗口按容量上限滚动保留（已指定模型：${data.settings.modelId}）。`;
       modelLink.hidden = false;
-      modelLink.className = "setup-primary";
-      settingsBtn.hidden = false;
-      settingsBtn.textContent = "上下文设置";
-      settingsBtn.className = "setup-secondary";
+      modelLink.className = "setup-secondary";
       return;
     }
 
@@ -1406,15 +1354,12 @@ export function initializeContextLibraryUI(): void {
         state.state === "auth_failed"
           ? "上下文服务已中断：模型鉴权失败"
           : state.state === "config_error"
-            ? "上下文服务已中断：模型配置有误"
+            ? "上下文服务已中断：模型配置异常"
             : "上下文服务已暂停自动恢复";
-      statusText.textContent = "短期窗口继续在容量预算内滚动保留，请检查配置或手动恢复。";
+      statusText.textContent = "短期窗口继续在容量预算内滚动保留，请检查模型配置后手动恢复服务。";
       modelLink.hidden = state.state === "recovery_paused";
       modelLink.className = "setup-secondary";
       resumeBtn.className = "setup-primary";
-      settingsBtn.hidden = false;
-      settingsBtn.textContent = "上下文设置";
-      settingsBtn.className = "setup-secondary";
       return;
     }
 
@@ -1422,26 +1367,22 @@ export function initializeContextLibraryUI(): void {
       banner.dataset.tone = "warn";
       title.textContent =
         state.state === "rate_limited" ? "上下文服务限流退避中" : "上下文服务暂不可用";
-      statusText.textContent = `${retryNote}新消息不会绕过退避限制，短期窗口按容量滚动保留。`;
+      statusText.textContent = `${retryNote}退避期间短期窗口按容量滚动保留。`;
       modelLink.hidden = true;
       resumeBtn.className = "setup-primary";
-      settingsBtn.hidden = false;
-      settingsBtn.textContent = "上下文设置";
-      settingsBtn.className = "setup-secondary";
       return;
     }
 
     banner.dataset.tone = "error";
     title.textContent = `存在 ${failedJobs} 项异常任务待处理`;
-    statusText.textContent = "原始历史与现有长期经历均已完整保留，收到新消息或手动重试时将在原任务周期下重新规划。";
+    statusText.textContent = "原始历史与现有长期经历均已完整保留，可在页面底部任务列表查看诊断或手动重试。";
     modelLink.hidden = true;
-    settingsBtn.hidden = true;
   }
 
   function formatTriggerSummary(trigger: TriggerPolicy | undefined, triggerRatio: number | undefined, triggerCount: number): string {
     if (trigger?.type === "count") return `触发 ${triggerCount} 条`;
     const pct = trigger?.value ?? triggerRatio ?? 80;
-    return `触发 ${triggerCount} 条 (${pct}%)`;
+    return `触发 ${triggerCount} 条 · ${pct}%`;
   }
 
   function renderOverview(): void {
@@ -1470,69 +1411,97 @@ export function initializeContextLibraryUI(): void {
     const runningJobs = data.jobs.filter((j) => j.status === "pending" || j.status === "processing").length;
     const failedJobs = data.jobs.filter((j) => j.status === "failed").length;
 
-    const shortParts: string[] = [];
-    if (data.channels.length) shortParts.push(`${data.channels.length} 个渠道 · ${convTotal} 个会话`);
-    else shortParts.push("暂无活跃会话");
+    const shortPrimary = data.channels.length
+      ? `${data.channels.length} 个渠道 · ${convTotal} 个会话`
+      : "暂无活跃会话";
+    const shortSecondaryParts: string[] = [];
     if (capacityTotal) {
-      shortParts.push(`累计容量 ${capacityTotal.toLocaleString()} 条`);
-      if (scopeTotal > data.channels.length) shortParts.push(`${scopeTotal} 个域`);
-      if (excessTotal) shortParts.push(`超出 ${excessTotal} 条`);
+      shortSecondaryParts.push(`累计容量 ${capacityTotal.toLocaleString()} 条`);
+      if (scopeTotal > data.channels.length) shortSecondaryParts.push(`${scopeTotal} 个域`);
+      if (excessTotal) shortSecondaryParts.push(`超出 ${excessTotal} 条`);
     }
-    if (archivedTotal) shortParts.push(`无损归档 ${archivedTotal} 条`);
+    if (archivedTotal) shortSecondaryParts.push(`无损归档 ${archivedTotal} 条`);
 
-    const budgetParts: string[] = [];
     const budgetPct = budgetBytes > 0 ? Math.round((estimatedInputBytes / budgetBytes) * 100) : 0;
-    budgetParts.push(`安全预算 ${bytes(budgetBytes)}（已用 ${budgetPct}%）`);
-    if (ac) budgetParts.push(`全局 XML ${bytes(ac.xmlBytes)}`);
-    if (overBudget) budgetParts.push("超出预算，请调整容量或预算");
+    const budgetPrimary = `总预算 ${bytes(budgetBytes)} · ${budgetPct}%`;
+    const budgetSecondaryParts: string[] = [];
+    if (ac) budgetSecondaryParts.push(`全局 XML ${bytes(ac.xmlBytes)}`);
+    if (overBudget) budgetSecondaryParts.push("超出安全预算");
 
-    const longParts: string[] = [];
-    if (pausedScopeCount > 0) {
-      longParts.push(`可加载 ${bytes(activeLongBytes)}`);
-      longParts.push(`暂缓读取 ${pausedLongEntries} 条（${bytes(pausedLongBytes)}，${pausedScopeCount} 个域综合中）`);
-    } else if (entryTotal) {
-      longParts.push(`可加载 ${bytes(activeLongBytes)}`);
-    } else {
-      longParts.push("暂无有效长期经历");
-    }
+    const longPrimary =
+      pausedScopeCount > 0 || entryTotal > 0 ? `可加载 ${bytes(activeLongBytes)}` : "暂无有效长期经历";
+    const longSecondary =
+      pausedScopeCount > 0
+        ? `暂缓读取 ${pausedLongEntries} 条（${bytes(pausedLongBytes)} · ${pausedScopeCount} 个域综合中）`
+        : "";
 
-    const jobParts: string[] = [];
-    if (runningJobs) jobParts.push(`${runningJobs} 项排队或执行中`);
-    if (failedJobs) jobParts.push(`${failedJobs} 项异常待处理`);
-    if (!jobParts.length) jobParts.push("空闲");
+    const jobPrimary =
+      runningJobs && failedJobs
+        ? `${runningJobs} 项进行中 · ${failedJobs} 项异常`
+        : runningJobs
+          ? `${runningJobs} 项排队或执行中`
+          : failedJobs
+            ? `${failedJobs} 项异常待处理`
+            : "空闲";
+    const jobSecondary =
+      data.jobs.length > runningJobs + failedJobs
+        ? `历史已完成 ${data.jobs.length - runningJobs - failedJobs} 项`
+        : "";
 
-    const metrics: { label: string; value: string; note: string; alert?: boolean }[] = [
+    const metrics: {
+      label: string;
+      value: string;
+      primary: string;
+      secondary?: string;
+      barPct?: number;
+      barTone?: "accent" | "err";
+      alert?: boolean;
+    }[] = [
       {
         label: "活跃短期记录",
         value: shortTotal.toLocaleString(),
-        note: shortParts.join(" · "),
+        primary: shortPrimary,
+        secondary: shortSecondaryParts.join(" · "),
       },
       {
         label: "主 Agent 有效上下文",
         value: bytes(estimatedInputBytes),
-        note: budgetParts.join(" · "),
+        primary: budgetPrimary,
+        secondary: budgetSecondaryParts.join(" · "),
+        barPct: budgetPct,
+        barTone: overBudget ? "err" : "accent",
         alert: overBudget,
       },
       {
         label: "长期上下文",
-        value: pausedScopeCount > 0 ? `${activeLongEntries.toLocaleString()} / ${entryTotal.toLocaleString()}` : entryTotal.toLocaleString(),
-        note: longParts.join(" · "),
+        value:
+          pausedScopeCount > 0
+            ? `${activeLongEntries.toLocaleString()} / ${entryTotal.toLocaleString()}`
+            : entryTotal.toLocaleString(),
+        primary: longPrimary,
+        secondary: longSecondary,
       },
       {
         label: "综合与整理任务",
         value: (runningJobs + failedJobs).toLocaleString(),
-        note: jobParts.join(" · "),
+        primary: jobPrimary,
+        secondary: jobSecondary,
         alert: failedJobs > 0,
       },
     ];
 
     for (const m of metrics) {
       const item = node("div", "", `context-metric${m.alert ? " is-alert" : ""}`);
-      item.append(
-        node("span", m.label, "context-metric-label"),
-        node("strong", m.value),
-        node("small", m.note),
-      );
+      item.append(node("span", m.label, "context-metric-label"), node("strong", m.value));
+      if (typeof m.barPct === "number") {
+        item.append(createThinBar(m.barPct, { tone: m.barTone }));
+      }
+      const details = node("div", "", "context-metric-details");
+      details.append(node("span", m.primary, "context-metric-primary"));
+      if (m.secondary) {
+        details.append(node("small", m.secondary, "context-metric-secondary"));
+      }
+      item.append(details);
       overview.append(item);
     }
   }
@@ -1555,7 +1524,7 @@ export function initializeContextLibraryUI(): void {
     const heading = node("div", "", "context-channel-heading");
     const titleWrap = node("span", "", "context-channel-title-wrap");
     titleWrap.append(channelIcon(channel.channelId), node("h3", channel.name));
-    heading.append(titleWrap, node("span", "", "context-channel-state"));
+    heading.append(titleWrap, createStatusTag("正常", "ok", "context-channel-state"));
 
     const count = node("div", "", "context-capacity-number");
     const current = node("strong", "0", "context-capacity-current");
@@ -1604,40 +1573,52 @@ export function initializeContextLibraryUI(): void {
     return row;
   }
 
+  function resolveScopeAbnormalTag(scope: ScopeSummary): { label: string; tone: StatusTagTone } | null {
+    if (scope.task?.status === "failed") {
+      return { label: scope.longTermPaused ? "综合异常" : "异常", tone: "err" };
+    }
+    if (
+      scope.stateReason === "SYNTHESIZING" ||
+      scope.stateReason === "ORGANIZING" ||
+      scope.stateReason === "QUEUED"
+    ) {
+      return { label: channelReasons[scope.stateReason] ?? scope.stateReason, tone: "active" };
+    }
+    if (scope.stateReason) {
+      return { label: channelReasons[scope.stateReason] ?? scope.stateReason, tone: "warn" };
+    }
+    if (scope.longTermPaused) {
+      return { label: "暂缓长期读取", tone: "warn" };
+    }
+    return null;
+  }
+
   function renderScopeItem(scope: ScopeSummary, channel: ChannelSummary): HTMLElement {
-    const singleGroupSession = scope.mode !== "channel" && scope.conversations.length === 1 ? scope.conversations[0]! : null;
-    const container: HTMLElement = singleGroupSession
-      ? (() => {
-          const btn = node("button", "", "context-scope-row context-session");
-          btn.type = "button";
-          btn.dataset.conversationId = singleGroupSession.id;
-          btn.addEventListener("click", () => openSessionRecords(singleGroupSession, channel));
-          return btn;
-        })()
-      : node("div", "", "context-scope-row");
+    const container = node("div", "", "context-scope-row");
     container.dataset.scopeId = scope.id;
+    const isExpanded = expandedScopes.has(scope.id);
+
+    const toggle = node("button", "", "context-scope-toggle");
+    toggle.type = "button";
+    toggle.setAttribute("aria-expanded", String(isExpanded));
 
     const head = node("span", "", "context-scope-row-head");
-    head.append(node("strong", scope.title));
+    const titleWrap = node("span", "", "context-scope-title-wrap");
+    const chevron = node("span", "›", "context-scope-chevron");
+    chevron.setAttribute("aria-hidden", "true");
+    const titleStrong = node("strong", scope.title);
+    titleStrong.title = scope.title;
+    titleWrap.append(chevron, titleStrong);
 
-    const stateLabel = scope.longTermPaused && scope.task?.status === "failed"
-      ? "综合异常（暂停长期读取）"
-      : scope.stateReason
-        ? channelReasons[scope.stateReason] ?? scope.stateReason
-        : "正常";
-    const stateCls =
-      scope.task?.status === "failed"
-        ? "context-scope-row-state is-error"
-        : scope.stateReason
-          ? "context-scope-row-state is-warn"
-          : "context-scope-row-state";
-    head.append(node("span", stateLabel, stateCls));
-
-    const stats = node("span", "", "context-scope-row-stats");
-    stats.append(
-      node("span", `${scope.shortCount} / ${scope.capacity} 条`),
-      node("span", formatTriggerSummary(scope.trigger, scope.triggerRatio, scope.triggerCount)),
+    const right = node("span", "", "context-scope-right");
+    const abnormal = resolveScopeAbnormalTag(scope);
+    if (abnormal) {
+      right.append(createStatusTag(abnormal.label, abnormal.tone));
+    }
+    right.append(
+      node("span", `${scope.shortCount.toLocaleString()} / ${scope.capacity.toLocaleString()}`, "context-scope-cap"),
     );
+    head.append(titleWrap, right);
 
     const bar = node("span", "", "context-scope-bar");
     bar.setAttribute("aria-hidden", "true");
@@ -1652,17 +1633,51 @@ export function initializeContextLibraryUI(): void {
     triggerMark.title = formatTriggerSummary(scope.trigger, scope.triggerRatio, scope.triggerCount);
     bar.append(fill, triggerMark);
 
-    container.append(head, stats, bar);
+    toggle.append(head, bar);
 
-    if (!singleGroupSession && scope.conversations.length > 0) {
+    const detailWrap = node("div", "", "context-scope-detail");
+    detailWrap.hidden = !isExpanded;
+
+    const detailMeta = node("div", "", "context-scope-detail-meta");
+    detailMeta.append(node("span", formatTriggerSummary(scope.trigger, scope.triggerRatio, scope.triggerCount)));
+    detailMeta.append(node("span", scope.conversations.length ? `${scope.conversations.length} 个会话` : "暂无会话"));
+    if (scope.archived > 0) {
+      detailMeta.append(node("span", `无损归档 ${scope.archived} 条`));
+    }
+    if (scope.longTermPaused) {
+      detailMeta.append(node("span", "综合期暂缓读取长期经历"));
+    }
+    detailWrap.append(detailMeta);
+
+    if (scope.conversations.length > 0) {
       const subList = node("div", "", "context-scope-subsessions");
       for (const conv of scope.conversations) {
         subList.append(buildSessionButton(conv, channel));
       }
-      container.append(subList);
+      detailWrap.append(subList);
     }
 
+    toggle.addEventListener("click", () => {
+      const next = !expandedScopes.has(scope.id);
+      if (next) expandedScopes.add(scope.id);
+      else expandedScopes.delete(scope.id);
+      toggle.setAttribute("aria-expanded", String(next));
+      detailWrap.hidden = !next;
+    });
+
+    container.append(toggle, detailWrap);
     return container;
+  }
+
+  function resolveChannelStateBadge(channel: ChannelSummary): { label: string; tone: StatusTagTone } {
+    if (channel.failed > 0) return { label: "异常", tone: "err" };
+    if (channel.reason === "SYNTHESIZING" || channel.reason === "ORGANIZING" || channel.reason === "QUEUED") {
+      return { label: channelReasons[channel.reason] ?? channel.reason, tone: "active" };
+    }
+    if (channel.reason) {
+      return { label: channelReasons[channel.reason] ?? channel.reason, tone: "warn" };
+    }
+    return { label: "正常", tone: "ok" };
   }
 
   function renderChannels(): void {
@@ -1746,19 +1761,17 @@ export function initializeContextLibraryUI(): void {
       }
 
       headingTitle.textContent = channel.name;
-      stateEl.textContent = channel.reason ? channelReasons[channel.reason] ?? channel.reason : "运行正常";
-      stateEl.className = channel.failed
-        ? "context-channel-state is-error"
-        : channel.reason
-          ? "context-channel-state is-warn"
-          : "context-channel-state";
+      const badge = resolveChannelStateBadge(channel);
+      stateEl.textContent = badge.label;
+      stateEl.className = "sd-tag context-channel-state";
+      stateEl.dataset.tone = badge.tone;
 
       currentEl.textContent = channel.shortCount.toLocaleString();
       maxEl.textContent = channel.capacity.toLocaleString();
 
       const activeNotes: string[] = [];
-      if (channel.subdivided && (channel.scopes?.length ?? 0) > 1) {
-        activeNotes.push(`${channel.scopes!.length} 个域累计容量`);
+      if (channel.subdivided && (channel.scopes?.length ?? 0) > 0) {
+        activeNotes.push(`${channel.scopes!.length} 个上下文域`);
       } else if (!channel.subdivided) {
         activeNotes.push(formatTriggerSummary(channel.trigger, channel.triggerRatio, chTriggerCount));
       }
@@ -1814,27 +1827,34 @@ export function initializeContextLibraryUI(): void {
       item.dataset.channel = channel.channelId;
       item.setAttribute("aria-haspopup", "dialog");
 
-      const top = node("span", "", "context-level-top");
-      top.append(
-        channelIcon(channel.channelId, "context-level-icon"),
-        node("span", channel.name, "context-level-label"),
-        node("span", `${channel.entryCount.toLocaleString()} 条`, "context-level-count"),
-      );
-      item.append(top);
+      const lead = node("span", "", "context-level-lead");
+      const iconBox = node("span", "", "context-level-icon-box");
+      iconBox.append(channelIcon(channel.channelId, "context-level-icon"));
+
+      const copy = node("span", "", "context-level-copy");
+      copy.append(node("span", channel.name, "context-level-label"));
 
       const stats = node("span", "", "context-level-stats");
-      stats.append(node("span", bytes(channel.longBytes), "context-level-volume"));
+      stats.append(node("span", bytes(channel.longBytes)));
       if (channel.longTermPaused) {
-        stats.append(node("span", "综合期暂缓读取", channel.failed ? "context-level-work is-error" : "context-level-work"));
+        stats.append(createStatusTag("综合期暂缓读取", channel.failed ? "err" : "warn"));
       } else if (channel.failed) {
-        stats.append(node("span", "有异常", "context-level-work is-error"));
+        stats.append(createStatusTag("有异常", "err"));
       } else if (channel.processing || channel.queued) {
-        stats.append(node("span", "排队或执行中", "context-level-work"));
+        stats.append(createStatusTag("处理中", "active"));
       } else if (channel.organizeConverged) {
-        stats.append(node("span", "容量偏高", "context-level-work"));
+        stats.append(createStatusTag("容量偏高", "warn"));
       }
-      item.append(stats, node("span", "查看长期上下文 →", "context-level-action"));
+      copy.append(stats);
+      lead.append(iconBox, copy);
 
+      const right = node("span", "", "context-level-right");
+      right.append(
+        node("span", `${channel.entryCount.toLocaleString()} 条`, "context-level-count"),
+        node("span", "→", "context-level-arrow"),
+      );
+
+      item.append(lead, right);
       item.addEventListener("click", () => openChannelLongTerm(channel));
       target.append(item);
     }
@@ -1905,8 +1925,8 @@ export function initializeContextLibraryUI(): void {
 
       const main = node("span", "", "context-job-main");
       const top = node("span", "", "context-job-top");
-      const stageLabel = job.kind === "organize" ? "长期整理任务" : "短期综合任务";
-      top.append(node("span", stageLabel, "context-job-stage"), node("strong", job.scopeTitle));
+      const stageLabel = job.kind === "organize" ? "长期整理" : "短期综合";
+      top.append(createAttrTag(stageLabel), node("strong", job.scopeTitle));
 
       const meta: string[] = [
         job.kind === "organize" ? `输入 ${job.entryCount} 条经历` : `输入 ${job.recordCount} 条记录`,
@@ -1931,8 +1951,19 @@ export function initializeContextLibraryUI(): void {
 
       const stateText =
         job.status === "pending" && job.attempts > 0 ? "等待下次尝试" : statusLabels[job.status] ?? job.status;
-      const stateCls = job.status === "failed" ? "context-job-state is-error" : "context-job-state";
-      row.append(main, node("span", stateText, stateCls));
+      const stateTone: StatusTagTone =
+        job.status === "failed"
+          ? "err"
+          : job.status === "done"
+            ? "ok"
+            : job.status === "cancelled"
+              ? "neutral"
+              : job.status === "pending" && (job.attempts > 0 || backoffActive)
+                ? "warn"
+                : "active";
+      const right = node("span", "", "context-job-right");
+      right.append(createStatusTag(stateText, stateTone));
+      row.append(main, right);
       row.addEventListener("click", () => jobDetails(job));
       jobs.append(row);
     }
@@ -2151,8 +2182,13 @@ export function initializeContextLibraryUI(): void {
     }
   });
 
+  const settingsSubmitBtn = form?.querySelector<HTMLButtonElement>("button[type=submit]") ?? null;
+  const loadModelsBtn = el<HTMLButtonElement>("context-load-models");
+  const resumeServiceBtn = el<HTMLButtonElement>("context-service-resume");
+
   form?.addEventListener("submit", (event) => {
     event.preventDefault();
+    if (savingSettings) return;
     if (
       !modelInput ||
       !streamInput ||
@@ -2211,6 +2247,8 @@ export function initializeContextLibraryUI(): void {
     }
     const gMode: "ratio" | "count" = triggerModeInput?.value === "count" ? "count" : "ratio";
     const gVal = triggerRatioInput ? num(triggerRatioInput) : (data?.settings.trigger?.value ?? data?.settings.triggerRatio ?? 80);
+    savingSettings = true;
+    if (settingsSubmitBtn) settingsSubmitBtn.disabled = true;
     void request("/api/v1/context/settings", "PUT", {
       modelId: modelInput.value,
       stream: streamInput.checked,
@@ -2249,17 +2287,28 @@ export function initializeContextLibraryUI(): void {
           ? err.message
           : "无法保存设置，请检查各项数值范围。";
         target?.show(msg, "error");
+      })
+      .finally(() => {
+        savingSettings = false;
+        if (settingsSubmitBtn) settingsSubmitBtn.disabled = false;
       });
   });
 
-  el("context-load-models")?.addEventListener("click", () => {
+  loadModelsBtn?.addEventListener("click", () => {
+    if (loadingModels) return;
+    loadingModels = true;
+    loadModelsBtn.disabled = true;
     const target = settingsNotice?.capture();
     void request<{ models: string[] }>("/api/v1/model/list", "POST", {})
       .then((res) => {
         el("context-model-list")?.replaceChildren(...res.models.map((id) => new Option(id, id)));
         target?.show(`已读取 ${res.models.length} 个可用模型。`, "ok");
       })
-      .catch(() => target?.show("无法读取模型列表，可直接输入模型名称。", "error"));
+      .catch(() => target?.show("无法读取模型列表，可直接输入模型名称。", "error"))
+      .finally(() => {
+        loadingModels = false;
+        loadModelsBtn.disabled = false;
+      });
   });
 
   document.querySelectorAll<HTMLButtonElement>("[data-context-open]").forEach((btn) =>
@@ -2289,13 +2338,20 @@ export function initializeContextLibraryUI(): void {
     renderJobs();
   });
 
-  el("context-service-resume")?.addEventListener("click", () => {
+  resumeServiceBtn?.addEventListener("click", () => {
+    if (resumingService) return;
+    resumingService = true;
+    resumeServiceBtn.disabled = true;
     void request("/api/v1/context/service/resume", "POST")
       .then(async () => {
         await refresh();
         tell("已恢复上下文服务。", "ok");
       })
-      .catch(() => tell("无法恢复上下文服务。", "error"));
+      .catch(() => tell("无法恢复上下文服务。", "error"))
+      .finally(() => {
+        resumingService = false;
+        resumeServiceBtn.disabled = false;
+      });
   });
 
   const onRoute = () => {

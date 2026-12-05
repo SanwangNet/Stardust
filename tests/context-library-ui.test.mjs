@@ -122,6 +122,9 @@ function documentFixture() {
     }
     matches(selector) {
       if (selector === "dialog[open]") return this.tagName === "DIALOG" && this.open;
+      if (selector === "button[type=submit]" || selector === 'button[type="submit"]') {
+        return this.tagName === "BUTTON" && this.getAttribute("type") === "submit";
+      }
       if (selector === "[data-context-open]") return this.dataset.contextOpen !== undefined;
       if (selector === "[data-context-close]") return this.dataset.contextClose !== undefined;
       if (selector === "input[data-channel-capacity]") {
@@ -452,19 +455,36 @@ test("restored global context UI shares channel capacity for QQ and Web, keeps c
   const qqCard = channelsEl.children[0];
   const webCard = channelsEl.children[1];
 
-  // 3. QQ displays its 4 scopes (Default private scope + 3 Group scopes, cumulative capacity 4 * 50 = 200), Web displays single 50 capacity; progress bars have trigger markers
+  // 3. QQ displays its 4 compact scopes (collapsed by default, no redundant "正常" on normal scope rows), while single-scope Web has no redundant default-scope container
+  assert.equal(fixture.document.querySelectorAll("[data-context-open]").length, 1, "no duplicate settings button outside header");
+  const overviewEl = fixture.ids.get("global-overview");
+  assert.match(overviewEl.textContent, /总预算.*全局 XML/);
+  assert.ok(overviewEl.querySelectorAll(".sd-thin-bar").length >= 1, "agent context metric renders thin budget bar");
+
   assert.equal(qqCard.querySelector(".context-capacity-current").textContent, "3");
   assert.equal(qqCard.querySelector(".context-capacity-max").textContent, "200");
   assert.equal(webCard.querySelector(".context-capacity-current").textContent, "2");
   assert.equal(webCard.querySelector(".context-capacity-max").textContent, "50");
 
-  assert.equal(qqCard.querySelectorAll(".context-scope-row").length, 4);
+  const qqScopeRows = qqCard.querySelectorAll(".context-scope-row");
+  assert.equal(qqScopeRows.length, 4);
+  assert.equal(webCard.querySelectorAll(".context-scope-row").length, 0, "single-scope Web must not render a redundant scope container");
   assert.ok(qqCard.querySelectorAll(".context-geo-trigger").length >= 5);
   assert.ok(webCard.querySelectorAll(".context-geo-trigger").length >= 1);
+  assert.match(webCard.querySelector(".context-channel-notes").textContent, /触发 40 条 · 80%/);
+  assert.match(qqCard.querySelector(".context-channel-notes").textContent, /4 个上下文域/);
+
+  // Normal scope rows must NOT repeat "正常" (only the channel card header has [正常])
+  for (const row of qqScopeRows) {
+    const head = row.querySelector(".context-scope-row-head");
+    assert.doesNotMatch(head.textContent, /正常/);
+    assert.equal(row.querySelector(".context-scope-toggle").getAttribute("aria-expanded"), "false");
+    assert.equal(row.querySelector(".context-scope-detail").hidden, true);
+  }
+
   assert.match(qqCard.textContent, /默认域（私聊）/);
   assert.match(qqCard.textContent, /星尘研发群/);
   assert.match(qqCard.textContent, /测试协作群/);
-  assert.match(qqCard.textContent, /小林/);
   assert.match(qqCard.textContent, /群聊 · [0-9a-f]{8}/);
   assert.doesNotMatch(qqCard.textContent, /group-a-secret|group-b-secret|c2c-secret|unnamed-group-secret|bot-secret/);
   assert.equal(findButton(qqCard, "开始整理"), null);
@@ -472,9 +492,38 @@ test("restored global context UI shares channel capacity for QQ and Web, keeps c
   assert.equal(findButton(webCard, "开始整理"), null);
   assert.equal(findButton(webCard, "渠道设置"), null);
 
-  // 4. Clicking a session row opens the Context Records reader dialog directly
+  // 3b. Expanding a scope reveals trigger condition & subordinate sessions, survives refresh, opens session reader, and collapses cleanly
+  const privScopeRow = qqScopeRows.find((r) => r.textContent.includes("默认域（私聊）"));
+  assert.ok(privScopeRow);
+  const privToggle = privScopeRow.querySelector(".context-scope-toggle");
+  privToggle.fire("click");
+  assert.equal(privToggle.getAttribute("aria-expanded"), "true");
+  assert.equal(privScopeRow.querySelector(".context-scope-detail").hidden, false);
+  assert.match(privScopeRow.querySelector(".context-scope-detail").textContent, /触发 40 条 · 80%/);
+  assert.match(privScopeRow.querySelector(".context-scope-detail").textContent, /小林/);
+
+  // Refresh preserves expanded scope state
+  fixture.refreshBtn.fire("click");
+  await sleep(40);
+  const refreshedPrivRow = qqCard.querySelectorAll(".context-scope-row").find((r) => r.textContent.includes("默认域（私聊）"));
+  assert.equal(refreshedPrivRow.querySelector(".context-scope-toggle").getAttribute("aria-expanded"), "true");
+  assert.equal(refreshedPrivRow.querySelector(".context-scope-detail").hidden, false);
+
+  // Clicking subordinate session inside expanded scope opens session reader modal
   const detail = fixture.ids.get("context-detail-dialog");
   const detailBody = fixture.ids.get("context-detail-content");
+  const xiaolinBtn = refreshedPrivRow.querySelectorAll(".context-session").find((r) => r.textContent.includes("小林"));
+  assert.ok(xiaolinBtn);
+  xiaolinBtn.fire("click");
+  await until(() => detail.open && detailBody.textContent.includes("私聊进度确认"));
+  detail.close();
+
+  // Collapsing the scope hides detail panel again
+  refreshedPrivRow.querySelector(".context-scope-toggle").fire("click");
+  assert.equal(refreshedPrivRow.querySelector(".context-scope-toggle").getAttribute("aria-expanded"), "false");
+  assert.equal(refreshedPrivRow.querySelector(".context-scope-detail").hidden, true);
+
+  // 4. Clicking a Web session row opens the Context Records reader dialog directly
   const webARow = webCard.querySelectorAll(".context-session").find((r) => r.textContent.includes("架构讨论"));
   assert.ok(webARow);
   webARow.fire("click");

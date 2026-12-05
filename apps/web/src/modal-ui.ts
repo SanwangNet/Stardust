@@ -253,3 +253,137 @@ export function modalNotice(dialog: HTMLDialogElement, region: HTMLElement) {
     },
   };
 }
+
+export type StatusTagTone = "ok" | "active" | "warn" | "err" | "neutral";
+
+export function createStatusTag(label: string, tone: StatusTagTone = "neutral", extraClass = ""): HTMLSpanElement {
+  const span = document.createElement("span");
+  span.className = extraClass ? `sd-tag ${extraClass}` : "sd-tag";
+  span.dataset.tone = tone;
+  span.textContent = label;
+  return span;
+}
+
+export function createAttrTag(label: string, extraClass = ""): HTMLSpanElement {
+  const span = document.createElement("span");
+  span.className = extraClass ? `sd-attr-tag ${extraClass}` : "sd-attr-tag";
+  span.textContent = label;
+  span.title = label;
+  return span;
+}
+
+export function createThinBar(
+  ratioPct: number,
+  options: { tone?: "accent" | "ok" | "warn" | "err"; extraClass?: string } = {},
+): HTMLSpanElement {
+  const track = document.createElement("span");
+  track.className = options.extraClass ? `sd-thin-bar ${options.extraClass}` : "sd-thin-bar";
+  track.setAttribute("aria-hidden", "true");
+  if (options.tone) track.dataset.tone = options.tone;
+  const fill = document.createElement("span");
+  fill.className = "sd-thin-bar-fill";
+  const clamped = Number.isFinite(ratioPct) ? Math.max(0, Math.min(100, ratioPct)) : 0;
+  fill.style.width = `${clamped}%`;
+  if (clamped === 0) fill.style.opacity = "0";
+  track.append(fill);
+  return track;
+}
+
+export function copyPlainText(text: string, triggerBtn: HTMLButtonElement): void {
+  const restore = (label: string) => {
+    triggerBtn.textContent = label;
+    setTimeout(() => {
+      triggerBtn.textContent = "复制";
+    }, 1600);
+  };
+  if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+    void navigator.clipboard.writeText(text).then(
+      () => restore("已复制"),
+      () => restore("复制失败"),
+    );
+    return;
+  }
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body?.append(ta);
+    ta.select?.();
+    const ok = typeof document.execCommand === "function" ? document.execCommand("copy") : false;
+    ta.remove();
+    restore(ok ? "已复制" : "复制失败");
+  } catch {
+    restore("复制失败");
+  }
+}
+
+export function createCollapsiblePayload(
+  title: string,
+  payload: string | null | undefined,
+  options: {
+    payloadsLoaded?: boolean;
+    hasRecorded?: boolean;
+    missingText?: string;
+    clipped?: boolean;
+    clippedNote?: string;
+  } = {},
+): HTMLElement {
+  const {
+    payloadsLoaded = true,
+    hasRecorded = payload !== null && payload !== undefined,
+    missingText = "本次执行未记录内容",
+    clipped = false,
+    clippedNote = "诊断正文超出单次持久化上限（64 KB），以上为安全截断后的前段内容。",
+  } = options;
+
+  const disclosure = document.createElement("details");
+  disclosure.className = "context-attempt-disclosure";
+  const summary = document.createElement("summary");
+  summary.textContent = title;
+  disclosure.append(summary);
+
+  const body = document.createElement("div");
+  body.className = "context-attempt-payload";
+
+  const makeNote = (txt: string) => {
+    const p = document.createElement("p");
+    p.className = "context-note";
+    p.textContent = txt;
+    return p;
+  };
+
+  if (!payloadsLoaded && hasRecorded && payload === undefined) {
+    body.append(makeNote("正在读取诊断内容…"));
+  } else if (payload === null || payload === undefined) {
+    body.append(makeNote(missingText));
+  } else {
+    const bar = document.createElement("div");
+    bar.className = "context-attempt-payload-bar";
+    const byteLen = new TextEncoder().encode(payload).byteLength;
+    const meta = document.createElement("span");
+    meta.className = "context-note";
+    meta.textContent = payload.length === 0 ? "空字符串（0 B）" : `纯文本 · ${byteLen.toLocaleString()} B`;
+    bar.append(meta);
+
+    const copyBtn = document.createElement("button");
+    copyBtn.type = "button";
+    copyBtn.className = "setup-secondary context-copy-btn";
+    copyBtn.textContent = "复制";
+    copyBtn.addEventListener("click", () => copyPlainText(payload, copyBtn));
+    bar.append(copyBtn);
+    body.append(bar);
+
+    const pre = document.createElement("pre");
+    pre.className = "context-attempt-pre";
+    pre.textContent = payload.length === 0 ? "（模型返回了空字符串：0 B）" : payload;
+    body.append(pre);
+
+    if (clipped) {
+      body.append(makeNote(clippedNote));
+    }
+  }
+
+  disclosure.append(body);
+  return disclosure;
+}

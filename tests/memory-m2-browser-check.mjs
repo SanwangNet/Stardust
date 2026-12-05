@@ -127,7 +127,13 @@ try {
   await until(() => contains("#embedding-config-status", "已保存"), "Embedding 授权保存失败");
   assert.equal(model.getEmbeddingProfile().modelId, "synthetic-m2");
   await navigate("/model/memory");
-  await until(() => contains("#memory-index-status", "覆盖 2/2"), "索引状态未显示两个合成记忆");
+  await until(
+    async () =>
+      (await contains("#memory-index-badge", "就绪")) &&
+      (await evaluate('document.querySelector("#memory-index-indexed")?.textContent === "2"')) &&
+      (await evaluate('document.querySelector("#memory-index-total")?.textContent === "2"')),
+    "索引状态未显示两个合成记忆",
+  );
   assert.equal(requests.length, 2);
   assert.equal(requests[1].length, 2, "后台使用单批建立索引");
 

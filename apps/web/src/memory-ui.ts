@@ -1,4 +1,14 @@
-import { closeModal, inlineNotice, modalNotice, openModal } from "./modal-ui.js";
+import {
+  closeModal,
+  createAttrTag,
+  createCollapsiblePayload,
+  createStatusTag,
+  createThinBar,
+  inlineNotice,
+  modalNotice,
+  openModal,
+  type StatusTagTone,
+} from "./modal-ui.js";
 import { classifyModelName, isCompactModel } from "./model-classification.js";
 
 type MemorySettings = {
@@ -93,9 +103,13 @@ type RetrievalTest = {
     embeddingDiagnostic?: EmbeddingDiagnostic | null;
   };
   candidates: Array<{
-    id: string; version: number; content: string;
+    id: string;
+    version: number;
+    content: string;
     reasons: ("person" | "semantic" | "text" | "full" | "fallback")[];
-    similarity: number | null; rank: number; result: "selected" | "budget" | "limit" | "duplicate";
+    similarity: number | null;
+    rank: number;
+    result: "selected" | "budget" | "limit" | "duplicate";
   }>;
 };
 
@@ -260,6 +274,12 @@ const fmtTime = (value: string | null | undefined) =>
   typeof value === "string" && Number.isFinite(Date.parse(value))
     ? new Date(value).toLocaleString("zh-CN", { hour12: false })
     : "尚未执行";
+const fmtShortTime = (value: string | null | undefined) => {
+  if (typeof value !== "string" || !Number.isFinite(Date.parse(value))) return "尚未执行";
+  const d = new Date(value);
+  const pad = (v: number) => String(v).padStart(2, "0");
+  return `${pad(d.getMonth() + 1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+};
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, text = "", className = ""): HTMLElementTagNameMap[K] {
   const node = document.createElement(tag);
@@ -295,6 +315,19 @@ function statusLabel(status: string): string {
   }
 }
 
+function entryStatusTone(status: MemoryEntry["status"]): StatusTagTone {
+  if (status === "active") return "ok";
+  if (status === "invalid") return "warn";
+  return "neutral";
+}
+
+function cycleStatusTone(status: string): StatusTagTone {
+  if (status === "failed") return "err";
+  if (status === "processing" || status === "pending") return "active";
+  if (status === "done") return "ok";
+  return "neutral";
+}
+
 function triggerLabel(kind: string): string {
   if (kind === "manual") return "手动整理";
   if (kind === "catchup") return "离线补执行";
@@ -318,6 +351,54 @@ function providerLabel(providerId: string | null | undefined): string {
   if (providerId === "shared" || providerId === "primary") return `复用对话模型服务 (${providerId})`;
   if (providerId === "custom") return "自定义兼容服务 (custom)";
   return providerId?.trim() ? providerId : "未记录";
+}
+
+function intervalLabel(hours: number): string {
+  if (hours === 24) return "每天一次";
+  if (hours === 72) return "每三天一次";
+  if (hours === 168) return "每周一次";
+  return `每 ${hours} 小时`;
+}
+
+function shortFailureLabel(category: string | null | undefined): string {
+  if (!category) return "运行异常";
+  switch (category) {
+    case "AUTH_FAILED":
+      return "鉴权失败";
+    case "UPSTREAM_FORBIDDEN":
+      return "访问受限";
+    case "RATE_LIMITED":
+      return "服务商限流";
+    case "MODEL_NOT_FOUND":
+      return "模型不存在";
+    case "UPSTREAM_BAD_REQUEST":
+      return "请求参数被拒";
+    case "UPSTREAM_PAYLOAD_TOO_LARGE":
+      return "请求超出上限";
+    case "UPSTREAM_UNAVAILABLE":
+      return "上游服务不可用";
+    case "UPSTREAM_ERROR":
+    case "UPSTREAM_HTTP_ERROR":
+      return "上游服务错误";
+    case "TIMEOUT":
+    case "REFLECTION_TIMEOUT":
+      return "请求超时";
+    case "NETWORK_ERROR":
+    case "DNS_ERROR":
+    case "TLS_ERROR":
+    case "CONNECTION_REFUSED":
+    case "CONNECTION_INTERRUPTED":
+    case "CONNECTION_FAILED":
+      return "网络连接异常";
+    case "STREAM_INCOMPLETE":
+      return "流式响应中断";
+    case "INVALID_MEMORY_PLAN":
+      return "协议校验未通过";
+    case "EMBEDDING_DIMENSION_MISMATCH":
+      return "向量维度不匹配";
+    default:
+      return category;
+  }
 }
 
 function failureCategoryLabel(category: string | null | undefined): string {
@@ -497,10 +578,33 @@ function renderEmbeddingDiagnosticCard(diag: EmbeddingDiagnostic): HTMLElement {
     el("p", `Provider 错误信息：${diag.providerMessage ?? "服务商未返回可读错误说明（或因包含敏感上下文已脱敏省略）"}`),
     el(
       "p",
-      `重试次数：已尝试 ${fmtNum(diag.attempts)} 次 · 下次重试时间：${diag.retryAt ? fmtTime(diag.retryAt) : diag.stage === "realtime_search" ? "实时检索不自动后台重试" : "已达单条自动重试上限，保存修复后的配置或点击“重建语义索引”可立即恢复"}`,
+      `请求次数 / 重试次数：已尝试 ${fmtNum(diag.attempts)} 次 · 下次重试时间：${diag.retryAt ? fmtTime(diag.retryAt) : diag.stage === "realtime_search" ? "实时检索不自动后台重试" : "已达单条自动重试上限，保存修复后的配置或点击“重建语义索引”可立即恢复"}`,
     ),
   );
   return box;
+}
+
+function appendKvRow(list: HTMLElement, key: string, value: string, options: { mono?: boolean; title?: string } = {}): void {
+  const row = el("div", "", "sd-kv-row");
+  const dt = el("dt", key);
+  const dd = el("dd", value, options.mono ? "is-mono" : "");
+  if (options.title) dd.title = options.title;
+  row.append(dt, dd);
+  list.append(row);
+}
+
+function hasIndexAnomaly(index: IndexStatus): boolean {
+  const av = index.availability;
+  if (av && ["database_error", "index_build_failed", "dimension_mismatch", "config_mismatch", "degraded_available"].includes(av.code)) {
+    return true;
+  }
+  return Boolean(
+    index.state === "degraded" ||
+      index.failed > 0 ||
+      index.lastError ||
+      index.lastDiagnostic ||
+      index.lastSearchDiagnostic,
+  );
 }
 
 export function initializeMemoryUI(): void {
@@ -511,10 +615,25 @@ export function initializeMemoryUI(): void {
   const banner = document.getElementById("memory-service-banner")!;
   const bannerTitle = document.getElementById("memory-banner-title")!;
   const bannerDesc = document.getElementById("memory-banner-desc")!;
-  const bannerResume = document.getElementById("memory-service-resume") as HTMLButtonElement;
   const runtimeOverview = document.getElementById("memory-runtime-overview")!;
+
+  const indexBadge = document.getElementById("memory-index-badge")!;
+  const indexIndexed = document.getElementById("memory-index-indexed")!;
+  const indexTotal = document.getElementById("memory-index-total")!;
+  const indexCaption = document.getElementById("memory-index-caption")!;
+  const indexBar = document.getElementById("memory-index-bar")!;
+  const indexBarFill = document.getElementById("memory-index-bar-fill")!;
   const indexStatus = document.getElementById("memory-index-status")!;
-  const indexDiagnostics = document.getElementById("memory-index-diagnostics");
+  const indexSpecs = document.getElementById("memory-index-specs")!;
+  const indexDetailBtn = document.getElementById("memory-index-detail-btn") as HTMLButtonElement | null;
+
+  const reflectionBadge = document.getElementById("memory-reflection-badge")!;
+  const reflectionPending = document.getElementById("memory-reflection-pending")!;
+  const reflectionStatus = document.getElementById("memory-reflection-status")!;
+  const reflectionSpecs = document.getElementById("memory-reflection-specs")!;
+  const reflectionDiagBtn = document.getElementById("memory-reflection-diag-btn") as HTMLButtonElement | null;
+  const resumeBtn = document.getElementById("memory-service-resume") as HTMLButtonElement;
+
   const rebuildIndex = document.getElementById("memory-rebuild-index") as HTMLButtonElement;
   const retrieval = document.getElementById("memory-retrieval-dialog") as HTMLDialogElement;
   const retrievalForm = document.getElementById("memory-retrieval-form") as HTMLFormElement;
@@ -528,6 +647,8 @@ export function initializeMemoryUI(): void {
   const retrievalPersonPrevious = document.getElementById("memory-retrieval-person-previous") as HTMLButtonElement;
   const retrievalPersonNext = document.getElementById("memory-retrieval-person-next") as HTMLButtonElement;
   const retrievalPersonStatus = document.getElementById("memory-retrieval-person-status")!;
+
+  const overviewHeadRight = document.getElementById("memory-overview-head-right");
   const overviewBox = document.getElementById("memory-overview-content")!;
   const overviewUpdated = document.getElementById("memory-overview-updated")!;
   const entriesList = document.getElementById("memory-entries-list")!;
@@ -539,6 +660,7 @@ export function initializeMemoryUI(): void {
 
   const settingsDialog = document.getElementById("memory-settings-dialog") as HTMLDialogElement;
   const settingsForm = document.getElementById("memory-settings-form") as HTMLFormElement;
+  const settingsSubmitBtn = settingsForm.querySelector<HTMLButtonElement>("button[type=submit]");
   const settingsNote = document.getElementById("memory-configured-note")!;
   const settingsFeedback = modalNotice(settingsDialog, settingsDialog.querySelector<HTMLElement>(".context-dialog-feedback")!);
   const intervalPreset = document.getElementById("memory-interval-preset") as HTMLSelectElement;
@@ -552,32 +674,14 @@ export function initializeMemoryUI(): void {
   const detailTitle = document.getElementById("memory-detail-title")!;
   const detailSubtitle = document.getElementById("memory-detail-subtitle")!;
   const detailFeedback = modalNotice(detailDialog, detailDialog.querySelector<HTMLElement>(".context-dialog-feedback")!);
-  const pageFeedback = inlineNotice(feedback);
-  let detailGeneration = 0;
-
-  function beginDetail(title: string, message: string, generation?: number) {
-    if (generation === undefined) {
-      generation = ++detailGeneration;
-      openModal(detailDialog, { onClose: () => { detailGeneration++; } });
-      detailTitle.textContent = title;
-      detailSubtitle.hidden = true;
-      detailFeedback.reset();
-      detailFeedback.show(message);
-      detailContent.replaceChildren();
-    }
-    const notice = detailFeedback.capture();
-    const active = () => notice.active() && generation === detailGeneration;
-    return {
-      generation,
-      active,
-      show: (...args: Parameters<typeof notice.show>) => { if (active()) notice.show(...args); },
-    };
-  }
   const detailContent = document.getElementById("memory-detail-content")!;
+  const pageFeedback = inlineNotice(feedback);
 
   const reflectNowBtn = document.getElementById("memory-reflect-now") as HTMLButtonElement | null;
   const refreshBtn = document.getElementById("memory-refresh") as HTMLButtonElement | null;
 
+  let detailGeneration = 0;
+  let activeDetailKind: "entry" | "cycle" | "index" | "reflection" | null = null;
   let currentData: MemoryOverviewPayload | null = null;
   let currentFilter: "active" | "inactive" | "all" = "active";
   let showCompletedCycles = false;
@@ -585,6 +689,13 @@ export function initializeMemoryUI(): void {
   let indexTimer: number | undefined;
   let indexEnabled = !rebuildIndex.disabled;
   let rebuildingIndex = false;
+  let savingSettings = false;
+  let loadingModels = false;
+  let resumingService = false;
+  let reflectingNow = false;
+  const expandedEntryIds = new Set<string>();
+  const auxiliaryRebuildBtns = new Set<HTMLButtonElement>();
+
   let retrievalRequest: AbortController | undefined;
   let retrievalPeopleRequest: AbortController | undefined;
   let retrievalPeopleToken = "";
@@ -593,6 +704,39 @@ export function initializeMemoryUI(): void {
   let retrievalPeopleHasMore = false;
   const retrievalPeoplePageSize = 20;
   let loading = false;
+
+  function beginDetail(
+    title: string,
+    message: string,
+    kind: "entry" | "cycle" | "index" | "reflection",
+    generation?: number,
+  ) {
+    if (generation === undefined) {
+      generation = ++detailGeneration;
+      activeDetailKind = kind;
+      openModal(detailDialog, {
+        onClose: () => {
+          detailGeneration++;
+          activeDetailKind = null;
+          auxiliaryRebuildBtns.clear();
+        },
+      });
+      detailTitle.textContent = title;
+      detailSubtitle.hidden = true;
+      detailFeedback.reset();
+      if (message) detailFeedback.show(message);
+      detailContent.replaceChildren();
+    }
+    const notice = detailFeedback.capture();
+    const active = () => notice.active() && generation === detailGeneration;
+    return {
+      generation,
+      active,
+      show: (...args: Parameters<typeof notice.show>) => {
+        if (active()) notice.show(...args);
+      },
+    };
+  }
 
   async function api<T>(path: string, method = "GET", body?: unknown, signal?: AbortSignal): Promise<T> {
     const res = await fetch(path, {
@@ -609,6 +753,17 @@ export function initializeMemoryUI(): void {
     return data;
   }
 
+  function syncActionButtons(): void {
+    rebuildIndex.disabled = rebuildingIndex || !indexEnabled;
+    for (const btn of auxiliaryRebuildBtns) {
+      btn.disabled = rebuildingIndex || !indexEnabled;
+    }
+    resumeBtn.disabled = resumingService;
+    if (reflectNowBtn) reflectNowBtn.disabled = reflectingNow;
+    if (settingsSubmitBtn) settingsSubmitBtn.disabled = savingSettings;
+    loadModelsBtn.disabled = loadingModels;
+  }
+
   function syncRetrievalControls(): void {
     const busy = Boolean(retrievalRequest || retrievalPeopleRequest);
     retrievalSubmit.disabled = busy;
@@ -621,7 +776,7 @@ export function initializeMemoryUI(): void {
 
   async function loadRetrievalPeople(search: string, offset: number): Promise<void> {
     if (!retrieval.open || retrievalPeopleRequest || retrievalRequest) return;
-    const controller = retrievalPeopleRequest = new AbortController();
+    const controller = (retrievalPeopleRequest = new AbortController());
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]);
     syncRetrievalControls();
     retrievalPersonStatus.textContent = "正在读取人物目录…";
@@ -631,26 +786,40 @@ export function initializeMemoryUI(): void {
         signal.throwIfAborted();
         retrievalPeopleToken = session.token;
       }
-      const params = new URLSearchParams({ q: search, limit: String(retrievalPeoplePageSize), offset: String(offset), state: "active" });
+      const params = new URLSearchParams({
+        q: search,
+        limit: String(retrievalPeoplePageSize),
+        offset: String(offset),
+        state: "active",
+      });
       const response = await fetch(`/api/v1/people?${params}`, {
-        cache: "no-store", signal, headers: { "X-Stardust-Control-Token": retrievalPeopleToken },
+        cache: "no-store",
+        signal,
+        headers: { "X-Stardust-Control-Token": retrievalPeopleToken },
       });
       signal.throwIfAborted();
       if (response.status === 403) retrievalPeopleToken = "";
       if (!response.ok) throw new Error("PEOPLE_UNAVAILABLE");
-      const page = await response.json() as RetrievalPeoplePage;
+      const page = (await response.json()) as RetrievalPeoplePage;
       signal.throwIfAborted();
       if (!retrieval.open) return;
       const selected = retrievalPerson.selectedOptions[0];
-      const options = page.items.map(person => new Option(`${person.displayName || "未命名人物"} · ${person.id.slice(0, 8)}`, person.id));
-      if (selected?.value && !page.items.some(person => person.id === selected.value)) options.unshift(new Option(selected.text, selected.value));
+      const options = page.items.map(
+        person => new Option(`${person.displayName || "未命名人物"} · ${person.id.slice(0, 8)}`, person.id),
+      );
+      if (selected?.value && !page.items.some(person => person.id === selected.value)) {
+        options.unshift(new Option(selected.text, selected.value));
+      }
       retrievalPerson.replaceChildren(new Option("不指定", ""), ...options);
       retrievalPerson.value = selected?.value ?? "";
       retrievalPeopleSearch = search;
       retrievalPeopleOffset = page.offset;
       retrievalPeopleHasMore = page.hasMore;
-      retrievalPersonStatus.textContent = page.items.length ? `第 ${fmtNum(page.offset / retrievalPeoplePageSize + 1)} 页`
-        : search ? "没有符合搜索条件的人物。" : "此页没有可选人物。";
+      retrievalPersonStatus.textContent = page.items.length
+        ? `第 ${fmtNum(page.offset / retrievalPeoplePageSize + 1)} 页`
+        : search
+          ? "没有符合搜索条件的人物。"
+          : "此页没有可选人物。";
     } catch {
       if (!controller.signal.aborted && retrieval.open) retrievalPersonStatus.textContent = "无法读取人物目录，请重试。";
     } finally {
@@ -690,7 +859,7 @@ export function initializeMemoryUI(): void {
   function populateSettingsForm(data: MemoryOverviewPayload): void {
     const s = data.settings;
     settingsNote.textContent = data.configured
-      ? `当前反思模型：${s.modelId} · 默认周期每 ${s.intervalHours} 小时`
+      ? `当前反思模型：${s.modelId} · 默认周期${intervalLabel(s.intervalHours)}`
       : "尚未配置记忆反思模型，自动与手动反思处于暂停状态。";
     (document.getElementById("memory-auto-reflect") as HTMLInputElement).checked = s.autoReflect;
     syncIntervalControls(s.intervalHours);
@@ -704,96 +873,246 @@ export function initializeMemoryUI(): void {
     (document.getElementById("memory-candidate-limit") as HTMLInputElement).value = String(s.candidateLimit);
     (document.getElementById("memory-minimum-similarity") as HTMLInputElement).value = String(s.minimumSimilarity);
     (document.getElementById("memory-query-budget") as HTMLInputElement).value = String(s.queryBudgetBytes);
-    (document.getElementById("memory-reflection-candidates") as HTMLInputElement).value = String(s.reflectionCandidateBudgetBytes);
+    (document.getElementById("memory-reflection-candidates") as HTMLInputElement).value = String(
+      s.reflectionCandidateBudgetBytes,
+    );
   }
 
   function renderBanner(data: MemoryOverviewPayload): void {
     const svc = data.runtime.service;
-    bannerResume.hidden = true;
+    const indexErr = data.index.enabled && hasIndexAnomaly(data.index);
+
+    if (svc.state !== "idle" && indexErr) {
+      banner.hidden = false;
+      banner.dataset.tone = "error";
+      bannerTitle.textContent = "记忆反思与语义索引存在运行异常";
+      bannerDesc.textContent = "请在下方运行状态模块查看错误摘要、详细诊断或恢复服务。";
+      return;
+    }
     if (svc.state !== "idle") {
       banner.hidden = false;
-      banner.dataset.tone = svc.state === "auth_failed" || svc.state === "config_error" ? "error" : "warn";
-      bannerTitle.textContent = "记忆反思服务退避中";
-      bannerDesc.textContent = [
-        `最近异常类别：${failureCategoryLabel(svc.category)}`,
-        svc.failures > 0 ? `连续失败 ${fmtNum(svc.failures)} 次` : null,
-        svc.retryAt ? `预计重试：${fmtTime(svc.retryAt)}` : "请检查反思任务诊断或模型配置后恢复服务",
-      ]
-        .filter(Boolean)
-        .join(" · ");
-      bannerResume.hidden = false;
+      const hardStop = svc.state === "auth_failed" || svc.state === "config_error" || !svc.retryAt;
+      banner.dataset.tone = hardStop ? "error" : "warn";
+      bannerTitle.textContent = hardStop ? "记忆反思服务已暂停" : "记忆反思服务处于退避等待";
+      bannerDesc.textContent = "请在下方“记忆反思”模块查看异常摘要、任务诊断或恢复服务。";
       return;
     }
     if (!data.configured) {
       banner.hidden = false;
       banner.dataset.tone = "warn";
       bannerTitle.textContent = "尚未配置记忆反思模型";
-      bannerDesc.textContent = "请在顶部“记忆设置”中选择反思模型（可复用上下文压缩模型），启用每三天一次的定期反思或手动整理。";
+      bannerDesc.textContent = "可在右上角“记忆设置”中指定反思模型，以启用定期反思或手动整理。";
+      return;
+    }
+    if (indexErr) {
+      banner.hidden = false;
+      banner.dataset.tone = data.index.availability?.searchable === false ? "error" : "warn";
+      bannerTitle.textContent = "语义索引存在运行异常";
+      bannerDesc.textContent = "系统已自动降级为人物关联与文字检索，可在下方“语义索引”模块打开索引详情排查。";
       return;
     }
     banner.hidden = true;
+    bannerTitle.textContent = "";
+    bannerDesc.textContent = "";
   }
 
   function renderRuntimeOverview(data: MemoryOverviewPayload): void {
     const rt = data.runtime;
     const ls = data.loadStatus;
-    const intervalText =
-      data.settings.intervalHours === 24
-        ? "每天一次"
-        : data.settings.intervalHours === 72
-          ? "每三天一次"
-          : `每 ${data.settings.intervalHours} 小时`;
 
-    const loadNote =
+    const loadPrimary = `加载预算 ${fmtBytes(ls.budgetBytes)} · ${ls.pressureRatio}%`;
+    const loadSecondary =
       ls.state === "retrieved"
-        ? `超出预算 ${fmtBytes(ls.budgetBytes)} · 按相关性检索`
+        ? "相关性检索加载（预算非存储上限）"
         : ls.state === "loaded"
-          ? `预算 ${fmtBytes(ls.budgetBytes)} · 可全量加载（${ls.pressureRatio}%）`
-          : `加载预算 ${fmtBytes(ls.budgetBytes)} · 当前无有效记忆`;
+          ? "全量加载"
+          : "当前无有效记忆";
 
-    const nextText = !data.settings.autoReflect
-      ? "自动整理已关闭"
-      : rt.nextReflectionAt
-        ? `下次计划：${fmtTime(rt.nextReflectionAt)}`
-        : "等待计划初始化";
-
-    const metrics: Array<{ label: string; value: string; sub: string; warn?: boolean }> = [
+    const metrics: Array<{
+      label: string;
+      value: string;
+      primary: string;
+      secondary?: string;
+      barPct?: number;
+    }> = [
       {
         label: "有效记忆",
         value: fmtNum(rt.activeEntryCount),
-        sub: `待反思原始消息 ${fmtNum(rt.pendingMessageCount)} 条 · 游标 #${fmtNum(rt.lastProcessedSequence)}`,
+        primary: rt.activeEntryCount > 0 ? "当前有效长期认知" : "暂无有效记忆",
       },
       {
         label: "关联人物",
         value: fmtNum(rt.linkedPersonCount),
-        sub: `有效人物印象 ${fmtNum(rt.activeImpressionCount)} 份`,
+        primary: rt.linkedPersonCount > 0 ? "已建立人物关联" : "暂无关联人物",
+      },
+      {
+        label: "有效人物印象",
+        value: fmtNum(rt.activeImpressionCount),
+        primary: rt.activeImpressionCount > 0 ? "已沉淀人物画像" : "暂无人物印象",
       },
       {
         label: "当前记忆大小",
         value: fmtBytes(ls.totalBytes),
-        sub: loadNote,
-      },
-      {
-        label: `反思周期（${intervalText}）`,
-        value: rt.lastReflectedAt ? fmtTime(rt.lastReflectedAt).split(" ")[0]! : "未执行",
-        sub: `上次：${fmtTime(rt.lastReflectedAt)} · ${nextText}`,
+        primary: loadPrimary,
+        secondary: loadSecondary,
+        barPct: ls.pressureRatio,
       },
     ];
 
     runtimeOverview.replaceChildren(
       ...metrics.map(m => {
         const card = el("div", "", "context-metric");
-        const dt = el("span", m.label, "context-metric-label");
-        const dd = el("strong", m.value, `context-metric-value${m.warn ? " is-warn" : ""}`);
-        const sub = el("small", m.sub, "context-metric-sub");
-        card.append(dt, dd, sub);
+        card.append(el("span", m.label, "context-metric-label"), el("strong", m.value, "context-metric-value"));
+        if (typeof m.barPct === "number") {
+          card.append(createThinBar(m.barPct, { tone: "accent" }));
+        }
+        const details = el("div", "", "context-metric-details");
+        details.append(el("span", m.primary, "context-metric-primary"));
+        if (m.secondary) {
+          details.append(el("small", m.secondary, "context-metric-secondary"));
+        }
+        card.append(details);
         return card;
       }),
     );
   }
 
-  function syncRebuildButton(): void {
-    rebuildIndex.disabled = rebuildingIndex || !indexEnabled;
+  function resolveIndexBadge(index: IndexStatus): { label: string; tone: StatusTagTone } {
+    const av = index.availability;
+    if (av?.code === "database_error") return { label: "数据库异常", tone: "err" };
+    if (!index.enabled) {
+      if (av?.code === "provider_unauthorized") return { label: "未授权", tone: "warn" };
+      if (av?.code === "model_not_configured") return { label: "未配置", tone: "neutral" };
+      return { label: "未启用", tone: "neutral" };
+    }
+    if (av?.code === "index_build_failed") return { label: "构建失败", tone: "err" };
+    if (av?.code === "dimension_mismatch") return { label: "维度异常", tone: "err" };
+    if (av?.code === "config_mismatch") return { label: "待重建", tone: "warn" };
+    if (av?.code === "degraded_available" || index.state === "degraded") return { label: "部分异常", tone: "warn" };
+    if (av?.code === "building_partial" || av?.code === "building_empty" || index.state === "building") {
+      return { label: "构建中", tone: "active" };
+    }
+    if (av?.code === "empty_memories" || av?.code === "not_started" || index.state === "empty") {
+      return { label: index.total === 0 ? "等待记忆" : "待构建", tone: "neutral" };
+    }
+    if (index.lastError || index.lastDiagnostic || index.lastSearchDiagnostic || index.failed > 0) {
+      return { label: "请求异常", tone: "warn" };
+    }
+    return { label: "就绪", tone: "ok" };
+  }
+
+  function buildIndexDetailBlocks(index: IndexStatus, generation: number): HTMLElement[] {
+    const av = index.availability;
+    const coverage = index.total ? Math.round((100 * index.indexed) / index.total) : 0;
+    const badge = resolveIndexBadge(index);
+
+    const summarySec = el("section", "", "memory-detail-section");
+    const headRow = el("div", "", "context-detail-item-head");
+    headRow.append(el("h3", "向量索引状态与规模"), createStatusTag(badge.label, badge.tone));
+    summarySec.append(headRow);
+
+    const stateDesc = av
+      ? availabilityReasonLabel(av)
+      : { disabled: "未启用", empty: "等待有效记忆", building: "正在构建", ready: "就绪", degraded: "部分索引异常" }[
+          index.state
+        ];
+    summarySec.append(
+      el(
+        "p",
+        [
+          `可用性状态：${stateDesc}`,
+          `Provider：${providerLabel(av?.providerId ?? index.providerId)}`,
+          `模型 ID：${index.modelId ?? av?.modelId ?? "未配置"}`,
+          `向量维度：${index.dimensions ? `${index.dimensions} 维` : av?.expectedDimensions ? `期望 ${av.expectedDimensions} 维` : "未记录"}`,
+        ].join(" · "),
+        "context-note",
+      ),
+      el(
+        "p",
+        [
+          `已索引覆盖：${fmtNum(index.indexed)} / ${fmtNum(index.total)}（${coverage}%）`,
+          `待处理数量：${fmtNum(index.pending)}`,
+          `失败数量：${fmtNum(index.failed)}`,
+          `最近请求耗时：${index.lastDurationMs !== null ? `${fmtNum(index.lastDurationMs)} ms` : "未记录"}`,
+          index.retryAt ? `下次重试时间：${fmtTime(new Date(index.retryAt).toISOString())}` : null,
+        ]
+          .filter(Boolean)
+          .join(" · "),
+        "context-note",
+      ),
+    );
+
+    const diagSec = el("section", "", "memory-detail-section");
+    diagSec.append(el("h3", "Embedding 调用与索引诊断"));
+    let hasDiag = false;
+    if (av?.code === "database_error") {
+      hasDiag = true;
+      const box = el("div", "", "context-validation-box");
+      box.append(
+        el("strong", "数据库异常 · 无法读取或更新向量索引状态"),
+        el("p", "当前已自动回退到人物关联与文字检索；请检查数据库迁移状态与读写权限。"),
+      );
+      diagSec.append(box);
+    } else if (av?.code === "dimension_mismatch" && !index.lastDiagnostic) {
+      hasDiag = true;
+      const box = el("div", "", "context-validation-box");
+      box.append(
+        el("strong", availabilityReasonLabel(av)),
+        el(
+          "p",
+          `Provider：${providerLabel(av.providerId ?? index.providerId)} · 模型 ID：${av.modelId ?? index.modelId ?? "未记录"} · 请检查模型服务中的“指定向量维度”配置，或点击下方“重建语义索引”。`,
+        ),
+      );
+      diagSec.append(box);
+    }
+    if (index.lastDiagnostic) {
+      hasDiag = true;
+      diagSec.append(renderEmbeddingDiagnosticCard(index.lastDiagnostic));
+    }
+    if (index.lastSearchDiagnostic) {
+      hasDiag = true;
+      diagSec.append(renderEmbeddingDiagnosticCard(index.lastSearchDiagnostic));
+    }
+    if (!hasDiag) {
+      diagSec.append(el("p", "当前未记录到后台索引或实时检索的协议错误。", "memory-empty-state"));
+    }
+
+    const actionsSec = el("section", "", "memory-detail-section");
+    actionsSec.append(el("h3", "维护操作"));
+    const actionsRow = el("div", "", "model-actions");
+    const modalRebuildBtn = el("button", "重建语义索引", "setup-secondary");
+    modalRebuildBtn.type = "button";
+    auxiliaryRebuildBtns.add(modalRebuildBtn);
+    modalRebuildBtn.disabled = rebuildingIndex || !indexEnabled;
+    modalRebuildBtn.addEventListener("click", () => {
+      void triggerRebuildIndex(detailFeedback.capture(), generation);
+    });
+    const openRetrievalFromDetail = el("button", "打开检索测试", "setup-secondary");
+    openRetrievalFromDetail.type = "button";
+    openRetrievalFromDetail.addEventListener("click", () => {
+      closeModal(detailDialog);
+      openModal(retrieval, { onClose: resetRetrievalDialog });
+      void loadRetrievalPeople("", 0);
+    });
+    actionsRow.append(modalRebuildBtn, openRetrievalFromDetail);
+    actionsSec.append(
+      actionsRow,
+      el("p", "重建会在后台重新向量化全部有效记忆，可能产生服务商调用费用。", "context-note"),
+    );
+
+    return [summarySec, diagSec, actionsSec];
+  }
+
+  function openIndexDetail(generation?: number): void {
+    if (!currentData) return;
+    const target = beginDetail("语义索引详情与诊断", "", "index", generation);
+    if (!target.active()) return;
+    const idx = currentData.index;
+    const av = idx.availability;
+    detailSubtitle.textContent = `${av ? availabilityReasonLabel(av) : idx.state} · 已索引 ${fmtNum(idx.indexed)} / ${fmtNum(idx.total)}`;
+    detailSubtitle.hidden = false;
+    auxiliaryRebuildBtns.clear();
+    detailContent.replaceChildren(...buildIndexDetailBlocks(idx, target.generation));
   }
 
   function renderIndex(index: IndexStatus): void {
@@ -801,76 +1120,93 @@ export function initializeMemoryUI(): void {
     indexTimer = undefined;
     if (currentData) currentData.index = index;
     indexEnabled = index.enabled;
-    syncRebuildButton();
+    syncActionButtons();
+
     const av = index.availability;
     const coverage = index.total ? Math.round((100 * index.indexed) / index.total) : 0;
+    const badge = resolveIndexBadge(index);
+
+    indexBadge.textContent = badge.label;
+    indexBadge.dataset.tone = badge.tone;
+    indexIndexed.textContent = fmtNum(index.indexed);
+    indexTotal.textContent = fmtNum(index.total);
+    indexCaption.textContent =
+      index.enabled && index.total > 0 ? `覆盖率 ${coverage}%` : "已索引记忆";
+
+    const fillPct = index.enabled && index.total > 0 ? Math.max(0, Math.min(100, coverage)) : 0;
+    indexBarFill.style.width = `${fillPct}%`;
+    indexBarFill.style.opacity = fillPct > 0 ? "1" : "0";
+    if (badge.tone === "err") indexBar.dataset.tone = "err";
+    else if (badge.tone === "warn") indexBar.dataset.tone = "warn";
+    else indexBar.dataset.tone = "accent";
+
+    delete indexStatus.dataset.tone;
     if (av?.code === "database_error") {
-      indexStatus.textContent = "数据库异常 · 无法访问向量索引表或读取记忆状态 · 使用人物关联与文字检索";
+      indexStatus.dataset.tone = "err";
+      indexStatus.textContent = "数据库异常 · 已回退为人物关联与文字检索";
     } else if (!index.enabled) {
+      if (av?.code === "provider_unauthorized") indexStatus.dataset.tone = "warn";
       indexStatus.textContent = [
         "未启用",
-        av ? availabilityReasonLabel(av) : null,
-        index.providerId ? providerLabel(index.providerId) : null,
-        index.modelId ? `模型 ${index.modelId}` : null,
-        "使用人物关联与文字检索",
+        av ? availabilityReasonLabel(av) : "使用人物关联与文字检索",
       ]
         .filter(Boolean)
         .join(" · ");
-    } else {
-      const state = av
-        ? availabilityReasonLabel(av)
-        : { disabled: "未启用", empty: "等待有效记忆", building: "正在构建", ready: "就绪", degraded: "部分索引异常" }[index.state];
+    } else if (hasIndexAnomaly(index)) {
+      indexStatus.dataset.tone = av?.searchable === false ? "err" : "warn";
+      const errCode =
+        index.lastError ?? index.lastDiagnostic?.category ?? index.lastSearchDiagnostic?.category ?? null;
       indexStatus.textContent = [
-        state,
-        index.providerId ? providerLabel(index.providerId) : null,
-        index.modelId,
-        index.dimensions ? `${index.dimensions} 维` : null,
-        `覆盖 ${fmtNum(index.indexed)}/${fmtNum(index.total)}（${coverage}%） · 待处理 ${fmtNum(index.pending)} · 失败 ${fmtNum(index.failed)}`,
-        index.lastError ? `最近异常 ${failureCategoryLabel(index.lastError)}` : null,
-        index.retryAt ? `下次重试 ${fmtTime(new Date(index.retryAt).toISOString())}` : null,
-        index.lastDurationMs !== null ? `最近请求 ${index.lastDurationMs} ms` : null,
+        av ? availabilityReasonLabel(av) : "索引存在异常",
+        errCode ? failureCategoryLabel(errCode) : null,
+        index.failed > 0 ? `失败 ${fmtNum(index.failed)} 条` : null,
       ]
         .filter(Boolean)
         .join(" · ");
+    } else if (av && av.code !== "ready") {
+      indexStatus.textContent = availabilityReasonLabel(av);
+    } else {
+      indexStatus.textContent = "";
     }
 
-    if (indexDiagnostics) {
-      indexDiagnostics.replaceChildren();
-      if (av?.code === "database_error") {
-        const box = el("div", "", "context-validation-box");
-        box.append(
-          el("strong", "数据库异常 · 无法读取或更新向量索引状态"),
-          el("p", "当前已自动回退到人物关联与文字检索；请检查数据库迁移状态与读写权限。"),
-        );
-        indexDiagnostics.append(box);
-      } else if (av?.code === "dimension_mismatch" && !index.lastDiagnostic) {
-        const box = el("div", "", "context-validation-box");
-        box.append(
-          el("strong", availabilityReasonLabel(av)),
-          el(
-            "p",
-            `Provider：${providerLabel(av.providerId ?? index.providerId)} · 模型 ID：${av.modelId ?? index.modelId ?? "未记录"} · 请检查模型服务中的“指定向量维度”配置，或在记忆设置中点击“重建语义索引”。`,
-          ),
-        );
-        indexDiagnostics.append(box);
-      }
-      if (index.lastDiagnostic) {
-        indexDiagnostics.append(renderEmbeddingDiagnosticCard(index.lastDiagnostic));
-      }
-      if (index.lastSearchDiagnostic) {
-        indexDiagnostics.append(renderEmbeddingDiagnosticCard(index.lastSearchDiagnostic));
-      }
-      indexDiagnostics.hidden = indexDiagnostics.children.length === 0;
+    indexSpecs.replaceChildren();
+    const modelName = index.modelId ?? av?.modelId ?? "未配置";
+    appendKvRow(indexSpecs, "Embedding 模型", modelName, { mono: true, title: modelName });
+    appendKvRow(
+      indexSpecs,
+      "向量维度",
+      index.dimensions
+        ? fmtNum(index.dimensions)
+        : av?.expectedDimensions
+          ? `期望 ${fmtNum(av.expectedDimensions)}`
+          : "—",
+      { mono: true },
+    );
+    appendKvRow(
+      indexSpecs,
+      "最近请求",
+      index.lastDurationMs !== null ? `${fmtNum(index.lastDurationMs)} ms` : "—",
+      { mono: true },
+    );
+    if (index.enabled && index.pending > 0) {
+      appendKvRow(indexSpecs, "待处理队列", `${fmtNum(index.pending)} 条`);
     }
 
-    if (index.enabled && index.pending > 0 && location.hash === "#/model/memory") {
+    if (detailDialog.open && activeDetailKind === "index") {
+      openIndexDetail(detailGeneration);
+    }
+
+    if (index.enabled && index.pending > 0 && typeof location !== "undefined" && location.hash === "#/model/memory") {
       indexTimer = window.setTimeout(async () => {
-        if (location.hash !== "#/model/memory") return;
+        if (typeof location === "undefined" || location.hash !== "#/model/memory") return;
         try {
           const data = await api<{ index: IndexStatus }>("/api/v1/memory/index");
-          if (location.hash === "#/model/memory") renderIndex(data.index);
+          if (typeof location !== "undefined" && location.hash === "#/model/memory") {
+            renderIndex(data.index);
+            if (currentData) renderBanner(currentData);
+          }
         } catch (err) {
-          if (location.hash === "#/model/memory") {
+          if (typeof location !== "undefined" && location.hash === "#/model/memory") {
             setFeedback(err instanceof Error ? err.message : "读取语义索引失败", true);
           }
         }
@@ -878,30 +1214,177 @@ export function initializeMemoryUI(): void {
     }
   }
 
+  function resolveReflectionBadge(data: MemoryOverviewPayload): { label: string; tone: StatusTagTone } {
+    const svc = data.runtime.service;
+    const hasProcessing = data.cycles.some(c => c.status === "processing");
+    const hasPending = data.cycles.some(c => c.status === "pending");
+    if (hasProcessing) return { label: "执行中", tone: "active" };
+    if (hasPending && svc.state === "idle") return { label: "排队中", tone: "active" };
+    if (!data.configured) return { label: "暂停", tone: "warn" };
+    if (svc.state !== "idle") {
+      const hardPaused = svc.state === "auth_failed" || svc.state === "config_error" || !svc.retryAt;
+      if (hardPaused) return { label: "暂停", tone: "err" };
+      return { label: "退避中", tone: svc.failures >= 3 ? "err" : "warn" };
+    }
+    if (!data.settings.autoReflect) return { label: "自动已关", tone: "neutral" };
+    if (data.cycles[0]?.status === "failed") return { label: "上次失败", tone: "warn" };
+    return { label: "就绪", tone: "ok" };
+  }
+
+  function renderReflectionModule(data: MemoryOverviewPayload): void {
+    const rt = data.runtime;
+    const svc = rt.service;
+    const badge = resolveReflectionBadge(data);
+
+    reflectionBadge.textContent = badge.label;
+    reflectionBadge.dataset.tone = badge.tone;
+    reflectionPending.textContent = fmtNum(rt.pendingMessageCount);
+
+    delete reflectionStatus.dataset.tone;
+    if (svc.state !== "idle") {
+      const hardPaused =
+        svc.state === "auth_failed" || svc.state === "config_error" || !svc.retryAt || svc.failures >= 3;
+      reflectionStatus.dataset.tone = hardPaused ? "err" : "warn";
+      reflectionStatus.textContent = [
+        shortFailureLabel(svc.category),
+        svc.failures > 0 ? `连续 ${fmtNum(svc.failures)} 次` : null,
+        svc.retryAt ? `退避至 ${fmtShortTime(svc.retryAt)}` : "自动重试已暂停",
+      ]
+        .filter(Boolean)
+        .join(" · ");
+    } else if (!data.configured) {
+      reflectionStatus.dataset.tone = "warn";
+      reflectionStatus.textContent = "尚未配置反思模型，定期与手动反思均已暂停";
+    } else if (data.cycles[0]?.status === "failed") {
+      reflectionStatus.dataset.tone = "warn";
+      reflectionStatus.textContent = `最近任务失败 · ${shortFailureLabel(data.cycles[0].error)}`;
+    } else {
+      reflectionStatus.textContent = "";
+    }
+
+    const period = intervalLabel(data.settings.intervalHours);
+    let nextScheduleText: string;
+    let nextScheduleTitle = "";
+    if (!data.configured) {
+      nextScheduleText = "未排期（待设模型）";
+    } else if (!data.settings.autoReflect) {
+      nextScheduleText = "仅手动触发";
+    } else if (svc.state !== "idle" && !svc.retryAt) {
+      nextScheduleText = "暂停中（恢复前不执行）";
+    } else if (svc.state !== "idle" && svc.retryAt) {
+      nextScheduleText = `${fmtShortTime(svc.retryAt)}（退避计划）`;
+      nextScheduleTitle = `退避计划时间：${fmtTime(svc.retryAt)}（视服务恢复情况执行，非保证执行时间）`;
+    } else if (rt.nextReflectionAt) {
+      nextScheduleText = `${fmtShortTime(rt.nextReflectionAt)}（计划时间）`;
+      nextScheduleTitle = `计划检查时间：${fmtTime(rt.nextReflectionAt)}（仅代表调度计划，按待反思消息与服务状态触发）`;
+    } else {
+      nextScheduleText = "等待计划初始化";
+    }
+
+    reflectionSpecs.replaceChildren();
+    appendKvRow(
+      reflectionSpecs,
+      "反思周期",
+      data.settings.autoReflect ? period : `${period}（自动已关）`,
+    );
+    appendKvRow(reflectionSpecs, "上次反思", fmtShortTime(rt.lastReflectedAt), {
+      title: fmtTime(rt.lastReflectedAt),
+    });
+    appendKvRow(reflectionSpecs, "下次计划", nextScheduleText, {
+      title: nextScheduleTitle || undefined,
+    });
+
+    resumeBtn.hidden = svc.state === "idle";
+    syncActionButtons();
+  }
+
+  function openReflectionRuntimeSummary(): void {
+    if (!currentData) return;
+    const target = beginDetail("记忆反思运行诊断", "", "reflection");
+    if (!target.active()) return;
+    const rt = currentData.runtime;
+    const svc = rt.service;
+    const badge = resolveReflectionBadge(currentData);
+    detailSubtitle.textContent = `处理游标 #${fmtNum(rt.lastProcessedSequence)} / 最新消息序号 #${fmtNum(rt.maxSequence)} · 待反思 ${fmtNum(rt.pendingMessageCount)} 条`;
+    detailSubtitle.hidden = false;
+
+    const sec = el("section", "", "memory-detail-section");
+    const head = el("div", "", "context-detail-item-head");
+    head.append(el("h3", "反思调度与游标状态"), createStatusTag(badge.label, badge.tone));
+    sec.append(
+      head,
+      el(
+        "p",
+        [
+          `配置模型：${currentData.settings.modelId || "未配置"}`,
+          `自动定期反思：${currentData.settings.autoReflect ? `开启（${intervalLabel(currentData.settings.intervalHours)}）` : "已关闭"}`,
+          `上次反思时间：${fmtTime(rt.lastReflectedAt)}`,
+          `下次计划时间：${rt.nextReflectionAt ? `${fmtTime(rt.nextReflectionAt)}（计划时间）` : "无"}`,
+        ].join(" · "),
+        "context-note",
+      ),
+      el(
+        "p",
+        `内部处理游标：#${fmtNum(rt.lastProcessedSequence)} → 最新序号 #${fmtNum(rt.maxSequence)}（待反思原始消息 ${fmtNum(rt.pendingMessageCount)} 条）`,
+        "context-note",
+      ),
+    );
+    if (svc.state !== "idle") {
+      const box = el("div", "", "context-validation-box");
+      box.append(
+        el("strong", `服务异常状态：${svc.state} · ${failureCategoryLabel(svc.category)}`),
+        el(
+          "p",
+          `连续失败次数：${fmtNum(svc.failures)} 次 · 计划重试：${svc.retryAt ? fmtTime(svc.retryAt) : "已暂停自动重试，需检查配置后手动恢复服务"}`,
+        ),
+      );
+      sec.append(box);
+    } else {
+      sec.append(el("p", "当前暂无历史反思任务记录。触发“手动整理”或等待定期反思执行后可查看逐阶段调用明细。", "memory-empty-state"));
+    }
+    detailContent.replaceChildren(sec);
+  }
+
   function renderMemoryOverview(data: MemoryOverviewPayload): void {
     const ov = data.memoryOverview;
-    overviewUpdated.textContent = ov.updatedAt && ov.status !== "empty" ? `最后更新：${fmtTime(ov.updatedAt)}` : "";
+    if (overviewHeadRight) {
+      overviewHeadRight.querySelectorAll(".sd-tag").forEach(n => n.remove());
+    }
     overviewBox.replaceChildren();
+
     if (ov.status === "active" && ov.content) {
+      overviewUpdated.textContent = ov.updatedAt ? `最后更新：${fmtTime(ov.updatedAt)}` : "";
       const prose = el("div", ov.content, "memory-overview-prose");
       overviewBox.append(prose);
       const coverage = ov.coverage;
       if (coverage && (coverage.memories < coverage.totalMemories || coverage.impressions < coverage.totalImpressions)) {
-        overviewBox.append(el("p", `本次概览覆盖 ${coverage.memories}/${coverage.totalMemories} 条记忆 · ${coverage.impressions}/${coverage.totalImpressions} 份人物印象`, "context-note"));
+        overviewBox.append(
+          el(
+            "p",
+            `覆盖范围：${coverage.memories}/${coverage.totalMemories} 条记忆 · ${coverage.impressions}/${coverage.totalImpressions} 份人物印象`,
+            "memory-overview-coverage",
+          ),
+        );
       }
       return;
     }
+
+    overviewUpdated.textContent = "";
     if (ov.status === "stale") {
-      const stale = el(
-        "p",
-        "相关记忆已被纠正、遗忘或因来源变更失效，原概览已停止展示；将在下次定期反思或点击顶部“手动整理”后更新。",
-        "memory-empty-state is-stale",
+      overviewHeadRight?.append(createStatusTag("待更新", "warn"));
+      overviewBox.append(
+        el(
+          "p",
+          "相关记忆已变更，原概览已停止展示，将在后续反思或手动整理时重新生成。",
+          "memory-empty-state is-stale",
+        ),
       );
-      overviewBox.append(stale);
       return;
     }
+
+    overviewHeadRight?.append(createStatusTag("未生成", "neutral"));
     overviewBox.append(
-      el("p", "尚未生成记忆概览。完成首次记忆反思后，将在此以自然语言呈现星尘沉淀的长期认知。", "memory-empty-state"),
+      el("p", "尚未生成记忆概览，完成首次记忆反思后将在此呈现长期认知摘要。", "memory-empty-state"),
     );
   }
 
@@ -930,34 +1413,60 @@ export function initializeMemoryUI(): void {
       ...filtered.map(entry => {
         const card = el("button", "", "memory-entry-card");
         card.type = "button";
+        card.dataset.entryId = entry.id;
         card.addEventListener("click", () => {
           void openEntryDetail(entry.id);
         });
 
-        const body = el("p", entry.content, "memory-entry-text");
-        const meta = el("div", "", "memory-entry-meta");
+        const isLong = entry.content.length > 220 || entry.content.split("\n").length > 4;
+        const isExpanded = expandedEntryIds.has(entry.id);
 
-        const left = el("div", "", "memory-entry-tags");
-        const badge = el(
-          "span",
-          statusLabel(entry.status),
-          `memory-tag${entry.status === "active" ? " is-active" : " is-muted"}`,
+        const bodyWrap = el("div", "", "memory-entry-body-wrap");
+        const body = el(
+          "p",
+          entry.content,
+          `memory-entry-text${isLong && !isExpanded ? " is-clamped" : ""}`,
         );
-        left.append(badge);
+        bodyWrap.append(body);
+
+        if (isLong) {
+          const expandToggle = el("span", isExpanded ? "收起正文" : "展开全文", "memory-expand-toggle");
+          expandToggle.setAttribute("role", "button");
+          expandToggle.setAttribute("tabindex", "0");
+          const toggleExpand = (ev: Event) => {
+            ev.stopPropagation?.();
+            ev.preventDefault?.();
+            const next = !expandedEntryIds.has(entry.id);
+            if (next) expandedEntryIds.add(entry.id);
+            else expandedEntryIds.delete(entry.id);
+            if (next) body.classList.remove("is-clamped");
+            else body.classList.add("is-clamped");
+            expandToggle.textContent = next ? "收起正文" : "展开全文";
+          };
+          expandToggle.addEventListener("click", toggleExpand);
+          expandToggle.addEventListener("keydown", (ev: KeyboardEvent) => {
+            if (ev.key === "Enter" || ev.key === " ") toggleExpand(ev);
+          });
+          bodyWrap.append(expandToggle);
+        }
+
+        const meta = el("div", "", "memory-entry-meta");
+        const left = el("div", "", "memory-entry-tags");
+        left.append(createStatusTag(statusLabel(entry.status), entryStatusTone(entry.status)));
         if (entry.origin === "user_corrected") {
-          left.append(el("span", "用户已纠正", "memory-tag is-corrected"));
+          left.append(createAttrTag("人工纠正"));
         }
         for (const p of entry.people) {
-          left.append(el("span", p.displayName, "memory-person-pill"));
+          left.append(createAttrTag(p.displayName));
         }
 
         const right = el(
           "small",
-          `v${entry.version} · ${entry.sourceCount} 条来源 · 更新于 ${fmtTime(entry.updatedAt)}`,
+          `v${entry.version} · ${entry.sourceCount} 条来源 · ${fmtTime(entry.updatedAt)}`,
           "memory-entry-time",
         );
         meta.append(left, right);
-        card.append(body, meta);
+        card.append(bodyWrap, meta);
         return card;
       }),
     );
@@ -971,10 +1480,10 @@ export function initializeMemoryUI(): void {
     showHistoryBtn.textContent = showCompletedCycles ? "收起历史任务" : `查看历史任务 (${history.length})`;
 
     if (activeOrFailed.some(c => c.status === "processing" || c.status === "pending")) {
-      cyclesSummary.textContent = "正在执行记忆反思周期…";
+      cyclesSummary.textContent = "正在执行记忆反思任务…";
       cyclesBar.dataset.state = "active";
     } else if (activeOrFailed.some(c => c.status === "failed")) {
-      cyclesSummary.textContent = `存在 ${activeOrFailed.filter(c => c.status === "failed").length} 个异常反思周期，点击可查看诊断或重试`;
+      cyclesSummary.textContent = `存在 ${activeOrFailed.filter(c => c.status === "failed").length} 项异常反思任务，点击可查看诊断或重试`;
       cyclesBar.dataset.state = "error";
     } else {
       cyclesSummary.textContent = "当前没有进行中或异常的反思任务";
@@ -987,26 +1496,31 @@ export function initializeMemoryUI(): void {
       ...visible.map(cycle => {
         const row = el("button", "", "context-job-row memory-cycle-row");
         row.type = "button";
+        row.dataset.cycleId = cycle.id;
         row.addEventListener("click", () => {
           void openCycleDetail(cycle.id);
         });
 
         const main = el("div", "", "context-job-main");
-        const title = el(
-          "strong",
-          `${triggerLabel(cycle.triggerKind)} · ${statusLabel(cycle.status)}`,
+        const top = el("div", "", "context-job-top");
+        top.append(
+          createAttrTag(triggerLabel(cycle.triggerKind)),
+          el("strong", `阶段：${stageLabel(cycle.phase)}`),
         );
         const detail = el(
           "span",
-          `游标 #${cycle.startCursor} → #${cycle.currentCursor}（目标 #${cycle.targetSequence}） · 批次 ${cycle.batchCount} · 更新印象 ${cycle.updatedImpressions} · 调用 ${cycle.attemptCount} 次`,
+          `批次 ${cycle.batchCount} · 更新印象 ${cycle.updatedImpressions} · 调用 ${cycle.attemptCount} 次`,
           "context-job-meta",
         );
-        main.append(title, detail);
+        main.append(top, detail);
+        if (cycle.error) {
+          main.append(el("span", `错误：${failureCategoryLabel(cycle.error)}`, "context-error"));
+        }
 
-        const right = el(
-          "small",
-          cycle.error ? `错误：${failureCategoryLabel(cycle.error)}` : fmtTime(cycle.finishedAt ?? cycle.createdAt),
-          `context-job-time${cycle.status === "failed" ? " is-error" : ""}`,
+        const right = el("div", "", "context-job-right");
+        right.append(
+          el("small", fmtShortTime(cycle.finishedAt ?? cycle.createdAt), "context-job-time"),
+          createStatusTag(statusLabel(cycle.status), cycleStatusTone(cycle.status)),
         );
         row.append(main, right);
         return row;
@@ -1017,12 +1531,14 @@ export function initializeMemoryUI(): void {
   async function refresh(silent = false): Promise<void> {
     if (loading) return;
     loading = true;
+    if (refreshBtn && !silent) refreshBtn.disabled = true;
     try {
       const data = await api<MemoryOverviewPayload>("/api/v1/memory");
       currentData = data;
       renderBanner(data);
       renderRuntimeOverview(data);
       renderIndex(data.index);
+      renderReflectionModule(data);
       renderMemoryOverview(data);
       renderEntries(data);
       renderCycles(data);
@@ -1042,11 +1558,13 @@ export function initializeMemoryUI(): void {
       setFeedback(err instanceof Error ? err.message : "读取记忆状态失败", true);
     } finally {
       loading = false;
+      if (refreshBtn) refreshBtn.disabled = false;
+      syncActionButtons();
     }
   }
 
   async function openEntryDetail(entryId: string, generation?: number): Promise<void> {
-    const target = beginDetail("记忆详情", "正在读取详情…", generation);
+    const target = beginDetail("记忆详情", "正在读取详情…", "entry", generation);
     try {
       const detail = await api<EntryDetailPayload>(`/api/v1/memory/entries/${encodeURIComponent(entryId)}`);
       if (!target.active()) return;
@@ -1056,7 +1574,9 @@ export function initializeMemoryUI(): void {
       detailSubtitle.hidden = false;
 
       const bodyCard = el("section", "", "memory-detail-section");
-      bodyCard.append(el("h3", "记忆正文"), el("p", entry.content, "memory-detail-prose"));
+      const bodyHead = el("div", "", "context-detail-item-head");
+      bodyHead.append(el("h3", "记忆正文"), createStatusTag(statusLabel(entry.status), entryStatusTone(entry.status)));
+      bodyCard.append(bodyHead, el("p", entry.content, "memory-detail-prose"));
 
       if (entry.people.length) {
         const peopleRow = el("div", "", "memory-detail-people");
@@ -1199,9 +1719,11 @@ export function initializeMemoryUI(): void {
   }
 
   async function openCycleDetail(cycleId: string, generation?: number): Promise<void> {
-    const target = beginDetail("反思周期与模型调用诊断", "正在读取诊断…", generation);
+    const target = beginDetail("反思周期与模型调用诊断", "正在读取诊断…", "cycle", generation);
     try {
-      const { cycle, attempts } = await api<CycleDetailPayload>(`/api/v1/memory/cycles/${encodeURIComponent(cycleId)}`);
+      const { cycle, attempts } = await api<CycleDetailPayload>(
+        `/api/v1/memory/cycles/${encodeURIComponent(cycleId)}`,
+      );
       if (!target.active()) return;
       if (generation === undefined) target.show("");
       detailSubtitle.textContent = `${triggerLabel(cycle.triggerKind)} · ${statusLabel(cycle.status)} · 游标 #${cycle.startCursor} → #${cycle.currentCursor}（目标 #${cycle.targetSequence}）`;
@@ -1215,8 +1737,17 @@ export function initializeMemoryUI(): void {
           "context-note",
         ),
       );
+      if (currentData) {
+        headSec.append(
+          el(
+            "p",
+            `全局内部处理游标：#${fmtNum(currentData.runtime.lastProcessedSequence)} / 最新消息序号 #${fmtNum(currentData.runtime.maxSequence)} · 当前待反思消息：${fmtNum(currentData.runtime.pendingMessageCount)} 条`,
+            "context-note",
+          ),
+        );
+      }
       if (cycle.error) {
-        headSec.append(el("p", `最近错误：${failureCategoryLabel(cycle.error)}`, "context-note"));
+        headSec.append(el("p", `最近错误：${failureCategoryLabel(cycle.error)}`, "context-error"));
       }
       if (cycle.status === "failed") {
         const retryBtn = el("button", "重试该反思周期", "setup-primary");
@@ -1311,19 +1842,17 @@ export function initializeMemoryUI(): void {
           }
 
           const disclosures = el("div", "", "context-attempt-disclosures");
-          for (const [label, payload] of [
-            ["查看反思提示词", a.promptText],
-            ["查看模型实际输入", a.inputText],
-            [`查看最终模型输出${a.rawOutputClipped ? "（已截断）" : ""}`, a.rawOutput],
+          for (const [label, payload, clipped] of [
+            ["查看反思提示词", a.promptText, false],
+            ["查看模型实际输入", a.inputText, false],
+            [`查看最终模型输出${a.rawOutputClipped ? "（已截断）" : ""}`, a.rawOutput, a.rawOutputClipped],
           ] as const) {
             if (!payload) continue;
-            const det = el("details", "", "context-attempt-disclosure");
-            det.append(el("summary", label));
-            const pre = el("pre", payload, "context-attempt-pre");
-            det.append(pre);
-            disclosures.append(det);
+            disclosures.append(createCollapsiblePayload(label, payload, { clipped }));
           }
-          card.append(disclosures);
+          if (disclosures.children.length > 0) {
+            card.append(disclosures);
+          }
           attemptsSec.append(card);
         }
       }
@@ -1347,6 +1876,21 @@ export function initializeMemoryUI(): void {
     if (currentData) renderCycles(currentData);
   });
 
+  indexDetailBtn?.addEventListener("click", () => {
+    openIndexDetail();
+  });
+
+  reflectionDiagBtn?.addEventListener("click", () => {
+    if (!currentData) return;
+    const priorityCycle =
+      currentData.cycles.find(c => ["processing", "pending", "failed"].includes(c.status)) ?? currentData.cycles[0];
+    if (priorityCycle) {
+      void openCycleDetail(priorityCycle.id);
+    } else {
+      openReflectionRuntimeSummary();
+    }
+  });
+
   document.addEventListener("click", event => {
     const target = event.target instanceof Element ? event.target : null;
     if (!target) return;
@@ -1354,7 +1898,7 @@ export function initializeMemoryUI(): void {
     if (openTrigger) {
       const dialogId = openTrigger.dataset.memoryOpen;
       if (dialogId === "memory-settings-dialog") {
-        if (currentData) populateSettingsForm(currentData);
+        if (currentData && !savingSettings) populateSettingsForm(currentData);
         openModal(settingsDialog);
       }
       if (dialogId === "memory-retrieval-dialog" && !retrieval.open) {
@@ -1384,14 +1928,20 @@ export function initializeMemoryUI(): void {
     retrievalResult.replaceChildren();
     syncRetrievalControls();
   }
-  retrievalPersonFind.addEventListener("click", () => { void loadRetrievalPeople(retrievalPersonSearch.value.trim(), 0); });
+  retrievalPersonFind.addEventListener("click", () => {
+    void loadRetrievalPeople(retrievalPersonSearch.value.trim(), 0);
+  });
   retrievalPersonSearch.addEventListener("keydown", event => {
     if (event.key !== "Enter" || event.isComposing) return;
     event.preventDefault();
     retrievalPersonFind.click();
   });
-  retrievalPersonPrevious.addEventListener("click", () => { void loadRetrievalPeople(retrievalPeopleSearch, Math.max(0, retrievalPeopleOffset - retrievalPeoplePageSize)); });
-  retrievalPersonNext.addEventListener("click", () => { void loadRetrievalPeople(retrievalPeopleSearch, retrievalPeopleOffset + retrievalPeoplePageSize); });
+  retrievalPersonPrevious.addEventListener("click", () => {
+    void loadRetrievalPeople(retrievalPeopleSearch, Math.max(0, retrievalPeopleOffset - retrievalPeoplePageSize));
+  });
+  retrievalPersonNext.addEventListener("click", () => {
+    void loadRetrievalPeople(retrievalPeopleSearch, retrievalPeopleOffset + retrievalPeoplePageSize);
+  });
   retrievalForm.addEventListener("submit", async event => {
     event.preventDefault();
     if (retrievalRequest || retrievalPeopleRequest) return;
@@ -1412,29 +1962,43 @@ export function initializeMemoryUI(): void {
     syncRetrievalControls();
     target.show("正在检索…");
     try {
-      const data = await api<RetrievalTest>("/api/v1/memory/retrieval-test", "POST", {
-        query,
-        personId: retrievalPerson.value || undefined,
-        forceRetrieval: (document.getElementById("memory-force-retrieval") as HTMLInputElement).checked,
-        useEmbedding: (document.getElementById("memory-test-embedding") as HTMLInputElement).checked,
-      }, controller.signal);
+      const data = await api<RetrievalTest>(
+        "/api/v1/memory/retrieval-test",
+        "POST",
+        {
+          query,
+          personId: retrievalPerson.value || undefined,
+          forceRetrieval: (document.getElementById("memory-force-retrieval") as HTMLInputElement).checked,
+          useEmbedding: (document.getElementById("memory-test-embedding") as HTMLInputElement).checked,
+        },
+        controller.signal,
+      );
       if (controller.signal.aborted || !target.active()) return;
       const { summary } = data;
-      const strategy = { empty: "没有有效记忆", full: "全量加载", hybrid: "混合检索", fallback: "降级检索" }[summary.strategy];
-      const labels = { person: "人物关联", semantic: "语义向量", text: "文字匹配", full: "全量加载", fallback: "降级加载" };
+      const strategy = { empty: "没有有效记忆", full: "全量加载", hybrid: "混合检索", fallback: "降级检索" }[
+        summary.strategy
+      ];
+      const labels = {
+        person: "人物关联",
+        semantic: "语义向量",
+        text: "文字匹配",
+        full: "全量加载",
+        fallback: "降级加载",
+      };
       const reasonText = summary.fallbackReason
         ? fallbackReasonLabel(summary.fallbackReason, summary.indexAvailability)
         : null;
-      target.show([
-        strategy, `共 ${summary.durationMs} ms`,
-        summary.embeddingCalled ? `Embedding ${summary.modelId ?? ""} · ${summary.embeddingDurationMs} ms` : "未调用 Embedding",
-        reasonText,
-      ].filter(Boolean).join(" · "));
-      const formatted = (title: string, content: string) => {
-        const section = el("details", "", "context-attempt-disclosure");
-        section.append(el("summary", title), el("pre", content, "context-attempt-pre"));
-        return section;
-      };
+      target.show(
+        [
+          strategy,
+          `共 ${summary.durationMs} ms`,
+          summary.embeddingCalled ? `Embedding ${summary.modelId ?? ""} · ${summary.embeddingDurationMs} ms` : "未调用 Embedding",
+          reasonText,
+        ]
+          .filter(Boolean)
+          .join(" · "),
+      );
+
       const av = summary.indexAvailability;
       if (summary.embeddingDiagnostic || (av && !av.searchable && summary.fallbackReason !== "embedding_not_requested")) {
         const diagSec = el("details", "", "context-attempt-disclosure");
@@ -1463,17 +2027,38 @@ export function initializeMemoryUI(): void {
         diagSec.append(diagBody);
         retrievalResult.append(diagSec);
       }
-      retrievalResult.append(formatted("实际查询文本", data.query || "（无）"), formatted("最终 Memory XML", data.xml));
+      retrievalResult.append(
+        createCollapsiblePayload("实际查询文本", data.query || "（无）"),
+        createCollapsiblePayload("最终 Memory XML", data.xml),
+      );
       for (const item of data.candidates) {
         const row = el("article", "", "memory-source-item");
-        const disposition = { selected: "已选入", budget: "超出预算", limit: "达到候选数量上限", duplicate: "与人物印象的文字重复" }[item.result];
-        row.append(el("header", [
-          `第 ${item.rank} 位 · v${item.version}`, item.reasons.map(reason => labels[reason]).join("、"),
-          item.similarity === null ? null : `相似度 ${item.similarity.toFixed(3)}`, disposition,
-        ].filter(Boolean).join(" · "), "memory-source-head"), el("p", item.content, "memory-source-body"));
+        const disposition = {
+          selected: "已选入",
+          budget: "超出预算",
+          limit: "达到候选数量上限",
+          duplicate: "与人物印象的文字重复",
+        }[item.result];
+        row.append(
+          el(
+            "header",
+            [
+              `第 ${item.rank} 位 · v${item.version}`,
+              item.reasons.map(reason => labels[reason]).join("、"),
+              item.similarity === null ? null : `相似度 ${item.similarity.toFixed(3)}`,
+              disposition,
+            ]
+              .filter(Boolean)
+              .join(" · "),
+            "memory-source-head",
+          ),
+          el("p", item.content, "memory-source-body"),
+        );
         retrievalResult.append(row);
       }
-      if (!data.candidates.length) retrievalResult.append(el("p", "未召回符合条件的记忆。", "memory-empty-state"));
+      if (!data.candidates.length) {
+        retrievalResult.append(el("p", "未召回符合条件的记忆。", "memory-empty-state"));
+      }
     } catch (err) {
       if (!controller.signal.aborted) {
         target.show(err instanceof Error ? err.message : "检索测试失败", "error");
@@ -1486,26 +2071,40 @@ export function initializeMemoryUI(): void {
     }
   });
 
-  rebuildIndex.addEventListener("click", async () => {
-    if (rebuildingIndex || rebuildIndex.disabled) return;
+  async function triggerRebuildIndex(
+    noticeTarget: ReturnType<typeof settingsFeedback.capture>,
+    detailGen?: number,
+  ): Promise<void> {
+    if (rebuildingIndex || !indexEnabled) return;
     rebuildingIndex = true;
-    syncRebuildButton();
-    const target = settingsFeedback.capture();
-    target.show("正在提交重建请求…");
+    syncActionButtons();
+    noticeTarget.show("正在提交重建请求…");
     try {
       const data = await api<{ index: IndexStatus }>("/api/v1/memory/index/rebuild", "POST", {});
       renderIndex(data.index);
-      target.show("已安排后台重建语义索引。", "ok");
+      if (currentData) renderBanner(currentData);
+      if (detailGen === undefined || detailGen === detailGeneration) {
+        noticeTarget.show("已安排后台重建语义索引。", "ok");
+      }
     } catch (err) {
-      target.show(err instanceof Error ? err.message : "重建失败", "error");
+      if (detailGen === undefined || detailGen === detailGeneration) {
+        noticeTarget.show(err instanceof Error ? err.message : "重建失败", "error");
+      }
     } finally {
       rebuildingIndex = false;
-      syncRebuildButton();
+      syncActionButtons();
     }
+  }
+
+  rebuildIndex.addEventListener("click", () => {
+    if (rebuildIndex.disabled) return;
+    void triggerRebuildIndex(settingsFeedback.capture());
   });
 
   loadModelsBtn.addEventListener("click", async () => {
-    loadModelsBtn.disabled = true;
+    if (loadingModels) return;
+    loadingModels = true;
+    syncActionButtons();
     const target = settingsFeedback.capture();
     target.show("正在扫描模型列表…");
     try {
@@ -1531,12 +2130,14 @@ export function initializeMemoryUI(): void {
     } catch (err) {
       target.show(err instanceof Error ? err.message : "读取模型列表失败", "error");
     } finally {
-      loadModelsBtn.disabled = false;
+      loadingModels = false;
+      syncActionButtons();
     }
   });
 
   settingsForm.addEventListener("submit", async event => {
     event.preventDefault();
+    if (savingSettings) return;
     const hours =
       intervalPreset.value === "custom" ? Number(intervalHoursInput.value) : Number(intervalPreset.value);
     const payload = {
@@ -1552,8 +2153,12 @@ export function initializeMemoryUI(): void {
       candidateLimit: Number((document.getElementById("memory-candidate-limit") as HTMLInputElement).value),
       minimumSimilarity: Number((document.getElementById("memory-minimum-similarity") as HTMLInputElement).value),
       queryBudgetBytes: Number((document.getElementById("memory-query-budget") as HTMLInputElement).value),
-      reflectionCandidateBudgetBytes: Number((document.getElementById("memory-reflection-candidates") as HTMLInputElement).value),
+      reflectionCandidateBudgetBytes: Number(
+        (document.getElementById("memory-reflection-candidates") as HTMLInputElement).value,
+      ),
     };
+    savingSettings = true;
+    syncActionButtons();
     const target = settingsFeedback.capture();
     target.show("正在保存…");
     try {
@@ -1563,11 +2168,16 @@ export function initializeMemoryUI(): void {
       if (target.active() && currentData) populateSettingsForm(currentData);
     } catch (err) {
       target.show(err instanceof Error ? err.message : "保存失败，请检查数值范围。", "error");
+    } finally {
+      savingSettings = false;
+      syncActionButtons();
     }
   });
 
-  bannerResume.addEventListener("click", async () => {
-    bannerResume.disabled = true;
+  resumeBtn.addEventListener("click", async () => {
+    if (resumingService) return;
+    resumingService = true;
+    syncActionButtons();
     try {
       await api("/api/v1/memory/service/resume", "POST", {});
       setFeedback("记忆反思服务已恢复。");
@@ -1575,12 +2185,15 @@ export function initializeMemoryUI(): void {
     } catch (err) {
       setFeedback(err instanceof Error ? err.message : "恢复服务失败", true);
     } finally {
-      bannerResume.disabled = false;
+      resumingService = false;
+      syncActionButtons();
     }
   });
 
   reflectNowBtn?.addEventListener("click", async () => {
-    reflectNowBtn.disabled = true;
+    if (reflectingNow) return;
+    reflectingNow = true;
+    syncActionButtons();
     try {
       await api("/api/v1/memory/reflect", "POST", {});
       setFeedback("已触发手动记忆反思。");
@@ -1588,7 +2201,8 @@ export function initializeMemoryUI(): void {
     } catch (err) {
       setFeedback(err instanceof Error ? err.message : "触发手动整理失败", true);
     } finally {
-      reflectNowBtn.disabled = false;
+      reflectingNow = false;
+      syncActionButtons();
     }
   });
 
@@ -1600,9 +2214,14 @@ export function initializeMemoryUI(): void {
     if (location.hash === "#/model/memory") {
       void refresh(true);
     } else {
-      if (pollTimer !== undefined) window.clearTimeout(pollTimer);
-      if (indexTimer !== undefined) window.clearTimeout(indexTimer);
-      pollTimer = indexTimer = undefined;
+      if (pollTimer) {
+        window.clearTimeout(pollTimer);
+        pollTimer = undefined;
+      }
+      if (indexTimer) {
+        window.clearTimeout(indexTimer);
+        indexTimer = undefined;
+      }
     }
   }
 

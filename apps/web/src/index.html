@@ -92,7 +92,6 @@
                 <div class="context-banner-actions">
                   <button id="context-service-resume" type="button" class="setup-primary" hidden>恢复综合服务</button>
                   <a id="context-banner-model-link" class="setup-secondary" href="#/model/service/config" hidden>检查模型服务</a>
-                  <button id="context-banner-settings" type="button" class="setup-primary" data-context-open="context-settings-dialog">设置上下文模型</button>
                 </div>
               </section>
 
@@ -265,34 +264,71 @@
                     <p id="memory-banner-desc" class="context-banner-desc" role="status"></p>
                   </div>
                 </div>
-                <div class="context-banner-actions">
-                  <button id="memory-service-resume" type="button" class="setup-primary" hidden>恢复反思服务</button>
-                  <button type="button" class="setup-primary" data-memory-open="memory-settings-dialog">记忆设置</button>
-                </div>
               </section>
 
-              <div id="memory-runtime-overview" class="context-overview" aria-label="记忆运行概览"></div>
+              <div id="memory-runtime-overview" class="context-overview" aria-label="记忆核心统计"></div>
 
-              <section class="context-section" aria-labelledby="memory-index-heading">
-                <div class="context-section-heading">
-                  <div class="context-section-copy">
+              <div class="sd-runtime-grid" aria-label="记忆运行状态模块">
+                <section id="memory-index-module" class="sd-runtime-module" aria-labelledby="memory-index-heading">
+                  <header class="sd-runtime-head">
                     <h2 id="memory-index-heading">语义索引</h2>
-                    <p id="memory-index-status" role="status"></p>
+                    <span id="memory-index-badge" class="sd-tag" data-tone="neutral">未启用</span>
+                  </header>
+                  <div class="sd-runtime-hero">
+                    <div class="sd-runtime-metric-row">
+                      <div class="sd-runtime-number">
+                        <strong id="memory-index-indexed" class="sd-runtime-primary-num">0</strong>
+                        <span class="sd-runtime-denom"><span>/</span><span id="memory-index-total">0</span></span>
+                      </div>
+                      <span id="memory-index-caption" class="sd-runtime-caption">已索引记忆</span>
+                    </div>
+                    <span id="memory-index-bar" class="sd-thin-bar is-medium" aria-hidden="true">
+                      <span id="memory-index-bar-fill" class="sd-thin-bar-fill" style="width: 0%; opacity: 0;"></span>
+                    </span>
+                    <p id="memory-index-status" class="sd-runtime-status-note" role="status"></p>
                   </div>
-                  <div class="model-actions">
-                    <button class="setup-secondary" type="button" data-memory-open="memory-retrieval-dialog">检索测试</button>
+                  <dl id="memory-index-specs" class="sd-kv-list"></dl>
+                  <footer class="sd-runtime-foot">
+                    <div class="sd-runtime-foot-group">
+                      <button id="memory-index-detail-btn" class="setup-secondary sd-btn-compact" type="button">索引详情</button>
+                      <button class="setup-secondary sd-btn-compact" type="button" data-memory-open="memory-retrieval-dialog">检索测试</button>
+                    </div>
+                  </footer>
+                </section>
+
+                <section id="memory-reflection-module" class="sd-runtime-module" aria-labelledby="memory-reflection-heading">
+                  <header class="sd-runtime-head">
+                    <h2 id="memory-reflection-heading">记忆反思</h2>
+                    <span id="memory-reflection-badge" class="sd-tag" data-tone="neutral">空闲</span>
+                  </header>
+                  <div class="sd-runtime-hero">
+                    <div class="sd-runtime-metric-row">
+                      <div class="sd-runtime-number">
+                        <strong id="memory-reflection-pending" class="sd-runtime-primary-num">0</strong>
+                      </div>
+                      <span class="sd-runtime-caption">条待反思消息</span>
+                    </div>
+                    <p id="memory-reflection-status" class="sd-runtime-status-note" role="status"></p>
                   </div>
-                </div>
-                <div id="memory-index-diagnostics" class="context-attempt-disclosures" hidden></div>
-              </section>
+                  <dl id="memory-reflection-specs" class="sd-kv-list"></dl>
+                  <footer class="sd-runtime-foot">
+                    <div class="sd-runtime-foot-group">
+                      <button id="memory-reflection-diag-btn" class="setup-secondary sd-btn-compact" type="button">任务诊断</button>
+                    </div>
+                    <button id="memory-service-resume" class="setup-primary sd-btn-compact" type="button" hidden>恢复服务</button>
+                  </footer>
+                </section>
+              </div>
 
               <section class="context-section memory-overview-section" aria-labelledby="memory-overview-heading">
                 <div class="context-section-heading">
                   <div class="context-section-copy">
                     <h2 id="memory-overview-heading">记忆概览</h2>
-                    <p>基于当前有效记忆生成的自然语言认知概览，打开页面时直接读取已保存结果。</p>
+                    <p>基于当前有效记忆生成的自然语言认知摘要，打开页面时直接读取已保存结果。</p>
                   </div>
-                  <small id="memory-overview-updated" class="memory-updated-note"></small>
+                  <div id="memory-overview-head-right" class="memory-overview-head-right">
+                    <small id="memory-overview-updated" class="memory-updated-note"></small>
+                  </div>
                 </div>
                 <div id="memory-overview-content" class="memory-overview-box"></div>
               </section>

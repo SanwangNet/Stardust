@@ -155,15 +155,21 @@ function createMemoryFixture(t, respond) {
 
     click() {
       if (this.disabled || this.hidden) return;
+      let stopped = false;
       const event = {
         type: "click",
         target: this,
         preventDefault() {},
+        stopPropagation() {
+          stopped = true;
+        },
       };
-      for (let cur = this; cur; cur = cur.parent) {
+      for (let cur = this; cur && !stopped; cur = cur.parent) {
         for (const fn of cur.listeners.get("click") ?? []) fn(event);
       }
-      for (const fn of docListeners.get("click") ?? []) fn(event);
+      if (!stopped) {
+        for (const fn of docListeners.get("click") ?? []) fn(event);
+      }
     }
 
     focus() {
@@ -372,6 +378,8 @@ function createMemoryFixture(t, respond) {
   }
 
   t.after(() => {
+    locationObj.hash = "#/overview/status";
+    for (const fn of windowListeners.get("hashchange") ?? []) fn();
     closeRouteModals();
     for (const [key, descriptor] of Object.entries(previous)) {
       if (descriptor) Object.defineProperty(globalThis, key, descriptor);
@@ -937,26 +945,40 @@ test("semantic index, retrieval diagnostics, and reflection cycle detail render 
 
   await flush();
 
-  // 1. Semantic Index section distinguishes background vs realtime diagnostics with full sanitized fields
+  // 1. Semantic Index module renders concise error summary on main card and full diagnostics inside Index Detail modal
+  assert.equal(ui.ids.get("memory-index-badge").textContent, "构建失败");
+  assert.equal(ui.ids.get("memory-index-badge").dataset.tone, "err");
+  assert.equal(ui.ids.get("memory-index-indexed").textContent, "0");
+  assert.equal(ui.ids.get("memory-index-total").textContent, "3");
+  assert.match(ui.ids.get("memory-index-specs").textContent, /@cf\/baai\/bge-m3/);
+  assert.match(ui.ids.get("memory-index-specs").textContent, /期望 512/);
+  assert.match(ui.ids.get("memory-index-specs").textContent, /142 ms/);
+
   const indexStatusText = ui.ids.get("memory-index-status").textContent;
   assert.match(indexStatusText, /索引构建失败/);
-  assert.match(indexStatusText, /自定义兼容服务 \(custom\)/);
-  assert.match(indexStatusText, /@cf\/baai\/bge-m3/);
   assert.match(indexStatusText, /请求参数被服务商拒绝（UPSTREAM_BAD_REQUEST）/);
+  assert.match(indexStatusText, /失败 2 条/);
 
-  const indexDiag = ui.ids.get("memory-index-diagnostics");
-  assert.equal(indexDiag.hidden, false);
-  assert.match(indexDiag.textContent, /后台索引请求异常/);
-  assert.match(indexDiag.textContent, /HTTP 状态码：400/);
-  assert.match(indexDiag.textContent, /5006（类型：invalid_request_error）/);
-  assert.match(indexDiag.textContent, /does not support matryoshka representation/);
-  assert.match(indexDiag.textContent, /142 ms/);
-  assert.match(indexDiag.textContent, /已尝试 2 次/);
-  assert.match(indexDiag.textContent, /实时检索请求异常/);
-  assert.match(indexDiag.textContent, /HTTP 状态码：429/);
-  assert.match(indexDiag.textContent, /Too many embedding requests/);
+  // Open Index Detail modal to verify Provider, pending/failed counts, and background/realtime diagnostics
+  ui.ids.get("memory-index-detail-btn").click();
+  await flush();
+  assert.equal(ui.ids.get("memory-detail-dialog").open, true);
+  const indexDetailText = ui.ids.get("memory-detail-content").textContent;
+  assert.match(indexDetailText, /自定义兼容服务 \(custom\)/);
+  assert.match(indexDetailText, /待处理数量：1/);
+  assert.match(indexDetailText, /失败数量：2/);
+  assert.match(indexDetailText, /后台索引请求异常/);
+  assert.match(indexDetailText, /HTTP 状态码：400/);
+  assert.match(indexDetailText, /5006（类型：invalid_request_error）/);
+  assert.match(indexDetailText, /does not support matryoshka representation/);
+  assert.match(indexDetailText, /142 ms/);
+  assert.match(indexDetailText, /已尝试 2 次/);
+  assert.match(indexDetailText, /实时检索请求异常/);
+  assert.match(indexDetailText, /HTTP 状态码：429/);
+  assert.match(indexDetailText, /Too many embedding requests/);
+  ui.ids.get("memory-detail-dialog").querySelector("[data-memory-close]").click();
 
-  // 2. Unauthorized provider state is explicitly distinguished under "未启用"
+  // 2. Unauthorized provider state is explicitly distinguished with [未授权] Tag and status text
   overviewPayload = {
     ...overviewPayload,
     index: makeIndexStatus({
@@ -989,8 +1011,9 @@ test("semantic index, retrieval diagnostics, and reflection cycle detail render 
   };
   ui.ids.get("memory-refresh").click();
   await flush();
+  assert.equal(ui.ids.get("memory-index-badge").textContent, "未授权");
+  assert.equal(ui.ids.get("memory-index-badge").dataset.tone, "warn");
   assert.match(ui.ids.get("memory-index-status").textContent, /未启用 · 未授权向 Embedding Provider 发送数据/);
-  assert.equal(ui.ids.get("memory-index-diagnostics").hidden, true);
 
   // 3. Retrieval Test renders structured fallback label and diagnostic disclosure while recalling "猫"
   ui.docRoot.querySelector('[data-memory-open="memory-retrieval-dialog"]').click();
@@ -1036,4 +1059,321 @@ test("semantic index, retrieval diagnostics, and reflection cycle detail render 
   assert.match(detailText, /记忆综合/);
   assert.match(detailText, /21,070 B/);
   assert.match(detailText, /历史记录缺少详细诊断信息/);
+});
+
+test("memory page hierarchy separates 4 core metrics, parallel index & reflection modules, 3 overview states, entry filters & lossless long-text expand, and preserves in-flight button locks across refreshes", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const longContent = `${"星尘在长期协作中持续沉淀跨渠道认知与工程脉络。".repeat(12)}\n末尾关键事实保留标记`;
+  let pendingResume = null;
+  let pendingReflect = null;
+  let pendingSave = null;
+
+  let payload = {
+    ...makeOverview({
+      enabled: true,
+      modelId: "bge-m3",
+      dimensions: 1024,
+      total: 12,
+      indexed: 12,
+      pending: 0,
+      failed: 0,
+      state: "ready",
+      lastDurationMs: 58,
+      availability: {
+        searchable: true,
+        code: "ready",
+        providerState: "enabled",
+        providerId: "shared",
+        modelId: "bge-m3",
+        total: 12,
+        indexed: 12,
+        pending: 0,
+        failed: 0,
+        dimensions: 1024,
+        expectedDimensions: null,
+      },
+    }),
+    runtime: {
+      activeEntryCount: 12,
+      linkedPersonCount: 5,
+      activeImpressionCount: 3,
+      lastProcessedSequence: 10,
+      maxSequence: 56,
+      pendingMessageCount: 46,
+      lastReflectedAt: "2026-12-05T07:39:00.000Z",
+      nextReflectionAt: "2026-12-06T07:39:00.000Z",
+      service: { state: "idle", category: "", failures: 0, retryAt: null },
+    },
+    loadStatus: {
+      state: "retrieved",
+      totalBytes: 16800,
+      loadedBytes: 11800,
+      budgetBytes: 12000,
+      entryCount: 12,
+      impressionCount: 3,
+      pressureRatio: 140,
+      warning: null,
+    },
+    memoryOverview: {
+      status: "active",
+      content: "近期团队围绕统一人物身份与管理端信息层级优化展开协作。",
+      updatedAt: "2026-12-05T07:40:00.000Z",
+    },
+    entries: [
+      {
+        id: "mem-active-long",
+        version: 6,
+        content: longContent,
+        rawContent: longContent,
+        status: "active",
+        origin: "user_corrected",
+        forgottenBy: null,
+        mergedIntoId: null,
+        sourceCount: 18,
+        people: [{ personId: "p-1", personRef: "人物-1", displayName: "尘柒喵", status: "active" }],
+        createdAt: "2026-12-01T00:00:00.000Z",
+        updatedAt: "2026-12-05T08:00:00.000Z",
+      },
+      {
+        id: "mem-forgotten-1",
+        version: 2,
+        content: "已逻辑遗忘的旧阶段临时排期。",
+        rawContent: "已逻辑遗忘的旧阶段临时排期。",
+        status: "forgotten",
+        origin: "reflection",
+        forgottenBy: "user",
+        mergedIntoId: null,
+        sourceCount: 2,
+        people: [],
+        createdAt: "2026-12-01T00:00:00.000Z",
+        updatedAt: "2026-12-02T08:00:00.000Z",
+      },
+      {
+        id: "mem-invalid-1",
+        version: 1,
+        content: "因人物拆分而失效的混合来源记忆。",
+        rawContent: "因人物拆分而失效的混合来源记忆。",
+        status: "invalid",
+        origin: "reflection",
+        forgottenBy: null,
+        mergedIntoId: null,
+        sourceCount: 3,
+        people: [],
+        createdAt: "2026-12-01T00:00:00.000Z",
+        updatedAt: "2026-12-03T08:00:00.000Z",
+      },
+    ],
+    cycles: [],
+  };
+
+  const ui = createMemoryFixture(t, url => {
+    if (url.pathname === "/api/v1/memory") return payload;
+    if (url.pathname === "/api/v1/memory/index") return { index: payload.index };
+    if (url.pathname === "/api/v1/memory/service/resume") {
+      return new Promise(resolve => {
+        pendingResume = resolve;
+      });
+    }
+    if (url.pathname === "/api/v1/memory/reflect") {
+      return new Promise(resolve => {
+        pendingReflect = resolve;
+      });
+    }
+    if (url.pathname === "/api/v1/memory/settings") {
+      return new Promise(resolve => {
+        pendingSave = resolve;
+      });
+    }
+    if (url.pathname === "/api/v1/memory/entries/mem-active-long") {
+      return {
+        entry: payload.entries[0],
+        versions: [
+          {
+            version: 6,
+            content: longContent,
+            status: "active",
+            actor: "user",
+            cycleId: null,
+            sourceCount: 18,
+            createdAt: "2026-12-05T08:00:00.000Z",
+          },
+        ],
+        sources: [],
+      };
+    }
+    assert.fail(`unexpected request: ${url.pathname}`);
+  });
+
+  await flush();
+
+  // 1. Only ONE settings button on the entire Memory page (no duplicate in banner/body)
+  assert.equal(ui.docRoot.querySelectorAll('[data-memory-open="memory-settings-dialog"]').length, 1);
+
+  // 2. Core 4 statistics strip: active entries, linked people, active impressions, memory size (retrieved mode note, no internal cursor or reflection date)
+  const coreText = ui.ids.get("memory-runtime-overview").textContent;
+  assert.match(coreText, /有效记忆12/);
+  assert.match(coreText, /关联人物5/);
+  assert.match(coreText, /有效人物印象3/);
+  assert.match(coreText, /当前记忆大小16,800 B/);
+  assert.match(coreText, /相关性检索加载（预算非存储上限）/);
+  assert.doesNotMatch(coreText, /游标|待反思|反思周期/);
+  assert.equal(ui.ids.get("memory-runtime-overview").querySelectorAll(".sd-thin-bar").length, 1);
+
+  // 3. Healthy semantic index hides zero-value pending/failed noise
+  assert.equal(ui.ids.get("memory-index-badge").textContent, "就绪");
+  assert.equal(ui.ids.get("memory-index-indexed").textContent, "12");
+  assert.equal(ui.ids.get("memory-index-total").textContent, "12");
+  assert.equal(ui.ids.get("memory-index-status").textContent, "");
+  assert.doesNotMatch(ui.ids.get("memory-index-specs").textContent, /待处理|失败/);
+
+  // Healthy reflection module shows pending messages, period, last reflected, and explicit "(计划时间)"
+  assert.equal(ui.ids.get("memory-reflection-badge").textContent, "就绪");
+  assert.equal(ui.ids.get("memory-reflection-pending").textContent, "46");
+  assert.match(ui.ids.get("memory-reflection-specs").textContent, /每三天一次/);
+  assert.match(ui.ids.get("memory-reflection-specs").textContent, /（计划时间）/);
+  assert.equal(ui.ids.get("memory-service-resume").hidden, true);
+
+  // 4. Overview active -> stale ("待更新", hides stale content!) -> empty ("未生成")
+  assert.match(ui.ids.get("memory-overview-content").textContent, /近期团队围绕统一人物身份/);
+  assert.match(ui.ids.get("memory-overview-updated").textContent, /最后更新：/);
+
+  payload = {
+    ...payload,
+    index: {
+      ...payload.index,
+      indexed: 5,
+      pending: 7,
+      state: "building",
+      availability: { ...payload.index.availability, code: "building_partial", indexed: 5, pending: 7 },
+    },
+    settings: { ...payload.settings, autoReflect: false, intervalHours: 24 },
+    memoryOverview: {
+      status: "stale",
+      content: "这段旧概览已经失效，绝不能渲染在页面上！",
+      updatedAt: "2026-12-01T00:00:00.000Z",
+    },
+  };
+  ui.ids.get("memory-refresh").click();
+  await flush();
+
+  assert.equal(ui.ids.get("memory-index-badge").textContent, "构建中");
+  assert.match(ui.ids.get("memory-index-specs").textContent, /待处理队列7 条/);
+  assert.equal(ui.ids.get("memory-reflection-badge").textContent, "自动已关");
+  assert.match(ui.ids.get("memory-reflection-specs").textContent, /每天一次（自动已关）/);
+  assert.match(ui.ids.get("memory-reflection-specs").textContent, /仅手动触发/);
+
+  assert.match(ui.ids.get("memory-overview-head-right").textContent, /待更新/);
+  assert.equal(ui.ids.get("memory-overview-updated").textContent, "");
+  assert.doesNotMatch(ui.ids.get("memory-overview-content").textContent, /绝不能渲染在页面上/);
+  assert.match(ui.ids.get("memory-overview-content").textContent, /将在后续反思或手动整理时重新生成/);
+
+  // 5. Reflection backoff vs hard-paused states & internal cursor inside Task Diagnostics modal
+  payload = {
+    ...payload,
+    settings: { ...payload.settings, autoReflect: true },
+    runtime: {
+      ...payload.runtime,
+      service: {
+        state: "backoff",
+        category: "TIMEOUT",
+        failures: 6,
+        retryAt: "2026-12-05T09:00:00.000Z",
+      },
+    },
+    memoryOverview: { status: "empty", content: null, updatedAt: null },
+  };
+  ui.ids.get("memory-refresh").click();
+  await flush();
+
+  assert.equal(ui.ids.get("memory-reflection-badge").textContent, "退避中");
+  assert.match(ui.ids.get("memory-reflection-status").textContent, /请求超时 · 连续 6 次/);
+  assert.equal(ui.ids.get("memory-service-resume").hidden, false);
+  assert.equal(ui.ids.get("memory-service-banner").hidden, false);
+  assert.doesNotMatch(ui.ids.get("memory-service-banner").textContent, /连续 6 次/); // Banner stays brief, non-duplicative!
+  assert.match(ui.ids.get("memory-overview-head-right").textContent, /未生成/);
+
+  // Clicking "任务诊断" when cycles=[] opens runtime summary showing internal processing cursor #10 -> #56
+  ui.ids.get("memory-reflection-diag-btn").click();
+  await flush();
+  assert.equal(ui.ids.get("memory-detail-dialog").open, true);
+  assert.match(ui.ids.get("memory-detail-content").textContent, /内部处理游标：#10 → 最新序号 #56/);
+  ui.ids.get("memory-detail-dialog").querySelector("[data-memory-close]").click();
+
+  // Hard-paused state (no retryAt)
+  payload = {
+    ...payload,
+    runtime: {
+      ...payload.runtime,
+      service: { state: "auth_failed", category: "AUTH_FAILED", failures: 3, retryAt: null },
+    },
+  };
+  ui.ids.get("memory-refresh").click();
+  await flush();
+  assert.equal(ui.ids.get("memory-reflection-badge").textContent, "暂停");
+  assert.equal(ui.ids.get("memory-reflection-badge").dataset.tone, "err");
+  assert.match(ui.ids.get("memory-reflection-specs").textContent, /暂停中（恢复前不执行）/);
+
+  // 6. Full memory list filters, tags, lossless long-text inline expand/collapse, and entry detail modal
+  const entriesList = ui.ids.get("memory-entries-list");
+  assert.equal(entriesList.children.length, 1);
+  const longCard = entriesList.children[0];
+  const textNode = longCard.querySelector(".memory-entry-text");
+  const expandBtn = longCard.querySelector(".memory-expand-toggle");
+  assert.ok(textNode.classList.contains("is-clamped"));
+  assert.match(textNode.textContent, /末尾关键事实保留标记/, "full content is preserved in DOM without truncation");
+  assert.equal(expandBtn.textContent, "展开全文");
+  assert.match(longCard.querySelector(".memory-entry-tags").textContent, /有效.*人工纠正.*尘柒喵/);
+  assert.match(longCard.querySelector(".memory-entry-time").textContent, /v6 · 18 条来源/);
+
+  // Clicking inline expand toggles clamp without bubbling to open detail modal
+  expandBtn.click();
+  assert.equal(ui.ids.get("memory-detail-dialog").open, false);
+  assert.ok(!textNode.classList.contains("is-clamped"));
+  assert.equal(expandBtn.textContent, "收起正文");
+
+  // Filter buttons switch between active (1), inactive (2), and all (3)
+  const filterBtns = ui.docRoot.querySelectorAll("[data-memory-filter]");
+  filterBtns.find(b => b.dataset.memoryFilter === "inactive").click();
+  assert.equal(entriesList.children.length, 2);
+  assert.match(entriesList.textContent, /已遗忘/);
+  assert.match(entriesList.textContent, /证据失效/);
+
+  filterBtns.find(b => b.dataset.memoryFilter === "all").click();
+  assert.equal(entriesList.children.length, 3);
+
+  filterBtns.find(b => b.dataset.memoryFilter === "active").click();
+  entriesList.children[0].click();
+  await flush();
+  assert.equal(ui.ids.get("memory-detail-dialog").open, true);
+  assert.match(ui.ids.get("memory-detail-content").textContent, /末尾关键事实保留标记/);
+  ui.ids.get("memory-detail-dialog").querySelector("[data-memory-close]").click();
+
+  // 7. In-flight button locks remain disabled across mid-flight refreshes
+  const resumeBtn = ui.ids.get("memory-service-resume");
+  const reflectBtn = ui.ids.get("memory-reflect-now");
+  resumeBtn.click();
+  reflectBtn.click();
+  assert.equal(resumeBtn.disabled, true);
+  assert.equal(reflectBtn.disabled, true);
+
+  ui.docRoot.querySelector('[data-memory-open="memory-settings-dialog"]').click();
+  const settingsForm = ui.ids.get("memory-settings-form");
+  const saveBtn = settingsForm.querySelector("button[type=submit]");
+  settingsForm.dispatch("submit");
+  assert.equal(saveBtn.disabled, true);
+
+  // Trigger refresh while all 3 requests are still in flight -> none may be prematurely re-enabled!
+  ui.ids.get("memory-refresh").click();
+  await flush();
+  assert.equal(resumeBtn.disabled, true);
+  assert.equal(reflectBtn.disabled, true);
+  assert.equal(saveBtn.disabled, true);
+
+  pendingResume({});
+  pendingReflect({ cycleId: "c-1" });
+  pendingSave({});
+  await flush();
+  assert.equal(resumeBtn.disabled, false);
+  assert.equal(reflectBtn.disabled, false);
+  assert.equal(saveBtn.disabled, false);
 });
