@@ -1,14 +1,24 @@
 import {
   closeModal,
-  createAttrTag,
-  createCollapsiblePayload,
-  createStatusTag,
-  createThinBar,
   inlineNotice,
   modalNotice,
   openModal,
-  type StatusTagTone,
 } from "./modal-ui.js";
+import {
+  copyPlainText,
+  createAttemptExplorer,
+  createAttrTag,
+  createCollapsiblePayload,
+  createInitialAttemptExplorerState,
+  createKvGrid,
+  createStatusTag,
+  createThinBar,
+  type AttemptExplorerError,
+  type AttemptExplorerItem,
+  type AttemptExplorerState,
+  type KvItem,
+  type StatusTagTone,
+} from "./ui-primitives.js";
 import { classifyModelName, isCompactModel } from "./model-classification.js";
 
 type MemorySettings = {
@@ -268,6 +278,8 @@ type CycleDetailPayload = {
   }>;
 };
 
+const SOURCE_BATCH_SIZE = 20;
+
 const fmtNum = (n: number) => n.toLocaleString("zh-CN");
 const fmtBytes = (b: number) => `${fmtNum(b)} B`;
 const fmtTime = (value: string | null | undefined) =>
@@ -279,6 +291,12 @@ const fmtShortTime = (value: string | null | undefined) => {
   const d = new Date(value);
   const pad = (v: number) => String(v).padStart(2, "0");
   return `${pad(d.getMonth() + 1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+};
+const fmtClockTime = (value: string | null | undefined) => {
+  if (typeof value !== "string" || !Number.isFinite(Date.parse(value))) return "—";
+  const d = new Date(value);
+  const pad = (v: number) => String(v).padStart(2, "0");
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 };
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, text = "", className = ""): HTMLElementTagNameMap[K] {
@@ -296,6 +314,8 @@ function statusLabel(status: string): string {
       return "已遗忘";
     case "merged":
       return "已合并";
+    case "superseded":
+      return "历史版本";
     case "invalid":
       return "证据失效";
     case "pending":
@@ -309,7 +329,7 @@ function statusLabel(status: string): string {
     case "cancelled":
       return "已取消";
     case "failed":
-      return "执行失败";
+      return "失败";
     default:
       return status;
   }
@@ -336,14 +356,15 @@ function triggerLabel(kind: string): string {
 
 function stageLabel(stage: string): string {
   if (stage === "synthesize") return "记忆综合";
-  if (stage === "impression") return "人物印象";
+  if (stage === "impression" || stage === "impressions") return "人物印象";
   if (stage === "overview") return "记忆概览";
+  if (stage === "done") return "全部完成";
   return stage;
 }
 
 function actorLabel(actor: string): string {
-  if (actor === "user") return "用户纠正";
-  if (actor === "reflection") return "定期反思";
+  if (actor === "user") return "人工纠正";
+  if (actor === "reflection") return "模型反思";
   return "系统重验";
 }
 
@@ -364,25 +385,25 @@ function shortFailureLabel(category: string | null | undefined): string {
   if (!category) return "运行异常";
   switch (category) {
     case "AUTH_FAILED":
-      return "鉴权失败";
+      return "服务商鉴权失败";
     case "UPSTREAM_FORBIDDEN":
-      return "访问受限";
+      return "服务商拒绝访问";
     case "RATE_LIMITED":
-      return "服务商限流";
+      return "服务商速率或配额受限";
     case "MODEL_NOT_FOUND":
-      return "模型不存在";
+      return "模型不存在或无权调用";
     case "UPSTREAM_BAD_REQUEST":
-      return "请求参数被拒";
+      return "请求参数被服务商拒绝";
     case "UPSTREAM_PAYLOAD_TOO_LARGE":
-      return "请求超出上限";
+      return "请求内容超出上限";
     case "UPSTREAM_UNAVAILABLE":
-      return "上游服务不可用";
+      return "上游模型服务暂不可用";
     case "UPSTREAM_ERROR":
     case "UPSTREAM_HTTP_ERROR":
-      return "上游服务错误";
+      return "上游服务异常";
     case "TIMEOUT":
     case "REFLECTION_TIMEOUT":
-      return "请求超时";
+      return "模型请求超时";
     case "NETWORK_ERROR":
     case "DNS_ERROR":
     case "TLS_ERROR":
@@ -391,7 +412,7 @@ function shortFailureLabel(category: string | null | undefined): string {
     case "CONNECTION_FAILED":
       return "网络连接异常";
     case "STREAM_INCOMPLETE":
-      return "流式响应中断";
+      return "流式响应未完整结束";
     case "INVALID_MEMORY_PLAN":
       return "协议校验未通过";
     case "EMBEDDING_DIMENSION_MISMATCH":
@@ -405,9 +426,9 @@ function failureCategoryLabel(category: string | null | undefined): string {
   if (!category) return "未知异常";
   switch (category) {
     case "AUTH_FAILED":
-      return "服务商鉴权失败（API Key 无效或权限不足 · AUTH_FAILED）";
+      return "服务商鉴权失败（AUTH_FAILED）";
     case "UPSTREAM_FORBIDDEN":
-      return "服务商拒绝访问（权限或配额受限 · UPSTREAM_FORBIDDEN）";
+      return "服务商拒绝访问（UPSTREAM_FORBIDDEN）";
     case "RATE_LIMITED":
       return "触发服务商速率或配额限制（RATE_LIMITED）";
     case "MODEL_NOT_FOUND":
@@ -483,7 +504,7 @@ function failureCategoryLabel(category: string | null | undefined): string {
 }
 
 function formatCodeAndType(code: string | null | undefined, type: string | null | undefined): string {
-  if (code && type && code !== type) return `${code}（类型：${type}）`;
+  if (code && type && code !== type) return `${code}（${type}）`;
   return code || type || "无";
 }
 
@@ -562,25 +583,49 @@ function fallbackReasonLabel(reason: string, av?: IndexAvailability | null): str
   }
 }
 
-function renderEmbeddingDiagnosticCard(diag: EmbeddingDiagnostic): HTMLElement {
-  const stageText = diag.stage === "background_index" ? "后台索引请求" : "实时检索请求";
-  const box = el("div", "", "context-validation-box");
-  box.append(
-    el("strong", `${stageText}异常 · ${failureCategoryLabel(diag.category)}`),
-    el(
-      "p",
-      `请求阶段：${stageText} · Provider：${providerLabel(diag.providerId)} · 模型 ID：${diag.modelId ?? "未记录"}`,
-    ),
-    el(
-      "p",
-      `HTTP 状态码：${diag.httpStatus !== null ? String(diag.httpStatus) : "未返回（连接阶段或超时）"} · Provider 错误码：${formatCodeAndType(diag.providerCode, diag.providerType)} · 请求耗时：${diag.durationMs !== null ? `${fmtNum(diag.durationMs)} ms` : "未记录"}`,
-    ),
-    el("p", `Provider 错误信息：${diag.providerMessage ?? "服务商未返回可读错误说明（或因包含敏感上下文已脱敏省略）"}`),
-    el(
-      "p",
-      `请求次数 / 重试次数：已尝试 ${fmtNum(diag.attempts)} 次 · 下次重试时间：${diag.retryAt ? fmtTime(diag.retryAt) : diag.stage === "realtime_search" ? "实时检索不自动后台重试" : "已达单条自动重试上限，保存修复后的配置或点击“重建语义索引”可立即恢复"}`,
-    ),
+function renderEmbeddingDiagnosticCard(diag: EmbeddingDiagnostic, omitModelInfo = false): HTMLElement {
+  const stageText = diag.stage === "background_index" ? "后台索引请求异常" : "实时检索请求异常";
+  const box = el("section", "", "sd-diag-error-box");
+
+  const head = el("div", "", "sd-diag-error-head");
+  head.append(
+    el("strong", `${stageText} · ${shortFailureLabel(diag.category)}`),
+    el("code", diag.category, "sd-diag-error-code"),
   );
+  box.append(head);
+
+  const kv: KvItem[] = [];
+  if (!omitModelInfo) {
+    kv.push(
+      { key: "Provider", value: providerLabel(diag.providerId) },
+      { key: "模型 ID", value: diag.modelId ?? "未记录", mono: true },
+    );
+  }
+  kv.push(
+    {
+      key: "HTTP 状态",
+      value: diag.httpStatus !== null ? String(diag.httpStatus) : "未返回（连接阶段或超时）",
+      mono: diag.httpStatus !== null,
+    },
+    { key: "Provider 错误码", value: formatCodeAndType(diag.providerCode, diag.providerType), mono: true },
+    { key: "请求耗时", value: diag.durationMs !== null ? `${fmtNum(diag.durationMs)} ms` : "未记录", mono: true },
+    {
+      key: "尝试与重试",
+      value: diag.retryAt
+        ? `已尝试 ${fmtNum(diag.attempts)} 次 · 计划 ${fmtShortTime(diag.retryAt)} 重试`
+        : diag.stage === "realtime_search"
+          ? `已尝试 ${fmtNum(diag.attempts)} 次 · 实时检索不后台重试`
+          : `已尝试 ${fmtNum(diag.attempts)} 次 · 已达自动重试上限`,
+    },
+  );
+  box.append(createKvGrid(kv, { columns: 2, extraClass: "is-compact" }));
+
+  const msgPre = el(
+    "pre",
+    diag.providerMessage ?? "服务商未返回可读错误说明（或因包含敏感上下文已脱敏省略）",
+    "sd-diag-error-message",
+  );
+  box.append(msgPre);
   return box;
 }
 
@@ -605,6 +650,56 @@ function hasIndexAnomaly(index: IndexStatus): boolean {
       index.lastDiagnostic ||
       index.lastSearchDiagnostic,
   );
+}
+
+function buildCycleStageTrack(cycle: MemoryCycle): HTMLElement {
+  const track = el("div", "", "sd-stage-track");
+  track.setAttribute("aria-label", "反思阶段进度");
+
+  const stages: Array<{ key: string; label: string }> = [
+    { key: "synthesize", label: "记忆综合" },
+    { key: "impressions", label: "人物印象" },
+    { key: "overview", label: "记忆概览" },
+  ];
+
+  const phaseOrder: Record<string, number> = {
+    synthesize: 0,
+    impressions: 1,
+    impression: 1,
+    overview: 2,
+    done: 3,
+  };
+  const activeIdx = phaseOrder[cycle.phase] ?? 0;
+
+  stages.forEach((st, idx) => {
+    let state: "done" | "active" | "err" | "pending" = "pending";
+    if (cycle.phase === "done" || cycle.status === "done") {
+      state = "done";
+    } else if (cycle.status === "skipped") {
+      state = "pending";
+    } else if (idx < activeIdx) {
+      state = "done";
+    } else if (idx === activeIdx) {
+      if (cycle.status === "failed") state = "err";
+      else if (cycle.status === "processing" || cycle.status === "pending") state = "active";
+      else state = "pending";
+    }
+
+    const node = el("span", "", "sd-stage-node");
+    node.dataset.state = state;
+    const dot = el("span", "", "sd-stage-dot");
+    dot.setAttribute("aria-hidden", "true");
+    node.append(dot, el("span", st.label));
+    track.append(node);
+
+    if (idx < stages.length - 1) {
+      const line = el("span", "", `sd-stage-line${state === "done" ? " is-done" : ""}`);
+      line.setAttribute("aria-hidden", "true");
+      track.append(line);
+    }
+  });
+
+  return track;
 }
 
 export function initializeMemoryUI(): void {
@@ -673,6 +768,7 @@ export function initializeMemoryUI(): void {
   const detailDialog = document.getElementById("memory-detail-dialog") as HTMLDialogElement;
   const detailTitle = document.getElementById("memory-detail-title")!;
   const detailSubtitle = document.getElementById("memory-detail-subtitle")!;
+  const detailHeadBadge = document.getElementById("memory-detail-head-badge");
   const detailFeedback = modalNotice(detailDialog, detailDialog.querySelector<HTMLElement>(".context-dialog-feedback")!);
   const detailContent = document.getElementById("memory-detail-content")!;
   const pageFeedback = inlineNotice(feedback);
@@ -682,6 +778,8 @@ export function initializeMemoryUI(): void {
 
   let detailGeneration = 0;
   let activeDetailKind: "entry" | "cycle" | "index" | "reflection" | null = null;
+  let activeCycleId: string | null = null;
+  const cycleExplorerStates = new Map<string, AttemptExplorerState>();
   let currentData: MemoryOverviewPayload | null = null;
   let currentFilter: "active" | "inactive" | "all" = "active";
   let showCompletedCycles = false;
@@ -705,24 +803,50 @@ export function initializeMemoryUI(): void {
   const retrievalPeoplePageSize = 20;
   let loading = false;
 
+  function setDetailHeaderBadge(label?: string, tone: StatusTagTone = "neutral"): void {
+    if (!detailHeadBadge) return;
+    if (!label) {
+      detailHeadBadge.hidden = true;
+      detailHeadBadge.textContent = "";
+      return;
+    }
+    detailHeadBadge.hidden = false;
+    detailHeadBadge.textContent = label;
+    detailHeadBadge.dataset.tone = tone;
+  }
+
+  function applyDetailDialogTier(kind: "entry" | "cycle" | "index" | "reflection"): void {
+    detailDialog.classList.remove("sd-dialog-preview", "sd-dialog-md", "sd-dialog-wide", "is-diag-workbench");
+    if (kind === "cycle") {
+      detailDialog.classList.add("sd-dialog-wide", "is-diag-workbench");
+    } else {
+      detailDialog.classList.add("sd-dialog-preview");
+    }
+  }
+
   function beginDetail(
     title: string,
     message: string,
     kind: "entry" | "cycle" | "index" | "reflection",
     generation?: number,
   ) {
+    applyDetailDialogTier(kind);
     if (generation === undefined) {
       generation = ++detailGeneration;
       activeDetailKind = kind;
+      if (kind !== "cycle") activeCycleId = null;
       openModal(detailDialog, {
         onClose: () => {
           detailGeneration++;
           activeDetailKind = null;
+          activeCycleId = null;
+          setDetailHeaderBadge();
           auxiliaryRebuildBtns.clear();
         },
       });
       detailTitle.textContent = title;
       detailSubtitle.hidden = true;
+      setDetailHeaderBadge();
       detailFeedback.reset();
       if (message) detailFeedback.show(message);
       detailContent.replaceChildren();
@@ -1004,64 +1128,65 @@ export function initializeMemoryUI(): void {
   function buildIndexDetailBlocks(index: IndexStatus, generation: number): HTMLElement[] {
     const av = index.availability;
     const coverage = index.total ? Math.round((100 * index.indexed) / index.total) : 0;
-    const badge = resolveIndexBadge(index);
 
     const summarySec = el("section", "", "memory-detail-section");
-    const headRow = el("div", "", "context-detail-item-head");
-    headRow.append(el("h3", "向量索引状态与规模"), createStatusTag(badge.label, badge.tone));
-    summarySec.append(headRow);
+    summarySec.append(el("h3", "向量索引状态与规模"));
 
     const stateDesc = av
       ? availabilityReasonLabel(av)
       : { disabled: "未启用", empty: "等待有效记忆", building: "正在构建", ready: "就绪", degraded: "部分索引异常" }[
           index.state
         ];
-    summarySec.append(
-      el(
-        "p",
-        [
-          `可用性状态：${stateDesc}`,
-          `Provider：${providerLabel(av?.providerId ?? index.providerId)}`,
-          `模型 ID：${index.modelId ?? av?.modelId ?? "未配置"}`,
-          `向量维度：${index.dimensions ? `${index.dimensions} 维` : av?.expectedDimensions ? `期望 ${av.expectedDimensions} 维` : "未记录"}`,
-        ].join(" · "),
-        "context-note",
-      ),
-      el(
-        "p",
-        [
-          `已索引覆盖：${fmtNum(index.indexed)} / ${fmtNum(index.total)}（${coverage}%）`,
-          `待处理数量：${fmtNum(index.pending)}`,
-          `失败数量：${fmtNum(index.failed)}`,
-          `最近请求耗时：${index.lastDurationMs !== null ? `${fmtNum(index.lastDurationMs)} ms` : "未记录"}`,
-          index.retryAt ? `下次重试时间：${fmtTime(new Date(index.retryAt).toISOString())}` : null,
-        ]
-          .filter(Boolean)
-          .join(" · "),
-        "context-note",
-      ),
-    );
+
+    const kvItems: KvItem[] = [
+      { key: "可用性状态", value: stateDesc },
+      { key: "Provider", value: providerLabel(av?.providerId ?? index.providerId) },
+      { key: "模型 ID", value: index.modelId ?? av?.modelId ?? "未配置", mono: true },
+      {
+        key: "向量维度",
+        value: index.dimensions
+          ? `${index.dimensions} 维`
+          : av?.expectedDimensions
+            ? `期望 ${av.expectedDimensions} 维`
+            : "未记录",
+        mono: true,
+      },
+      { key: "已索引覆盖", value: `${fmtNum(index.indexed)} / ${fmtNum(index.total)}（${coverage}%）`, mono: true },
+      { key: "最近请求耗时", value: index.lastDurationMs !== null ? `${fmtNum(index.lastDurationMs)} ms` : "未记录", mono: true },
+      { key: "待处理数量", value: fmtNum(index.pending), mono: true },
+      {
+        key: "失败数量",
+        value: fmtNum(index.failed),
+        mono: true,
+        tone: index.failed > 0 ? "err" : undefined,
+      },
+    ];
+    if (index.retryAt) {
+      kvItems.push({ key: "下次重试时间", value: fmtTime(new Date(index.retryAt).toISOString()) });
+    }
+    summarySec.append(createKvGrid(kvItems, { columns: 2 }));
 
     const diagSec = el("section", "", "memory-detail-section");
-    diagSec.append(el("h3", "Embedding 调用与索引诊断"));
+    diagSec.append(el("h3", "Embedding 调用诊断"));
     let hasDiag = false;
     if (av?.code === "database_error") {
       hasDiag = true;
-      const box = el("div", "", "context-validation-box");
+      const box = el("div", "", "sd-diag-error-box");
+      const head = el("div", "", "sd-diag-error-head");
+      head.append(el("strong", "数据库异常 · 无法读取或更新向量索引状态"));
       box.append(
-        el("strong", "数据库异常 · 无法读取或更新向量索引状态"),
-        el("p", "当前已自动回退到人物关联与文字检索；请检查数据库迁移状态与读写权限。"),
+        head,
+        el("p", "当前已自动回退到人物关联与文字检索；请检查数据库迁移状态与读写权限。", "sd-diag-error-note"),
       );
       diagSec.append(box);
     } else if (av?.code === "dimension_mismatch" && !index.lastDiagnostic) {
       hasDiag = true;
-      const box = el("div", "", "context-validation-box");
+      const box = el("div", "", "sd-diag-error-box");
+      const head = el("div", "", "sd-diag-error-head");
+      head.append(el("strong", availabilityReasonLabel(av)), el("code", "EMBEDDING_DIMENSION_MISMATCH", "sd-diag-error-code"));
       box.append(
-        el("strong", availabilityReasonLabel(av)),
-        el(
-          "p",
-          `Provider：${providerLabel(av.providerId ?? index.providerId)} · 模型 ID：${av.modelId ?? index.modelId ?? "未记录"} · 请检查模型服务中的“指定向量维度”配置，或点击下方“重建语义索引”。`,
-        ),
+        head,
+        el("p", "请检查模型服务中的“指定向量维度”配置，或点击下方“重建语义索引”。", "sd-diag-error-note"),
       );
       diagSec.append(box);
     }
@@ -1077,39 +1202,36 @@ export function initializeMemoryUI(): void {
       diagSec.append(el("p", "当前未记录到后台索引或实时检索的协议错误。", "memory-empty-state"));
     }
 
-    const actionsSec = el("section", "", "memory-detail-section");
-    actionsSec.append(el("h3", "维护操作"));
-    const actionsRow = el("div", "", "model-actions");
-    const modalRebuildBtn = el("button", "重建语义索引", "setup-secondary");
+    const actionsSec = el("footer", "", "sd-preview-footer");
+    const modalRebuildBtn = el("button", "重建语义索引", "setup-secondary sd-btn-compact");
     modalRebuildBtn.type = "button";
     auxiliaryRebuildBtns.add(modalRebuildBtn);
     modalRebuildBtn.disabled = rebuildingIndex || !indexEnabled;
     modalRebuildBtn.addEventListener("click", () => {
       void triggerRebuildIndex(detailFeedback.capture(), generation);
     });
-    const openRetrievalFromDetail = el("button", "打开检索测试", "setup-secondary");
+    const rightGroup = el("div", "", "sd-preview-footer-right");
+    const openRetrievalFromDetail = el("button", "打开检索测试", "setup-secondary sd-btn-compact");
     openRetrievalFromDetail.type = "button";
     openRetrievalFromDetail.addEventListener("click", () => {
       closeModal(detailDialog);
       openModal(retrieval, { onClose: resetRetrievalDialog });
       void loadRetrievalPeople("", 0);
     });
-    actionsRow.append(modalRebuildBtn, openRetrievalFromDetail);
-    actionsSec.append(
-      actionsRow,
-      el("p", "重建会在后台重新向量化全部有效记忆，可能产生服务商调用费用。", "context-note"),
-    );
+    rightGroup.append(openRetrievalFromDetail);
+    actionsSec.append(modalRebuildBtn, rightGroup);
 
     return [summarySec, diagSec, actionsSec];
   }
 
   function openIndexDetail(generation?: number): void {
     if (!currentData) return;
-    const target = beginDetail("语义索引详情与诊断", "", "index", generation);
+    const target = beginDetail("语义索引诊断", "", "index", generation);
     if (!target.active()) return;
     const idx = currentData.index;
-    const av = idx.availability;
-    detailSubtitle.textContent = `${av ? availabilityReasonLabel(av) : idx.state} · 已索引 ${fmtNum(idx.indexed)} / ${fmtNum(idx.total)}`;
+    const badge = resolveIndexBadge(idx);
+    setDetailHeaderBadge(badge.label, badge.tone);
+    detailSubtitle.textContent = `已索引 ${fmtNum(idx.indexed)} / ${fmtNum(idx.total)}`;
     detailSubtitle.hidden = false;
     auxiliaryRebuildBtns.clear();
     detailContent.replaceChildren(...buildIndexDetailBlocks(idx, target.generation));
@@ -1305,42 +1427,60 @@ export function initializeMemoryUI(): void {
     const rt = currentData.runtime;
     const svc = rt.service;
     const badge = resolveReflectionBadge(currentData);
-    detailSubtitle.textContent = `处理游标 #${fmtNum(rt.lastProcessedSequence)} / 最新消息序号 #${fmtNum(rt.maxSequence)} · 待反思 ${fmtNum(rt.pendingMessageCount)} 条`;
+    setDetailHeaderBadge(badge.label, badge.tone);
+    detailSubtitle.textContent = `待反思消息 ${fmtNum(rt.pendingMessageCount)} 条`;
     detailSubtitle.hidden = false;
 
     const sec = el("section", "", "memory-detail-section");
-    const head = el("div", "", "context-detail-item-head");
-    head.append(el("h3", "反思调度与游标状态"), createStatusTag(badge.label, badge.tone));
     sec.append(
-      head,
-      el(
-        "p",
+      el("h3", "调度与游标状态"),
+      createKvGrid(
         [
-          `配置模型：${currentData.settings.modelId || "未配置"}`,
-          `自动定期反思：${currentData.settings.autoReflect ? `开启（${intervalLabel(currentData.settings.intervalHours)}）` : "已关闭"}`,
-          `上次反思时间：${fmtTime(rt.lastReflectedAt)}`,
-          `下次计划时间：${rt.nextReflectionAt ? `${fmtTime(rt.nextReflectionAt)}（计划时间）` : "无"}`,
-        ].join(" · "),
-        "context-note",
-      ),
-      el(
-        "p",
-        `内部处理游标：#${fmtNum(rt.lastProcessedSequence)} → 最新序号 #${fmtNum(rt.maxSequence)}（待反思原始消息 ${fmtNum(rt.pendingMessageCount)} 条）`,
-        "context-note",
+          { key: "反思模型", value: currentData.settings.modelId || "未配置", mono: true },
+          {
+            key: "自动定期反思",
+            value: currentData.settings.autoReflect ? `开启（${intervalLabel(currentData.settings.intervalHours)}）` : "已关闭",
+          },
+          { key: "上次反思时间", value: fmtTime(rt.lastReflectedAt) },
+          {
+            key: "下次计划时间",
+            value: rt.nextReflectionAt ? `${fmtTime(rt.nextReflectionAt)}（计划时间）` : "无",
+          },
+          {
+            key: "内部处理游标",
+            value: `#${fmtNum(rt.lastProcessedSequence)} → 最新序号 #${fmtNum(rt.maxSequence)}`,
+            mono: true,
+          },
+          { key: "待反思原始消息", value: `${fmtNum(rt.pendingMessageCount)} 条`, mono: true },
+        ],
+        { columns: 2 },
       ),
     );
+
     if (svc.state !== "idle") {
-      const box = el("div", "", "context-validation-box");
+      const box = el("section", "", "sd-diag-error-box");
+      const head = el("div", "", "sd-diag-error-head");
+      head.append(
+        el("strong", shortFailureLabel(svc.category)),
+        el("code", svc.category || svc.state, "sd-diag-error-code"),
+      );
       box.append(
-        el("strong", `服务异常状态：${svc.state} · ${failureCategoryLabel(svc.category)}`),
-        el(
-          "p",
-          `连续失败次数：${fmtNum(svc.failures)} 次 · 计划重试：${svc.retryAt ? fmtTime(svc.retryAt) : "已暂停自动重试，需检查配置后手动恢复服务"}`,
+        head,
+        createKvGrid(
+          [
+            { key: "服务状态", value: svc.state, mono: true },
+            { key: "连续失败次数", value: `${fmtNum(svc.failures)} 次`, mono: true },
+            {
+              key: "重试安排",
+              value: svc.retryAt ? fmtTime(svc.retryAt) : "已暂停自动重试，需检查配置后手动恢复服务",
+            },
+          ],
+          { columns: 2, extraClass: "is-compact" },
         ),
       );
       sec.append(box);
     } else {
-      sec.append(el("p", "当前暂无历史反思任务记录。触发“手动整理”或等待定期反思执行后可查看逐阶段调用明细。", "memory-empty-state"));
+      sec.append(el("p", "当前暂无历史反思周期记录。触发“手动整理”或等待定期反思执行后可查看调用明细。", "memory-empty-state"));
     }
     detailContent.replaceChildren(sec);
   }
@@ -1411,10 +1551,12 @@ export function initializeMemoryUI(): void {
 
     entriesList.replaceChildren(
       ...filtered.map(entry => {
-        const card = el("button", "", "memory-entry-card");
-        card.type = "button";
+        // Non-interactive outer container (<article>) prevents invalid nested <button> markup while supporting full-row click & keyboard buttons
+        const card = el("article", "", "memory-entry-card");
         card.dataset.entryId = entry.id;
-        card.addEventListener("click", () => {
+        card.addEventListener("click", (ev: Event) => {
+          const target = ev.target instanceof Element ? ev.target : null;
+          if (target?.closest(".memory-expand-toggle")) return;
           void openEntryDetail(entry.id);
         });
 
@@ -1422,18 +1564,25 @@ export function initializeMemoryUI(): void {
         const isExpanded = expandedEntryIds.has(entry.id);
 
         const bodyWrap = el("div", "", "memory-entry-body-wrap");
+        const triggerBtn = el("button", "", "memory-entry-trigger");
+        triggerBtn.type = "button";
         const body = el(
           "p",
           entry.content,
           `memory-entry-text${isLong && !isExpanded ? " is-clamped" : ""}`,
         );
-        bodyWrap.append(body);
+        triggerBtn.append(body);
+        triggerBtn.addEventListener("click", (ev: Event) => {
+          ev.stopPropagation?.();
+          void openEntryDetail(entry.id);
+        });
+        bodyWrap.append(triggerBtn);
 
         if (isLong) {
-          const expandToggle = el("span", isExpanded ? "收起正文" : "展开全文", "memory-expand-toggle");
-          expandToggle.setAttribute("role", "button");
-          expandToggle.setAttribute("tabindex", "0");
-          const toggleExpand = (ev: Event) => {
+          const expandToggle = el("button", isExpanded ? "收起正文" : "展开全文", "memory-expand-toggle");
+          expandToggle.type = "button";
+          expandToggle.setAttribute("aria-expanded", String(isExpanded));
+          expandToggle.addEventListener("click", (ev: Event) => {
             ev.stopPropagation?.();
             ev.preventDefault?.();
             const next = !expandedEntryIds.has(entry.id);
@@ -1441,11 +1590,8 @@ export function initializeMemoryUI(): void {
             else expandedEntryIds.delete(entry.id);
             if (next) body.classList.remove("is-clamped");
             else body.classList.add("is-clamped");
+            expandToggle.setAttribute("aria-expanded", String(next));
             expandToggle.textContent = next ? "收起正文" : "展开全文";
-          };
-          expandToggle.addEventListener("click", toggleExpand);
-          expandToggle.addEventListener("keydown", (ev: KeyboardEvent) => {
-            if (ev.key === "Enter" || ev.key === " ") toggleExpand(ev);
           });
           bodyWrap.append(expandToggle);
         }
@@ -1505,7 +1651,7 @@ export function initializeMemoryUI(): void {
         const top = el("div", "", "context-job-top");
         top.append(
           createAttrTag(triggerLabel(cycle.triggerKind)),
-          el("strong", `阶段：${stageLabel(cycle.phase)}`),
+          el("strong", stageLabel(cycle.phase)),
         );
         const detail = el(
           "span",
@@ -1514,7 +1660,7 @@ export function initializeMemoryUI(): void {
         );
         main.append(top, detail);
         if (cycle.error) {
-          main.append(el("span", `错误：${failureCategoryLabel(cycle.error)}`, "context-error"));
+          main.append(el("span", failureCategoryLabel(cycle.error), "context-error"));
         }
 
         const right = el("div", "", "context-job-right");
@@ -1544,6 +1690,10 @@ export function initializeMemoryUI(): void {
       renderCycles(data);
       if (!silent) setFeedback("");
 
+      if (detailDialog.open && activeDetailKind === "cycle" && activeCycleId) {
+        void openCycleDetail(activeCycleId, detailGeneration, true);
+      }
+
       const hasRunning = data.cycles.some(c => c.status === "pending" || c.status === "processing");
       if (pollTimer) {
         window.clearTimeout(pollTimer);
@@ -1570,41 +1720,190 @@ export function initializeMemoryUI(): void {
       if (!target.active()) return;
       if (generation === undefined) target.show("");
       const { entry, versions, sources } = detail;
-      detailSubtitle.textContent = `版本 v${entry.version} · ${statusLabel(entry.status)} · 更新于 ${fmtTime(entry.updatedAt)}`;
+
+      setDetailHeaderBadge(statusLabel(entry.status), entryStatusTone(entry.status));
+      detailSubtitle.textContent = `更新于 ${fmtTime(entry.updatedAt)}`;
       detailSubtitle.hidden = false;
 
-      const bodyCard = el("section", "", "memory-detail-section");
-      const bodyHead = el("div", "", "context-detail-item-head");
-      bodyHead.append(el("h3", "记忆正文"), createStatusTag(statusLabel(entry.status), entryStatusTone(entry.status)));
-      bodyCard.append(bodyHead, el("p", entry.content, "memory-detail-prose"));
+      // Reading block (default) — pure natural-language reading layout without gray containers
+      const readingBlock = el("div", "", "memory-detail-section");
+      readingBlock.append(el("p", entry.content, "sd-preview-prose"));
 
-      if (entry.people.length) {
-        const peopleRow = el("div", "", "memory-detail-people");
-        peopleRow.append(el("span", "关联人物：", "memory-muted-inline"));
-        for (const p of entry.people) {
-          const link = el("a", `${p.displayName}（前往人物与群组）`, "text-link");
-          link.href = "#/model/people";
-          link.addEventListener("click", () => closeModal(detailDialog));
-          peopleRow.append(link);
-        }
-        bodyCard.append(peopleRow);
+      const metaRow = el("div", "", "sd-preview-meta");
+      const tagRow = el("div", "", "sd-preview-tags");
+      tagRow.append(createStatusTag(statusLabel(entry.status), entryStatusTone(entry.status)));
+      if (entry.origin === "user_corrected") {
+        tagRow.append(createAttrTag("人工纠正"));
       }
+      for (const p of entry.people) {
+        tagRow.append(createAttrTag(p.displayName));
+      }
+      if (entry.people.length > 0) {
+        const peopleLink = el("a", "人物管理 ↗", "text-link");
+        peopleLink.href = "#/model/people";
+        peopleLink.style.fontSize = "12px";
+        peopleLink.addEventListener("click", () => closeModal(detailDialog));
+        tagRow.append(peopleLink);
+      }
+      const auxSpan = el("span", `v${entry.version} · ${sources.length} 条来源`, "sd-preview-aux");
+      metaRow.append(tagRow, auxSpan);
+      readingBlock.append(metaRow);
+
+      // Edit panel (hidden until user clicks "人工纠正")
+      const editPanel = el("div", "", "sd-edit-panel");
+      editPanel.hidden = true;
+      const textarea = el("textarea", "", "context-scope-form");
+      textarea.rows = 5;
+      textarea.maxLength = 6000;
+      textarea.value = entry.content;
+      textarea.style.width = "100%";
+      textarea.style.padding = "9px 11px";
+      textarea.style.border = "1px solid var(--sd-border-strong)";
+      textarea.style.background = "var(--sd-surface-inset)";
+      textarea.style.color = "var(--sd-ink-primary)";
+      textarea.style.font = "inherit";
+      textarea.style.lineHeight = "1.65";
+
+      const editActions = el("div", "", "sd-preview-footer-right");
+      const cancelEditBtn = el("button", "取消", "setup-secondary sd-btn-compact");
+      cancelEditBtn.type = "button";
+      const saveEditBtn = el("button", "保存纠正", "setup-primary sd-btn-compact");
+      saveEditBtn.type = "button";
+      editActions.append(cancelEditBtn, saveEditBtn);
+      editPanel.append(
+        el("p", "人工纠正后的记忆受到保护，后续定期反思在没有新增事实证据时不会覆盖您的修正。", "context-note"),
+        textarea,
+        editActions,
+      );
+
+      // Collapsible Evidence Sources (default collapsed, batched for large source counts)
+      const sourcesDisclosure = el("details", "", "sd-preview-disclosure");
+      const sourcesSummary = el("summary");
+      sourcesSummary.append(el("span", "证据来源"), el("span", `${sources.length}`, "sd-preview-aux"));
+      const sourcesBody = el("div", "", "sd-preview-disclosure-body");
+      let shownSources = SOURCE_BATCH_SIZE;
+
+      const renderSourceBatch = () => {
+        sourcesBody.replaceChildren();
+        if (!sources.length) {
+          sourcesBody.append(el("p", "暂无可用来源记录。", "memory-empty-state"));
+          return;
+        }
+        for (const src of sources.slice(0, shownSources)) {
+          const row = el("article", "", "sd-source-row");
+          const head = el("header", "", "sd-source-head");
+          const leftHead = el("span", "", "sd-preview-tags");
+          const speaker = src.senderName || src.sender || (src.role === "assistant" ? "星尘" : "用户");
+          const chName = src.channelId === "qq-bot" ? "QQ" : src.channelId === "web" ? "Web" : src.channelId || "未知渠道";
+          const where = [chName, src.conversationTitle].filter(Boolean).join(" · ");
+          leftHead.append(
+            el("span", speaker, "sd-source-speaker"),
+            el("span", where),
+          );
+          if (!src.available) {
+            leftHead.append(createStatusTag("来源已失效", "warn"));
+          }
+          head.append(leftHead, el("span", src.createdAt ? fmtTime(src.createdAt) : "—"));
+          row.append(head, el("p", src.content ?? "（原始消息已删除或不可用）", "sd-source-body"));
+          sourcesBody.append(row);
+        }
+        if (shownSources < sources.length) {
+          const moreWrap = el("div");
+          moreWrap.style.paddingTop = "8px";
+          const moreBtn = el("button", `显示更多来源（剩余 ${sources.length - shownSources} 条）`, "context-text-btn");
+          moreBtn.type = "button";
+          moreBtn.addEventListener("click", () => {
+            shownSources += SOURCE_BATCH_SIZE;
+            renderSourceBatch();
+          });
+          moreWrap.append(moreBtn);
+          sourcesBody.append(moreWrap);
+        }
+      };
+      renderSourceBatch();
+      sourcesDisclosure.append(sourcesSummary, sourcesBody);
+
+      // Collapsible Revision History (default collapsed, compact version rows)
+      const historyDisclosure = el("details", "", "sd-preview-disclosure");
+      const historySummary = el("summary");
+      historySummary.append(el("span", "修订历史"), el("span", `${versions.length} 个版本`, "sd-preview-aux"));
+      const historyBody = el("div", "", "sd-preview-disclosure-body");
+      for (const ver of versions) {
+        const vRow = el("div", "", "sd-version-row");
+        const vToggle = el("details", "", "sd-version-toggle");
+        const vHead = el("summary");
+        const leftVer = el("span", `v${ver.version} · ${actorLabel(ver.actor)} · ${statusLabel(ver.status)}`, "sd-source-speaker");
+        const rightVer = el("span", fmtShortTime(ver.createdAt), "sd-preview-aux");
+        vHead.append(leftVer, rightVer);
+        vToggle.append(vHead, el("p", ver.content, "sd-version-body"));
+        vRow.append(vToggle);
+        historyBody.append(vRow);
+      }
+      historyDisclosure.append(historySummary, historyBody);
+
+      // Footer action bar
+      const footer = el("footer", "", "sd-preview-footer");
+      const leftActions = el("div", "", "sd-preview-tags");
+      const rightActions = el("div", "", "sd-preview-footer-right");
+
+      const copyBtn = el("button", "复制", "setup-secondary sd-btn-compact");
+      copyBtn.type = "button";
+      copyBtn.addEventListener("click", () => copyPlainText(entry.content, copyBtn));
+      rightActions.append(copyBtn);
 
       if (entry.status === "active") {
-        const actionWrap = el("div", "", "memory-detail-actions");
-        const editBox = el("div", "", "memory-edit-box");
-        editBox.hidden = true;
-        const textarea = el("textarea", "", "memory-edit-textarea");
-        textarea.rows = 4;
-        textarea.maxLength = 6000;
-        textarea.value = entry.content;
-        const editBtns = el("div", "", "model-actions");
-        const saveEditBtn = el("button", "保存纠正", "setup-primary");
-        saveEditBtn.type = "button";
-        const cancelEditBtn = el("button", "取消", "setup-secondary");
-        cancelEditBtn.type = "button";
+        const forgetBtn = el("button", "遗忘此记忆", "sd-btn-danger sd-btn-compact");
+        forgetBtn.type = "button";
+
+        const confirmWrap = el("div", "", "sd-inline-confirm");
+        confirmWrap.hidden = true;
+        const confirmText = el("span", "确认标记为逻辑遗忘（原始消息与历史版本保留）？");
+        const confirmYes = el("button", "确认遗忘", "sd-btn-danger sd-btn-compact");
+        confirmYes.type = "button";
+        const confirmCancel = el("button", "取消", "setup-secondary sd-btn-compact");
+        confirmCancel.type = "button";
+
+        forgetBtn.addEventListener("click", () => {
+          forgetBtn.hidden = true;
+          confirmWrap.hidden = false;
+        });
+        confirmCancel.addEventListener("click", () => {
+          confirmWrap.hidden = true;
+          forgetBtn.hidden = false;
+        });
+        confirmYes.addEventListener("click", async () => {
+          confirmYes.disabled = true;
+          confirmCancel.disabled = true;
+          try {
+            await api(`/api/v1/memory/entries/${encodeURIComponent(entry.id)}/forget`, "POST", {
+              expectedVersion: entry.version,
+            });
+            await refresh(true);
+            if (target.active()) {
+              target.show("已将该条记忆标记为逻辑遗忘（原始聊天历史未删除）。", "ok");
+              await openEntryDetail(entry.id, target.generation);
+            }
+          } catch (err) {
+            target.show(err instanceof Error ? err.message : "逻辑遗忘失败", "error");
+            confirmYes.disabled = false;
+            confirmCancel.disabled = false;
+          }
+        });
+        confirmWrap.append(confirmText, confirmYes, confirmCancel);
+        leftActions.append(forgetBtn, confirmWrap);
+
+        const openEditBtn = el("button", "人工纠正", "setup-primary sd-btn-compact");
+        openEditBtn.type = "button";
+        openEditBtn.addEventListener("click", () => {
+          readingBlock.hidden = true;
+          footer.hidden = true;
+          editPanel.hidden = false;
+          textarea.focus();
+        });
         cancelEditBtn.addEventListener("click", () => {
-          editBox.hidden = true;
+          editPanel.hidden = true;
+          readingBlock.hidden = false;
+          footer.hidden = false;
           textarea.value = entry.content;
         });
         saveEditBtn.addEventListener("click", async () => {
@@ -1614,6 +1913,7 @@ export function initializeMemoryUI(): void {
             return;
           }
           saveEditBtn.disabled = true;
+          cancelEditBtn.disabled = true;
           try {
             await api(`/api/v1/memory/entries/${encodeURIComponent(entry.id)}`, "PUT", {
               content: nextText,
@@ -1628,129 +1928,187 @@ export function initializeMemoryUI(): void {
             target.show(err instanceof Error ? err.message : "保存纠正失败", "error");
           } finally {
             saveEditBtn.disabled = false;
+            cancelEditBtn.disabled = false;
           }
         });
-        editBtns.append(saveEditBtn, cancelEditBtn);
-        editBox.append(
-          el("p", "人工纠正后的记忆会受到保护，后续定期反思在没有新增事实证据时不会覆盖您的修正。", "context-note"),
-          textarea,
-          editBtns,
-        );
-
-        const openEditBtn = el("button", "纠正内容", "setup-secondary");
-        openEditBtn.type = "button";
-        openEditBtn.addEventListener("click", () => {
-          editBox.hidden = !editBox.hidden;
-          if (!editBox.hidden) textarea.focus();
-        });
-
-        const forgetBtn = el("button", "逻辑遗忘", "setup-secondary");
-        forgetBtn.type = "button";
-        forgetBtn.addEventListener("click", async () => {
-          forgetBtn.disabled = true;
-          try {
-            await api(`/api/v1/memory/entries/${encodeURIComponent(entry.id)}/forget`, "POST", {
-              expectedVersion: entry.version,
-            });
-            await refresh(true);
-            if (target.active()) {
-              actionWrap.remove();
-              target.show("已将该条记忆标记为逻辑遗忘（原始聊天历史未删除）。", "ok");
-              await openEntryDetail(entry.id, target.generation);
-            }
-          } catch (err) {
-            target.show(err instanceof Error ? err.message : "逻辑遗忘失败", "error");
-          } finally {
-            forgetBtn.disabled = false;
-          }
-        });
-
-        const bar = el("div", "", "model-actions");
-        bar.append(openEditBtn, forgetBtn);
-        actionWrap.append(bar, editBox);
-        bodyCard.append(actionWrap);
+        rightActions.append(openEditBtn);
       }
 
-      const sourcesSec = el("section", "", "memory-detail-section");
-      sourcesSec.append(el("h3", `可追溯证据来源（${sources.length} 条）`));
-      if (!sources.length) {
-        sourcesSec.append(el("p", "暂无可用来源记录。", "memory-empty-state"));
-      } else {
-        for (const src of sources) {
-          const item = el("article", "", "memory-source-item");
-          const head = el(
-            "header",
-            [
-              src.channelId === "qq-bot" ? "QQ" : src.channelId === "web" ? "Web" : src.channelId || "未知渠道",
-              src.conversationTitle,
-              src.senderName || src.sender || (src.role === "assistant" ? "Stardust" : "用户"),
-              src.createdAt ? fmtTime(src.createdAt) : "",
-              !src.available ? "（来源已失效）" : "",
-            ]
-              .filter(Boolean)
-              .join(" · "),
-            "memory-source-head",
-          );
-          const body = el("p", src.content ?? "（原始消息已删除或不可用）", "memory-source-body");
-          item.append(head, body);
-          sourcesSec.append(item);
-        }
-      }
-
-      const historySec = el("section", "", "memory-detail-section");
-      historySec.append(el("h3", `修订历史（${versions.length} 个版本）`));
-      for (const ver of versions) {
-        const vRow = el("div", "", "memory-version-item");
-        vRow.append(
-          el(
-            "small",
-            `v${ver.version} · ${actorLabel(ver.actor)} · ${statusLabel(ver.status)} · ${fmtTime(ver.createdAt)}`,
-            "memory-source-head",
-          ),
-          el("p", ver.content, "memory-source-body"),
-        );
-        historySec.append(vRow);
-      }
-
-      detailContent.replaceChildren(bodyCard, sourcesSec, historySec);
+      footer.append(leftActions, rightActions);
+      detailContent.replaceChildren(readingBlock, editPanel, sourcesDisclosure, historyDisclosure, footer);
     } catch (err) {
       target.show(err instanceof Error ? err.message : "读取记忆详情失败", "error");
     }
   }
 
-  async function openCycleDetail(cycleId: string, generation?: number): Promise<void> {
-    const target = beginDetail("反思周期与模型调用诊断", "正在读取诊断…", "cycle", generation);
+  function mapCycleAttemptToExplorerItem(a: CycleDetailPayload["attempts"][number]): AttemptExplorerItem {
+    const inProgress = a.status === "processing" || a.status === "pending";
+    const listMetaText =
+      typeof a.durationMs === "number"
+        ? `${fmtNum(a.durationMs)} ms`
+        : inProgress
+          ? fmtClockTime(a.startedAt)
+          : fmtShortTime(a.startedAt);
+
+    const streamText =
+      a.requestStream === true
+        ? "流式"
+        : a.requestStream === false
+          ? "非流式"
+          : inProgress
+            ? "正在执行"
+            : "历史数据未记录";
+
+    const durationText =
+      typeof a.durationMs === "number"
+        ? `${fmtNum(a.durationMs)} ms`
+        : inProgress
+          ? "正在执行（尚未产生）"
+          : "历史数据未记录";
+
+    const inputText =
+      a.inputBytes !== null
+        ? fmtBytes(a.inputBytes)
+        : inProgress
+          ? "正在执行（尚未产生）"
+          : "未记录";
+
+    const outputText =
+      a.outputBytes !== null
+        ? `${fmtBytes(a.outputBytes)}${a.outputTruncated ? "（发生截断）" : ""}`
+        : inProgress
+          ? "正在执行（尚未产生）"
+          : a.status === "failed"
+            ? "未产生（请求失败）"
+            : "—";
+
+    const finishReasonText =
+      a.finishReason ??
+      (inProgress
+        ? "正在执行（尚未产生）"
+        : a.status === "failed"
+          ? "不适用（未完成响应）"
+          : "—");
+
+    const kvItems: KvItem[] = [
+      { key: "模型", value: a.modelId ?? "未记录", mono: true },
+      { key: "请求协议", value: streamText },
+      { key: "耗时", value: durationText, mono: typeof a.durationMs === "number" },
+      { key: "调用状态", value: statusLabel(a.status) },
+      { key: "输入大小", value: inputText, mono: a.inputBytes !== null },
+      { key: "输出大小", value: outputText, mono: a.outputBytes !== null },
+      { key: "开始时间", value: fmtTime(a.startedAt) },
+      { key: "结束时间", value: a.finishedAt ? fmtTime(a.finishedAt) : inProgress ? "正在执行（尚未产生）" : "—" },
+      { key: "结束原因", value: finishReasonText, mono: Boolean(a.finishReason) },
+    ];
+    if (a.targetPerson) {
+      kvItems.push({ key: "目标人物", value: a.targetPerson.displayName });
+    }
+
+    let errorBlock: AttemptExplorerError | null = null;
+    if (a.validationError) {
+      errorBlock = {
+        headline: "协议校验未通过",
+        code: a.validationError.code,
+        rawMessage: a.validationError.message,
+      };
+    } else if (a.errorDiagnostic) {
+      const d = a.errorDiagnostic;
+      const errKv: KvItem[] = [
+        {
+          key: "HTTP 状态",
+          value: d.status !== null ? String(d.status) : "未返回（连接阶段或超时）",
+          mono: d.status !== null,
+        },
+        { key: "Provider 错误", value: formatCodeAndType(d.code, d.type), mono: true },
+      ];
+      if (d.networkCategory) {
+        errKv.push({ key: "网络错误类别", value: d.networkCategory, mono: true });
+      }
+      if (d.retryAfterMs !== null) {
+        errKv.push({ key: "建议重试等待", value: `${fmtNum(d.retryAfterMs)} ms`, mono: true });
+      }
+      errorBlock = {
+        headline: shortFailureLabel(d.category),
+        code: d.category,
+        kvItems: errKv,
+        rawMessage: d.message ?? "服务商未返回可读错误说明（或因包含敏感上下文已脱敏省略）",
+      };
+    } else if (a.legacyErrorWithoutDiagnostic || (a.status === "failed" && a.error)) {
+      errorBlock = {
+        headline: shortFailureLabel(a.error),
+        code: a.error,
+        note: a.legacyErrorWithoutDiagnostic
+          ? `历史记录缺少详细诊断信息：该失败记录产生于详细错误诊断启用之前，数据库仅保留了顶层失败类别（${a.error ?? "未知"}），未保存 HTTP 状态码、Provider 错误码与原始信息、网络错误类别、流式协议标记及单次请求耗时。点击上方“重试该反思周期”可恢复执行并采集完整诊断。`
+          : "本次执行未产生上游协议错误详情，将按周期状态重试或等待人工检查。",
+      };
+    }
+
+    return {
+      id: a.id,
+      attemptNumber: a.attemptNumber,
+      stageKey: a.stage,
+      stageText: stageLabel(a.stage),
+      subtitleText: a.targetPerson ? a.targetPerson.displayName : undefined,
+      status: a.status,
+      statusText: statusLabel(a.status),
+      statusTone: cycleStatusTone(a.status),
+      listMetaText,
+      kvItems,
+      errorBlock,
+      promptPayload: {
+        text: a.promptText,
+        missingText: "本次执行未记录反思提示词。",
+      },
+      inputPayload: {
+        text: a.inputText,
+        missingText: "本次执行未记录模型实际输入。",
+      },
+      outputPayload: {
+        text: a.rawOutput,
+        clipped: a.rawOutputClipped,
+      },
+    };
+  }
+
+  async function openCycleDetail(cycleId: string, generation?: number, silentPoll = false): Promise<void> {
+    activeCycleId = cycleId;
+    const target = beginDetail("反思周期", silentPoll ? "" : "正在读取诊断…", "cycle", generation);
     try {
       const { cycle, attempts } = await api<CycleDetailPayload>(
         `/api/v1/memory/cycles/${encodeURIComponent(cycleId)}`,
       );
-      if (!target.active()) return;
-      if (generation === undefined) target.show("");
-      detailSubtitle.textContent = `${triggerLabel(cycle.triggerKind)} · ${statusLabel(cycle.status)} · 游标 #${cycle.startCursor} → #${cycle.currentCursor}（目标 #${cycle.targetSequence}）`;
+      if (!target.active() || activeCycleId !== cycleId) return;
+      if (generation === undefined && !silentPoll) target.show("");
+
+      setDetailHeaderBadge(statusLabel(cycle.status), cycleStatusTone(cycle.status));
+      const timeNote = cycle.finishedAt
+        ? `完成于 ${fmtShortTime(cycle.finishedAt)}`
+        : cycle.startedAt
+          ? `开始于 ${fmtShortTime(cycle.startedAt)}`
+          : `创建于 ${fmtShortTime(cycle.createdAt)}`;
+      detailSubtitle.textContent = `${triggerLabel(cycle.triggerKind)} · 当前阶段：${stageLabel(cycle.phase)} · ${timeNote}`;
       detailSubtitle.hidden = false;
 
-      const headSec = el("section", "", "memory-detail-section");
-      headSec.append(
-        el(
-          "p",
-          `当前阶段：${stageLabel(cycle.phase)} · 已完成综合批次：${cycle.batchCount} · 更新人物印象：${cycle.updatedImpressions} · 概览已更新：${cycle.overviewUpdated ? "是" : "否"}`,
-          "context-note",
-        ),
-      );
-      if (currentData) {
-        headSec.append(
-          el(
-            "p",
-            `全局内部处理游标：#${fmtNum(currentData.runtime.lastProcessedSequence)} / 最新消息序号 #${fmtNum(currentData.runtime.maxSequence)} · 当前待反思消息：${fmtNum(currentData.runtime.pendingMessageCount)} 条`,
-            "context-note",
-          ),
-        );
+      const summaryBar = el("section", "", "sd-diag-summary-bar");
+      const summaryTop = el("div", "", "sd-diag-summary-top");
+
+      const metricsRow = el("div", "", "sd-diag-metrics");
+      for (const [lbl, val] of [
+        ["已综合批次", fmtNum(cycle.batchCount)],
+        ["更新人物印象", fmtNum(cycle.updatedImpressions)],
+        ["模型调用", fmtNum(Math.max(attempts.length, cycle.attemptCount ?? 0))],
+      ] as const) {
+        const m = el("div", "", "sd-diag-metric");
+        m.append(el("span", lbl), el("strong", val));
+        metricsRow.append(m);
       }
-      if (cycle.error) {
-        headSec.append(el("p", `最近错误：${failureCategoryLabel(cycle.error)}`, "context-error"));
-      }
+      summaryTop.append(metricsRow);
+
+      const summaryRight = el("div", "", "sd-diag-summary-actions");
+      summaryRight.append(buildCycleStageTrack(cycle));
       if (cycle.status === "failed") {
-        const retryBtn = el("button", "重试该反思周期", "setup-primary");
+        const retryBtn = el("button", "重试该反思周期", "setup-primary sd-btn-compact");
         retryBtn.type = "button";
         retryBtn.addEventListener("click", async () => {
           retryBtn.disabled = true;
@@ -1760,7 +2118,7 @@ export function initializeMemoryUI(): void {
             if (target.active()) {
               retryBtn.remove();
               target.show("已重新加入反思队列。", "ok");
-              await openCycleDetail(cycle.id, target.generation);
+              await openCycleDetail(cycle.id, target.generation, true);
             }
           } catch (err) {
             target.show(err instanceof Error ? err.message : "重试失败", "error");
@@ -1768,98 +2126,62 @@ export function initializeMemoryUI(): void {
             retryBtn.disabled = false;
           }
         });
-        headSec.append(retryBtn);
+        summaryRight.append(retryBtn);
+      }
+      summaryTop.append(summaryRight);
+      summaryBar.append(summaryTop);
+
+      // Collapsible cycle internal cursor & metadata diagnostics
+      const metaDetails = el("details", "", "sd-diag-meta-disclosure");
+      metaDetails.append(el("summary", "周期游标与内部诊断信息"));
+      const metaKv: KvItem[] = [
+        {
+          key: "周期消息游标",
+          value: `#${fmtNum(cycle.startCursor)} → #${fmtNum(cycle.currentCursor)}（目标 #${fmtNum(cycle.targetSequence)}）`,
+          mono: true,
+        },
+        { key: "记忆概览更新", value: cycle.overviewUpdated ? "已更新" : "未更新" },
+      ];
+      if (currentData) {
+        metaKv.push({
+          key: "全局处理游标",
+          value: `#${fmtNum(currentData.runtime.lastProcessedSequence)} / 最新序号 #${fmtNum(currentData.runtime.maxSequence)}（待反思 ${fmtNum(currentData.runtime.pendingMessageCount)} 条）`,
+          mono: true,
+        });
+      }
+      metaKv.push(
+        { key: "周期 ID", value: cycle.id, mono: true },
+        { key: "创建时间", value: fmtTime(cycle.createdAt) },
+        { key: "结束时间", value: cycle.finishedAt ? fmtTime(cycle.finishedAt) : "尚未结束" },
+      );
+      if (cycle.error) {
+        metaKv.push({ key: "最近失败分类", value: failureCategoryLabel(cycle.error), tone: "err" });
+      }
+      metaDetails.append(createKvGrid(metaKv, { columns: 2, extraClass: "is-compact" }));
+      summaryBar.append(metaDetails);
+
+      let explorerState = cycleExplorerStates.get(cycle.id);
+      if (!explorerState) {
+        explorerState = createInitialAttemptExplorerState();
+        cycleExplorerStates.set(cycle.id, explorerState);
       }
 
-      const attemptsSec = el("section", "", "memory-detail-section");
-      attemptsSec.append(el("h3", `模型调用记录（${attempts.length} 次）`));
-      if (!attempts.length) {
-        attemptsSec.append(el("p", "本周期无需发起模型请求。", "memory-empty-state"));
-      } else {
-        for (const a of attempts) {
-          const card = el("article", "", "memory-source-item");
-          const personNote = a.targetPerson ? ` · 目标人物：${a.targetPerson.displayName}` : "";
-          const streamNote =
-            a.requestStream === true
-              ? "流式 (stream=true)"
-              : a.requestStream === false
-                ? "非流式 (stream=false)"
-                : "历史未记录";
-          const durationNote = typeof a.durationMs === "number" ? `${fmtNum(a.durationMs)} ms` : "历史未记录";
-          card.append(
-            el(
-              "header",
-              `#${a.attemptNumber} · ${stageLabel(a.stage)}${personNote} · ${statusLabel(a.status)} · 模型：${a.modelId ?? "未记录"}`,
-              "memory-source-head",
-            ),
-            el(
-              "p",
-              `请求协议：${streamNote} · 耗时：${durationNote} · 输入：${a.inputBytes !== null ? fmtBytes(a.inputBytes) : "—"} · 输出：${a.outputBytes !== null ? fmtBytes(a.outputBytes) : "—"} · 结束原因：${a.finishReason ?? "—"} · 时间：${fmtTime(a.startedAt)} → ${fmtTime(a.finishedAt)}`,
-              "context-note",
-            ),
-          );
-          if (a.validationError) {
-            const vbox = el("div", "", "context-validation-box");
-            vbox.append(
-              el("strong", `协议校验失败 [${a.validationError.code}]`),
-              el("p", a.validationError.message),
-            );
-            card.append(vbox);
-          } else if (a.errorDiagnostic) {
-            const d = a.errorDiagnostic;
-            const vbox = el("div", "", "context-validation-box");
-            vbox.append(
-              el("strong", `模型请求失败 · ${failureCategoryLabel(d.category)}`),
-              el(
-                "p",
-                `模型 ID：${d.modelId ?? a.modelId ?? "未记录"} · 请求协议：${d.stream ? "流式 (stream=true)" : "非流式 (stream=false)"} · 请求耗时：${fmtNum(d.durationMs)} ms`,
-              ),
-              el(
-                "p",
-                `HTTP 状态码：${d.status !== null ? String(d.status) : "未返回（连接阶段或超时）"} · 网络错误类别：${d.networkCategory ? failureCategoryLabel(d.networkCategory) : "无（已建立 HTTP 响应或非网络层故障）"}`,
-              ),
-              el("p", `Provider 错误码/类型：${formatCodeAndType(d.code, d.type)}`),
-              el("p", `Provider 错误信息：${d.message ?? "服务商未返回可读错误说明（或因包含敏感上下文已脱敏省略）"}`),
-            );
-            if (d.retryAfterMs !== null) {
-              vbox.append(el("p", `服务商建议重试等待：${fmtNum(d.retryAfterMs)} ms`));
-            }
-            card.append(vbox);
-          } else if (a.legacyErrorWithoutDiagnostic || (a.status === "failed" && a.error)) {
-            const vbox = el("div", "", "context-validation-box");
-            vbox.append(
-              el("strong", `调用异常 · ${failureCategoryLabel(a.error)}`),
-              el(
-                "p",
-                a.legacyErrorWithoutDiagnostic
-                  ? `历史记录缺少详细诊断信息：该失败记录产生于详细错误诊断启用之前，数据库仅保留了顶层失败类别（${a.error ?? "未知"}），未记录 HTTP 状态码、Provider 错误码/错误信息、网络错误类别、流式协议标记与单次请求耗时。点击上方“重试该反思周期”可从当前游标恢复执行并采集完整诊断。`
-                  : "本次执行未产生上游协议错误详情，将按周期状态重试或等待人工检查。",
-              ),
-            );
-            card.append(vbox);
-          } else if (a.error) {
-            card.append(el("p", `调用异常：${failureCategoryLabel(a.error)}`, "context-note"));
-          }
+      const explorer = createAttemptExplorer({
+        items: attempts.map(mapCycleAttemptToExplorerItem),
+        state: explorerState,
+        stageOptions: [
+          { value: "synthesize", label: "记忆综合" },
+          { value: "impression", label: "人物印象" },
+          { value: "overview", label: "记忆概览" },
+        ],
+        emptyText: "本周期无需发起模型请求。",
+      });
 
-          const disclosures = el("div", "", "context-attempt-disclosures");
-          for (const [label, payload, clipped] of [
-            ["查看反思提示词", a.promptText, false],
-            ["查看模型实际输入", a.inputText, false],
-            [`查看最终模型输出${a.rawOutputClipped ? "（已截断）" : ""}`, a.rawOutput, a.rawOutputClipped],
-          ] as const) {
-            if (!payload) continue;
-            disclosures.append(createCollapsiblePayload(label, payload, { clipped }));
-          }
-          if (disclosures.children.length > 0) {
-            card.append(disclosures);
-          }
-          attemptsSec.append(card);
-        }
-      }
-
-      detailContent.replaceChildren(headSec, attemptsSec);
+      detailContent.replaceChildren(summaryBar, explorer);
     } catch (err) {
-      target.show(err instanceof Error ? err.message : "读取周期诊断失败", "error");
+      if (!silentPoll) {
+        target.show(err instanceof Error ? err.message : "读取周期诊断失败", "error");
+      }
     }
   }
 
@@ -1914,6 +2236,12 @@ export function initializeMemoryUI(): void {
     }
   });
 
+  function renderRetrievalIdlePlaceholder(): void {
+    retrievalResult.replaceChildren(
+      el("p", "输入查询文本并点击“运行检索测试”，右侧将展示策略摘要、候选记忆排名与诊断信息。", "memory-empty-state"),
+    );
+  }
+
   function resetRetrievalDialog(): void {
     retrievalRequest?.abort();
     retrievalRequest = undefined;
@@ -1925,7 +2253,7 @@ export function initializeMemoryUI(): void {
     retrievalForm.reset();
     retrievalPerson.replaceChildren(new Option("不指定", ""));
     retrievalPersonStatus.textContent = "";
-    retrievalResult.replaceChildren();
+    renderRetrievalIdlePlaceholder();
     syncRetrievalControls();
   }
   retrievalPersonFind.addEventListener("click", () => {
@@ -1947,7 +2275,6 @@ export function initializeMemoryUI(): void {
     if (retrievalRequest || retrievalPeopleRequest) return;
     const query = retrievalQuery.value;
     const hasQuery = Boolean(query.trim());
-    retrievalResult.replaceChildren();
     if (!hasQuery || new TextEncoder().encode(query).byteLength > 8_000) {
       retrievalFeedback.capture().show(
         hasQuery ? "查询文本超过 8,000 UTF-8 字节，请缩短后重试。" : "请输入查询文本。",
@@ -1956,6 +2283,7 @@ export function initializeMemoryUI(): void {
       retrievalQuery.focus();
       return;
     }
+    retrievalResult.replaceChildren(el("p", "正在执行检索测试…", "memory-empty-state"));
     const controller = new AbortController();
     retrievalRequest = controller;
     const target = retrievalFeedback.capture();
@@ -1974,10 +2302,16 @@ export function initializeMemoryUI(): void {
         controller.signal,
       );
       if (controller.signal.aborted || !target.active()) return;
+      retrievalResult.replaceChildren();
+
       const { summary } = data;
-      const strategy = { empty: "没有有效记忆", full: "全量加载", hybrid: "混合检索", fallback: "降级检索" }[
-        summary.strategy
-      ];
+      const strategyMap: Record<RetrievalTest["summary"]["strategy"], { label: string; tone: StatusTagTone }> = {
+        empty: { label: "无可用结果", tone: "neutral" },
+        full: { label: "全量加载", tone: "ok" },
+        hybrid: { label: "混合检索", tone: "active" },
+        fallback: { label: "降级检索", tone: "warn" },
+      };
+      const strategySpec = strategyMap[summary.strategy];
       const labels = {
         person: "人物关联",
         semantic: "语义向量",
@@ -1988,9 +2322,13 @@ export function initializeMemoryUI(): void {
       const reasonText = summary.fallbackReason
         ? fallbackReasonLabel(summary.fallbackReason, summary.indexAvailability)
         : null;
+      const embeddingSub = summary.embeddingCalled
+        ? `Embedding ${summary.modelId ?? ""} · ${fmtNum(summary.embeddingDurationMs)} ms`
+        : ["未调用 Embedding", reasonText].filter(Boolean).join(" · ");
+
       target.show(
         [
-          strategy,
+          strategySpec.label,
           `共 ${summary.durationMs} ms`,
           summary.embeddingCalled ? `Embedding ${summary.modelId ?? ""} · ${summary.embeddingDurationMs} ms` : "未调用 Embedding",
           reasonText,
@@ -1999,69 +2337,134 @@ export function initializeMemoryUI(): void {
           .join(" · "),
       );
 
+      // 1. Results Summary Bar (avoids repeating the timing/model line already shown in #memory-retrieval-feedback)
+      const selectedCount = data.candidates.filter(c => c.result === "selected").length;
+      const summaryBar = el("header", "", "sd-retrieval-summary-bar");
+      const summaryMain = el("div", "", "sd-retrieval-summary-main");
+      summaryMain.append(
+        el("strong", `检索结果 · 已选入 ${fmtNum(selectedCount)} / 共 ${fmtNum(data.candidates.length)} 条候选`),
+        el("span", embeddingSub),
+      );
+      summaryBar.append(summaryMain, createStatusTag(strategySpec.label, strategySpec.tone));
+      retrievalResult.append(summaryBar);
+
+      // 2. Immediate concise fault summary if Embedding or Index had an unexpected anomaly
       const av = summary.indexAvailability;
-      if (summary.embeddingDiagnostic || (av && !av.searchable && summary.fallbackReason !== "embedding_not_requested")) {
+      const hasFault = Boolean(
+        summary.embeddingDiagnostic || (av && !av.searchable && summary.fallbackReason !== "embedding_not_requested"),
+      );
+      if (hasFault) {
+        const faultBox = el("div", "", "sd-diag-error-box");
+        const faultHead = el("div", "", "sd-diag-error-head");
+        const faultTitle = summary.embeddingDiagnostic
+          ? `Embedding 实时调用失败 · ${shortFailureLabel(summary.embeddingDiagnostic.category)}`
+          : `向量索引不可用 · ${av ? availabilityReasonLabel(av) : "已回退本地检索"}`;
+        faultHead.append(el("strong", faultTitle));
+        if (summary.embeddingDiagnostic) {
+          faultHead.append(el("code", summary.embeddingDiagnostic.category, "sd-diag-error-code"));
+        }
+        faultBox.append(faultHead);
+        if (summary.embeddingDiagnostic?.providerMessage) {
+          faultBox.append(el("p", summary.embeddingDiagnostic.providerMessage, "sd-diag-error-note"));
+        } else if (reasonText) {
+          faultBox.append(el("p", `当前结果由人物关联与文字匹配召回（原因：${reasonText}）。`, "sd-diag-error-note"));
+        }
+        retrievalResult.append(faultBox);
+      }
+
+      // 3. Ranked Candidate List
+      if (!data.candidates.length) {
+        retrievalResult.append(el("p", "未召回符合条件的记忆。", "memory-empty-state"));
+      } else {
+        const listWrap = el("div", "", "sd-retrieval-candidates");
+        for (const item of data.candidates) {
+          const row = el("article", "", "sd-retrieval-item");
+          const head = el("header", "", "sd-retrieval-item-head");
+          const left = el("div", "", "sd-retrieval-item-left");
+          left.append(el("span", String(item.rank).padStart(2, "0"), "sd-retrieval-rank"));
+          for (const r of item.reasons) {
+            left.append(createAttrTag(labels[r] ?? r));
+          }
+          const dispositionMap: Record<string, { label: string; tone: StatusTagTone }> = {
+            selected: { label: "已选入", tone: "ok" },
+            budget: { label: "超出预算", tone: "warn" },
+            limit: { label: "候选上限排除", tone: "neutral" },
+            duplicate: { label: "与印象重复", tone: "neutral" },
+            below_similarity_threshold: { label: "未达语义阈值", tone: "neutral" },
+          };
+          const disp = dispositionMap[item.result] ?? { label: String(item.result), tone: "neutral" };
+          left.append(createStatusTag(disp.label, disp.tone));
+
+          const right = el("div", "", "sd-retrieval-item-right");
+          if (item.similarity !== null) {
+            right.append(el("span", `相似度 ${item.similarity.toFixed(3)}`, "sd-retrieval-sim"));
+          }
+          right.append(el("span", `v${item.version}`));
+
+          head.append(left, right);
+
+          const proseWrap = el("div", "", "memory-entry-body-wrap");
+          const isLong = item.content.length > 260 || item.content.split("\n").length > 4;
+          const prose = el("p", item.content, `sd-retrieval-item-prose${isLong ? " is-clamped memory-entry-text" : ""}`);
+          proseWrap.append(prose);
+          if (isLong) {
+            const toggle = el("button", "展开全文", "memory-expand-toggle");
+            toggle.type = "button";
+            let open = false;
+            toggle.addEventListener("click", () => {
+              open = !open;
+              prose.classList.toggle("is-clamped", !open);
+              toggle.textContent = open ? "收起正文" : "展开全文";
+            });
+            proseWrap.append(toggle);
+          }
+
+          row.append(head, proseWrap);
+          listWrap.append(row);
+        }
+        retrievalResult.append(listWrap);
+      }
+
+      // 4. Secondary Collapsible Diagnostics (Index/Embedding, Query Text, Final Memory XML)
+      const diagWrap = el("div", "", "sd-retrieval-diagnostics");
+      if (av || summary.embeddingDiagnostic) {
         const diagSec = el("details", "", "context-attempt-disclosure");
-        diagSec.open = true;
         diagSec.append(el("summary", "向量索引与 Embedding 诊断"));
-        const diagBody = el("div", "", "context-tech-body");
+        const diagBody = el("div", "", "context-attempt-payload");
         if (av) {
           diagBody.append(
-            el(
-              "p",
+            createKvGrid(
               [
-                `索引可用性：${availabilityReasonLabel(av)}`,
-                av.providerId ? `Provider：${providerLabel(av.providerId)}` : null,
-                av.modelId ? `模型 ID：${av.modelId}` : null,
-                av.dimensions ? `索引维度：${av.dimensions} 维` : null,
-                `覆盖 ${fmtNum(av.indexed)}/${fmtNum(av.total)} · 待处理 ${fmtNum(av.pending)} · 失败 ${fmtNum(av.failed)}`,
-              ]
-                .filter(Boolean)
-                .join(" · "),
+                { key: "索引可用性", value: availabilityReasonLabel(av) },
+                { key: "Provider", value: providerLabel(av.providerId) },
+                { key: "模型 ID", value: av.modelId ?? "未配置", mono: true },
+                { key: "向量维度", value: av.dimensions ? `${av.dimensions} 维` : "—", mono: true },
+                { key: "覆盖规模", value: `${fmtNum(av.indexed)} / ${fmtNum(av.total)}（待处理 ${fmtNum(av.pending)} · 失败 ${fmtNum(av.failed)}）`, mono: true },
+              ],
+              { columns: 2, extraClass: "is-compact" },
             ),
           );
         }
         if (summary.embeddingDiagnostic) {
-          diagBody.append(renderEmbeddingDiagnosticCard(summary.embeddingDiagnostic));
+          diagBody.append(renderEmbeddingDiagnosticCard(summary.embeddingDiagnostic, Boolean(av)));
         }
         diagSec.append(diagBody);
-        retrievalResult.append(diagSec);
+        diagWrap.append(diagSec);
       }
-      retrievalResult.append(
+      diagWrap.append(
         createCollapsiblePayload("实际查询文本", data.query || "（无）"),
         createCollapsiblePayload("最终 Memory XML", data.xml),
       );
-      for (const item of data.candidates) {
-        const row = el("article", "", "memory-source-item");
-        const disposition = {
-          selected: "已选入",
-          budget: "超出预算",
-          limit: "达到候选数量上限",
-          duplicate: "与人物印象的文字重复",
-        }[item.result];
-        row.append(
-          el(
-            "header",
-            [
-              `第 ${item.rank} 位 · v${item.version}`,
-              item.reasons.map(reason => labels[reason]).join("、"),
-              item.similarity === null ? null : `相似度 ${item.similarity.toFixed(3)}`,
-              disposition,
-            ]
-              .filter(Boolean)
-              .join(" · "),
-            "memory-source-head",
-          ),
-          el("p", item.content, "memory-source-body"),
-        );
-        retrievalResult.append(row);
-      }
-      if (!data.candidates.length) {
-        retrievalResult.append(el("p", "未召回符合条件的记忆。", "memory-empty-state"));
-      }
+      retrievalResult.append(diagWrap);
     } catch (err) {
       if (!controller.signal.aborted) {
-        target.show(err instanceof Error ? err.message : "检索测试失败", "error");
+        const msg = err instanceof Error ? err.message : "检索测试失败";
+        target.show(msg, "error");
+        const errBox = el("div", "", "sd-diag-error-box");
+        const errHead = el("div", "", "sd-diag-error-head");
+        errHead.append(el("strong", "检索请求异常"));
+        errBox.append(errHead, el("p", msg, "sd-diag-error-note"));
+        retrievalResult.replaceChildren(errBox);
       }
     } finally {
       if (retrievalRequest === controller) {

@@ -1,14 +1,24 @@
 import {
   closeModal,
-  createAttrTag,
-  createCollapsiblePayload,
-  createStatusTag,
-  createThinBar,
   inlineNotice,
   modalNotice,
   openModal,
-  type StatusTagTone,
 } from "./modal-ui.js";
+import {
+  copyPlainText,
+  createAttemptExplorer,
+  createAttrTag,
+  createInitialAttemptExplorerState,
+  createKvGrid,
+  createStatusTag,
+  createThinBar,
+  type AttemptExplorerError,
+  type AttemptExplorerItem,
+  type AttemptExplorerState,
+  type KvItem,
+  type StatusTagTone,
+} from "./ui-primitives.js";
+
 type Planning = {
   minRecords: number;
   minBytes: number;
@@ -256,6 +266,17 @@ type EntryVersionView = {
   sourceAvailable: boolean;
 };
 
+type EntrySourceView = {
+  id: string;
+  sequence: number;
+  role: string;
+  status: string;
+  createdAt: string;
+  name: string | null;
+  sender: string | null;
+  content: string;
+};
+
 type LinkedEntryRef = {
   id: string;
   version: number;
@@ -288,6 +309,8 @@ type ConversationRecordView = {
   synthesisOutcome: "retained" | "omitted" | null;
   linkedEntries: LinkedEntryRef[];
 };
+
+const SOURCE_BATCH_SIZE = 20;
 
 const statusLabels: Record<string, string> = {
   pending: "排队中",
@@ -352,16 +375,56 @@ const failureLabels: Record<string, string> = {
   CONTEXT_FAILED: "上下文任务执行失败",
 };
 
+const planErrorCodeLabels: Record<string, string> = {
+  EMPTY_MODEL_OUTPUT: "模型返回空响应",
+  MODEL_OUTPUT_TOO_LARGE: "模型输出超出协议上限",
+  JSON_PARSE_FAILED: "JSON 语法解析失败",
+  INVALID_ROOT_OBJECT: "根对象结构无效",
+  INVALID_OPERATION_TYPE: "操作类型无效或不允许",
+  INVALID_OPERATION_FIELDS: "操作字段格式或取值无效",
+  UNKNOWN_SOURCE_ID: "引用了不存在的来源记录 ID",
+  UNCOVERED_SOURCE_RECORDS: "未完整覆盖全部输入记录",
+  CONFLICTING_SOURCE_USAGE: "来源记录或目标经历被冲突使用",
+  UNKNOWN_ENTRY_ID: "引用了不存在的长期经历 ID",
+  ENTRY_VERSION_MISMATCH: "长期经历版本号不匹配",
+  INVALID_PERSON_REFERENCE: "包含无效或未授权的人物引用",
+  CROSS_CONVERSATION_OPERATION: "禁止跨会话合并或写入",
+};
+
 const bytes = (value: number | null | undefined) =>
   typeof value === "number" && Number.isFinite(value) ? `${value.toLocaleString()} B` : "—";
 
 const stamp = (value: string | null | undefined) => {
   if (!value) return "—";
   const d = new Date(value);
-  return Number.isFinite(d.getTime()) ? d.toLocaleString() : value;
+  return Number.isFinite(d.getTime()) ? d.toLocaleString("zh-CN", { hour12: false }) : value;
+};
+
+const shortStamp = (value: string | null | undefined) => {
+  if (!value) return "—";
+  const d = new Date(value);
+  if (!Number.isFinite(d.getTime())) return value;
+  const pad = (v: number) => String(v).padStart(2, "0");
+  return `${pad(d.getMonth() + 1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+};
+
+const clockStamp = (value: string | null | undefined) => {
+  if (!value) return "—";
+  const d = new Date(value);
+  if (!Number.isFinite(d.getTime())) return "—";
+  const pad = (v: number) => String(v).padStart(2, "0");
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 };
 
 const failureText = (code: string | null | undefined) => (code ? failureLabels[code] ?? code : "");
+
+function jobStatusTone(status: string, hasPriorAttempts = false): StatusTagTone {
+  if (status === "failed") return "err";
+  if (status === "done") return "ok";
+  if (status === "cancelled") return "neutral";
+  if (status === "pending" && hasPriorAttempts) return "warn";
+  return "active";
+}
 
 async function request<T>(path: string, method = "GET", body?: unknown): Promise<T> {
   const response = await fetch(path, {
@@ -425,8 +488,22 @@ function conversationKindLabel(conv: { channelId: string; conversationType: stri
   return "会话";
 }
 
+function readableRecordContent(channelId: string, content: string): string {
+  if (channelId !== "qq-bot") return content;
+  return content
+    .replace(/<@!?([a-zA-Z0-9_-]{1,128})>/g, (_m, id: string) =>
+      `@成员 ${id.length > 14 ? `${id.slice(0, 6)}…${id.slice(-4)}` : id}`,
+    )
+    .replace(/\[<face,id=\d+\/?\>\]/g, "[QQ 表情]")
+    .replace(/<faceType=\d+,faceId="[^"]*",ext="[^"]*">/g, "[QQ 表情]")
+    .replace(/\[CQ:(image|file),file=[^,\]\r\n]+(?:,[^\]\r\n]*)?\]/g, (_m, t: string) =>
+      t === "image" ? "[图片]" : "[文件]",
+    );
+}
+
 export function initializeContextLibraryUI(): void {
-  const el = <T extends HTMLElement>(id: string) => document.getElementById(id) as T | null;
+  const el = <T extends HTMLElement>(id: string) =>
+    typeof document !== "undefined" ? (document.getElementById(id) as T | null) : null;
   const rootEl = el("global-content");
   if (!rootEl) return;
   const root: HTMLElement = rootEl;
@@ -454,6 +531,7 @@ export function initializeContextLibraryUI(): void {
   const maxGapInput = el<HTMLInputElement>("context-max-gap");
   const detail = el<HTMLDialogElement>("context-detail-dialog");
   const detailContent = el("context-detail-content");
+  const detailHeadBadge = el("context-detail-head-badge");
 
   let data: Overview | undefined;
   let lastLoadedAt: string | null = null;
@@ -462,6 +540,9 @@ export function initializeContextLibraryUI(): void {
   let pendingGlobalReset = false;
   let showCompletedJobs = false;
   let detailGeneration = 0;
+  let activeDetailMode: "preview" | "session" | "job" | null = null;
+  let activeJobId: string | null = null;
+  const jobExplorerStates = new Map<string, AttemptExplorerState>();
   let savingSettings = false;
   let loadingModels = false;
   let resumingService = false;
@@ -491,7 +572,7 @@ export function initializeContextLibraryUI(): void {
     if (s.state === "not_configured") {
       return data.settings.modelId ? "模型连接未就绪（暂缓派发）" : "未配置上下文模型（自动任务已暂停）";
     }
-    const untilText = s.retryAt ? `，预计 ${new Date(s.retryAt).toLocaleString()} 自动重试` : "，需手动恢复或更新配置";
+    const untilText = s.retryAt ? `，预计 ${new Date(s.retryAt).toLocaleString("zh-CN", { hour12: false })} 自动重试` : "，需手动恢复或更新配置";
     if (s.state === "rate_limited") return `限流退避中${untilText}`;
     if (s.state === "auth_failed") return `鉴权异常已暂停${untilText}`;
     if (s.state === "config_error") return `模型配置异常已暂停${untilText}`;
@@ -507,6 +588,30 @@ export function initializeContextLibraryUI(): void {
   const pageNotice = feedback ? inlineNotice(feedback) : undefined;
   const tell = (message: string, tone: "info" | "ok" | "error" = "info") => pageNotice?.show(message, tone);
 
+  function setDetailHeaderBadge(label?: string, tone: StatusTagTone = "neutral"): void {
+    if (!detailHeadBadge) return;
+    if (!label) {
+      detailHeadBadge.hidden = true;
+      detailHeadBadge.textContent = "";
+      return;
+    }
+    detailHeadBadge.hidden = false;
+    detailHeadBadge.textContent = label;
+    detailHeadBadge.dataset.tone = tone;
+  }
+
+  function applyDetailTier(mode: "preview" | "session" | "job"): void {
+    if (!detail) return;
+    detail.classList.remove("sd-dialog-preview", "sd-dialog-md", "sd-dialog-wide", "is-diag-workbench", "is-session-reader");
+    if (mode === "job") {
+      detail.classList.add("sd-dialog-wide", "is-diag-workbench");
+    } else if (mode === "session") {
+      detail.classList.add("sd-dialog-md", "is-session-reader");
+    } else {
+      detail.classList.add("sd-dialog-preview");
+    }
+  }
+
   function detailFeedback(generation: number) {
     const target = detailNotice?.capture();
     const active = () => detail?.open && generation === detailGeneration && (target?.active() ?? true);
@@ -518,10 +623,18 @@ export function initializeContextLibraryUI(): void {
     };
   }
 
-  function showDetail(title: string, children: HTMLElement[], subtitleText = ""): number {
+  function showDetail(
+    title: string,
+    children: HTMLElement[],
+    subtitleText = "",
+    mode: "preview" | "session" | "job" = "preview",
+  ): number {
     if (!detail || !detailContent) return ++detailGeneration;
     const generation = ++detailGeneration;
-    detail.classList.remove("is-session-reader");
+    activeDetailMode = mode;
+    if (mode !== "job") activeJobId = null;
+    applyDetailTier(mode);
+    setDetailHeaderBadge();
     detail.querySelector(".context-reader-toolbar")?.remove();
     const titleEl = el("context-detail-title");
     if (titleEl) titleEl.textContent = title;
@@ -534,78 +647,338 @@ export function initializeContextLibraryUI(): void {
     }
     detailNotice?.reset();
     detailContent.replaceChildren(...children);
-    openModal(detail, { onClose: () => { detailGeneration++; } });
+    openModal(detail, {
+      onClose: () => {
+        detailGeneration++;
+        activeDetailMode = null;
+        activeJobId = null;
+        setDetailHeaderBadge();
+      },
+    });
     return generation;
   }
 
   function clearContextButton(conv: ConversationSummary, channel: ChannelSummary): HTMLButtonElement {
-    const clear = button("清空此上下文", () => {
-      const generation = detailGeneration;
-      const target = detailFeedback(generation);
-      if (!window.confirm(`确定清空“${conv.title || channel.name}”的短期上下文与长期经历？原始聊天记录会保留。`)) return;
-      clear.disabled = true;
-      clear.textContent = "正在清空…";
-      void request(`/api/v1/context/conversations/${encodeURIComponent(conv.id)}`, "DELETE")
-        .then(() => {
-          if (target.active()) {
-            openSessionRecords(conv, channel, generation);
-            target.show("此来源的上下文已清空。", "ok");
-          }
-          void refresh();
-        })
-        .catch(() => {
-          clear.disabled = false;
-          clear.textContent = "清空此上下文";
-          target.show("清空失败，请重试。", "error");
-        });
-    });
+    const clear = button(
+      "清空此上下文",
+      () => {
+        const generation = detailGeneration;
+        const target = detailFeedback(generation);
+        if (!window.confirm(`确定清空“${conv.title || channel.name}”的短期上下文与长期经历？原始聊天记录会保留。`)) return;
+        clear.disabled = true;
+        clear.textContent = "正在清空…";
+        void request(`/api/v1/context/conversations/${encodeURIComponent(conv.id)}`, "DELETE")
+          .then(() => {
+            if (target.active()) {
+              openSessionRecords(conv, channel, generation);
+              target.show("此来源的上下文已清空。", "ok");
+            }
+            void refresh();
+          })
+          .catch(() => {
+            clear.disabled = false;
+            clear.textContent = "清空此上下文";
+            target.show("清空失败，请重试。", "error");
+          });
+      },
+      "sd-btn-danger sd-btn-compact",
+    );
     return clear;
   }
 
-  function buildVersionButton(entryId: string): HTMLElement {
-    const container = node("div", "", "context-source");
-    const openHistory = () => {
-      container.replaceChildren(node("p", "正在读取版本记录…", "context-note"));
+  function buildSourcesDisclosure(
+    entryId: string,
+    version: number,
+    channelName: string,
+    conversationTitle: string,
+    prefetchedSources?: EntrySourceView[],
+  ): { element: HTMLElement; countNode: HTMLElement } {
+    const disclosure = node("details", "", "sd-preview-disclosure");
+    const summary = node("summary");
+    const countNode = node(
+      "span",
+      prefetchedSources ? `${prefetchedSources.length}` : "按需加载",
+      "sd-preview-aux",
+    );
+    summary.append(node("span", "来源记录"), countNode);
+
+    const body = node("div", "", "sd-preview-disclosure-body");
+    let loaded = Boolean(prefetchedSources);
+    let loadingSources = false;
+    let sources: EntrySourceView[] = prefetchedSources ?? [];
+    let visibleLimit = SOURCE_BATCH_SIZE;
+
+    const renderList = () => {
+      body.replaceChildren();
+      if (!sources.length) {
+        body.append(node("p", "暂无可用来源消息（原始记录可能已变更或不可用）。", "context-note"));
+        return;
+      }
+      for (const src of sources.slice(0, visibleLimit)) {
+        const row = node("article", "", "sd-source-row");
+        const head = node("header", "", "sd-source-head");
+        const left = node("span", "", "sd-preview-tags");
+        const speaker = src.name || src.sender || (src.role === "assistant" ? "星尘" : "用户");
+        left.append(
+          node("span", speaker, "sd-source-speaker"),
+          node("span", [channelName, conversationTitle].filter(Boolean).join(" · ")),
+        );
+        if (src.status && src.status !== "complete") {
+          left.append(createStatusTag(messageStatusLabels[src.status] ?? src.status, "warn"));
+        }
+        head.append(left, node("span", stamp(src.createdAt)));
+        row.append(head, node("p", readableRecordContent(channelName === "QQ" ? "qq-bot" : "web", src.content), "sd-source-body"));
+        body.append(row);
+      }
+      if (visibleLimit < sources.length) {
+        const moreWrap = node("div");
+        moreWrap.style.paddingTop = "8px";
+        const moreBtn = button(`显示更多来源（剩余 ${sources.length - visibleLimit} 条）`, () => {
+          visibleLimit += SOURCE_BATCH_SIZE;
+          renderList();
+        });
+        moreWrap.append(moreBtn);
+        body.append(moreWrap);
+      }
+    };
+
+    if (prefetchedSources) {
+      renderList();
+    }
+
+    disclosure.addEventListener("toggle", () => {
+      if (!disclosure.open || loaded || loadingSources) return;
+      loadingSources = true;
+      body.replaceChildren(node("p", "正在读取来源消息…", "context-note"));
+      void request<{ sources: EntrySourceView[] }>(
+        `/api/v1/context/entries/${encodeURIComponent(entryId)}/sources?version=${version}`,
+      )
+        .then((res) => {
+          loaded = true;
+          sources = res.sources;
+          countNode.textContent = `${sources.length}`;
+          renderList();
+        })
+        .catch(() => {
+          body.replaceChildren(node("p", "无法读取来源记录。", "context-error"));
+        })
+        .finally(() => {
+          loadingSources = false;
+        });
+    });
+
+    disclosure.append(summary, body);
+    return { element: disclosure, countNode };
+  }
+
+  function buildHistoryDisclosure(entryId: string, currentVersion: number): HTMLElement {
+    const disclosure = node("details", "", "sd-preview-disclosure");
+    const summary = node("summary");
+    summary.append(node("span", "版本记录"), node("span", `共 ${currentVersion} 个版本`, "sd-preview-aux"));
+    const body = node("div", "", "sd-preview-disclosure-body");
+    let loaded = false;
+    let loadingHistory = false;
+
+    disclosure.addEventListener("toggle", () => {
+      if (!disclosure.open || loaded || loadingHistory) return;
+      loadingHistory = true;
+      body.replaceChildren(node("p", "正在读取版本记录…", "context-note"));
       void request<{ versions: EntryVersionView[] }>(
         `/api/v1/context/entries/${encodeURIComponent(entryId)}/history`,
       )
         .then((res) => {
-          container.replaceChildren();
-          const closeBtn = button("收起版本记录", () => {
-            container.replaceChildren(button("版本记录", openHistory));
-          });
-          const tree = node("div", "", "context-source-tree");
+          loaded = true;
+          body.replaceChildren();
           for (const ver of res.versions) {
-            const item = node("div", "", "context-source-item");
-            item.append(
-              node(
-                "strong",
-                `版本 ${ver.version} · ${statusLabels[ver.status] ?? ver.status} · ${stamp(ver.createdAt)}`,
-              ),
+            const vRow = node("div", "", "sd-version-row");
+            const vToggle = node("details", "", "sd-version-toggle");
+            const vHead = node("summary");
+            vHead.append(
+              node("span", `v${ver.version} · ${statusLabels[ver.status] ?? ver.status}`, "sd-source-speaker"),
+              node("span", shortStamp(ver.createdAt), "sd-preview-aux"),
+            );
+            vToggle.append(
+              vHead,
               node(
                 "p",
                 ver.sourceAvailable && ver.content !== null
                   ? ver.content
                   : "该版本的原始来源已变更，正文不再作为有效上下文展示。",
-                ver.sourceAvailable ? "global-context-text" : "context-note",
+                ver.sourceAvailable ? "sd-version-body" : "context-note",
               ),
             );
-            tree.append(item);
+            vRow.append(vToggle);
+            body.append(vRow);
           }
-          container.append(closeBtn, tree);
         })
         .catch(() => {
-          container.replaceChildren(node("p", "无法读取版本记录。", "context-error"));
+          body.replaceChildren(node("p", "无法读取版本记录。", "context-error"));
+        })
+        .finally(() => {
+          loadingHistory = false;
         });
-    };
-    container.append(button("版本记录", openHistory));
-    return container;
+    });
+
+    disclosure.append(summary, body);
+    return disclosure;
+  }
+
+  function renderLongTermEntryBlock(
+    entry: EntryView,
+    channel: ChannelSummary,
+    generation: number,
+    options: {
+      standalone?: boolean;
+      prefetchedSources?: EntrySourceView[];
+      onCleared?: () => void;
+    } = {},
+  ): HTMLElement {
+    const { standalone = false, prefetchedSources, onCleared } = options;
+    const card = node("article", "", standalone ? "memory-detail-section" : "context-detail-item");
+
+    if (!standalone) {
+      const head = node("div", "", "context-detail-item-head");
+      head.append(
+        node("strong", entry.conversationTitle || channel.name),
+        node("span", `更新于 ${shortStamp(entry.updatedAt)}`, "sd-preview-aux"),
+      );
+      card.append(head);
+    }
+
+    // Natural language summary prose — NO gray background container, NO monospace font
+    card.append(node("p", entry.content, "sd-preview-prose"));
+
+    const personEntries = Object.entries(entry.persons ?? {});
+    const uniqueNames = [...new Set(personEntries.map(([, name]) => name).filter(Boolean))];
+
+    const metaRow = node("div", "", "sd-preview-meta");
+    const tags = node("div", "", "sd-preview-tags");
+    tags.append(createStatusTag("有效", "ok"));
+    for (const pName of uniqueNames) {
+      tags.append(createAttrTag(pName));
+    }
+
+    const auxText = prefetchedSources
+      ? `v${entry.version} · ${prefetchedSources.length} 条来源`
+      : `v${entry.version}`;
+    const auxSpan = node("span", auxText, "sd-preview-aux");
+    metaRow.append(tags, auxSpan);
+    card.append(metaRow);
+
+    // Collapsible Sources (default collapsed)
+    const { element: sourcesEl } = buildSourcesDisclosure(
+      entry.id,
+      entry.version,
+      channel.name,
+      entry.conversationTitle || channel.name,
+      prefetchedSources,
+    );
+    card.append(sourcesEl);
+
+    // Collapsible Version History when version > 1
+    if (entry.version > 1) {
+      card.append(buildHistoryDisclosure(entry.id, entry.version));
+    }
+
+    // Collapsible diagnostic Person References (retains anonymous ref mapping cleanly)
+    if (personEntries.length) {
+      const refs = node("details", "", "sd-preview-disclosure");
+      const refSummary = node("summary");
+      refSummary.append(node("span", "人物引用"), node("span", `${personEntries.length}`, "sd-preview-aux"));
+      const refBody = node("div", "", "sd-preview-disclosure-body");
+      refBody.append(
+        createKvGrid(
+          personEntries.map(([ref, name]) => ({ key: name, value: ref, mono: true })),
+          { columns: 1, extraClass: "is-compact" },
+        ),
+      );
+      refs.append(refSummary, refBody);
+      card.append(refs);
+    }
+
+    // Footer actions: single-entry clear on left, copy (+ standalone preview trigger if in channel list) on right
+    const footer = node("footer", "", "sd-preview-footer");
+    const clear = button(
+      "清除此上下文",
+      () => {
+        if (!window.confirm("确定清除此条长期经历？原始聊天记录和其他上下文会保留。")) return;
+        const target = detailFeedback(generation);
+        clear.disabled = true;
+        void request(`/api/v1/context/entries/${encodeURIComponent(entry.id)}`, "DELETE")
+          .then(() => {
+            void refresh();
+            if (!target.active()) return;
+            if (standalone) {
+              closeModal(detail!);
+              tell("此条长期经历已清除。", "ok");
+              return;
+            }
+            card.remove();
+            onCleared?.();
+            target.show("此条长期经历已清除。", "ok");
+          })
+          .catch(() => {
+            clear.disabled = false;
+            target.show("清除失败，请重试。", "error");
+          });
+      },
+      "sd-btn-danger sd-btn-compact",
+    );
+
+    const rightGroup = node("div", "", "sd-preview-footer-right");
+    const copyBtn = button("复制摘要", () => copyPlainText(entry.content, copyBtn, "复制摘要"), "setup-secondary sd-btn-compact");
+    rightGroup.append(copyBtn);
+    if (!standalone) {
+      const previewBtn = button(
+        "单独预览",
+        () => openLongTermEntryPreview(entry, channel),
+        "setup-secondary sd-btn-compact",
+      );
+      rightGroup.append(previewBtn);
+    }
+
+    footer.append(clear, rightGroup);
+    card.append(footer);
+    return card;
+  }
+
+  function openLongTermEntryPreview(entry: EntryView, channel: ChannelSummary): void {
+    const subtitleText = `${channel.name} · ${entry.conversationTitle || "会话"} · ${shortStamp(entry.updatedAt)}`;
+    const generation = showDetail(
+      "长期上下文",
+      [renderLongTermEntryBlock(entry, channel, detailGeneration + 1, { standalone: true })],
+      subtitleText,
+      "preview",
+    );
+    setDetailHeaderBadge("有效", "ok");
+    // Re-render with exact generation + prefetched source count so header/meta show exact source count while keeping sources collapsed
+    detailContent?.replaceChildren(renderLongTermEntryBlock(entry, channel, generation, { standalone: true }));
+    void request<{ sources: EntrySourceView[] }>(
+      `/api/v1/context/entries/${encodeURIComponent(entry.id)}/sources?version=${entry.version}`,
+    )
+      .then((res) => {
+        if (!detail?.open || generation !== detailGeneration || !detailContent) return;
+        detailContent.replaceChildren(
+          renderLongTermEntryBlock(entry, channel, generation, {
+            standalone: true,
+            prefetchedSources: res.sources,
+          }),
+        );
+      })
+      .catch(() => {
+        /* Retain on-demand toggle fallback if prefetch fails */
+      });
   }
 
   function openChannelLongTerm(channel: ChannelSummary, currentGeneration?: number): void {
-    const generation = currentGeneration ?? showDetail(`${channel.name} · 长期上下文`, [
-      node("p", "正在读取长期上下文…", "context-note"),
-    ]);
+    const generation =
+      currentGeneration ??
+      showDetail(
+        `${channel.name} · 长期上下文`,
+        [node("p", "正在读取长期上下文…", "context-note")],
+        "",
+        "preview",
+      );
 
     void request<{ entries: EntryView[]; archived: ArchivedEntryView[] }>(
       `/api/v1/context/channels/${encodeURIComponent(channel.channelId)}/entries`,
@@ -615,18 +988,23 @@ export function initializeContextLibraryUI(): void {
         const latestChannel = data?.channels.find((c) => c.channelId === channel.channelId) ?? channel;
         const rows: HTMLElement[] = [];
 
+        const subtitle = el("context-detail-subtitle");
+        if (subtitle) {
+          subtitle.textContent = `有效长期经历 ${res.entries.length.toLocaleString()} 条 · 序列化大小 ${bytes(latestChannel.longBytes)}`;
+          subtitle.hidden = false;
+        }
+
         const headBar = node("div", "", "context-longterm-head");
         const summary = node("div", "", "context-longterm-summary");
-        summary.append(
-          node(
-            "strong",
-            `有效长期经历 ${res.entries.length.toLocaleString()} 条 · 序列化大小 ${bytes(latestChannel.longBytes)}`,
-          ),
+        const countStrong = node(
+          "strong",
+          `有效长期经历 ${res.entries.length.toLocaleString()} 条 · ${bytes(latestChannel.longBytes)}`,
         );
+        summary.append(countStrong);
 
         const statusParts: string[] = [];
         if (latestChannel.longTermPaused) {
-          statusParts.push("当前处于短期综合周期，主 Agent 暂时仅读取短期上下文（综合模型仍可读取与更新已有经历）");
+          statusParts.push("当前处于短期综合周期，主 Agent 暂时仅读取短期上下文");
         }
         if (latestChannel.task?.status === "processing" && latestChannel.task.kind === "organize") {
           statusParts.push("正在执行长期整理…");
@@ -675,7 +1053,7 @@ export function initializeContextLibraryUI(): void {
                 target.show("当前没有可整理的长期经历，或已有未完成任务。", "error");
               });
           },
-          "setup-primary",
+          "setup-primary sd-btn-compact",
         );
         if (!res.entries.length || busy) orgBtn.disabled = true;
 
@@ -686,65 +1064,38 @@ export function initializeContextLibraryUI(): void {
           rows.push(node("p", `${channel.name} 渠道当前暂无有效长期经历。`, "context-note"));
         } else {
           for (const entry of res.entries) {
-            const card = node("article", "", "context-detail-item");
-            const head = node("div", "", "context-detail-item-head");
-            head.append(
-              node("strong", entry.conversationTitle || channel.name),
-              node("span", `版本 ${entry.version} · 更新于 ${stamp(entry.updatedAt)}`, "context-note"),
+            rows.push(
+              renderLongTermEntryBlock(entry, latestChannel, generation, {
+                standalone: false,
+                onCleared: () => {
+                  const remain = detailContent.querySelectorAll(".context-detail-item").length;
+                  countStrong.textContent = `有效长期经历 ${remain.toLocaleString()} 条`;
+                },
+              }),
             );
-            card.append(head, node("p", entry.content, "global-context-text"));
-
-            const personEntries = Object.entries(entry.persons ?? {});
-            if (personEntries.length) {
-              const refs = node("details", "", "context-source");
-              refs.append(node("summary", "人物引用"));
-              for (const [ref, name] of personEntries) {
-                refs.append(node("p", `${name} · ${ref}`, "context-note"));
-              }
-              card.append(refs);
-            }
-
-            if (entry.version > 1) {
-              card.append(buildVersionButton(entry.id));
-            }
-
-            const actions = node("div", "", "context-detail-actions");
-            const clear = button("清除此上下文", () => {
-              if (!window.confirm("确定清除此条长期经历？原始聊天记录和其他上下文会保留。")) return;
-              const target = detailFeedback(generation);
-              clear.disabled = true;
-              void request(`/api/v1/context/entries/${encodeURIComponent(entry.id)}`, "DELETE")
-                .then(() => {
-                  void refresh();
-                  if (!target.active()) return;
-                  card.remove();
-                  summary.querySelector("strong")!.textContent = `有效长期经历 ${detailContent.querySelectorAll(".context-detail-item").length.toLocaleString()} 条`;
-                  target.show("此条长期经历已清除。", "ok");
-                })
-                .catch(() => { clear.disabled = false; target.show("清除失败，请重试。", "error"); });
-            });
-            actions.append(clear);
-            card.append(actions);
-            rows.push(card);
           }
         }
 
         if (res.archived.length) {
-          const archivedBox = node("details", "", "context-tech-disclosure");
-          archivedBox.append(node("summary", `历史归档经历（${res.archived.length}）`));
-          const archivedBody = node("div", "", "context-tech-body");
+          const archivedBox = node("details", "", "sd-preview-disclosure");
+          const archSum = node("summary");
+          archSum.append(node("span", "历史归档经历"), node("span", `${res.archived.length}`, "sd-preview-aux"));
+          const archivedBody = node("div", "", "sd-preview-disclosure-body");
           for (const item of res.archived) {
-            const row = node("div", "", "context-source-item");
-            row.append(
+            const row = node("div", "", "sd-version-row");
+            const head = node("div", "", "sd-version-head");
+            head.append(
               node(
-                "p",
-                `${item.conversationTitle || channel.name} · 版本 ${item.version} · ${statusLabels[item.status] ?? item.status} · ${stamp(item.updatedAt)}`,
+                "span",
+                `${item.conversationTitle || channel.name} · v${item.version} · ${statusLabels[item.status] ?? item.status}`,
+                "sd-source-speaker",
               ),
-              buildVersionButton(item.id),
+              node("span", shortStamp(item.updatedAt), "sd-preview-aux"),
             );
+            row.append(head, buildHistoryDisclosure(item.id, item.version));
             archivedBody.append(row);
           }
-          archivedBox.append(archivedBody);
+          archivedBox.append(archSum, archivedBody);
           rows.push(archivedBox);
         }
 
@@ -757,29 +1108,56 @@ export function initializeContextLibraryUI(): void {
       });
   }
 
+  function formatTriggerSummary(trigger: TriggerPolicy | undefined, triggerRatio: number | undefined, triggerCount: number): string {
+    if (trigger?.type === "count") return `触发 ${triggerCount} 条`;
+    const pct = trigger?.value ?? triggerRatio ?? 80;
+    return `触发 ${triggerCount} 条 · ${pct}%`;
+  }
+
+  function resolveSessionScopeCapacityNote(conv: ConversationSummary, channel: ChannelSummary): string {
+    const ownerScope = channel.scopes?.find((s) => s.conversations.some((c) => c.id === conv.id));
+    if (ownerScope) {
+      const trig = formatTriggerSummary(ownerScope.trigger, ownerScope.triggerRatio, ownerScope.triggerCount);
+      return `所属域容量 ${ownerScope.shortCount}/${ownerScope.capacity} 条（${trig}）`;
+    }
+    const chTriggerCount =
+      channel.triggerCount ?? Math.max(1, Math.ceil((channel.capacity * (channel.triggerRatio ?? 80)) / 100));
+    const trig = formatTriggerSummary(channel.trigger, channel.triggerRatio, chTriggerCount);
+    return `渠道共享容量 ${channel.shortCount}/${channel.capacity} 条（${trig}）`;
+  }
+
   function openSessionRecords(conv: ConversationSummary, channel: ChannelSummary, currentGeneration?: number): void {
-    const generation = currentGeneration ?? showDetail(conv.title || channel.name, [
-      node("p", "正在读取上下文记录…", "context-note"),
-    ]);
+    const generation =
+      currentGeneration ??
+      showDetail(
+        `短期上下文 · ${conv.title || channel.name}`,
+        [node("p", "正在读取上下文记录…", "context-note")],
+        "",
+        "session",
+      );
 
     void request<{ records: ConversationRecordView[] }>(
       `/api/v1/context/conversations/${encodeURIComponent(conv.id)}`,
     )
       .then((res) => {
         if (!detail?.open || generation !== detailGeneration || !detailContent) return;
-        detail.classList.add("is-session-reader");
+        applyDetailTier("session");
         detail.querySelector(".context-reader-toolbar")?.remove();
 
         const records = res.records;
         const shortCount = records.filter((r) => r.recordState === "short_term").length;
         const archivedCount = records.filter((r) => r.recordState === "archived").length;
         const historyCount = records.filter((r) => r.recordState === "history").length;
+        const latestChannel = data?.channels.find((c) => c.channelId === channel.channelId) ?? channel;
 
         const subtitle = el("context-detail-subtitle");
         if (subtitle) {
-          const parts = [conversationKindLabel(conv), `活跃短期 ${shortCount} 条`];
+          const parts = [
+            `${latestChannel.name} · ${conversationKindLabel(conv)}`,
+            `会话活跃短期 ${shortCount} 条`,
+          ];
           if (archivedCount) parts.push(`无损归档 ${archivedCount} 条`);
-          parts.push(`共 ${records.length} 条记录`);
+          parts.push(resolveSessionScopeCapacityNote(conv, latestChannel));
           subtitle.textContent = parts.join(" · ");
           subtitle.hidden = false;
           detail.setAttribute("aria-describedby", subtitle.id);
@@ -788,7 +1166,9 @@ export function initializeContextLibraryUI(): void {
         let filter: "all" | "short_term" | "archived" | "history" = "all";
         let rawMode = false;
 
-        const toolbar = node("div", "", "context-reader-toolbar");
+        const topBar = node("div", "", "sd-session-bar context-reader-toolbar");
+        const barLeft = node("div", "", "sd-session-bar-left");
+
         if (archivedCount > 0 || historyCount > 0) {
           const select = node("select", "", "context-reader-select");
           select.setAttribute("aria-label", "记录状态筛选");
@@ -802,22 +1182,46 @@ export function initializeContextLibraryUI(): void {
             filter = select.value as typeof filter;
             renderRecords();
           });
-          toolbar.append(select);
+          barLeft.append(select);
         }
 
-        const rawBtn = button("原始视图", () => {
-          rawMode = !rawMode;
-          rawBtn.setAttribute("aria-pressed", String(rawMode));
-          rawBtn.textContent = rawMode ? "可读视图" : "原始视图";
+        const readableBtn = button("消息记录", () => {
+          if (!rawMode) return;
+          rawMode = false;
+          readableBtn.setAttribute("aria-pressed", "true");
+          rawBtn.setAttribute("aria-pressed", "false");
           renderRecords();
-        });
-        rawBtn.setAttribute("aria-pressed", "false");
-        rawBtn.title = "原始视图展示保存的记录正文、状态与会话内成员标识。";
-        toolbar.append(rawBtn, clearContextButton(conv, channel));
-        detail.querySelector(".context-reader-toolbar")?.remove();
-        detail.querySelector(".context-dialog-head")?.append(toolbar);
+        }, "sd-filter-tag");
+        readableBtn.setAttribute("aria-pressed", "true");
 
-        const list = node("div", "", "context-reader-list");
+        const rawBtn = button("原始记录字段", () => {
+          if (rawMode) return;
+          rawMode = true;
+          readableBtn.setAttribute("aria-pressed", "false");
+          rawBtn.setAttribute("aria-pressed", "true");
+          renderRecords();
+        }, "sd-filter-tag");
+        rawBtn.setAttribute("aria-pressed", "false");
+        rawBtn.title = "展示数据库保存的原始消息内容、序号与会话内成员标识（后端未返回单会话独立 XML，不伪造模型组装输入）。";
+
+        barLeft.append(readableBtn, rawBtn);
+
+        const barRight = node("div", "", "sd-preview-footer-right");
+        const copyRecordsBtn = button(
+          "复制记录",
+          () => {
+            const visible = filter === "all" ? records : records.filter((r) => r.recordState === filter);
+            const formatted = visible
+              .map((r) => `[${stamp(r.createdAt)}] ${senderName(r)}: ${rawMode ? r.content : readableRecordContent(r.channelId, r.content)}`)
+              .join("\n");
+            copyPlainText(formatted, copyRecordsBtn, "复制记录");
+          },
+          "setup-secondary sd-btn-compact",
+        );
+        barRight.append(copyRecordsBtn, clearContextButton(conv, latestChannel));
+        topBar.append(barLeft, barRight);
+
+        const list = node("div", "", "sd-session-log context-reader-list");
         const aliases = [
           ...new Set(records.map((r) => r.sender).filter((s): s is string => Boolean(s))),
         ];
@@ -843,21 +1247,15 @@ export function initializeContextLibraryUI(): void {
             return resolvedPersonNames.get(record.personId)!;
           }
           if (record.sender) return shortSender(record.sender);
-          if (record.role === "assistant") return "助手";
+          if (record.role === "assistant") return "星尘";
+          if (record.role === "system") return "系统";
           return record.channelId === "web" ? "用户" : "未知成员";
         };
 
-        const readableContent = (record: ConversationRecordView): string => {
-          if (record.channelId !== "qq-bot") return record.content;
-          return record.content
-            .replace(/<@!?([a-zA-Z0-9_-]{1,128})>/g, (_m, id: string) =>
-              `@成员 ${id.length > 14 ? `${id.slice(0, 6)}…${id.slice(-4)}` : id}`,
-            )
-            .replace(/\[<face,id=\d+\/?\>\]/g, "[QQ 表情]")
-            .replace(/<faceType=\d+,faceId="[^"]*",ext="[^"]*">/g, "[QQ 表情]")
-            .replace(/\[CQ:(image|file),file=[^,\]\r\n]+(?:,[^\]\r\n]*)?\]/g, (_m, t: string) =>
-              t === "image" ? "[图片]" : "[文件]",
-            );
+        const roleDescription = (record: ConversationRecordView): string => {
+          if (record.role === "assistant") return "Agent";
+          if (record.role === "system") return "系统";
+          return `用户 · ${latestChannel.name} ${conversationKindLabel(conv)}`;
         };
 
         function renderRecords(): void {
@@ -876,75 +1274,49 @@ export function initializeContextLibraryUI(): void {
             return;
           }
 
-          let previous: ConversationRecordView | undefined;
           let previousDay = "";
-          let group: HTMLElement | undefined;
 
           for (const record of visible) {
             const date = new Date(record.createdAt);
             const valid = Number.isFinite(date.getTime());
             const day = valid ? `${date.getFullYear()}-${date.getMonth()}-${date.getDate()}` : "unknown";
-            const previousTime = previous ? Date.parse(previous.createdAt) : NaN;
-            const interval = date.getTime() - previousTime;
-            const sameSender =
-              previous &&
-              (record.sender
-                ? record.sender === previous.sender
-                : !previous.sender && (record.role === "assistant" || record.channelId === "web"));
-            const hasExtraNote =
-              record.recordState !== "short_term" ||
-              record.status !== "complete" ||
-              record.linkedEntries.length > 0;
-            const prevExtraNote =
-              previous &&
-              (previous.recordState !== "short_term" ||
-                previous.status !== "complete" ||
-                previous.linkedEntries.length > 0);
-            const sameGroup =
-              !rawMode &&
-              !hasExtraNote &&
-              !prevExtraNote &&
-              previous &&
-              day === previousDay &&
-              valid &&
-              Number.isFinite(previousTime) &&
-              interval >= 0 &&
-              interval <= 300000 &&
-              sameSender &&
-              record.role === previous.role;
 
             if (!rawMode && day !== previousDay) {
+              previousDay = day;
               list.append(
                 node(
                   "div",
                   valid
-                    ? date.toLocaleDateString(undefined, { year: "numeric", month: "long", day: "numeric" })
+                    ? date.toLocaleDateString("zh-CN", { year: "numeric", month: "long", day: "numeric" })
                     : "日期未知",
-                  "context-reader-date",
+                  "sd-log-day",
                 ),
               );
             }
 
-            if (!sameGroup) {
-              group = node("article", "", "context-reader-group");
-              const head = node("div", "", "context-reader-head");
-              const nameEl = node("strong", senderName(record), "context-reader-sender");
-              if (record.personId) nameEl.dataset.personId = record.personId;
-              const timeEl = node(
-                "time",
-                rawMode
-                  ? record.createdAt || "时间未知"
-                  : valid
-                    ? date.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })
-                    : "时间未知",
-                "context-reader-time",
-              );
-              if (valid) timeEl.dateTime = record.createdAt;
-              timeEl.title = record.createdAt;
-              head.append(nameEl, timeEl);
-              group.append(head);
-              list.append(group);
-            }
+            const item = node("article", "", "sd-log-item");
+            item.dataset.role = record.role;
+
+            const head = node("div", "", "sd-log-head");
+            const author = node("div", "", "sd-log-author");
+            const nameEl = node("strong", senderName(record), "sd-log-sender");
+            if (record.personId) nameEl.dataset.personId = record.personId;
+            author.append(nameEl, node("span", roleDescription(record), "sd-log-role"));
+
+            const timeEl = node(
+              "time",
+              rawMode
+                ? record.createdAt || "时间未知"
+                : valid
+                  ? date.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false })
+                  : "时间未知",
+              "sd-log-time",
+            );
+            if (valid) timeEl.dateTime = record.createdAt;
+            timeEl.title = record.createdAt;
+
+            head.append(author, timeEl);
+            item.append(head);
 
             const stateLabel =
               record.recordState === "short_term"
@@ -954,10 +1326,10 @@ export function initializeContextLibraryUI(): void {
                   : "原始历史记录";
 
             if (rawMode) {
-              group!.append(
+              item.append(
                 node(
                   "p",
-                  `序号 ${record.sequence} · 成员标识 ${record.sender ?? "无"} · 角色 ${record.role} · ${messageStatusLabels[record.status] ?? record.status} · ${stateLabel}`,
+                  `序号 #${record.sequence} · 成员标识 ${record.sender ?? "无"} · 角色 ${record.role} · ${messageStatusLabels[record.status] ?? record.status} · ${stateLabel}`,
                   "context-reader-raw-meta",
                 ),
               );
@@ -965,42 +1337,63 @@ export function initializeContextLibraryUI(): void {
 
             const message = node(
               "p",
-              rawMode ? record.content : readableContent(record),
-              "context-reader-message",
+              rawMode ? record.content : readableRecordContent(record.channelId, record.content),
+              "sd-log-body",
             );
             message.title = record.createdAt;
-            group!.append(message);
+            item.append(message);
+
+            const hasExtraNote =
+              record.recordState !== "short_term" ||
+              record.status !== "complete" ||
+              record.linkedEntries.length > 0 ||
+              record.synthesisOutcome === "omitted";
 
             if (!rawMode && hasExtraNote) {
-              const noteRow = node("div", "", "context-record-note");
+              const tagsRow = node("div", "", "sd-log-tags");
               if (record.recordState !== "short_term") {
-                noteRow.append(node("span", stateLabel));
+                tagsRow.append(createAttrTag(stateLabel));
                 if (record.exitReason === "WINDOW_EVICTED") {
-                  noteRow.append(node("span", "已滚动退出短期窗口"));
+                  tagsRow.append(node("span", "已滚动退出短期窗口", "sd-preview-aux"));
                 } else if (record.exitReason === "ARCHIVE_OVER_BUDGET") {
-                  noteRow.append(node("span", "已退出常驻归档窗口"));
+                  tagsRow.append(node("span", "已退出常驻归档窗口", "sd-preview-aux"));
                 }
               }
               if (record.status !== "complete") {
-                noteRow.append(node("span", messageStatusLabels[record.status] ?? record.status));
+                tagsRow.append(
+                  createStatusTag(
+                    messageStatusLabels[record.status] ?? record.status,
+                    record.status === "failed" ? "err" : "warn",
+                  ),
+                );
               }
               for (const link of record.linkedEntries) {
-                noteRow.append(
-                  button(`已综合 → 长期经历 v${link.version}`, () => openChannelLongTerm(channel)),
+                tagsRow.append(
+                  button(`已综合 → 长期经历 v${link.version}`, () => {
+                    void request<{ entries: EntryView[]; archived: ArchivedEntryView[] }>(
+                      `/api/v1/context/channels/${encodeURIComponent(latestChannel.channelId)}/entries`,
+                    )
+                      .then((entryRes) => {
+                        const hit = entryRes.entries.find((e) => e.id === link.id);
+                        if (hit) openLongTermEntryPreview(hit, latestChannel);
+                        else openChannelLongTerm(latestChannel);
+                      })
+                      .catch(() => openChannelLongTerm(latestChannel));
+                  }),
                 );
               }
               if (!record.linkedEntries.length && record.synthesisOutcome === "omitted") {
-                noteRow.append(node("span", "已综合（省略）"));
+                tagsRow.append(createAttrTag("已综合（省略）"));
               }
-              group!.append(noteRow);
+              item.append(tagsRow);
             }
 
-            previous = record;
+            list.append(item);
             previousDay = day;
           }
         }
 
-        detailContent.replaceChildren(list);
+        detailContent.replaceChildren(topBar, list);
         renderRecords();
 
         const unresolvedIds = [
@@ -1034,232 +1427,239 @@ export function initializeContextLibraryUI(): void {
       });
   }
 
-  const planErrorCodeLabels: Record<string, string> = {
-    EMPTY_MODEL_OUTPUT: "模型返回空响应",
-    MODEL_OUTPUT_TOO_LARGE: "模型输出超出协议上限",
-    JSON_PARSE_FAILED: "JSON 语法解析失败",
-    INVALID_ROOT_OBJECT: "根对象结构无效",
-    INVALID_OPERATION_TYPE: "操作类型无效或不允许",
-    INVALID_OPERATION_FIELDS: "操作字段格式或取值无效",
-    UNKNOWN_SOURCE_ID: "引用了不存在的来源记录 ID",
-    UNCOVERED_SOURCE_RECORDS: "未完整覆盖全部输入记录",
-    CONFLICTING_SOURCE_USAGE: "来源记录或目标经历被冲突使用",
-    UNKNOWN_ENTRY_ID: "引用了不存在的长期经历 ID",
-    ENTRY_VERSION_MISMATCH: "长期经历版本号不匹配",
-    INVALID_PERSON_REFERENCE: "包含无效或未授权的人物引用",
-    CROSS_CONVERSATION_OPERATION: "禁止跨会话合并或写入",
-  };
+  function mapJobAttemptToExplorerItem(job: JobView, att: AttemptView, payloadsLoaded: boolean): AttemptExplorerItem {
+    const inProgress = att.status === "processing" || att.status === "pending";
+    const stageText = job.kind === "organize" ? "长期整理" : "短期综合";
 
-  function buildCollapsiblePayload(
-    title: string,
-    payload: string | null | undefined,
-    payloadsLoaded: boolean,
-    hasRecorded: boolean,
-    missingText: string,
-    clipped = false,
-  ): HTMLElement {
-    return createCollapsiblePayload(title, payload, {
-      payloadsLoaded,
-      hasRecorded,
-      missingText,
-      clipped,
-    });
+    let durationMs: number | null = null;
+    if (att.startedAt && att.finishedAt) {
+      const diff = Date.parse(att.finishedAt) - Date.parse(att.startedAt);
+      if (Number.isFinite(diff) && diff >= 0) durationMs = diff;
+    }
+
+    const listMetaText =
+      durationMs !== null
+        ? `${durationMs.toLocaleString()} ms`
+        : inProgress
+          ? clockStamp(att.startedAt)
+          : shortStamp(att.startedAt);
+
+    const kvItems: KvItem[] = [
+      { key: "模型", value: att.modelId ?? "未记录", mono: true },
+      { key: "调用状态", value: statusLabels[att.status] ?? att.status },
+      {
+        key: "耗时",
+        value:
+          durationMs !== null
+            ? `${durationMs.toLocaleString()} ms`
+            : inProgress
+              ? "正在执行（尚未产生）"
+              : "未记录",
+        mono: durationMs !== null,
+      },
+      {
+        key: "输入对象",
+        value: `${att.recordCount} 条短期记录 · ${att.entryCount} 条长期经历`,
+      },
+      {
+        key: "输入大小",
+        value: att.inputBytes !== null ? bytes(att.inputBytes) : inProgress ? "正在执行（尚未产生）" : "—",
+        mono: att.inputBytes !== null,
+      },
+      {
+        key: "实际输出大小",
+        value:
+          att.outputBytes !== null
+            ? `${bytes(att.outputBytes)}${att.outputTruncated ? "（发生截断）" : ""}`
+            : inProgress
+              ? "正在执行（尚未产生）"
+              : att.status === "failed"
+                ? "未产生（请求失败）"
+                : "—",
+        mono: att.outputBytes !== null,
+      },
+      { key: "开始时间", value: stamp(att.startedAt) },
+      { key: "结束时间", value: att.finishedAt ? stamp(att.finishedAt) : inProgress ? "正在执行（尚未产生）" : "—" },
+      {
+        key: "结束原因",
+        value:
+          att.finishReason ??
+          (inProgress
+            ? "正在执行（尚未产生）"
+            : att.status === "failed"
+              ? "不适用（未完成响应）"
+              : "—"),
+        mono: Boolean(att.finishReason),
+      },
+    ];
+
+    if (att.beforeBytes !== null && att.afterBytes !== null) {
+      kvItems.push({
+        key: "长期体积变化",
+        value: `${bytes(att.beforeBytes)} → ${bytes(att.afterBytes)}`,
+        mono: true,
+      });
+    }
+    if (att.outcome) {
+      kvItems.push({
+        key: "执行结果",
+        value: organizeOutcomeLabels[att.outcome] ?? att.outcome,
+      });
+    }
+
+    let errorBlock: AttemptExplorerError | null = null;
+    if (att.validationError) {
+      const ve = att.validationError;
+      const errKv: KvItem[] = [];
+      if (typeof ve.operationIndex === "number") {
+        errKv.push({
+          key: "操作序号",
+          value: `第 ${ve.operationIndex + 1} 项（operations[${ve.operationIndex}]${ve.operationType ? ` · ${ve.operationType}` : ""}）`,
+          mono: true,
+        });
+      }
+      if (ve.field) {
+        errKv.push({ key: "问题字段", value: ve.field, mono: true });
+      }
+      if (typeof ve.expectedVersion === "number" && typeof ve.actualVersion === "number") {
+        errKv.push({
+          key: "版本对比",
+          value: `期望 v${ve.expectedVersion} / 提交 v${ve.actualVersion}`,
+          mono: true,
+        });
+      }
+      if (typeof ve.line === "number" && typeof ve.column === "number") {
+        errKv.push({
+          key: "语法位置",
+          value: `第 ${ve.line} 行第 ${ve.column} 列${typeof ve.position === "number" ? `（偏移 ${ve.position}）` : ""}`,
+          mono: true,
+        });
+      }
+      const noteParts: string[] = [];
+      if (ve.uncoveredIds?.length) {
+        noteParts.push(`未覆盖的输入记录（${ve.uncoveredIds.length} 条）：${ve.uncoveredIds.join("、")}`);
+      } else if (ve.relatedIds?.length) {
+        noteParts.push(`相关标识：${ve.relatedIds.join("、")}`);
+      }
+      errorBlock = {
+        headline: `协议校验错误 · ${planErrorCodeLabels[ve.code] ?? "操作计划协议校验未通过"}`,
+        code: ve.code,
+        kvItems: errKv,
+        rawMessage: ve.message,
+        note: noteParts.length ? noteParts.join(" · ") : null,
+      };
+    } else if (att.error) {
+      errorBlock = {
+        headline: failureText(att.error),
+        code: att.error,
+      };
+    }
+
+    return {
+      id: att.id,
+      attemptNumber: att.attemptNumber,
+      stageKey: job.kind,
+      stageText,
+      subtitleText: att.conversationTitle ?? undefined,
+      status: att.status,
+      statusText: statusLabels[att.status] ?? att.status,
+      statusTone: jobStatusTone(att.status),
+      listMetaText,
+      kvItems,
+      errorBlock,
+      promptPayload: {
+        text: att.promptText,
+        loaded: payloadsLoaded,
+        hasRecorded: payloadsLoaded ? att.promptText !== null && att.promptText !== undefined : true,
+        missingText: "本次执行未记录提示词。",
+      },
+      inputPayload: {
+        text: att.inputXml,
+        loaded: payloadsLoaded,
+        hasRecorded: payloadsLoaded ? att.inputXml !== null && att.inputXml !== undefined : true,
+        missingText: "本次执行未记录 XML 输入。",
+      },
+      outputPayload: {
+        text: att.rawOutput,
+        loaded: payloadsLoaded,
+        hasRecorded: Boolean(att.hasRawOutput),
+        missingText: "本次执行未记录模型输出。",
+        clipped: Boolean(att.rawOutputClipped),
+      },
+    };
   }
 
-  function buildValidationDiagnosticBox(ve: PlanValidationDiagnostic): HTMLElement {
-    const box = node("div", "", "context-validation-box");
-    const label = planErrorCodeLabels[ve.code] ?? "操作计划协议校验未通过";
-    box.append(node("strong", `协议校验错误：${label}（${ve.code}）`));
-    box.append(node("p", ve.message));
-    const metaParts: string[] = [];
-    if (typeof ve.operationIndex === "number") {
-      metaParts.push(
-        `操作序号：第 ${ve.operationIndex + 1} 项（operations[${ve.operationIndex}]${ve.operationType ? ` · ${ve.operationType}` : ""}）`,
-      );
-    }
-    if (ve.field) {
-      metaParts.push(`字段：${ve.field}`);
-    }
-    if (typeof ve.expectedVersion === "number" && typeof ve.actualVersion === "number") {
-      metaParts.push(`期望版本 v${ve.expectedVersion} / 实际提交 v${ve.actualVersion}`);
-    }
-    if (typeof ve.line === "number" && typeof ve.column === "number") {
-      metaParts.push(
-        `位置：第 ${ve.line} 行第 ${ve.column} 列${typeof ve.position === "number" ? `（字符偏移 ${ve.position}）` : ""}`,
-      );
-    }
-    if (metaParts.length) {
-      box.append(node("p", metaParts.join(" · "), "context-note"));
-    }
-    if (ve.uncoveredIds?.length) {
-      box.append(
-        node(
-          "p",
-          `未处理的输入记录（${ve.uncoveredIds.length} 条）：${ve.uncoveredIds.join("、")}`,
-          "context-error",
-        ),
-      );
-    } else if (ve.relatedIds?.length) {
-      box.append(node("p", `相关标识：${ve.relatedIds.join("、")}`, "context-note"));
-    }
-    return box;
-  }
-
-  function buildJobDetailBlocks(job: JobView, payloadsLoaded: boolean): HTMLElement[] {
-    const summary = node("div", "", "context-detail-item");
+  function renderJobWorkbench(job: JobView, payloadsLoaded: boolean, generation: number): HTMLElement[] {
     const sourcesText = job.sourceConversations?.length
       ? job.sourceConversations.join("、")
       : job.conversationTitle ?? job.scopeTitle;
-    const outcomeNote = job.organizeOutcome
-      ? ` · 收益状态：${organizeOutcomeLabels[job.organizeOutcome] ?? job.organizeOutcome}`
-      : "";
-    const proposedNote =
-      job.organizeOutcome === "negative_rejected" && typeof job.proposedBytes === "number"
-        ? `（模型提案 ${bytes(job.proposedBytes)}，已保留原有经历）`
-        : "";
-    const volumeChange =
-      job.beforeBytes !== null && job.afterBytes !== null
-        ? `${bytes(job.beforeBytes)} → ${bytes(job.afterBytes)}${outcomeNote}${proposedNote}`
-        : `输入 ${bytes(job.inputBytes)} → 输出 ${bytes(job.outputBytes)}`;
 
-    summary.append(
-      node("strong", job.scopeTitle),
-      node("p", `来源会话：${sourcesText}`),
-      node(
-        "p",
-        `尝试次数：已执行 ${job.attempts} 次尝试（Attempt） · 本次输入记录：${job.recordCount} 条（携带长期经历 ${job.entryCount} 条）`,
-      ),
-      node("p", `前后大小：${volumeChange}`),
-      node("p", `服务退避状态：${serviceBackoffDescription()}`, "context-note"),
-    );
+    const jobStateText =
+      job.status === "pending" && job.attempts > 0 ? "等待下次尝试" : statusLabels[job.status] ?? job.status;
+    setDetailHeaderBadge(jobStateText, jobStatusTone(job.status, job.attempts > 0));
 
-    if (job.error) {
-      const errBox = node("div", "", "context-detail-alert");
-      errBox.append(node("strong", `最近失败原因：${failureText(job.error)}（${job.error}）`));
-      if (job.latestValidationError) {
-        const ve = job.latestValidationError;
-        errBox.append(
-          node(
-            "p",
-            `${planErrorCodeLabels[ve.code] ?? ve.code}（${ve.code}）：${ve.message}`,
-          ),
-        );
-      }
-      summary.append(errBox);
+    const subtitle = el("context-detail-subtitle");
+    if (subtitle) {
+      subtitle.textContent = `${job.scopeTitle} · 来源会话：${sourcesText}`;
+      subtitle.hidden = false;
     }
-
-    const blocks: HTMLElement[] = [summary];
 
     const attempts = job.attemptHistory ?? [];
-    if (attempts.length) {
-      const attemptSection = node("div", "", "context-detail-item");
-      attemptSection.append(node("strong", `执行尝试明细（共 ${attempts.length} 条记录）`));
-      const tree = node("div", "", "context-source-tree");
-      for (const att of attempts) {
-        const item = node("div", "", "context-source-item context-attempt-card");
-        const attStatus = statusLabels[att.status] ?? att.status;
-        const attOutcome = att.outcome ? ` · ${organizeOutcomeLabels[att.outcome] ?? att.outcome}` : "";
-        const attConv = att.conversationTitle ? ` · ${att.conversationTitle}` : "";
-        item.append(
-          node(
-            "strong",
-            `Attempt #${att.attemptNumber}${attConv} · ${attStatus}${attOutcome}`,
-          ),
-        );
 
-        const detailMeta: string[] = [
-          `模型：${att.modelId ?? "未记录"}`,
-          `输入记录 ${att.recordCount} 条 / 已有长期经历 ${att.entryCount} 条`,
-          `输入大小 ${bytes(att.inputBytes)}`,
-          `实际输出大小 ${bytes(att.outputBytes)}${att.outputTruncated ? "（发生截断）" : ""}`,
-        ];
-        if (att.finishReason) {
-          detailMeta.push(`结束原因：${att.finishReason}`);
-        }
-        if (att.beforeBytes !== null && att.afterBytes !== null) {
-          detailMeta.push(`体积 ${bytes(att.beforeBytes)} → ${bytes(att.afterBytes)}`);
-        }
-        detailMeta.push(`${stamp(att.startedAt)}${att.finishedAt ? ` → ${stamp(att.finishedAt)}` : ""}`);
-        item.append(node("p", detailMeta.join(" · "), "context-note"));
+    const summaryBar = node("section", "", "sd-diag-summary-bar");
+    const summaryTop = node("div", "", "sd-diag-summary-top");
 
-        if (att.error) {
-          item.append(node("p", `失败分类：${failureText(att.error)}（${att.error}）`, "context-error"));
-        }
-        if (att.validationError) {
-          item.append(buildValidationDiagnosticBox(att.validationError));
-        }
-
-        const promptLabel = job.kind === "organize" ? "实际长期整理提示词" : "实际短期综合提示词";
-        const disclosures = node("div", "", "context-attempt-disclosures");
-        disclosures.append(
-          buildCollapsiblePayload(
-            "实际模型最终输出",
-            att.rawOutput,
-            payloadsLoaded,
-            Boolean(att.hasRawOutput),
-            "本次执行未记录模型输出",
-            Boolean(att.rawOutputClipped),
-          ),
-          buildCollapsiblePayload(
-            "完整 XML 输入",
-            att.inputXml,
-            payloadsLoaded,
-            payloadsLoaded ? att.inputXml !== null && att.inputXml !== undefined : true,
-            "本次执行未记录 XML 输入",
-          ),
-          buildCollapsiblePayload(
-            promptLabel,
-            att.promptText,
-            payloadsLoaded,
-            payloadsLoaded ? att.promptText !== null && att.promptText !== undefined : true,
-            "本次执行未记录提示词",
-          ),
-        );
-        item.append(disclosures);
-        tree.append(item);
+    const metricsRow = node("div", "", "sd-diag-metrics");
+    if (job.kind === "organize") {
+      const volText =
+        job.beforeBytes !== null && job.afterBytes !== null
+          ? `${bytes(job.beforeBytes)} → ${bytes(job.afterBytes)}`
+          : "—";
+      for (const [lbl, val] of [
+        ["整理经历", `${job.entryCount}`],
+        ["长期体积变化", volText],
+        ["模型调用", `${Math.max(attempts.length, job.attempts ?? 0)}`],
+      ] as const) {
+        const m = node("div", "", "sd-diag-metric");
+        m.append(node("span", lbl), node("strong", val));
+        metricsRow.append(m);
       }
-      attemptSection.append(tree);
-      blocks.push(attemptSection);
+    } else {
+      for (const [lbl, val] of [
+        ["输入短期记录", `${job.recordCount}`],
+        ["携带长期经历", `${job.entryCount}`],
+        ["模型调用", `${Math.max(attempts.length, job.attempts)}`],
+      ] as const) {
+        const m = node("div", "", "sd-diag-metric");
+        m.append(node("span", lbl), node("strong", val));
+        metricsRow.append(m);
+      }
     }
+    summaryTop.append(metricsRow);
 
-    const tech = node("details", "", "context-tech-disclosure");
-    tech.append(node("summary", "技术诊断参数"));
-    const techBody = node("div", "", "context-tech-body");
-    techBody.append(
-      node("p", `Task ID：${job.id}`),
-      node("p", `创建时间：${stamp(job.createdAt)}${job.finishedAt ? ` · 结束时间：${stamp(job.finishedAt)}` : ""}`),
-      node("p", `最新快照 XML 输入：${bytes(job.inputBytes)} · 模型输出：${bytes(job.outputBytes)}`),
-    );
-    if (job.beforeBytes !== null && job.afterBytes !== null) {
-      const delta = job.afterBytes - job.beforeBytes;
-      techBody.append(
-        node(
-          "p",
-          `长期体积变化：${bytes(job.beforeBytes)} → ${bytes(job.afterBytes)}（${delta > 0 ? `+${delta.toLocaleString()}` : delta.toLocaleString()} B）`,
-        ),
+    const actionsRight = node("div", "", "sd-diag-summary-actions");
+    if (job.organizeOutcome) {
+      actionsRight.append(
+        createAttrTag(organizeOutcomeLabels[job.organizeOutcome] ?? job.organizeOutcome),
       );
     }
-    if (job.error) techBody.append(node("p", `最近状态码：${job.error}`));
-    tech.append(techBody);
-    blocks.push(tech);
-
-    const actions = node("div", "", "context-detail-actions");
     const ownerChannel = job.channelId ? data?.channels.find((c) => c.channelId === job.channelId) : undefined;
     if (ownerChannel) {
-      actions.append(button("查看渠道长期上下文", () => openChannelLongTerm(ownerChannel)));
+      actionsRight.append(
+        button("查看渠道长期上下文", () => openChannelLongTerm(ownerChannel), "setup-secondary sd-btn-compact"),
+      );
     }
     if (job.status === "failed") {
       const retry = button(
         "重试此任务",
         () => {
-          const generation = detailGeneration;
           const target = detailFeedback(generation);
           retry.disabled = true;
           void request(`/api/v1/context/jobs/${encodeURIComponent(job.id)}/retry`, "POST")
             .then(() => {
               if (target.active()) {
                 retry.remove();
-                jobDetails(job, generation);
+                jobDetails(job, generation, true);
                 target.show("已在原任务周期下重新提交尝试。", "ok");
               }
               return refresh();
@@ -1269,29 +1669,68 @@ export function initializeContextLibraryUI(): void {
               target.show("任务重试失败。", "error");
             });
         },
-        "setup-primary",
+        "setup-primary sd-btn-compact",
       );
-      actions.append(retry);
+      actionsRight.append(retry);
     }
-    blocks.push(actions);
-    return blocks;
+    summaryTop.append(actionsRight);
+    summaryBar.append(summaryTop);
+
+    const metaDetails = node("details", "", "sd-diag-meta-disclosure");
+    metaDetails.append(node("summary", "任务周期与服务退避诊断"));
+    const metaKv: KvItem[] = [
+      { key: "Task ID", value: job.id, mono: true },
+      { key: "服务退避状态", value: serviceBackoffDescription() },
+      { key: "创建时间", value: stamp(job.createdAt) },
+      { key: "结束时间", value: job.finishedAt ? stamp(job.finishedAt) : "尚未结束" },
+      { key: "最新快照输入 / 输出", value: `${bytes(job.inputBytes)} / ${bytes(job.outputBytes)}`, mono: true },
+    ];
+    if (job.organizeOutcome === "negative_rejected" && typeof job.proposedBytes === "number") {
+      metaKv.push({ key: "已拒绝模型提案体积", value: bytes(job.proposedBytes), mono: true });
+    }
+    if (job.error) {
+      metaKv.push({ key: "最近状态码", value: `${failureText(job.error)}（${job.error}）`, tone: "err" });
+    }
+    metaDetails.append(createKvGrid(metaKv, { columns: 2, extraClass: "is-compact" }));
+    summaryBar.append(metaDetails);
+
+    let explorerState = jobExplorerStates.get(job.id);
+    if (!explorerState) {
+      explorerState = createInitialAttemptExplorerState();
+      jobExplorerStates.set(job.id, explorerState);
+    }
+
+    const explorer = createAttemptExplorer({
+      items: attempts.map((att) => mapJobAttemptToExplorerItem(job, att, payloadsLoaded)),
+      state: explorerState,
+      emptyText: "当前任务周期尚未发起模型调用。",
+    });
+    explorer.setAttribute("data-payloads-loaded", String(payloadsLoaded));
+
+    return [summaryBar, explorer];
   }
 
-  function jobDetails(job: JobView, currentGeneration?: number): void {
-    const kindLabel = job.kind === "organize" ? "长期整理周期（Task）" : "短期综合周期（Task）";
-    const jobStateText =
-      job.status === "pending" && job.attempts > 0 ? "等待下次尝试" : statusLabels[job.status] ?? job.status;
-    const generation = currentGeneration ?? showDetail(`${kindLabel} · ${jobStateText}`, buildJobDetailBlocks(job, false));
+  function jobDetails(job: JobView, currentGeneration?: number, silentPoll = false): void {
+    activeJobId = job.id;
+    const kindLabel = job.kind === "organize" ? "长期整理任务" : "短期综合任务";
+    const generation =
+      currentGeneration ??
+      showDetail(kindLabel, renderJobWorkbench(job, false, detailGeneration + 1), "", "job");
+
+    if (!silentPoll && currentGeneration === undefined && detailContent) {
+      detailContent.replaceChildren(...renderJobWorkbench(job, false, generation));
+    }
+
     void request<{ job: JobView }>(`/api/v1/context/jobs/${encodeURIComponent(job.id)}`)
       .then((res) => {
-        if (!detail?.open || generation !== detailGeneration || !detailContent) return;
+        if (!detail?.open || generation !== detailGeneration || !detailContent || activeJobId !== job.id) return;
         const title = el("context-detail-title");
-        if (title) title.textContent = `${kindLabel} · ${statusLabels[res.job.status] ?? res.job.status}`;
-        detailContent.replaceChildren(...buildJobDetailBlocks(res.job, true));
+        if (title) title.textContent = kindLabel;
+        detailContent.replaceChildren(...renderJobWorkbench(res.job, true, generation));
       })
       .catch(() => {
-        if (!detail?.open || generation !== detailGeneration || !detailContent) return;
-        detailContent.replaceChildren(...buildJobDetailBlocks(job, true));
+        if (!detail?.open || generation !== detailGeneration || !detailContent || silentPoll) return;
+        detailContent.replaceChildren(...renderJobWorkbench(job, true, generation));
       });
   }
 
@@ -1329,7 +1768,7 @@ export function initializeContextLibraryUI(): void {
     }
 
     banner.hidden = false;
-    const retryNote = state.retryAt ? `计划 ${new Date(state.retryAt).toLocaleString()} 自动重试 · ` : "";
+    const retryNote = state.retryAt ? `计划 ${new Date(state.retryAt).toLocaleString("zh-CN", { hour12: false })} 自动重试 · ` : "";
 
     if (state.state === "not_configured" && !data.settings.modelId) {
       banner.dataset.tone = "warn";
@@ -1377,12 +1816,6 @@ export function initializeContextLibraryUI(): void {
     title.textContent = `存在 ${failedJobs} 项异常任务待处理`;
     statusText.textContent = "原始历史与现有长期经历均已完整保留，可在页面底部任务列表查看诊断或手动重试。";
     modelLink.hidden = true;
-  }
-
-  function formatTriggerSummary(trigger: TriggerPolicy | undefined, triggerRatio: number | undefined, triggerCount: number): string {
-    if (trigger?.type === "count") return `触发 ${triggerCount} 条`;
-    const pct = trigger?.value ?? triggerRatio ?? 80;
-    return `触发 ${triggerCount} 条 · ${pct}%`;
   }
 
   function renderOverview(): void {
@@ -1962,7 +2395,10 @@ export function initializeContextLibraryUI(): void {
                 ? "warn"
                 : "active";
       const right = node("span", "", "context-job-right");
-      right.append(createStatusTag(stateText, stateTone));
+      right.append(
+        node("small", shortStamp(job.finishedAt ?? job.createdAt), "context-job-time"),
+        createStatusTag(stateText, stateTone),
+      );
       row.append(main, right);
       row.addEventListener("click", () => jobDetails(job));
       jobs.append(row);
@@ -1991,11 +2427,12 @@ export function initializeContextLibraryUI(): void {
     channelCapacitiesBox.replaceChildren();
     for (const item of items) {
       const group = node("div", "", "context-channel-override-group");
+      group.append(node("h4", item.name, "context-channel-override-title"));
       const grid = node("div", "", "sd-scope-form-grid context-scope-form");
 
       const capField = node("div", "", "context-field");
       const capId = `context-channel-cap-${item.channelId}`;
-      const capLabel = node("label", `${item.name} 短期容量覆盖（条）`);
+      const capLabel = node("label", "短期容量（条）");
       capLabel.setAttribute("for", capId);
       const capInput = node("input", "", "context-channel-override-input");
       capInput.id = capId;
@@ -2005,13 +2442,13 @@ export function initializeContextLibraryUI(): void {
       capInput.dataset.channelCapacity = item.channelId;
       capInput.dataset.channelId = item.channelId;
       capInput.dataset.overrideField = "capacity";
-      capInput.placeholder = `默认 ${item.defaultCapacity ?? defaultCap}（留空继承）`;
+      capInput.placeholder = `默认 ${item.defaultCapacity ?? defaultCap}`;
       capInput.value = item.capacityOverride === null || item.capacityOverride === undefined ? "" : String(item.capacityOverride);
       capField.append(capLabel, capInput);
 
       const modeField = node("div", "", "context-field");
       const modeId = `context-channel-trigger-mode-${item.channelId}`;
-      const modeLabel = node("label", `${item.name} 触发方式覆盖`);
+      const modeLabel = node("label", "触发方式");
       modeLabel.setAttribute("for", modeId);
       const modeSelect = node("select", "", "context-channel-override-select");
       modeSelect.id = modeId;
@@ -2031,7 +2468,7 @@ export function initializeContextLibraryUI(): void {
 
       const ratioField = node("div", "", "context-field");
       const ratioId = `context-channel-ratio-${item.channelId}`;
-      const ratioLabel = node("label", `${item.name} 触发值覆盖`);
+      const ratioLabel = node("label", "触发值");
       ratioLabel.setAttribute("for", ratioId);
       const ratioInput = node("input", "", "context-channel-override-input");
       ratioInput.id = ratioId;
@@ -2041,7 +2478,7 @@ export function initializeContextLibraryUI(): void {
       ratioInput.step = "1";
       ratioInput.dataset.channelId = item.channelId;
       ratioInput.dataset.overrideField = "triggerValue";
-      ratioInput.placeholder = `默认 ${inheritedDesc}（留空继承）`;
+      ratioInput.placeholder = `默认 ${inheritedDesc}`;
       ratioInput.value = activeOverrideTrigger ? String(activeOverrideTrigger.value) : "";
       modeSelect.addEventListener("change", () => {
         dirty = true;
@@ -2052,7 +2489,7 @@ export function initializeContextLibraryUI(): void {
 
       const threshField = node("div", "", "context-field");
       const threshId = `context-channel-threshold-${item.channelId}`;
-      const threshLabel = node("label", `${item.name} 长期阈值覆盖（字节）`);
+      const threshLabel = node("label", "长期阈值（字节）");
       threshLabel.setAttribute("for", threshId);
       const threshInput = node("input", "", "context-channel-override-input");
       threshInput.id = threshId;
@@ -2061,7 +2498,7 @@ export function initializeContextLibraryUI(): void {
       threshInput.max = "10000000";
       threshInput.dataset.channelId = item.channelId;
       threshInput.dataset.overrideField = "organizeThreshold";
-      threshInput.placeholder = `默认 ${item.defaultOrganizeThreshold ?? defaultThresh}（留空继承）`;
+      threshInput.placeholder = `默认 ${item.defaultOrganizeThreshold ?? defaultThresh}`;
       threshInput.value =
         item.organizeThresholdOverride === null || item.organizeThresholdOverride === undefined
           ? ""
@@ -2142,6 +2579,10 @@ export function initializeContextLibraryUI(): void {
       lastLoadedAt = new Date().toLocaleTimeString();
       delete root.dataset.stale;
       render();
+      if (detail?.open && activeDetailMode === "job" && activeJobId) {
+        const hitJob = data.jobs.find((j) => j.id === activeJobId);
+        if (hitJob) jobDetails(hitJob, detailGeneration, true);
+      }
       if (feedback?.dataset.tone !== "ok") tell("");
     } catch {
       if (data) {
@@ -2194,15 +2635,15 @@ export function initializeContextLibraryUI(): void {
       !streamInput ||
       !synthesisPromptInput ||
       !organizePromptInput ||
-      !capacityInput ||
-      !thresholdInput ||
-      !autoOrganizeInput ||
-      !minRecordsInput ||
-      !maxRecordsInput ||
-      !minBytesInput ||
-      !maxInputBytesInput ||
-      !maxWaitInput ||
-      !maxGapInput
+      capacityInput === null ||
+      thresholdInput === null ||
+      autoOrganizeInput === null ||
+      minRecordsInput === null ||
+      maxRecordsInput === null ||
+      minBytesInput === null ||
+      maxInputBytesInput === null ||
+      maxWaitInput === null ||
+      maxGapInput === null
     ) {
       return;
     }
@@ -2363,7 +2804,8 @@ export function initializeContextLibraryUI(): void {
     void refresh();
   });
   window.setInterval(() => {
-    if (!document.hidden && !root.querySelector("dialog[open]")) onRoute();
+    const blockingDialogOpen = Boolean(settingsDialog?.open || (detail?.open && activeDetailMode !== "job"));
+    if (!document.hidden && !blockingDialogOpen) onRoute();
   }, 5000);
   onRoute();
 }

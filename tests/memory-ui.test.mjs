@@ -965,16 +965,16 @@ test("semantic index, retrieval diagnostics, and reflection cycle detail render 
   assert.equal(ui.ids.get("memory-detail-dialog").open, true);
   const indexDetailText = ui.ids.get("memory-detail-content").textContent;
   assert.match(indexDetailText, /自定义兼容服务 \(custom\)/);
-  assert.match(indexDetailText, /待处理数量：1/);
-  assert.match(indexDetailText, /失败数量：2/);
+  assert.match(indexDetailText, /待处理数量1/);
+  assert.match(indexDetailText, /失败数量2/);
   assert.match(indexDetailText, /后台索引请求异常/);
-  assert.match(indexDetailText, /HTTP 状态码：400/);
-  assert.match(indexDetailText, /5006（类型：invalid_request_error）/);
+  assert.match(indexDetailText, /HTTP 状态400/);
+  assert.match(indexDetailText, /5006（invalid_request_error）/);
   assert.match(indexDetailText, /does not support matryoshka representation/);
   assert.match(indexDetailText, /142 ms/);
   assert.match(indexDetailText, /已尝试 2 次/);
   assert.match(indexDetailText, /实时检索请求异常/);
-  assert.match(indexDetailText, /HTTP 状态码：429/);
+  assert.match(indexDetailText, /HTTP 状态429/);
   assert.match(indexDetailText, /Too many embedding requests/);
   ui.ids.get("memory-detail-dialog").querySelector("[data-memory-close]").click();
 
@@ -1030,33 +1030,41 @@ test("semantic index, retrieval diagnostics, and reflection cycle detail render 
 
   const retrievalResultText = ui.ids.get("memory-retrieval-result").textContent;
   assert.match(retrievalResultText, /向量索引与 Embedding 诊断/);
-  assert.match(retrievalResultText, /索引可用性：索引构建失败/);
+  assert.match(retrievalResultText, /索引可用性索引构建失败/);
   assert.match(retrievalResultText, /does not support matryoshka representation/);
   assert.match(retrievalResultText, /用户有一只名叫“小白”的猫。/);
   ui.ids.get("memory-retrieval-dialog").querySelector("[data-memory-close]").click();
 
-  // 4. Cycle Detail renders structured diagnostics for all 3 stages and explicit notice for legacy UPSTREAM_ERROR
+  // 4. Cycle Detail renders Master-Detail Attempt Explorer across all 3 stages and explicit notice for legacy UPSTREAM_ERROR
   const cycleRow = ui.ids.get("memory-cycles-list").querySelector(".memory-cycle-row");
   assert.match(cycleRow.textContent, /上游模型网关或服务内部错误（UPSTREAM_ERROR）/);
   cycleRow.click();
   await flush();
 
-  const detailText = ui.ids.get("memory-detail-content").textContent;
-  // Overview stage (non-streaming)
-  assert.match(detailText, /记忆概览/);
-  assert.match(detailText, /非流式 \(stream=false\)/);
-  assert.match(detailText, /HTTP 状态码：524/);
-  assert.match(detailText, /origin_timeout（类型：gateway_error）/);
+  const detailRoot = ui.ids.get("memory-detail-content");
+  // Default selects newest Attempt #4: Overview stage (non-streaming)
+  let detailText = detailRoot.textContent;
+  assert.match(detailText, /#4 · 记忆概览/);
+  assert.match(detailText, /非流式/);
+  assert.match(detailText, /HTTP 状态524/);
+  assert.match(detailText, /origin_timeout（gateway_error）/);
   assert.match(detailText, /Upstream origin timed out while generating overview/);
   assert.match(detailText, /3,180 ms/);
-  // Impression stage (streaming + retryAfter)
-  assert.match(detailText, /人物印象 · 目标人物：小白/);
-  assert.match(detailText, /流式 \(stream=true\)/);
-  assert.match(detailText, /HTTP 状态码：429/);
-  assert.match(detailText, /insufficient_quota（类型：tokens）/);
-  assert.match(detailText, /服务商建议重试等待：5,000 ms/);
-  // Synthesize stage (historical pre-M2 UPSTREAM_ERROR without detailed diagnostics)
-  assert.match(detailText, /记忆综合/);
+
+  // Select Attempt #3: Impression stage (streaming + retryAfter)
+  detailRoot.querySelector('[data-attempt-id="att-3"]').click();
+  detailText = detailRoot.textContent;
+  assert.match(detailText, /#3 · 人物印象/);
+  assert.match(detailText, /目标人物小白/);
+  assert.match(detailText, /流式/);
+  assert.match(detailText, /HTTP 状态429/);
+  assert.match(detailText, /insufficient_quota（tokens）/);
+  assert.match(detailText, /建议重试等待5,000 ms/);
+
+  // Select Attempt #1: Synthesize stage (historical pre-M2 UPSTREAM_ERROR without detailed diagnostics)
+  detailRoot.querySelector('[data-attempt-id="att-1"]').click();
+  detailText = detailRoot.textContent;
+  assert.match(detailText, /#1 · 记忆综合/);
   assert.match(detailText, /21,070 B/);
   assert.match(detailText, /历史记录缺少详细诊断信息/);
 });
@@ -1296,7 +1304,7 @@ test("memory page hierarchy separates 4 core metrics, parallel index & reflectio
   ui.ids.get("memory-reflection-diag-btn").click();
   await flush();
   assert.equal(ui.ids.get("memory-detail-dialog").open, true);
-  assert.match(ui.ids.get("memory-detail-content").textContent, /内部处理游标：#10 → 最新序号 #56/);
+  assert.match(ui.ids.get("memory-detail-content").textContent, /内部处理游标#10 → 最新序号 #56/);
   ui.ids.get("memory-detail-dialog").querySelector("[data-memory-close]").click();
 
   // Hard-paused state (no retryAt)
@@ -1317,6 +1325,10 @@ test("memory page hierarchy separates 4 core metrics, parallel index & reflectio
   const entriesList = ui.ids.get("memory-entries-list");
   assert.equal(entriesList.children.length, 1);
   const longCard = entriesList.children[0];
+  assert.equal(longCard.tagName, "ARTICLE", "memory list card uses non-button outer container");
+  for (const btn of longCard.querySelectorAll("button")) {
+    assert.equal(btn.querySelectorAll("button").length, 0, "no nested interactive button controls");
+  }
   const textNode = longCard.querySelector(".memory-entry-text");
   const expandBtn = longCard.querySelector(".memory-expand-toggle");
   assert.ok(textNode.classList.contains("is-clamped"));
@@ -1376,4 +1388,421 @@ test("memory page hierarchy separates 4 core metrics, parallel index & reflectio
   assert.equal(resumeBtn.disabled, false);
   assert.equal(reflectBtn.disabled, false);
   assert.equal(saveBtn.disabled, false);
+});
+
+test("refinement II: 35-attempt master-detail explorer preserves live poll state, entry preview separates reading/edit/forget/sources, and 2-col retrieval test covers all strategies & locks", async t => {
+  const makeAttempt = (num, overrides = {}) => ({
+    id: `att-${num}`,
+    attemptNumber: num,
+    stage: num % 3 === 0 ? "impression" : "synthesize",
+    targetPerson: num % 3 === 0 ? { personId: "p-1", displayName: "尘柒喵" } : null,
+    modelId: "gpt-6.2-sol",
+    requestStream: true,
+    durationMs: 640 + num * 10,
+    status: "done",
+    inputBytes: 7023,
+    outputBytes: 1240,
+    promptText: `Prompt #${num}`,
+    inputText: `<batch n="${num}"/>`,
+    rawOutput: `{"actions":[{"n":${num}}]}`,
+    rawOutputClipped: false,
+    finishReason: "stop",
+    outputTruncated: false,
+    validationError: null,
+    errorDiagnostic: null,
+    legacyErrorWithoutDiagnostic: false,
+    error: null,
+    startedAt: "2026-12-05T08:00:00.000Z",
+    finishedAt: "2026-12-05T08:00:05.000Z",
+    ...overrides,
+  });
+
+  const cycleAttempts = [];
+  for (let n = 35; n >= 1; n--) {
+    if (n === 35) {
+      cycleAttempts.push(
+        makeAttempt(35, {
+          stage: "overview",
+          targetPerson: null,
+          status: "processing",
+          durationMs: null,
+          outputBytes: null,
+          rawOutput: null,
+          finishReason: null,
+          finishedAt: null,
+        }),
+      );
+    } else if (n === 34) {
+      cycleAttempts.push(
+        makeAttempt(34, {
+          stage: "overview",
+          targetPerson: null,
+          status: "failed",
+          outputBytes: null,
+          rawOutput: null,
+          error: "UPSTREAM_ERROR",
+          errorDiagnostic: {
+            source: "upstream",
+            category: "UPSTREAM_ERROR",
+            status: 200,
+            code: "stream_interrupted",
+            type: "server_error",
+            message: "SSE stream terminated unexpectedly after HTTP 200 header",
+            networkCategory: null,
+            stream: true,
+            modelId: "gpt-6.2-sol",
+            durationMs: 7018,
+            retryAfterMs: null,
+          },
+        }),
+      );
+    } else {
+      cycleAttempts.push(makeAttempt(n));
+    }
+  }
+
+  let cycleStatus = "processing";
+  let correctedContent = "用户在决定吃什么时一般会询问 GPT，再根据冰箱里现有的食材做饭。";
+  let entryStatus = "active";
+  let retrievalMode = "hybrid";
+  let delayedSearch = null;
+
+  const sources25 = Array.from({ length: 25 }, (_, idx) => ({
+    messageId: `msg-${idx + 1}`,
+    sequence: idx + 1,
+    channelId: idx % 2 === 0 ? "qq-bot" : "web",
+    conversationId: "conv-1",
+    conversationTitle: idx % 2 === 0 ? "私聊会话" : "日常食谱",
+    role: "user",
+    sender: `成员-u${idx + 1}`,
+    senderName: "尘柒喵",
+    personId: "p-1",
+    createdAt: "2026-12-04T12:00:00.000Z",
+    content: `来源证据消息 #${idx + 1}`,
+    available: idx !== 2,
+  }));
+
+  const getOverview = () => ({
+    ...makeOverview(),
+    entries: [
+      {
+        id: "mem-food",
+        version: 2,
+        content: correctedContent,
+        rawContent: correctedContent,
+        status: entryStatus,
+        origin: "reflection",
+        forgottenBy: entryStatus === "forgotten" ? "user" : null,
+        mergedIntoId: null,
+        sourceCount: 25,
+        people: [{ personId: "p-1", personRef: "人物-1", displayName: "尘柒喵", status: "active" }],
+        createdAt: "2026-12-01T00:00:00.000Z",
+        updatedAt: "2026-12-05T08:42:00.000Z",
+      },
+    ],
+    cycles: [
+      {
+        id: "cycle-35",
+        triggerKind: "manual",
+        status: cycleStatus,
+        startCursor: 1,
+        currentCursor: 120,
+        targetSequence: 140,
+        phase: "overview",
+        batchCount: 22,
+        updatedImpressions: 3,
+        overviewUpdated: false,
+        failures: 1,
+        error: cycleStatus === "failed" ? "UPSTREAM_ERROR" : null,
+        attemptCount: cycleAttempts.length,
+        createdAt: "2026-12-05T08:00:00.000Z",
+        startedAt: "2026-12-05T08:00:01.000Z",
+        finishedAt: cycleStatus === "failed" ? "2026-12-05T08:10:00.000Z" : null,
+      },
+    ],
+  });
+
+  const ui = createMemoryFixture(t, (url, init) => {
+    if (url.pathname === "/api/v1/memory") return getOverview();
+    if (url.pathname === "/api/v1/control-session") return { token: "tok-r2" };
+    if (url.pathname === "/api/v1/people") return { items: [], offset: 0, hasMore: false };
+    if (url.pathname === "/api/v1/memory/cycles/cycle-35") {
+      return { cycle: getOverview().cycles[0], attempts: cycleAttempts };
+    }
+    if (url.pathname === "/api/v1/memory/entries/mem-food" && (!init?.method || init.method === "GET")) {
+      return {
+        entry: getOverview().entries[0],
+        versions: [
+          {
+            version: 2,
+            content: correctedContent,
+            status: entryStatus,
+            actor: "user",
+            cycleId: null,
+            sourceCount: 25,
+            createdAt: "2026-12-05T08:42:00.000Z",
+          },
+          {
+            version: 1,
+            content: "初始反思生成的饮食习惯记录。",
+            status: "superseded",
+            actor: "reflection",
+            cycleId: "cycle-old",
+            sourceCount: 12,
+            createdAt: "2026-12-01T08:00:00.000Z",
+          },
+        ],
+        sources: sources25,
+      };
+    }
+    if (url.pathname === "/api/v1/memory/entries/mem-food" && init?.method === "PUT") {
+      const body = JSON.parse(init.body);
+      correctedContent = body.content;
+      return { entry: getOverview().entries[0] };
+    }
+    if (url.pathname === "/api/v1/memory/entries/mem-food/forget" && init?.method === "POST") {
+      entryStatus = "forgotten";
+      return { ok: true };
+    }
+    if (url.pathname === "/api/v1/memory/retrieval-test") {
+      if (delayedSearch) return delayedSearch;
+      if (retrievalMode === "error") {
+        return { status: 502, body: { error: "EMBEDDING_FAILED", message: "Provider gateway 502" } };
+      }
+      if (retrievalMode === "full") {
+        return {
+          query: "做饭",
+          xml: "<memory><entry>做饭</entry></memory>",
+          summary: {
+            strategy: "full",
+            embeddingCalled: false,
+            modelId: null,
+            embeddingDurationMs: 0,
+            durationMs: 2,
+            fallbackReason: null,
+          },
+          candidates: [
+            {
+              id: "mem-food",
+              version: 2,
+              content: correctedContent,
+              reasons: [],
+              similarity: null,
+              rank: 1,
+              result: "selected",
+            },
+          ],
+        };
+      }
+      return {
+        query: "晚饭吃什么",
+        xml: "<memory><entries><entry>晚餐做饭</entry></entries></memory>",
+        summary: {
+          strategy: "hybrid",
+          embeddingCalled: true,
+          modelId: "@cf/baai/bge-m3",
+          embeddingDurationMs: 98,
+          durationMs: 112,
+          fallbackReason: null,
+        },
+        candidates: [
+          {
+            id: "mem-food",
+            version: 2,
+            content: correctedContent,
+            reasons: ["semantic", "text"],
+            similarity: 0.6234,
+            rank: 1,
+            result: "selected",
+          },
+          {
+            id: "mem-low",
+            version: 1,
+            content: "偶尔周末点外卖。",
+            reasons: ["semantic"],
+            similarity: 0.412,
+            rank: 2,
+            result: "budget",
+          },
+          {
+            id: "mem-limit",
+            version: 1,
+            content: "早期咖啡偏好记录。",
+            reasons: ["text"],
+            similarity: null,
+            rank: 3,
+            result: "limit",
+          },
+        ],
+      };
+    }
+    assert.fail(`unexpected request: ${url.pathname}`);
+  });
+
+  await flush();
+
+  // A. 35-Attempt Master-Detail Cycle Explorer
+  ui.ids.get("memory-cycles-list").querySelector(".memory-cycle-row").click();
+  await flush();
+  const detailDialog = ui.ids.get("memory-detail-dialog");
+  const detailContent = ui.ids.get("memory-detail-content");
+  assert.ok(detailDialog.classList.contains("sd-dialog-wide"));
+  assert.ok(detailDialog.classList.contains("is-diag-workbench"));
+  assert.equal(detailContent.querySelectorAll(".sd-attempt-item").length, 35);
+
+  // Default #35 is in-progress -> shows "正在执行（尚未产生）", NEVER "历史数据未记录"!
+  assert.match(detailContent.textContent, /#35 · 记忆概览/);
+  assert.match(detailContent.textContent, /正在执行（尚未产生）/);
+  assert.doesNotMatch(detailContent.textContent, /历史数据未记录/);
+
+  // Click #34 -> HTTP 200 SSE stream interruption error callout without duplicating modelId/stream
+  detailContent.querySelector('[data-attempt-id="att-34"]').click();
+  assert.match(detailContent.textContent, /#34 · 记忆概览/);
+  assert.match(detailContent.textContent, /HTTP 状态200/);
+  assert.match(detailContent.textContent, /SSE stream terminated unexpectedly/);
+
+  // Click #18 and switch to "输入" tab -> only 1 payload <pre> mounted
+  detailContent.querySelector('[data-attempt-id="att-18"]').click();
+  detailContent.querySelector('[data-attempt-tab="input"]').click();
+  assert.equal(detailContent.querySelectorAll(".context-attempt-pre").length, 1);
+  assert.match(detailContent.querySelector(".context-attempt-pre").textContent, /<batch n="18"\/>/);
+
+  // Live poll / refresh prepends #36 and transitions cycle to failed, WITHOUT resetting #18 or "输入" tab!
+  cycleAttempts.unshift(makeAttempt(36, { stage: "overview", targetPerson: null }));
+  cycleStatus = "failed";
+  ui.ids.get("memory-refresh").click();
+  await flush();
+  assert.equal(detailContent.querySelectorAll(".sd-attempt-item").length, 36);
+  assert.match(detailContent.querySelector(".sd-attempt-detail-head").textContent, /#18 · 人物印象/);
+  assert.equal(detailContent.querySelector('[data-attempt-tab="input"]').getAttribute("aria-selected"), "true");
+  assert.match(detailContent.textContent, /重试该反思周期/);
+  detailDialog.querySelector("[data-memory-close]").click();
+
+  // B. Memory Entry Preview: single-column reading mode, batched sources, revision history, manual correction, and inline forget confirmation
+  ui.ids.get("memory-entries-list").querySelector(".memory-entry-trigger").click();
+  await flush();
+  assert.ok(detailDialog.classList.contains("sd-dialog-preview"));
+  assert.ok(!detailDialog.classList.contains("is-diag-workbench"));
+  assert.equal(detailContent.querySelector(".sd-edit-panel").hidden, true, "default reading mode hides edit panel");
+
+  // Sources disclosure batches at 20 items and marks unavailable source with [已失效]
+  const disclosures = detailContent.querySelectorAll(".sd-preview-disclosure");
+  const srcDisc = disclosures[0];
+  const revDisc = disclosures[1];
+  assert.equal(srcDisc.open, false);
+  assert.equal(revDisc.open, false);
+  assert.equal(srcDisc.querySelectorAll(".sd-source-row").length, 20);
+  assert.match(srcDisc.textContent, /已失效/);
+  const moreBtn = Array.from(srcDisc.querySelectorAll("button")).find(b => b.textContent.includes("显示更多来源"));
+  assert.ok(moreBtn);
+  moreBtn.click();
+  assert.equal(srcDisc.querySelectorAll(".sd-source-row").length, 25);
+
+  // Revision history shows real actor labels ("人工纠正", "模型反思") and Chinese version status
+  assert.match(revDisc.textContent, /v2 · 人工纠正 · 有效/);
+  assert.match(revDisc.textContent, /v1 · 模型反思 · 历史版本/);
+
+  // Enter "人工纠正" edit mode, cancel back to reading mode, then save correction
+  Array.from(detailContent.querySelectorAll("button")).find(b => b.textContent === "人工纠正").click();
+  assert.equal(detailContent.querySelector(".sd-edit-panel").hidden, false);
+  Array.from(detailContent.querySelectorAll("button")).find(b => b.textContent === "取消").click();
+  assert.equal(detailContent.querySelector(".sd-edit-panel").hidden, true);
+
+  Array.from(detailContent.querySelectorAll("button")).find(b => b.textContent === "人工纠正").click();
+  const editArea = detailContent.querySelector("textarea");
+  editArea.value = "用户做晚饭前会先盘点冰箱食材再参考食谱。";
+  Array.from(detailContent.querySelectorAll("button")).find(b => b.textContent === "保存纠正").click();
+  await flush();
+  assert.match(detailContent.textContent, /用户做晚饭前会先盘点冰箱食材再参考食谱。/);
+
+  // Inline "遗忘此记忆" confirmation: cancel first, then confirm
+  Array.from(detailContent.querySelectorAll("button")).find(b => b.textContent === "遗忘此记忆").click();
+  const confirmBox = detailContent.querySelector(".sd-inline-confirm");
+  assert.equal(confirmBox.hidden, false);
+  assert.match(confirmBox.textContent, /确认标记为逻辑遗忘/);
+  Array.from(confirmBox.querySelectorAll("button")).find(b => b.textContent === "取消").click();
+  assert.equal(confirmBox.hidden, true);
+  assert.equal(entryStatus, "active");
+
+  Array.from(detailContent.querySelectorAll("button")).find(b => b.textContent === "遗忘此记忆").click();
+  Array.from(detailContent.querySelector(".sd-inline-confirm").querySelectorAll("button")).find(b => b.textContent === "确认遗忘").click();
+  await flush();
+  assert.equal(entryStatus, "forgotten");
+  assert.match(detailContent.textContent, /已遗忘/);
+  detailDialog.querySelector("[data-memory-close]").click();
+
+  // C. 2-Column Memory Retrieval Test: default Embedding checkbox OFF, similarity (never confidence %), channel tags, full mode, error mode, and in-flight lock
+  ui.docRoot.querySelector('[data-memory-open="memory-retrieval-dialog"]').click();
+  await flush();
+  assert.equal(ui.ids.get("memory-test-embedding").checked, false, "Embedding authorization must remain OFF by default");
+
+  ui.ids.get("memory-retrieval-query").value = "晚饭吃什么";
+  let resolveSlow;
+  delayedSearch = new Promise(r => {
+    resolveSlow = r;
+  });
+  const submitBtn = ui.ids.get("memory-retrieval-form").querySelector("button[type=submit]");
+  ui.ids.get("memory-retrieval-form").dispatch("submit");
+  assert.equal(submitBtn.disabled, true, "submit button locks while retrieval request is in flight");
+  resolveSlow({
+    query: "晚饭吃什么",
+    xml: "<memory/>",
+    summary: {
+      strategy: "hybrid",
+      embeddingCalled: true,
+      modelId: "@cf/baai/bge-m3",
+      embeddingDurationMs: 98,
+      durationMs: 112,
+      fallbackReason: null,
+    },
+    candidates: [
+      {
+        id: "mem-food",
+        version: 2,
+        content: correctedContent,
+        reasons: ["semantic", "text"],
+        similarity: 0.6234,
+        rank: 1,
+        result: "selected",
+      },
+      {
+        id: "mem-low",
+        version: 1,
+        content: "偶尔周末点外卖。",
+        reasons: ["semantic"],
+        similarity: 0.412,
+        rank: 2,
+        result: "budget",
+      },
+      {
+        id: "mem-limit",
+        version: 1,
+        content: "早期咖啡偏好记录。",
+        reasons: ["text"],
+        similarity: null,
+        rank: 3,
+        result: "limit",
+      },
+    ],
+  });
+  delayedSearch = null;
+  await flush();
+  assert.equal(submitBtn.disabled, false);
+
+  const resPane = ui.ids.get("memory-retrieval-result");
+  assert.match(resPane.textContent, /语义向量.*文字匹配.*已选入/);
+  assert.match(resPane.textContent, /相似度 0\.623/);
+  assert.doesNotMatch(resPane.textContent, /可信度|62\.3%/);
+  assert.match(resPane.textContent, /超出预算/);
+  assert.match(resPane.textContent, /候选上限排除/);
+
+  retrievalMode = "full";
+  ui.ids.get("memory-retrieval-form").dispatch("submit");
+  await flush();
+  assert.match(resPane.textContent, /全量加载/);
+
+  retrievalMode = "error";
+  ui.ids.get("memory-retrieval-form").dispatch("submit");
+  await flush();
+  assert.match(ui.ids.get("memory-retrieval-feedback").textContent, /Provider gateway 502/);
 });

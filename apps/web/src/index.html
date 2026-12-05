@@ -130,7 +130,7 @@
                 </div>
               </section>
 
-              <dialog id="context-settings-dialog" class="context-dialog" aria-labelledby="context-settings-title">
+              <dialog id="context-settings-dialog" class="context-dialog sd-dialog-md" aria-labelledby="context-settings-title">
                 <header class="context-dialog-head">
                   <div>
                     <h2 id="context-settings-title">上下文设置</h2>
@@ -142,14 +142,15 @@
                 <div class="context-dialog-body">
                   <form id="context-settings" class="context-settings-form">
                     <div class="context-form-section">
-                      <h3>上下文模型与提示词</h3>
+                      <h3>基本配置</h3>
                       <div class="context-field">
-                        <label for="context-model">综合与整理模型（留空暂停自动任务）</label>
+                        <label for="context-model">综合与整理模型</label>
                         <div class="context-input-row">
                           <input id="context-model" name="modelId" list="context-model-list" maxlength="256" placeholder="输入模型名称，留空则暂停自动综合与整理">
                           <datalist id="context-model-list"></datalist>
                           <button id="context-load-models" class="setup-secondary" type="button">读取可用模型</button>
                         </div>
+                        <span class="field-hint">留空时暂停后台综合与整理任务，短期窗口按容量滚动保留最新消息。</span>
                       </div>
                       <label class="model-check context-check-row"><input id="context-stream" name="stream" type="checkbox"><span>启用流式请求<small>以流式方式接收综合与整理结果，减少长文本等待超时。</small></span></label>
                       <div class="context-field">
@@ -164,17 +165,19 @@
 
                     <div class="context-form-section">
                       <div class="context-form-section-head">
-                        <h3>全局默认容量、触发方式与长期整理</h3>
+                        <h3>容量与触发策略</h3>
                         <button id="context-reset-global-defaults" class="context-text-btn" type="button">恢复默认策略</button>
                       </div>
                       <div class="context-field-grid is-two">
                         <div class="context-field">
-                          <label for="context-capacity">默认短期容量（1–200 条）</label>
+                          <label for="context-capacity">默认短期容量</label>
                           <input id="context-capacity" name="capacity" type="number" min="1" max="200" required>
+                          <span class="field-hint">允许范围：1–200 条。</span>
                         </div>
                         <div class="context-field">
-                          <label for="context-organize-threshold">默认长期容量阈值（字节）</label>
+                          <label for="context-organize-threshold">默认长期容量阈值</label>
                           <input id="context-organize-threshold" name="organizeThreshold" type="number" min="1" max="10000000" required>
+                          <span class="field-hint">达到该 UTF-8 字节数后可触发长期整理。</span>
                         </div>
                         <div class="context-field">
                           <label for="context-trigger-mode">默认综合触发方式</label>
@@ -188,16 +191,21 @@
                           <input id="context-trigger-ratio" name="triggerRatio" type="number" min="1" max="200" step="1" value="80" required>
                         </div>
                         <div class="context-field">
-                          <label for="context-assembly-budget">主 Agent 组装安全预算（4,096–1,000,000 B）</label>
+                          <label for="context-assembly-budget">主 Agent 组装安全预算</label>
                           <input id="context-assembly-budget" name="assemblyBudgetBytes" type="number" min="4096" max="1000000" step="1" value="48000" required>
+                          <span class="field-hint">允许范围：4,096–1,000,000 UTF-8 字节。</span>
                         </div>
                       </div>
-                      <div id="context-channel-capacities" class="context-channel-overrides"></div>
                       <label class="model-check context-check-row"><input id="context-auto-organize" name="autoOrganize" type="checkbox"><span>自动整理长期上下文<small>当长期上下文序列化大小达到容量阈值时，自动精简、合并或遗忘冗余经历。</small></span></label>
                     </div>
 
                     <details class="context-form-advanced">
-                      <summary>批次调度参数</summary>
+                      <summary>渠道独立覆盖策略（可选，留空继承全局默认）</summary>
+                      <div id="context-channel-capacities" class="context-channel-overrides"></div>
+                    </details>
+
+                    <details class="context-form-advanced">
+                      <summary>高级批次调度参数</summary>
                       <div class="context-field-grid is-three">
                         <div class="context-field">
                           <label for="context-min-records">最少记录数</label>
@@ -227,19 +235,23 @@
                     </details>
 
                     <div class="context-dialog-foot">
+                      <button class="setup-secondary" type="button" data-context-close>取消</button>
                       <button class="setup-primary" type="submit">保存设置</button>
                     </div>
                   </form>
                 </div>
               </dialog>
 
-              <dialog id="context-detail-dialog" class="context-dialog" aria-labelledby="context-detail-title">
+              <dialog id="context-detail-dialog" class="context-dialog sd-dialog-preview" aria-labelledby="context-detail-title">
                 <header class="context-dialog-head">
                   <div>
                     <h2 id="context-detail-title">详情</h2>
                     <p id="context-detail-subtitle" class="context-reader-subtitle" hidden></p>
                   </div>
-                  <button class="setup-secondary" type="button" data-context-close>关闭</button>
+                  <div class="sd-dialog-head-right">
+                    <span id="context-detail-head-badge" class="sd-tag" hidden></span>
+                    <button class="setup-secondary" type="button" data-context-close>关闭</button>
+                  </div>
                 </header>
                 <p class="context-dialog-feedback" role="status"></p>
                 <div class="context-dialog-body">
@@ -361,7 +373,7 @@
                 </div>
               </section>
 
-              <dialog id="memory-settings-dialog" class="context-dialog" aria-labelledby="memory-settings-title">
+              <dialog id="memory-settings-dialog" class="context-dialog sd-dialog-md" aria-labelledby="memory-settings-title">
                 <header class="context-dialog-head">
                   <div>
                     <h2 id="memory-settings-title">记忆设置</h2>
@@ -373,7 +385,7 @@
                 <div class="context-dialog-body">
                   <form id="memory-settings-form" class="context-settings-form">
                     <div class="context-form-section">
-                      <h3>定期反思计划与模型</h3>
+                      <h3>基本配置</h3>
                       <label class="model-check context-check-row">
                         <input id="memory-auto-reflect" name="autoReflect" type="checkbox">
                         <span>开启自动定期反思<small>在后台按设定周期反思新增历史、更新记忆与人物印象（默认每三天一次）。</small></span>
@@ -389,17 +401,19 @@
                           </select>
                         </div>
                         <div id="memory-interval-custom-wrap" class="context-field" hidden>
-                          <label for="memory-interval-hours">自定义间隔（1–720 小时）</label>
+                          <label for="memory-interval-hours">自定义间隔</label>
                           <input id="memory-interval-hours" name="intervalHours" type="number" min="1" max="720" step="1" value="72">
+                          <span class="field-hint">允许范围：1–720 小时。</span>
                         </div>
                       </div>
                       <div class="context-field">
-                        <label for="memory-model">反思模型（可选择与上下文压缩相同的模型）</label>
+                        <label for="memory-model">反思模型</label>
                         <div class="context-input-row">
                           <input id="memory-model" name="modelId" list="memory-model-list" maxlength="256" placeholder="输入模型名称，留空则暂停自动反思">
                           <datalist id="memory-model-list"></datalist>
                           <button id="memory-load-models" class="setup-secondary" type="button">读取可用模型</button>
                         </div>
+                        <span class="field-hint">可选择与上下文综合相同的对话模型；留空时暂停自动反思。</span>
                       </div>
                       <label class="model-check context-check-row">
                         <input id="memory-stream" name="stream" type="checkbox">
@@ -412,110 +426,132 @@
                     </div>
 
                     <div class="context-form-section">
-                      <h3>反思输入与主 Agent 加载预算</h3>
-                      <div class="context-field-grid is-three">
-                        <div class="context-field">
-                          <label for="memory-load-budget">主 Agent 记忆加载预算（512–500,000 B）</label>
-                          <input id="memory-load-budget" name="loadBudgetBytes" type="number" min="512" max="500000" step="1" value="12000" required>
-                        </div>
-                        <div class="context-field">
-                          <label for="memory-input-budget">单批反思输入预算（4,096–200,000 B）</label>
-                          <input id="memory-input-budget" name="inputBudgetBytes" type="number" min="4096" max="200000" step="1" value="32000" required>
-                        </div>
-                        <div class="context-field">
-                          <label for="memory-output-tokens">单次输出上限（256–16,384 Tokens）</label>
-                          <input id="memory-output-tokens" name="maxOutputTokens" type="number" min="256" max="16384" step="1" value="3000" required>
-                        </div>
-                        <div class="context-field">
-                          <label for="memory-reflection-candidates">反思候选预算（B）</label>
-                          <input id="memory-reflection-candidates" name="reflectionCandidateBudgetBytes" type="number" min="0" max="200000" step="1" required>
-                        </div>
-                      </div>
-                    </div>
-
-                    <div class="context-form-section">
-                      <h3>记忆检索</h3>
+                      <h3>检索与加载配置</h3>
                       <label class="model-check context-check-row">
                         <input id="memory-semantic-enabled" name="semanticEnabled" type="checkbox">
                         <span>开启语义检索<small>模型配置授权后，当前有效记忆正文和有界查询文本会发送到选定的 Embedding 服务商。关闭后仍可通过人物和文字检索记忆。</small></span>
                       </label>
-                      <div class="context-field-grid is-three">
+                      <div class="context-field-grid is-two">
                         <div class="context-field">
-                          <label for="memory-candidate-limit">候选数量</label>
+                          <label for="memory-load-budget">主 Agent 记忆加载预算</label>
+                          <input id="memory-load-budget" name="loadBudgetBytes" type="number" min="512" max="500000" step="1" value="12000" required>
+                          <span class="field-hint">允许范围：512–500,000 B（预算内全量加载，超出按相关性检索）。</span>
+                        </div>
+                        <div class="context-field">
+                          <label for="memory-candidate-limit">候选数量上限</label>
                           <input id="memory-candidate-limit" name="candidateLimit" type="number" min="1" max="64" step="1" required>
+                          <span class="field-hint">单次检索最多选入 1–64 条记忆。</span>
                         </div>
                         <div class="context-field">
-                          <label for="memory-minimum-similarity">最低相似度（−1 至 1）</label>
+                          <label for="memory-minimum-similarity">最低向量相似度</label>
                           <input id="memory-minimum-similarity" name="minimumSimilarity" type="number" min="-1" max="1" step="any" required>
+                          <span class="field-hint">允许范围：−1 至 1（仅代表向量余弦相似度阈值）。</span>
                         </div>
                         <div class="context-field">
-                          <label for="memory-query-budget">查询长度预算（B）</label>
+                          <label for="memory-query-budget">查询文本预算</label>
                           <input id="memory-query-budget" name="queryBudgetBytes" type="number" min="128" max="8000" step="1" required>
+                          <span class="field-hint">允许范围：128–8,000 UTF-8 字节。</span>
                         </div>
                       </div>
                       <div class="model-actions">
                         <button id="memory-rebuild-index" class="setup-secondary" type="button">重建语义索引</button>
+                        <span class="field-hint">后台重新向量化有效记忆，可能产生服务商费用。</span>
                       </div>
-                      <p class="context-note">重建会在后台重新向量化有效记忆，可能产生服务商费用。</p>
                     </div>
 
+                    <details class="context-form-advanced">
+                      <summary>高级反思预算参数</summary>
+                      <div class="context-field-grid is-three">
+                        <div class="context-field">
+                          <label for="memory-input-budget">单批反思输入预算（B）</label>
+                          <input id="memory-input-budget" name="inputBudgetBytes" type="number" min="4096" max="200000" step="1" value="32000" required>
+                          <span class="field-hint">4,096–200,000 B</span>
+                        </div>
+                        <div class="context-field">
+                          <label for="memory-output-tokens">单次输出上限（Tokens）</label>
+                          <input id="memory-output-tokens" name="maxOutputTokens" type="number" min="256" max="16384" step="1" value="3000" required>
+                          <span class="field-hint">256–16,384 Tokens</span>
+                        </div>
+                        <div class="context-field">
+                          <label for="memory-reflection-candidates">反思候选记忆预算（B）</label>
+                          <input id="memory-reflection-candidates" name="reflectionCandidateBudgetBytes" type="number" min="0" max="200000" step="1" required>
+                          <span class="field-hint">0–200,000 B</span>
+                        </div>
+                      </div>
+                    </details>
+
                     <div class="context-dialog-foot">
+                      <button class="setup-secondary" type="button" data-memory-close>取消</button>
                       <button class="setup-primary" type="submit">保存设置</button>
                     </div>
                   </form>
                 </div>
               </dialog>
 
-              <dialog id="memory-retrieval-dialog" class="context-dialog" aria-labelledby="memory-retrieval-title">
+              <dialog id="memory-retrieval-dialog" class="context-dialog sd-dialog-wide" aria-labelledby="memory-retrieval-title">
                 <header class="context-dialog-head">
-                  <h2 id="memory-retrieval-title">记忆检索测试</h2>
+                  <div>
+                    <h2 id="memory-retrieval-title">记忆检索测试</h2>
+                    <p class="context-reader-subtitle">对照查询条件、召回通道与相似度验证主 Agent 记忆组装结果。</p>
+                  </div>
                   <button class="setup-secondary" type="button" data-memory-close>关闭</button>
                 </header>
                 <p id="memory-retrieval-feedback" class="context-dialog-feedback" role="status"></p>
                 <div class="context-dialog-body">
-                  <form id="memory-retrieval-form" class="context-settings-form">
-                    <div class="context-field">
-                      <label for="memory-retrieval-query">查询文本</label>
-                      <textarea id="memory-retrieval-query" rows="3" maxlength="8000" aria-describedby="memory-retrieval-query-limit" required></textarea>
-                      <span id="memory-retrieval-query-limit" class="field-hint">最多 8,000 UTF-8 字节。</span>
-                    </div>
-                    <div class="context-field context-scope-form">
-                      <label for="memory-retrieval-person-search">搜索人物姓名</label>
-                      <div class="context-input-row">
-                        <input id="memory-retrieval-person-search" type="search" maxlength="100">
-                        <button id="memory-retrieval-person-find" class="setup-secondary" type="button">查找人物</button>
+                  <div class="sd-retrieval-layout">
+                    <form id="memory-retrieval-form" class="context-settings-form sd-retrieval-query-pane">
+                      <div class="context-field">
+                        <label for="memory-retrieval-query">查询文本</label>
+                        <textarea id="memory-retrieval-query" rows="4" maxlength="8000" aria-describedby="memory-retrieval-query-limit" placeholder="输入模拟对话或待检索问题…" required></textarea>
+                        <span id="memory-retrieval-query-limit" class="field-hint">最多 8,000 UTF-8 字节。</span>
                       </div>
-                      <label for="memory-retrieval-person">关联人物（可选）</label>
-                      <select id="memory-retrieval-person" aria-describedby="memory-retrieval-person-status"><option value="">不指定</option></select>
-                      <div class="model-actions">
-                        <button id="memory-retrieval-person-previous" class="setup-secondary" type="button" disabled>上一页</button>
-                        <button id="memory-retrieval-person-next" class="setup-secondary" type="button" disabled>下一页</button>
-                        <span id="memory-retrieval-person-status" class="field-hint" role="status"></span>
+                      <div class="context-field context-scope-form sd-retrieval-person-box">
+                        <label for="memory-retrieval-person">关联人物（可选）</label>
+                        <select id="memory-retrieval-person" aria-describedby="memory-retrieval-person-status"><option value="">不指定</option></select>
+                        <details class="sd-compact-disclosure">
+                          <summary>按姓名搜索或翻页查找人物</summary>
+                          <div class="sd-compact-disclosure-body">
+                            <div class="context-input-row">
+                              <input id="memory-retrieval-person-search" type="search" maxlength="100" aria-label="搜索人物姓名" placeholder="输入人物名称">
+                              <button id="memory-retrieval-person-find" class="setup-secondary sd-btn-compact" type="button">查找人物</button>
+                            </div>
+                            <div class="model-actions">
+                              <button id="memory-retrieval-person-previous" class="setup-secondary sd-btn-compact" type="button" disabled>上一页</button>
+                              <button id="memory-retrieval-person-next" class="setup-secondary sd-btn-compact" type="button" disabled>下一页</button>
+                              <span id="memory-retrieval-person-status" class="field-hint" role="status"></span>
+                            </div>
+                          </div>
+                        </details>
                       </div>
+                      <label class="model-check context-check-row">
+                        <input id="memory-force-retrieval" type="checkbox">
+                        <span>强制相关性检索<small>即使有效记忆总大小未超出加载预算，也执行通道召回与排序。</small></span>
+                      </label>
+                      <label class="model-check context-check-row">
+                        <input id="memory-test-embedding" type="checkbox">
+                        <span>允许本次测试调用 Embedding<small>默认关闭；勾选后会将查询发往已授权的服务商，可能产生费用。</small></span>
+                      </label>
+                      <div>
+                        <button class="setup-primary" type="submit">运行检索测试</button>
+                      </div>
+                    </form>
+                    <div id="memory-retrieval-result" class="sd-retrieval-results-pane">
+                      <p class="memory-empty-state">输入查询文本并点击“运行检索测试”，右侧将展示策略摘要、候选记忆排名与诊断信息。</p>
                     </div>
-                    <label class="model-check context-check-row">
-                      <input id="memory-force-retrieval" type="checkbox">
-                      <span>即使记忆能全部装入预算，也按相关性检索</span>
-                    </label>
-                    <label class="model-check context-check-row">
-                      <input id="memory-test-embedding" type="checkbox">
-                      <span>允许本次测试调用 Embedding<small>查询会发往已启用的服务商，可能产生费用。</small></span>
-                    </label>
-                    <div class="context-dialog-foot">
-                      <button class="setup-primary" type="submit">运行检索测试</button>
-                    </div>
-                  </form>
-                  <div id="memory-retrieval-result" class="memory-detail-content"></div>
+                  </div>
                 </div>
               </dialog>
 
-              <dialog id="memory-detail-dialog" class="context-dialog" aria-labelledby="memory-detail-title">
+              <dialog id="memory-detail-dialog" class="context-dialog sd-dialog-preview" aria-labelledby="memory-detail-title">
                 <header class="context-dialog-head">
                   <div>
                     <h2 id="memory-detail-title">详情</h2>
                     <p id="memory-detail-subtitle" class="context-reader-subtitle" hidden></p>
                   </div>
-                  <button class="setup-secondary" type="button" data-memory-close>关闭</button>
+                  <div class="sd-dialog-head-right">
+                    <span id="memory-detail-head-badge" class="sd-tag" hidden></span>
+                    <button class="setup-secondary" type="button" data-memory-close>关闭</button>
+                  </div>
                 </header>
                 <p class="context-dialog-feedback" role="status"></p>
                 <div class="context-dialog-body">

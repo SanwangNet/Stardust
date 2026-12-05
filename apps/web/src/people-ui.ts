@@ -1,4 +1,5 @@
 import { closeModal, modalNotice, openModal } from "./modal-ui.js";
+import { createAttrTag, createStatusTag, type StatusTagTone } from "./ui-primitives.js";
 type PersonImpressionView = {
   status: "active" | "stale" | "empty";
   content: string | null;
@@ -37,6 +38,7 @@ const identity = (value: unknown) => value === "qq_c2c_user" ? "QQ 私聊身份"
 const title = (row: Row, space = false) => String(row.displayName || (space ? "未命名群组" : "未知姓名"));
 const spacePlatform = (row: Row) => row.providerId === "qq" ? "QQ 群聊" : `${provider(row.providerId)} · 交流空间`;
 const personStatus = (row: Row) => row.mergedIntoId ? "已合并" : row.status === "confirmed" ? "已确认" : "待确认";
+const personTone = (row: Row): StatusTagTone => row.mergedIntoId ? "neutral" : row.status === "confirmed" ? "ok" : "warn";
 const counts = (row: Row) => `${row.identityCount} 个平台身份 · ${row.spaceCount ? `${row.spaceCount} 个已观察群组` : "尚无群组记录"}`;
 const sources: Record<string, string> = { message_sender: "平台消息发送者", manual: "人工维护", manual_confirmation: "人工确认", platform_verified: "平台验证" };
 const auditLabels: Record<string, string> = {
@@ -155,7 +157,7 @@ export function initializePeopleUI(): void {
     labels.append(node("strong", title(row, isSpace)), node("small", isSpace ? spacePlatform(row) : provider(row.providers)));
     result.title = title(row, isSpace);
     top.append(icon, labels);
-    if (!isSpace) top.append(node("span", personStatus(row), "people-badge"));
+    if (!isSpace) top.append(createStatusTag(personStatus(row), personTone(row), "people-badge"));
     result.append(top, node("span", isSpace ? `已观察成员 · ${row.memberCount} 人` : counts(row), "people-card-counts"));
     const foot = node("span", "", "people-card-foot");
     foot.append(node("small", `最近观察 · ${date(row.lastSeenAt)}`), node("small", short(row.id)));
@@ -321,7 +323,7 @@ export function initializePeopleUI(): void {
       ["名称来源", row.manualName ? "人工维护" : row.observedName ? "平台观察" : "暂无记录"],
       ["创建时间", time(row.createdAt)], ["更新时间", time(row.updatedAt)],
     ]));
-    content.append(node("h3", "备注"), node("p", String(row.note || "暂无备注。"), "people-note"));
+    content.append(node("h3", "备注"), node("p", String(row.note || "暂无备注。"), row.note ? "people-note" : "people-muted"));
 
     const impression = row.impression && typeof row.impression === "object" && !Array.isArray(row.impression)
       ? (row.impression as PersonImpressionView)
@@ -330,12 +332,15 @@ export function initializePeopleUI(): void {
     if (impression?.status === "active" && impression.content) {
       content.append(
         node("p", impression.content, "people-note people-impression"),
-        node("p", `印象更新时间：${time(impression.updatedAt)}`, "people-muted"),
+        node("p", `更新于 ${time(impression.updatedAt)}`, "people-muted"),
       );
     } else if (impression?.status === "stale") {
-      content.append(
-        node("p", "相关记忆已发生变更，旧印象已停用，将在下次记忆反思后更新。", "people-muted"),
+      const staleRow = node("div", "", "memory-entry-tags");
+      staleRow.append(
+        createStatusTag("待更新", "warn"),
+        node("span", "相关记忆已发生变更，旧印象已停用，将在下次记忆反思后更新。", "people-muted"),
       );
+      content.append(staleRow);
     } else {
       content.append(node("p", "尚未形成印象。", "people-muted"));
     }
@@ -345,25 +350,29 @@ export function initializePeopleUI(): void {
     if (!memories.length) {
       content.append(node("p", "暂无相关记忆。", "people-muted"));
     } else {
-      const memGrid = node("div", "", "people-relation-grid");
+      const memList = node("div", "", "people-memory-list");
       for (const mem of memories) {
         const cardBtn = button("", () =>
           operation("相关记忆详情", (holder, scope) => {
             void renderPersonMemoryDetail(mem.id, holder, scope);
           }),
         );
-        cardBtn.className = "people-related-card";
-        cardBtn.append(
-          node("strong", mem.content),
-          node(
-            "small",
-            `v${mem.version} · ${mem.sourceCount} 条来源 · 更新于 ${time(mem.updatedAt)}`,
-            "people-muted",
-          ),
+        cardBtn.className = "people-memory-row";
+        const meta = node("div", "", "people-memory-row-meta");
+        const tags = node("span", "", "memory-entry-tags");
+        tags.append(createStatusTag("有效", "ok"));
+        if (mem.origin === "user_corrected") tags.append(createAttrTag("人工纠正"));
+        meta.append(
+          tags,
+          node("span", `v${mem.version} · ${mem.sourceCount} 条来源 · 更新于 ${time(mem.updatedAt)}`),
         );
-        memGrid.append(cardBtn);
+        cardBtn.append(
+          node("p", mem.content, "people-memory-row-text"),
+          meta,
+        );
+        memList.append(cardBtn);
       }
-      content.append(memGrid);
+      content.append(memList);
     }
   }
 
@@ -389,35 +398,63 @@ export function initializePeopleUI(): void {
         }>;
       };
       if (!view.active()) return;
-      holder.replaceChildren(
-        node("p", detail.entry.content, "people-note"),
-        facts([
-          ["版本", `v${detail.entry.version}`],
-          ["状态来源", detail.entry.origin === "user_corrected" ? "用户人工纠正" : "定期记忆反思"],
-          ["更新时间", time(detail.entry.updatedAt)],
-        ]),
-        node("h4", `证据来源（${detail.sources.length} 条）`),
+      const metaRow = node("div", "", "sd-preview-meta-row");
+      const tags = node("div", "", "sd-preview-tags");
+      tags.append(
+        createStatusTag("有效", "ok"),
+        createAttrTag(detail.entry.origin === "user_corrected" ? "用户人工纠正" : "定期记忆反思"),
       );
+      metaRow.append(
+        tags,
+        node("span", `v${detail.entry.version} · ${detail.sources.length} 条来源 · 更新于 ${time(detail.entry.updatedAt)}`, "sd-preview-aux"),
+      );
+
+      const disclosure = node("details", "", "sd-preview-disclosure");
+      disclosure.append(node("summary", `证据来源 ${detail.sources.length}`));
+      const sourceBody = node("div", "", "sd-preview-disclosure-body");
       if (!detail.sources.length) {
-        holder.append(node("p", "暂无可用来源记录。", "people-muted"));
+        sourceBody.append(node("p", "暂无可用来源记录。", "people-muted"));
       } else {
-        for (const src of detail.sources) {
-          const block = node("div", "", "people-identity");
-          const label = [
-            src.channelId === "qq-bot" ? "QQ" : src.channelId === "web" ? "Web" : src.channelId || "来源",
-            src.conversationTitle,
-            src.senderName || src.sender || (src.role === "assistant" ? "Stardust" : "用户"),
-            src.createdAt ? time(src.createdAt) : "",
-          ]
-            .filter(Boolean)
-            .join(" · ");
-          block.append(
-            node("p", label, "people-muted"),
-            node("p", src.content || "（原始消息已删除）", "people-note"),
-          );
-          holder.append(block);
+        let shown = 0;
+        const appendBatch = () => {
+          const nextEnd = Math.min(detail.sources.length, shown + 20);
+          for (let i = shown; i < nextEnd; i++) {
+            const src = detail.sources[i]!;
+            const block = node("div", "", "sd-source-row");
+            const head = node("div", "", "sd-source-head");
+            const channelText = src.channelId === "qq-bot" ? "QQ" : src.channelId === "web" ? "Web" : src.channelId || "来源";
+            const speaker = src.senderName || src.sender || (src.role === "assistant" ? "Stardust" : "用户");
+            const headLeft = node("span", "", "memory-entry-tags");
+            headLeft.append(
+              node("span", speaker, "sd-source-speaker"),
+              node("span", [channelText, src.conversationTitle].filter(Boolean).join(" · ")),
+            );
+            if (!src.available) headLeft.append(createStatusTag("已失效", "neutral"));
+            head.append(headLeft, node("span", src.createdAt ? time(src.createdAt) : "—"));
+            block.append(head, node("p", src.content || "（原始消息已删除或不可读取）", "sd-source-body"));
+            sourceBody.append(block);
+          }
+          shown = nextEnd;
+        };
+        appendBatch();
+        if (detail.sources.length > shown) {
+          const moreBtn = button(`显示更多来源（剩余 ${detail.sources.length - shown} 条）`, () => {
+            moreBtn.remove();
+            appendBatch();
+            if (detail.sources.length > shown) {
+              moreBtn.textContent = `显示更多来源（剩余 ${detail.sources.length - shown} 条）`;
+              sourceBody.append(moreBtn);
+            }
+          });
+          sourceBody.append(moreBtn);
         }
       }
+      disclosure.append(sourceBody);
+      holder.replaceChildren(
+        node("p", detail.entry.content, "people-note sd-preview-prose"),
+        metaRow,
+        disclosure,
+      );
     } catch (error) {
       if (view.active()) readFailure(holder, error);
     }
@@ -474,7 +511,16 @@ export function initializePeopleUI(): void {
     const card = node("article", "", "people-identity");
     const header = node("header", "", "people-identity-header");
     const labels = node("div");
-    labels.append(node("h3", String(entry.displayName || "未知昵称")), node("p", identity(entry.identityType), "people-muted"));
+    const subRow = node("div", "", "people-identity-sub");
+    const linkLabel = sources[String(entry.linkMethod)] ?? "平台观察";
+    const linkTone: StatusTagTone = entry.linkMethod === "manual_confirmation" || entry.linkMethod === "manual" || entry.linkMethod === "platform_verified"
+      ? "ok"
+      : "neutral";
+    subRow.append(
+      node("span", identity(entry.identityType), "people-muted"),
+      createStatusTag(linkLabel, linkTone),
+    );
+    labels.append(node("h3", String(entry.displayName || "未知昵称")), subRow);
     const options: [string, () => void][] = [
       ["关联到其他人物", () => operation("关联身份", (holder, view) => linkIdentity(item, entry, holder, view, false))],
       ["查看关联历史", () => showTab("history", true)],
@@ -483,9 +529,9 @@ export function initializePeopleUI(): void {
       ["解除人工关联", () => operation("解除关联", (holder, view) => linkIdentity(item, entry, holder, view, true))]);
     header.append(labels, menu("身份操作", options));
     card.append(header, facts([
-      ["已观察群组", `${entry.spaceCount} 个`], ["最近观察", date(entry.lastSeenAt)],
       ["标识范围", entry.scopeKind === "space" ? "群组或空间内" : "应用账号内"],
-      ["关联状态", sources[String(entry.linkMethod)] ?? "平台观察"],
+      ["已观察群组", `${entry.spaceCount} 个`],
+      ["最近观察", date(entry.lastSeenAt)],
     ]));
     return card;
   }

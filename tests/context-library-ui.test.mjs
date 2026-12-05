@@ -134,6 +134,8 @@ function documentFixture() {
       if (selector === ".context-channel-heading h3") {
         return this.tagName === "H3" && Boolean(this.closest(".context-channel-heading"));
       }
+      const attrMatch = /^\[([a-z0-9_-]+)="([^"]*)"\]$/i.exec(selector);
+      if (attrMatch) return this.getAttribute(attrMatch[1]) === attrMatch[2];
       if (selector.startsWith("#")) return this.id === selector.slice(1);
       if (selector.startsWith(".")) return this.classList.contains(selector.slice(1));
       return this.tagName === selector.toUpperCase();
@@ -523,27 +525,47 @@ test("restored global context UI shares channel capacity for QQ and Web, keeps c
   assert.equal(refreshedPrivRow.querySelector(".context-scope-toggle").getAttribute("aria-expanded"), "false");
   assert.equal(refreshedPrivRow.querySelector(".context-scope-detail").hidden, true);
 
-  // 4. Clicking a Web session row opens the Context Records reader dialog directly
+  // 4. Clicking a Web session row opens the single-column Context Records log directly
   const webARow = webCard.querySelectorAll(".context-session").find((r) => r.textContent.includes("架构讨论"));
   assert.ok(webARow);
   webARow.fire("click");
   await until(() => detail.open && detailBody.textContent.includes("确定恢复渠道上下文原有简洁设计"));
   assert.ok(detail.classList.contains("is-session-reader"));
+  assert.match(fixture.ids.get("context-detail-subtitle").textContent, /渠道共享容量 2\/50 条/);
   assert.match(detailBody.textContent, /原始历史记录/);
   assert.match(detailBody.textContent, /已综合 → 长期经历 v1/);
+  const rawToggle = findButton(detailBody, "原始记录字段");
+  const msgToggle = findButton(detailBody, "消息记录");
+  assert.ok(rawToggle && msgToggle && findButton(detailBody, "复制记录"));
+  rawToggle.fire("click");
+  assert.equal(rawToggle.getAttribute("aria-pressed"), "true");
+  assert.match(detailBody.textContent, /序号 #/);
+  msgToggle.fire("click");
+  assert.equal(msgToggle.getAttribute("aria-pressed"), "true");
   detail.close();
 
-  // 5. Clicking QQ in the standalone Long-Term Context section shows entries, person refs, provenance trace, and manual organize
+  // 5. Clicking QQ in the standalone Long-Term Context section shows prose-first entries, collapsible sources & person refs, standalone preview, and manual organize
   const qqLongTile = entriesEl.children[0];
   assert.match(qqLongTile.textContent, /QQ/);
   assert.match(qqLongTile.textContent, /1 条/);
   qqLongTile.fire("click");
   await until(() => detail.open && detailBody.textContent.includes("小白讨论项目里程碑与联调细节安排。"));
+  assert.ok(detail.classList.contains("sd-dialog-preview"));
   assert.doesNotMatch(detailBody.textContent, /\[\[person:|sender-secret/);
   assert.match(detailBody.textContent, /人物引用/);
+  assert.match(detailBody.textContent, /来源记录/);
+
+  // Expand default-collapsed sources disclosure to lazy-load source messages
+  const sourceDisclosure = detailBody.querySelectorAll(".sd-preview-disclosure").find((d) => d.textContent.includes("来源记录"));
+  assert.ok(sourceDisclosure && !sourceDisclosure.open);
+  sourceDisclosure.open = true;
+  sourceDisclosure.fire("toggle");
+  await until(() => sourceDisclosure.textContent.includes("研发群计划消息"));
 
   assert.equal(findButton(detailBody, "追溯来源"), null);
   assert.ok(findButton(detailBody, "清除此上下文"));
+  assert.ok(findButton(detailBody, "复制摘要"));
+  assert.ok(findButton(detailBody, "单独预览"));
 
   const orgBtn = findButton(detailBody, "开始整理");
   assert.ok(orgBtn);
@@ -594,16 +616,21 @@ test("restored global context UI shares channel capacity for QQ and Web, keeps c
   settingsDialog.close();
   assert.doesNotMatch(settingsFeedback.textContent, /设置已保存/);
 
-  // 6b. Task row distinguishes Task vs Attempt and clicking a Task opens Task & Attempt detail modal with collapsible diagnostics
+  // 6b. Task row opens Master-Detail Attempt Explorer with 4 tabs (详情 | 提示词 | 输入 | 输出), live selection preservation, and in-progress vs legacy states
   const webScopeId = store.library.overview().scopes.find((s) => s.channelId === "web").id;
   store.db
     .prepare(
-      "INSERT INTO context_library_jobs(id,scope_id,kind,status,snapshot,attempts,created_at,finished_at) VALUES('00000000-0000-4000-8000-000000000099',?,'synthesize','done','{}',1,'2026-10-01T00:00:00Z','2026-10-01T00:00:01Z')",
+      "INSERT INTO context_library_jobs(id,scope_id,kind,status,snapshot,attempts,created_at,finished_at) VALUES('00000000-0000-4000-8000-000000000099',?,'synthesize','done','{}',2,'2026-10-01T00:00:00Z',NULL)",
     )
     .run(webScopeId);
   store.db
     .prepare(
       "INSERT INTO context_library_attempts(id,job_id,attempt_number,status,snapshot,record_count,entry_count,input_bytes,started_at,finished_at) VALUES('00000000-0000-4000-8000-000000000098','00000000-0000-4000-8000-000000000099',1,'done','{}',2,0,300,'2026-10-01T00:00:00Z','2026-10-01T00:00:01Z')",
+    )
+    .run();
+  store.db
+    .prepare(
+      "INSERT INTO context_library_attempts(id,job_id,attempt_number,status,snapshot,record_count,entry_count,input_bytes,started_at,finished_at) VALUES('00000000-0000-4000-8000-000000000097','00000000-0000-4000-8000-000000000099',2,'processing','{\"modelId\":\"test-model\",\"requestStream\":true,\"promptText\":\"sys prompt\",\"inputText\":\"<ctx/>\"}',2,0,320,'2026-10-01T00:00:02Z',NULL)",
     )
     .run();
   fixture.refreshBtn.fire("click");
@@ -616,24 +643,55 @@ test("restored global context UI shares channel capacity for QQ and Web, keeps c
   const recentRow = jobRows.find((r) => r.dataset.jobId !== "00000000-0000-4000-8000-000000000099");
   assert.match(recentRow.textContent, /Attempt ×/);
   recentRow.fire("click");
-  await until(() => detail.open && detailBody.querySelectorAll(".context-attempt-pre").length >= 3);
+  await until(() => detail.open && detailBody.querySelector('[data-payloads-loaded="true"]') !== null);
   assert.ok(!detail.classList.contains("is-session-reader"));
-  assert.match(detailBody.textContent, /Task ID：/);
-  assert.match(detailBody.textContent, /Attempt #1/);
-  assert.match(detailBody.textContent, /模型：test-model/);
-  assert.match(detailBody.textContent, /实际输出大小/);
-  assert.match(detailBody.textContent, /服务退避状态：/);
-  const disclosures = detailBody.querySelectorAll(".context-attempt-disclosure");
-  assert.equal(disclosures.length, 3);
-  assert.ok(disclosures.every((d) => !d.open));
-  assert.ok(detailBody.querySelectorAll(".context-copy-btn").length >= 3);
+  assert.ok(detail.classList.contains("sd-dialog-wide"));
+  assert.ok(detail.classList.contains("is-diag-workbench"));
+  assert.match(detailBody.textContent, /Task ID/);
+  assert.match(detailBody.textContent, /#1/);
+  assert.match(detailBody.textContent, /模型test-model/);
+  assert.match(detailBody.textContent, /输出大小/);
+  assert.match(detailBody.textContent, /服务退避状态/);
+  // Detail tab does NOT mount giant <pre> payloads simultaneously; switching tabs mounts one payload at a time
+  assert.equal(detailBody.querySelectorAll(".context-attempt-pre").length, 0);
+  detailBody.querySelector('[data-attempt-tab="prompt"]').fire("click");
+  assert.equal(detailBody.querySelectorAll(".context-attempt-pre").length, 1);
+  assert.equal(detailBody.querySelectorAll(".context-copy-btn").length, 1);
+  detailBody.querySelector('[data-attempt-tab="input"]').fire("click");
+  assert.equal(detailBody.querySelectorAll(".context-attempt-pre").length, 1);
+  detailBody.querySelector('[data-attempt-tab="output"]').fire("click");
+  assert.equal(detailBody.querySelectorAll(".context-attempt-pre").length, 1);
   detail.close();
 
-  // Historical attempt without raw_output explicitly displays "本次执行未记录模型输出"
+  // Multi-attempt job: in-progress #2 distinguishes "正在执行（尚未产生）" (never "历史数据未记录"), historical #1 shows "本次执行未记录模型输出", and live refresh preserves user selection!
   const legacyRow = jobRows.find((r) => r.dataset.jobId === "00000000-0000-4000-8000-000000000099");
   assert.ok(legacyRow);
   legacyRow.fire("click");
-  await until(() => detail.open && detailBody.textContent.includes("本次执行未记录模型输出"));
+  await until(
+    () =>
+      detail.open &&
+      detailBody.querySelector('[data-payloads-loaded="true"]') !== null &&
+      detailBody.textContent.includes("#2 · 短期综合"),
+  );
+  assert.match(detailBody.textContent, /正在执行（尚未产生）/);
+  assert.doesNotMatch(detailBody.textContent, /历史数据未记录/);
+
+  // Select historical Attempt #1 and switch to "输出" tab
+  detailBody.querySelector('[data-attempt-id="00000000-0000-4000-8000-000000000098"]').fire("click");
+  detailBody.querySelector('[data-attempt-tab="output"]').fire("click");
+  assert.match(detailBody.textContent, /#1 · 短期综合/);
+  assert.match(detailBody.textContent, /本次执行未记录模型输出/);
+
+  // Insert Attempt #3 and refresh while workbench modal is open -> #3 appears in list while #1 + "输出" tab remain selected!
+  store.db
+    .prepare(
+      "INSERT INTO context_library_attempts(id,job_id,attempt_number,status,snapshot,record_count,entry_count,input_bytes,started_at,finished_at) VALUES('00000000-0000-4000-8000-000000000096','00000000-0000-4000-8000-000000000099',3,'done','{\"modelId\":\"test-model\"}',2,0,330,'2026-10-01T00:00:05Z','2026-10-01T00:00:06Z')",
+    )
+    .run();
+  fixture.refreshBtn.fire("click");
+  await until(() => detailBody.querySelector('[data-attempt-id="00000000-0000-4000-8000-000000000096"]') !== null);
+  assert.match(detailBody.querySelector(".sd-attempt-detail-head").textContent, /#1 · 短期综合/);
+  assert.equal(detailBody.querySelector('[data-attempt-tab="output"]').getAttribute("aria-selected"), "true");
   detail.close();
 
   // 7. Stale cache indicator when refresh fails after data was loaded
