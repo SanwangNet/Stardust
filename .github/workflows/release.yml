@@ -35,6 +35,11 @@ jobs:
         run: |
           node --experimental-sqlite --test --test-reporter=tap tests/storage-v1.test.mjs | tee "$RUNNER_TEMP/storage-v1-test.tap"
           grep -qx '# skipped 0' "$RUNNER_TEMP/storage-v1-test.tap"
+      - name: Verify Linux sandbox S1 runtime tests and scripts
+        run: |
+          bash -n scripts/sandbox/build-base-image.sh
+          node --experimental-sqlite --test --test-reporter=tap tests/sandbox-runtime-s1.test.mjs | tee "$RUNNER_TEMP/sandbox-s1-test.tap"
+          grep -qx '# skipped 0' "$RUNNER_TEMP/sandbox-s1-test.tap"
       - name: Package production files
         run: |
           stage="$RUNNER_TEMP/stardust-package"

@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { constants as fsConstants, type Stats } from "node:fs";
 import {
   lstat,
@@ -18,6 +18,7 @@ import { Readable } from "node:stream";
 import type { ReadableStream as WebReadableStream } from "node:stream/web";
 import { applicationRoot, runtimePaths } from "./env.js";
 import { logger, type LogService } from "./logger.js";
+import type { VerifiedReadonlyMount } from "./sandbox-runtime.js";
 import {
   checkRealPathContainment,
   classifyFsStats,
@@ -230,6 +231,7 @@ interface ActiveUploadTempRecord {
   id: string;
   tempName: string;
   parentRelPath: string;
+  inStaging?: boolean;
   createdAt: string;
   state: "opening" | "created";
   intentAtMs: number;
@@ -341,6 +343,15 @@ export interface UploadStreamOptions {
   signal?: AbortSignal;
   actor?: string;
   onProgress?: (writtenBytes: number) => void;
+}
+
+export interface VerifiedSandboxMountSet {
+  ok: boolean;
+  starcoreId: string;
+  mounts: VerifiedReadonlyMount[];
+  fingerprint: string;
+  errorCode?: "SANDBOX_MOUNT_INVALID" | "SANDBOX_MOUNT_UNSAFE_CONTENT";
+  errorMessage?: string;
 }
 
 export interface StorageServiceOptions {
@@ -471,6 +482,22 @@ function buildBreadcrumbs(normalizedPath: string): { label: string; path: string
   return crumbs;
 }
 
+function computeVerifiedMountsFingerprint(mounts: readonly VerifiedReadonlyMount[]): string {
+  const canonical = [...mounts]
+    .sort((a, b) => a.directory.localeCompare(b.directory, "en"))
+    .map((m) => ({
+      directory: m.directory,
+      directoryId: m.directoryId,
+      sourceRealPath: m.sourceRealPath,
+      mountPath: m.mountPath,
+      mode: m.mode,
+      dev: m.dev,
+      ino: m.ino,
+    }));
+  return createHash("sha256").update(JSON.stringify(canonical)).digest("hex");
+}
+
+export { computeVerifiedMountsFingerprint };
 export class StorageService {
   private readonly resourceRoot: string;
   private readonly dataRoot: string;
@@ -478,6 +505,7 @@ export class StorageService {
   private readonly appRoot: string;
   private readonly configFilePath: string;
   private readonly uploadJournalPath: string;
+  private readonly uploadStagingRoot: string;
   private readonly statfsFn: StatFsReader;
   private readonly hasCustomStatfs: boolean;
   private readonly logs: LogService;
@@ -529,6 +557,7 @@ export class StorageService {
       : join(this.durableRuntimeRoot, "data");
     this.configFilePath = join(this.dataRoot, "storage.json");
     this.uploadJournalPath = join(this.dataRoot, "storage-uploads.json");
+    this.uploadStagingRoot = join(this.dataRoot, "upload-staging");
     this.hasCustomStatfs = Boolean(options.statfsFn);
     this.statfsFn = options.statfsFn ?? ((target, opts) => statfs(target, { bigint: opts?.bigint ?? true }));
     this.logs = options.logs ?? logger;
@@ -766,6 +795,7 @@ export class StorageService {
                 id,
                 tempName: rec.tempName,
                 parentRelPath: rec.parentRelPath,
+                ...(typeof rec.inStaging === "boolean" ? { inStaging: rec.inStaging } : {}),
                 createdAt: typeof rec.createdAt === "string" ? rec.createdAt : new Date().toISOString(),
                 state: rec.state,
                 intentAtMs: typeof rec.intentAtMs === "number" && Number.isFinite(rec.intentAtMs) ? rec.intentAtMs : 0,
@@ -842,9 +872,25 @@ export class StorageService {
     return true;
   }
 
+  private async ensureUploadStagingDir(): Promise<string | null> {
+    try {
+      await mkdir(this.uploadStagingRoot, { recursive: true, mode: 0o700 });
+      const st = await lstat(this.uploadStagingRoot);
+      if (st.isSymbolicLink() || !st.isDirectory()) return null;
+      const realStaging = await realpath(this.uploadStagingRoot);
+      const realData = await realpath(this.dataRoot);
+      const containment = checkRealPathContainment(realData, realStaging);
+      if (!containment.inside || containment.isRoot) return null;
+      return realStaging;
+    } catch {
+      return null;
+    }
+  }
+
   private async cleanupOwnedOrphanedTemps(realRoot: string): Promise<void> {
     if (this.activeTemps.size === 0) return;
     let cleaned = 0;
+    const realStaging = await this.ensureUploadStagingDir();
     for (const [id, rec] of [...this.activeTemps.entries()]) {
       try {
         validateStorageEntryName(rec.tempName, true);
@@ -852,9 +898,21 @@ export class StorageService {
           this.activeTemps.delete(id);
           continue;
         }
-        const parentParsed = parseStorageRelativePath(rec.parentRelPath, { allowRoot: true });
-        const realParent = await walkVerifiedDirectorySegments(realRoot, parentParsed.segments);
-        const candidatePath = join(realParent, rec.tempName);
+        let candidateDir: string;
+        let expectedRoot: string;
+        if (rec.inStaging) {
+          if (!realStaging) {
+            this.activeTemps.delete(id);
+            continue;
+          }
+          candidateDir = realStaging;
+          expectedRoot = realStaging;
+        } else {
+          const parentParsed = parseStorageRelativePath(rec.parentRelPath, { allowRoot: true });
+          candidateDir = await walkVerifiedDirectorySegments(realRoot, parentParsed.segments);
+          expectedRoot = realRoot;
+        }
+        const candidatePath = join(candidateDir, rec.tempName);
         const st = await lstat(candidatePath);
         if (!this.matchesOwnedTempMetadata(rec, st)) {
           this.logs.write("WARN", "storage", "跳过身份或权限特征不匹配的残留临时文件清理。", {
@@ -864,7 +922,7 @@ export class StorageService {
           continue;
         }
         const realCandidate = await realpath(candidatePath);
-        const containment = checkRealPathContainment(realRoot, realCandidate);
+        const containment = checkRealPathContainment(expectedRoot, realCandidate);
         if (!containment.inside || containment.isRoot) {
           this.logs.write("WARN", "storage", "跳过越界路径临时文件清理。", {
             code: "UNSAFE_TEMP_SKIPPED",
@@ -2215,7 +2273,23 @@ export class StorageService {
 
       const tempId = randomUUID();
       const tempName = `${INTERNAL_UPLOAD_TEMP_PREFIX}${tempId}.tmp`;
-      const tempPath = join(realParent, tempName);
+      // Stage in-flight upload temp files outside storage/ inside data/upload-staging/ whenever on the same filesystem,
+      // so read-only Sandbox bind mounts of storage/<dir> never see partial or unpublished upload temp files!
+      let useStaging = false;
+      let tempDir = realParent;
+      const realStaging = await this.ensureUploadStagingDir();
+      if (realStaging) {
+        try {
+          const [stagingStat, parentStat] = await Promise.all([lstat(realStaging), lstat(realParent)]);
+          if (stagingStat.dev === parentStat.dev) {
+            useStaging = true;
+            tempDir = realStaging;
+          }
+        } catch {
+          useStaging = false;
+        }
+      }
+      const tempPath = join(tempDir, tempName);
       const intentAtMs = Date.now();
       const currentUid = typeof process.getuid === "function" ? process.getuid() : undefined;
 
@@ -2223,6 +2297,7 @@ export class StorageService {
         id: tempId,
         tempName,
         parentRelPath: parentParsed.normalized,
+        inStaging: useStaging,
         createdAt: new Date(intentAtMs).toISOString(),
         state: "opening",
         intentAtMs,
@@ -2978,6 +3053,152 @@ export class StorageService {
       configuredDirectories: activeDirs,
       mounts,
       previewLines,
+    };
+  }
+
+  private async verifySubtreeSafeForSandboxMount(realRoot: string, dirName: string, realDir: string): Promise<string | null> {
+    // Reject if an in-flight fallback upload (non-staging EXDEV) is active inside this directory tree.
+    for (const rec of this.activeTemps.values()) {
+      if (!rec.inStaging && (rec.parentRelPath === dirName || rec.parentRelPath.startsWith(`${dirName}/`))) {
+        return `目录 ${dirName} 当前存在未隔离至暂存区的在途上传临时文件，拒绝直接挂载。`;
+      }
+    }
+
+    const queue: { path: string; depth: number }[] = [{ path: realDir, depth: 1 }];
+    let visited = 0;
+
+    while (queue.length > 0) {
+      const current = queue.shift()!;
+      if (current.depth > this.maxScanDepth) {
+        return `授权目录 ${dirName} 嵌套超过安全深度上限（${this.maxScanDepth} 层），无法完成挂载前边界验证。`;
+      }
+      let names: string[];
+      try {
+        names = await readdir(current.path);
+      } catch {
+        return `授权目录 ${dirName} 内存在无法读取的子目录，拒绝在未完整验证下执行沙盒挂载。`;
+      }
+      for (const name of names) {
+        visited++;
+        if (visited > this.maxScanEntries) {
+          return `授权目录 ${dirName} 条目数超过挂载前校验上限（${this.maxScanEntries.toLocaleString("zh-CN")} 项）。`;
+        }
+        if (isInternalUploadTempName(name)) {
+          return `授权目录 ${dirName} 内检测到未清理的内部保留临时文件（${name}），为避免绕过过滤暴露未发布内容已阻止挂载。`;
+        }
+        const childFull = join(current.path, name);
+        let st: Stats;
+        try {
+          st = await lstat(childFull);
+        } catch {
+          return `授权目录 ${dirName} 内存在无法读取元数据的节点，已阻止挂载。`;
+        }
+        const cls = classifyFsStats(st);
+        if (cls.kind === "unsafe") {
+          return `授权目录 ${dirName} 内包含符号链接、多硬链接文件或特殊设备节点（${cls.reason}），拒绝直接 bind mount 以防逃逸。`;
+        }
+        if (cls.kind === "directory") {
+          let realChild: string;
+          try {
+            realChild = await realpath(childFull);
+          } catch {
+            return `授权目录 ${dirName} 内子目录真实路径解析失败，已阻止挂载。`;
+          }
+          const check = checkRealPathContainment(realRoot, realChild);
+          if (!check.inside || check.isRoot) {
+            return `授权目录 ${dirName} 内子目录越出 Storage 边界，已阻止挂载。`;
+          }
+          queue.push({ path: realChild, depth: current.depth + 1 });
+        }
+      }
+    }
+    return null;
+  }
+
+  async verifySandboxMountSources(starcoreId: string): Promise<VerifiedSandboxMountSet> {
+    const realRoot = await this.initialize();
+    const plan = await this.resolveSandboxMountPlan(starcoreId);
+
+    const invalidEntry = plan.mounts.find((m) => !m.valid);
+    if (invalidEntry) {
+      return {
+        ok: false,
+        starcoreId,
+        mounts: [],
+        fingerprint: "",
+        errorCode: "SANDBOX_MOUNT_INVALID",
+        errorMessage: `沙盒目录 ${invalidEntry.directory} 当前不可挂载：${invalidEntry.invalidReason ?? "授权状态无效"}`,
+      };
+    }
+
+    const verified: VerifiedReadonlyMount[] = [];
+    for (const dirName of plan.configuredDirectories) {
+      validateStorageEntryName(dirName);
+      const reg = this.config.directoryRegistry[dirName];
+      const grant = this.config.sandboxGrants[starcoreId]?.[dirName];
+      if (!reg || !grant || grant.directoryId !== reg.id) {
+        return {
+          ok: false,
+          starcoreId,
+          mounts: [],
+          fingerprint: "",
+          errorCode: "SANDBOX_MOUNT_INVALID",
+          errorMessage: `目录 ${dirName} 的沙盒只读授权未生效或需要重新确认。`,
+        };
+      }
+      const realDir = await walkVerifiedDirectorySegments(realRoot, [dirName], {
+        missingAs: "DIRECTORY_NOT_FOUND",
+      });
+      if (realDir.includes(",") || realDir.includes("\n") || realDir.includes("\r")) {
+        return {
+          ok: false,
+          starcoreId,
+          mounts: [],
+          fingerprint: "",
+          errorCode: "SANDBOX_MOUNT_INVALID",
+          errorMessage: `目录 ${dirName} 宿主机真实路径包含不兼容的挂载分隔字符。`,
+        };
+      }
+      const st = await lstat(realDir);
+      if (!isProtectedDefaultDir(dirName) && hasDirectoryIdentityChanged(reg, st)) {
+        return {
+          ok: false,
+          starcoreId,
+          mounts: [],
+          fingerprint: "",
+          errorCode: "SANDBOX_MOUNT_INVALID",
+          errorMessage: `目录 ${dirName} 底层节点标识已变化，原有授权已挂起。`,
+        };
+      }
+      const unsafeReason = await this.verifySubtreeSafeForSandboxMount(realRoot, dirName, realDir);
+      if (unsafeReason) {
+        return {
+          ok: false,
+          starcoreId,
+          mounts: [],
+          fingerprint: "",
+          errorCode: "SANDBOX_MOUNT_UNSAFE_CONTENT",
+          errorMessage: unsafeReason,
+        };
+      }
+      verified.push({
+        directory: dirName,
+        directoryId: reg.id,
+        sourceRealPath: realDir,
+        mountPath: `/mnt/${dirName}`,
+        mode: "ro",
+        dev: st.dev,
+        ino: st.ino,
+      });
+    }
+
+    verified.sort((a, b) => a.directory.localeCompare(b.directory, "en"));
+    const fingerprint = computeVerifiedMountsFingerprint(verified);
+    return {
+      ok: true,
+      starcoreId,
+      mounts: verified,
+      fingerprint,
     };
   }
 

@@ -41,6 +41,9 @@ import { builtInSkillFlow, runSkillFlow, SkillFlowError } from "./skill-flow.js"
 import { buildFlowOverview } from "./flow-overview.js";
 import { createStorageDownloadTicketStore, handleStorageApi } from "./storage-api.js";
 import { StorageService } from "./storage-service.js";
+import { handleSandboxRuntimeApi } from "./sandbox-api.js";
+import { PodmanRuntime } from "./podman-runtime.js";
+import type { SandboxRuntime, SandboxVerificationReport } from "./sandbox-runtime.js";
 
 // Resolve once when this process starts: changing current cannot change its identity.
 export function readRunningCommit(root: string = applicationRoot): string {
@@ -87,6 +90,9 @@ export interface AppOptions {
   lifecycleClock?: () => number;
   onLifecycleReady?: (coordinator: LifecycleCoordinator) => void;
   storageService?: StorageService;
+  sandboxRuntime?: SandboxRuntime & {
+    readVerificationReport?: () => Promise<SandboxVerificationReport | null>;
+  };
 }
 
 const defaultStaticDir = fileURLToPath(new URL("../../web/dist/", import.meta.url));
@@ -308,6 +314,13 @@ export function createStardustServer(options: AppOptions = {}): Server {
   if (typeof (extensions as { setStorageHost?: unknown }).setStorageHost === "function") {
     extensions.setStorageHost((starcoreId, getSignal) => storage.createStarcoreHost(starcoreId, getSignal));
   }
+  const sandboxRuntime =
+    options.sandboxRuntime ??
+    new PodmanRuntime({
+      durableRuntimeRoot: storageDurableRoot,
+      storageService: storage,
+      logs,
+    });
   if (typeof extensions.setChannelObserver === "function") extensions.setChannelObserver((observation, signal) => peopleObserver.submit(observation, signal));
   if (typeof (extensions as { setLifecycleStateListener?: unknown }).setLifecycleStateListener === "function") {
     extensions.setLifecycleStateListener((starcoreId, event) => {
@@ -680,6 +693,28 @@ export function createStardustServer(options: AppOptions = {}): Server {
         readJsonBody: (limit) => readSetupBody(request, limit),
         sendJson: (statusCode, body, extra) => sendJson(response, statusCode, body, extra),
         securityHeaders,
+      });
+      return;
+    }
+
+    if (pathname === "/api/v1/sandbox/runtime" || pathname.startsWith("/api/v1/sandbox/runtime/")) {
+      response.setHeader("Cache-Control", "no-store");
+      if (!setup.getInitializationState().initialized) {
+        sendJson(response, 403, { error: "SETUP_REQUIRED", message: "请先完成初始化。" });
+        return;
+      }
+      const isRead = request.method === "GET";
+      if (!trusted(!isRead) || !isSameOrigin(request) || (!isRead && !request.headers.origin)) {
+        sendJson(response, 403, { error: "INVALID_ORIGIN", message: "请求来源未通过校验。" });
+        return;
+      }
+      await handleSandboxRuntimeApi({
+        request,
+        response,
+        pathname,
+        sandboxRuntime,
+        controlAuthorized,
+        sendJson: (statusCode, body) => sendJson(response, statusCode, body),
       });
       return;
     }

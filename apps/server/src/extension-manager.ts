@@ -36,6 +36,7 @@ export class ExtensionManager {
   private readonly skillControllers = new Map<string, AbortController>();
   private readonly channelControllers = new Map<string, AbortController>();
   private readonly retainedSignals = new WeakMap<AbortController, AbortSignal>();
+  private readonly dependentSignals = new WeakMap<AbortController, Set<WeakRef<AbortSignal>>>();
   private readonly skillBindings = new Map<string, SkillBinding>();
   private queue: Promise<unknown> = Promise.resolve();
   private closed = false;
@@ -250,14 +251,17 @@ export class ExtensionManager {
       const available = Boolean(!this.closed && isInstalled(entry) && entry?.enabled && runtime?.state === "connected" && !runtime.controller?.signal.aborted && enabled && compatible && raw.channels.includes(channel) && raw.requiredCapabilities.length === 0);
       let controller = this.skillControllers.get(raw.id);
       if (!controller || controller.signal.aborted) {
-        if (controller) this.retainedSignals.delete(controller);
+        if (controller) this.abortControllerAndLatch(controller);
         controller = new AbortController();
         this.retainedSignals.set(controller, controller.signal);
         this.skillControllers.set(raw.id, controller);
       }
       const identity = JSON.stringify(raw), capturedController = controller;
       const status = !binding ? "untrusted" : !compatible ? "incompatible" : !enabled ? "disabled" : available ? "available" : "unavailable";
-      result.push({ declaration, enabled, available, status, ...(compatible ? { load: binding!.load } : {}), signal: runtime?.controller ? AbortSignal.any([runtime.controller.signal, controller.signal]) : controller.signal,
+      const skillSignal = runtime?.controller
+        ? this.registerDependentSignal([runtime.controller, controller], AbortSignal.any([runtime.controller.signal, controller.signal]))
+        : controller.signal;
+      result.push({ declaration, enabled, available, status, ...(compatible ? { load: binding!.load } : {}), signal: skillSignal,
         isAvailable: () => {
           const current = this.readInstalled()[owner], latest = this.packages.get(owner)?.manifest.skills?.find(skill => skill.id === declaration.id);
           const unique = [...this.packages.values()].flatMap(item => item.manifest.skills ?? []).filter(skill => skill?.id === declaration.id).length === 1;
@@ -559,6 +563,37 @@ export class ExtensionManager {
       return { failed: scrubSecrets(rawMessage.slice(0, 500), secrets) };
     }
   }
+  private registerDependentSignal(controllers: readonly AbortController[], composite: AbortSignal): AbortSignal {
+    const ref = new WeakRef(composite);
+    for (const ctrl of controllers) {
+      this.retainedSignals.set(ctrl, ctrl.signal);
+      let set = this.dependentSignals.get(ctrl);
+      if (!set) {
+        set = new Set();
+        this.dependentSignals.set(ctrl, set);
+      } else if (set.size >= 32) {
+        for (const existing of set) {
+          if (!existing.deref()) set.delete(existing);
+        }
+      }
+      set.add(ref);
+    }
+    return composite;
+  }
+  private abortControllerAndLatch(ctrl: AbortController | undefined): void {
+    if (!ctrl) return;
+    ctrl.abort();
+    const deps = this.dependentSignals.get(ctrl);
+    if (deps) {
+      for (const ref of deps) {
+        const sig = ref.deref();
+        if (sig) void sig.aborted;
+      }
+      deps.clear();
+      this.dependentSignals.delete(ctrl);
+    }
+    this.retainedSignals.delete(ctrl);
+  }
   toolSignal(name: string): AbortSignal | undefined {
     const item = this.ownerOfTool(name);
     const tool = item && this.packageTools(item).find((candidate) => candidate.name === name);
@@ -568,13 +603,15 @@ export class ExtensionManager {
     const key = `${item.manifest.id}:${name}`;
     let controller = this.toolControllers.get(key);
     if (!controller || controller.signal.aborted) {
-      if (controller) this.retainedSignals.delete(controller);
+      if (controller) this.abortControllerAndLatch(controller);
       controller = new AbortController();
       this.retainedSignals.set(controller, controller.signal);
       this.toolControllers.set(key, controller);
     }
-    this.retainedSignals.set(runtime.controller, runtime.controller.signal);
-    return AbortSignal.any([runtime.controller.signal, controller.signal]);
+    return this.registerDependentSignal(
+      [runtime.controller, controller],
+      AbortSignal.any([runtime.controller.signal, controller.signal]),
+    );
   }
   channelSignal(id: string): AbortSignal | undefined {
     const item = this.packages.get(id);
@@ -584,13 +621,15 @@ export class ExtensionManager {
     if (this.closed || runtime?.state !== "connected" || !runtime.controller || runtime.controller.signal.aborted) return undefined;
     let controller = this.channelControllers.get(id);
     if (!controller || controller.signal.aborted) {
-      if (controller) this.retainedSignals.delete(controller);
+      if (controller) this.abortControllerAndLatch(controller);
       controller = new AbortController();
       this.retainedSignals.set(controller, controller.signal);
       this.channelControllers.set(id, controller);
     }
-    this.retainedSignals.set(runtime.controller, runtime.controller.signal);
-    return AbortSignal.any([runtime.controller.signal, controller.signal]);
+    return this.registerDependentSignal(
+      [runtime.controller, controller],
+      AbortSignal.any([runtime.controller.signal, controller.signal]),
+    );
   }
   async executeTool(name: string, input: Readonly<ToolInput>, signal: AbortSignal): Promise<ToolResult> {
     const item = this.ownerOfTool(name);
@@ -633,7 +672,7 @@ export class ExtensionManager {
     if (!isInstalled(entry)) throw new ExtensionError("NOT_INSTALLED", 404);
     if (!this.packageTools(item).some((tool) => tool.name === name)) throw new ExtensionError("TOOL_NOT_FOUND", 404);
     entry!.tools = { ...entry!.tools, [name]: enabled }; this.writeInstalled(state);
-    if (!enabled) { const key = `${id}:${name}`; const ctrl = this.toolControllers.get(key); if (ctrl) { ctrl.abort(); this.retainedSignals.delete(ctrl); this.toolControllers.delete(key); } }
+    if (!enabled) { const key = `${id}:${name}`; const ctrl = this.toolControllers.get(key); if (ctrl) { this.abortControllerAndLatch(ctrl); this.toolControllers.delete(key); } }
     this.lifecycleStateListener?.(id, "reconfigured");
   }); }
   setSkillEnabled(id: string, skillId: string, enabled: boolean): Promise<void> { return this.operation(id, "Skill 设置", () => {
@@ -641,7 +680,7 @@ export class ExtensionManager {
     if (!isInstalled(entry)) throw new ExtensionError("NOT_INSTALLED", 404);
     if (!item.manifest.skills?.some(skill => validSkill(id, skill) && skill.id === skillId)) throw new ExtensionError("SKILL_NOT_FOUND", 404);
     entry!.skills = { ...entry!.skills, [skillId]: enabled }; this.writeInstalled(state);
-    if (!enabled) { const ctrl = this.skillControllers.get(skillId); if (ctrl) { ctrl.abort(); this.retainedSignals.delete(ctrl); this.skillControllers.delete(skillId); } }
+    if (!enabled) { const ctrl = this.skillControllers.get(skillId); if (ctrl) { this.abortControllerAndLatch(ctrl); this.skillControllers.delete(skillId); } }
     this.lifecycleStateListener?.(id, "reconfigured");
   }); }
   private exclusive<T>(action: () => T | Promise<T>): Promise<T> {
@@ -796,8 +835,7 @@ export class ExtensionManager {
       runtime.instance.start();
     } catch {
       this.logs.write("ERROR", "extensions", "扩展启动异常。", { code: id });
-      controller.abort();
-      this.retainedSignals.delete(controller);
+      this.abortControllerAndLatch(controller);
       this.releaseSubControllers(id);
       runtime.controller = undefined;
       runtime.instance = undefined;
@@ -808,8 +846,7 @@ export class ExtensionManager {
   private releaseSubControllers(id: string): void {
     const chCtrl = this.channelControllers.get(id);
     if (chCtrl) {
-      chCtrl.abort();
-      this.retainedSignals.delete(chCtrl);
+      this.abortControllerAndLatch(chCtrl);
       this.channelControllers.delete(id);
     }
     const item = this.packages.get(id);
@@ -818,16 +855,14 @@ export class ExtensionManager {
         const key = `${id}:${tool.name}`;
         const tCtrl = this.toolControllers.get(key);
         if (tCtrl) {
-          tCtrl.abort();
-          this.retainedSignals.delete(tCtrl);
+          this.abortControllerAndLatch(tCtrl);
           this.toolControllers.delete(key);
         }
       }
       for (const skill of item.manifest.skills ?? []) {
         const sCtrl = this.skillControllers.get(skill.id);
         if (sCtrl) {
-          sCtrl.abort();
-          this.retainedSignals.delete(sCtrl);
+          this.abortControllerAndLatch(sCtrl);
           this.skillControllers.delete(skill.id);
         }
       }
@@ -835,8 +870,7 @@ export class ExtensionManager {
     const prefix = `${id}:`;
     for (const [key, tCtrl] of this.toolControllers.entries()) {
       if (key.startsWith(prefix)) {
-        tCtrl.abort();
-        this.retainedSignals.delete(tCtrl);
+        this.abortControllerAndLatch(tCtrl);
         this.toolControllers.delete(key);
       }
     }
@@ -848,8 +882,7 @@ export class ExtensionManager {
       return;
     }
     if (runtime.controller) {
-      runtime.controller.abort();
-      this.retainedSignals.delete(runtime.controller);
+      this.abortControllerAndLatch(runtime.controller);
     }
     this.releaseSubControllers(id);
     const instance = runtime.instance;
@@ -863,9 +896,9 @@ export class ExtensionManager {
   async shutdown(): Promise<void> {
     this.closed = true;
     await Promise.all([...this.runtimes.keys()].map((id) => this.stop(id)));
-    for (const ctrl of this.channelControllers.values()) { ctrl.abort(); this.retainedSignals.delete(ctrl); }
-    for (const ctrl of this.toolControllers.values()) { ctrl.abort(); this.retainedSignals.delete(ctrl); }
-    for (const ctrl of this.skillControllers.values()) { ctrl.abort(); this.retainedSignals.delete(ctrl); }
+    for (const ctrl of this.channelControllers.values()) { this.abortControllerAndLatch(ctrl); }
+    for (const ctrl of this.toolControllers.values()) { this.abortControllerAndLatch(ctrl); }
+    for (const ctrl of this.skillControllers.values()) { this.abortControllerAndLatch(ctrl); }
     this.channelControllers.clear();
     this.toolControllers.clear();
     this.skillControllers.clear();

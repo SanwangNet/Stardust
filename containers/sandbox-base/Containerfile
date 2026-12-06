@@ -1,0 +1,70 @@
+# syntax=docker/dockerfile:1
+# Official Stardust Sandbox S1 Base OCI Image
+# Traceable upstream base: Official Debian 13 ("trixie") slim image
+ARG BASE_IMAGE=docker.io/library/debian:trixie-slim
+FROM ${BASE_IMAGE}
+
+LABEL org.opencontainers.image.title="Stardust Sandbox Base (Debian 13 Slim)" \
+      org.opencontainers.image.description="Minimal persistent Linux development environment for Stardust Sandbox Runtime S1" \
+      org.opencontainers.image.vendor="Stardust" \
+      io.stardust.sandbox.image_contract="s1.v1"
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8 \
+    HOME=/home/agent \
+    USER=agent \
+    PATH=/home/agent/.local/bin:/usr/local/bin:/usr/bin:/bin
+
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+      bash \
+      ca-certificates \
+      coreutils \
+      curl \
+      findutils \
+      gawk \
+      git \
+      grep \
+      gzip \
+      nodejs \
+      npm \
+      openssh-client \
+      procps \
+      psmisc \
+      python3 \
+      python3-pip \
+      python3-venv \
+      sed \
+      tar \
+      tini \
+      unzip \
+      wget \
+      xz-utils \
+      zip; \
+    # Enforce absence of forbidden init systems, daemons, heavy toolchains, and nested container runtimes
+    for forbidden in systemctl sshd cron rsyslogd dbus-daemon gcc g++ clang rustc ffmpeg chromium podman docker; do \
+      if command -v "$forbidden" >/dev/null 2>&1; then \
+        echo "Forbidden binary present in minimal sandbox base image: $forbidden" >&2; \
+        exit 1; \
+      fi; \
+    done; \
+    apt-get clean; \
+    rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*.deb /tmp/* /var/tmp/*
+
+# Create unprivileged default execution user `agent` (1000:1000) and standard Stardust directory layout
+RUN set -eux; \
+    groupadd --gid 1000 agent; \
+    useradd --uid 1000 --gid 1000 --create-home --home-dir /home/agent --shell /bin/bash agent; \
+    install -d -o agent -g agent -m 0755 /home/agent /home/agent/.local/bin /output; \
+    install -d -o root -g root -m 0555 /mnt; \
+    install -d -o root -g root -m 0755 /opt; \
+    chmod 1777 /tmp /var/tmp
+
+COPY --chmod=0755 stardust-sandbox-hold /usr/local/bin/stardust-sandbox-hold
+
+USER 1000:1000
+WORKDIR /home/agent
+
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/stardust-sandbox-hold"]

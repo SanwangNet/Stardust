@@ -4687,3 +4687,40 @@ dialog .inline-notice-content {
     display: none;
   }
 }
+
+.sandbox-runtime-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.sandbox-diag-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.sandbox-diag-list .sd-alert-banner {
+  margin: 0;
+}
+.sandbox-report-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--sd-border-subtle);
+}
+.sandbox-scenario-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.sandbox-scenario-row {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--sd-border-subtle);
+}
+.sandbox-scenario-row:last-child {
+  border-bottom: none;
+}

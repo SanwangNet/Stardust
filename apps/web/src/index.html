@@ -745,6 +745,19 @@
                 <div id="storage-perm-body" class="storage-perm-container"></div>
               </section>
 
+              <section class="context-section storage-sandbox-runtime-section" aria-labelledby="sandbox-runtime-heading">
+                <div class="context-section-heading">
+                  <div class="context-section-copy">
+                    <h2 id="sandbox-runtime-heading">沙盒运行时状态（S1 技术诊断）</h2>
+                    <p>只读查看当前宿主机 Rootless Podman 运行时能力检测与实机验证报告；S1 阶段尚未向模型或群员开放沙盒执行。</p>
+                  </div>
+                  <div class="storage-toolbar-actions">
+                    <button id="sandbox-runtime-probe-btn" type="button" class="setup-secondary sd-btn-compact">检测运行时能力</button>
+                  </div>
+                </div>
+                <div id="sandbox-runtime-panel" class="sandbox-runtime-panel"></div>
+              </section>
+
               <dialog id="storage-settings-dialog" class="context-dialog sd-dialog-md" aria-labelledby="storage-settings-title">
                 <header class="context-dialog-head">
                   <div>

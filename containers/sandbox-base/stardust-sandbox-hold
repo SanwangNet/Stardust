@@ -1,0 +1,22 @@
+#!/bin/sh
+# Minimal foreground lifecycle process run under /usr/bin/tini (PID 1).
+# Consumes near-zero CPU/RSS while keeping the sandbox ready for `podman exec`
+# and exiting immediately on SIGTERM / SIGINT.
+set -eu
+
+child_pid=""
+cleanup() {
+  if [ -n "$child_pid" ]; then
+    kill -TERM "$child_pid" 2>/dev/null || true
+  fi
+  exit 0
+}
+
+trap cleanup TERM INT HUP
+
+while :; do
+  sleep 86400 &
+  child_pid=$!
+  wait "$child_pid" || true
+  child_pid=""
+done
