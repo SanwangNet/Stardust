@@ -38,6 +38,11 @@ export function createQQBotExtension(factory: BotFactory = defaultFactory, diagn
       { pageId: "skills", title: "Skill 管理", description: "查看此扩展提供的 Skill。", pageKind: "skills" },
     ],
     skills: [],
+    storage: [
+      { directory: "memes", operations: ["list", "read", "write"], description: "表情包媒体素材读取与保存" },
+      { directory: "attachments", operations: ["list", "read", "write"], description: "私聊与群聊附件保存与读取" },
+      { directory: "resources", operations: ["list", "read"], description: "长期共享资源读取" },
+    ],
   },
   tools: [qqSendMessageTool],
   create(config, host) {

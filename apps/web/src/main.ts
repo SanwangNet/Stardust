@@ -6,6 +6,7 @@ import { initializePeopleUI } from "./people-ui.js";
 import { initializeContextLibraryUI } from "./context-library-ui.js";
 import { initializeMemoryUI } from "./memory-ui.js";
 import { initializeLifecycleUI } from "./lifecycle-ui.js";
+import { createStarcoreStoragePermissionsPanel, initializeStorageUI } from "./storage-ui.js";
 import { initializeFlowBoard } from "./flow-board.js";
 import { categoryForNavigation, deferredNavigationOrigin, usesRootPageTransition, waitsForExtensionRoutes } from "./navigation-transition.js";
 import { createNavigationDiagnostics } from "./navigation-diagnostics.js";
@@ -33,6 +34,7 @@ const refreshButton = getElement<HTMLButtonElement>("refresh-button");
 const contextHeaderActions = document.getElementById("context-header-actions");
 const memoryHeaderActions = document.getElementById("memory-header-actions");
 const lifecycleHeaderActions = document.getElementById("lifecycle-header-actions");
+const storageHeaderActions = document.getElementById("storage-header-actions");
 const statusLabel = getElement<HTMLElement>("connection-label");
 const statusDot = getElement<HTMLElement>("connection-dot");
 const serverVersion = getElement<HTMLElement>("server-version");
@@ -62,6 +64,7 @@ const menu: MenuCategory[] = [
       { label: "全局上下文", path: "/model/context" },
       { label: "记忆", path: "/model/memory" },
       { label: "生命周期", path: "/model/lifecycle" },
+      { label: "存储", path: "/model/storage" },
       { label: "日志", path: "/model/logs" },
     ],
   },
@@ -83,6 +86,7 @@ const pageDescriptions: Record<string, string> = {
   "/model/context": "查看各渠道的短期活跃记录与长期上下文状态。",
   "/model/memory": "查看星尘从经历中沉淀的长期认知、人物印象与定期反思任务。",
   "/model/lifecycle": "查看与管理各星核注册的持久化定时任务、主 Agent 唤起状态与执行诊断。",
+  "/model/storage": "管理持久资源目录、文件系统与配额占用、星核访问权限及未来沙盒只读挂载计划。",
   "/model/service/config": "连接模型，调整请求方式与访问凭证。",
   "/model/service/test": "确认当前模型配置可以正常响应。",
   "/model/logs": "观察服务、模型与扩展的实时运行记录。",
@@ -217,7 +221,7 @@ function animateRootPage(snapshot: HTMLElement, direction: number): void {
 function spaceLevels(path: string): string[] {
   const modelServicePath = "/model/service";
   const extensions = { path: "/extensions/installed", label: "星核中心", icon: "⊞" };
-  if (path === modelServicePath || path === "/model/chat" || path === "/model/people" || path === "/model/flow" || path === "/model/context" || path === "/model/memory" || path === "/model/logs") return [path];
+  if (path === modelServicePath || path === "/model/chat" || path === "/model/people" || path === "/model/flow" || path === "/model/context" || path === "/model/memory" || path === "/model/lifecycle" || path === "/model/storage" || path === "/model/logs") return [path];
   if (path === "/model/service/config" || path === "/model/service/test") {
     return [modelServicePath, path];
   }
@@ -948,6 +952,7 @@ function renderNavigation(origin: "click" | "history" | "programmatic" | "initia
   if (contextHeaderActions) contextHeaderActions.hidden = path !== "/model/context";
   if (memoryHeaderActions) memoryHeaderActions.hidden = path !== "/model/memory";
   if (lifecycleHeaderActions) lifecycleHeaderActions.hidden = path !== "/model/lifecycle";
+  if (storageHeaderActions) storageHeaderActions.hidden = path !== "/model/storage";
   primaryLinks.forEach((link, item) => {
     const targetPath = lastVisited.get(item.label) ?? pages(item)[0]!.path;
     link.href = `#${targetPath}`;
@@ -1576,6 +1581,7 @@ initializePeopleUI();
 initializeContextLibraryUI();
 initializeMemoryUI();
 initializeLifecycleUI();
+initializeStorageUI();
 initializeFlowBoard();
 
 type ExtensionFieldView = { key: string; label: string; sensitive: boolean; required: boolean; configured: boolean; value?: string };
@@ -1989,6 +1995,7 @@ function extensionIcon(kind: string): SVGSVGElement {
     tools: ["M4 8h6V5h4v3h6v8h-6v3h-4v-3H4z", "M9 12h6"],
     skills: ["M4 5h7v6H4zM13 5h7v6h-7zM4 13h7v6H4z", "M16.5 14v4M14.5 16h4"],
     "context-scopes": ["M4 6h16v5H4zM4 13h10v5H4z", "M17 13.5v4M15 15.5h4"],
+    storage: ["M4 5.5h16v5.5H4zM4 13h16v5.5H4z", "M7.5 8.2h.01M7.5 15.7h.01M11 8.2h6M11 15.7h6"],
     "web-prompt": ["M5 4h14v16H5z", "M8 9h8M8 13h8M8 17h5"],
   };
   const icon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
@@ -2815,6 +2822,7 @@ function contextScopesPage(item: ExtensionView): HTMLElement {
 const extensionPageFactories: Record<string, (item: ExtensionView, ui: ExtensionUI) => HTMLElement> = {
   config: configPage,
   "context-scopes": (item) => contextScopesPage(item),
+  storage: (item) => createStarcoreStoragePermissionsPanel(item.id, item.name),
   "qq-capabilities": (item) => buildQQCapabilityTests(item.id),
   tools: toolsPage,
   skills: (item) => skillsPage(item),
@@ -2826,6 +2834,7 @@ function subsystemCategoryLabel(pageKind: string): string {
   const map: Record<string, string> = {
     config: "CREDENTIALS & STATE",
     "context-scopes": "CONTEXT SCOPES",
+    storage: "STORAGE & SANDBOX",
     "qq-capabilities": "PROTOCOL DIAGNOSTICS",
     tools: "TOOL CAPABILITIES",
     skills: "SKILL MODULES",
@@ -2844,6 +2853,7 @@ function subsystemLiveSummary(item: ExtensionView, pageKind: string): string {
   if (pageKind === "context-scopes") {
     return item.id === "qq-bot" ? "群聊独立域 · 策略继承" : "上下文域策略";
   }
+  if (pageKind === "storage") return "目录权限 · 挂载计划";
   if (pageKind === "qq-capabilities") return item.state === "connected" ? "网关在线 · 12 项测试" : "需连接网关 · 12 项测试";
   if (pageKind === "tools") {
     const enabledCount = item.tools.filter((t) => t.enabled).length;
@@ -2931,10 +2941,22 @@ function registerExtensionPages(item: ExtensionView): void {
   const subsystemMeta = document.createElement("span"); subsystemMeta.className = "starcore-group-meta"; subsystemMeta.textContent = "SUBSYSTEM PANELS · 选择模块展开下级工作面";
   subsystemHeader.append(subsystemTitleWrap, subsystemMeta);
 
+  const effectiveManagementPages = item.managementPages.some((p) => p.pageKind === "storage")
+    ? item.managementPages
+    : [
+        ...item.managementPages,
+        {
+          pageId: "storage",
+          pageKind: "storage",
+          title: "存储与沙盒授权",
+          description: "管理此星核的资源目录读写权限与未来沙盒 /mnt 只读挂载计划。",
+        },
+      ];
+
   const links = document.createElement("div");
   links.className = "extension-page-links";
   const subpageStatusSpans: { pageKind: string; node: HTMLElement }[] = [];
-  for (const page of item.managementPages) {
+  for (const page of effectiveManagementPages) {
     if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(page.pageId) || !Object.hasOwn(extensionPageFactories, page.pageKind)) continue;
     const subPath = `${rootPath}/${page.pageId}`;
     dynamicDescriptions.set(subPath, page.description);
@@ -2990,7 +3012,7 @@ function registerExtensionPages(item: ExtensionView): void {
     for (const sub of subpageStatusSpans) sub.node.textContent = subsystemLiveSummary(latest, sub.pageKind);
   });
 
-  for (const page of item.managementPages) {
+  for (const page of effectiveManagementPages) {
     if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(page.pageId) || !Object.hasOwn(extensionPageFactories, page.pageKind)) continue;
     const content = document.createElement("div"); content.className = "extension-detail-frame extension-subpage-frame";
     content.append(extensionPageFactories[page.pageKind]!(item, ui));

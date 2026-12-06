@@ -31,6 +31,10 @@ jobs:
           sudo "$(command -v node)" --experimental-sqlite --test --test-reporter=tap --test-name-pattern="real Linux files|atomic JSON" tests/lifecycle.test.mjs | tee "$RUNNER_TEMP/lifecycle-test.tap"
           grep -Eq '^ok [0-9]+ - real Linux files: failed manager preparation or exchange keeps the active manager$' "$RUNNER_TEMP/lifecycle-test.tap"
           grep -qx '# skipped 0' "$RUNNER_TEMP/lifecycle-test.tap"
+      - name: Verify Linux storage security tests actually run
+        run: |
+          node --experimental-sqlite --test --test-reporter=tap tests/storage-v1.test.mjs | tee "$RUNNER_TEMP/storage-v1-test.tap"
+          grep -qx '# skipped 0' "$RUNNER_TEMP/storage-v1-test.tap"
       - name: Package production files
         run: |
           stage="$RUNNER_TEMP/stardust-package"

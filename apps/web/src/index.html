@@ -43,6 +43,10 @@
               <div id="lifecycle-header-actions" class="context-header-actions" hidden>
                 <button id="lifecycle-refresh" class="setup-primary context-header-btn" type="button">刷新</button>
               </div>
+              <div id="storage-header-actions" class="context-header-actions" hidden>
+                <button class="setup-secondary context-header-btn" type="button" data-storage-open="storage-settings-dialog">存储设置</button>
+                <button id="storage-refresh" class="setup-primary context-header-btn" type="button">刷新</button>
+              </div>
             </div>
           </div>
 
@@ -617,6 +621,204 @@
                 <p class="context-dialog-feedback" role="status"></p>
                 <div class="context-dialog-body">
                   <div id="lifecycle-diagnostics-content"></div>
+                </div>
+              </dialog>
+            </div>
+          </section>
+
+          <section class="nav-page content-section context-page storage-page" data-page="/model/storage" aria-label="存储" hidden>
+            <div class="global-context-panel" id="storage-content">
+              <p id="storage-feedback" class="context-feedback" role="status" aria-live="polite"></p>
+
+              <section id="storage-service-banner" class="context-service-banner" data-tone="warn" aria-label="存储状态提示" hidden>
+                <div class="context-banner-lead">
+                  <svg class="context-banner-icon" viewBox="0 0 24 24" aria-hidden="true">
+                    <path d="M12 3.5L21 19.5H3L12 3.5Z"/>
+                    <path d="M12 9.5v4.5"/>
+                    <path d="M12 16.8h.01"/>
+                  </svg>
+                  <div class="context-banner-main">
+                    <strong id="storage-banner-title" class="context-banner-title"></strong>
+                    <p id="storage-banner-desc" class="context-banner-desc" role="status"></p>
+                  </div>
+                </div>
+              </section>
+
+              <div id="storage-overview-metrics" class="context-overview" aria-label="存储容量核心统计"></div>
+
+              <div class="sd-runtime-grid" aria-label="存储配额与所在文件系统容量">
+                <section class="sd-runtime-module" aria-labelledby="storage-quota-heading">
+                  <header class="sd-runtime-head">
+                    <h2 id="storage-quota-heading">Storage 配额</h2>
+                    <span id="storage-quota-badge" class="sd-tag" data-tone="neutral">未限制</span>
+                  </header>
+                  <div class="sd-runtime-hero">
+                    <div class="sd-runtime-metric-row">
+                      <div class="sd-runtime-number">
+                        <strong id="storage-quota-primary" class="sd-runtime-primary-num">未限制</strong>
+                        <span id="storage-quota-denom-wrap" class="sd-runtime-denom" hidden><span>/</span><span id="storage-quota-denom">20 GiB</span></span>
+                      </div>
+                      <span id="storage-quota-caption" class="sd-runtime-caption">正在读取…</span>
+                    </div>
+                    <div id="storage-quota-bar-slot"></div>
+                  </div>
+                  <div id="storage-quota-specs"></div>
+                </section>
+
+                <section class="sd-runtime-module" aria-labelledby="storage-fs-heading">
+                  <header class="sd-runtime-head">
+                    <h2 id="storage-fs-heading">所在文件系统</h2>
+                    <span id="storage-fs-badge" class="sd-tag" data-tone="neutral">检测中</span>
+                  </header>
+                  <div class="sd-runtime-hero">
+                    <div class="sd-runtime-metric-row">
+                      <div class="sd-runtime-number">
+                        <strong id="storage-fs-primary" class="sd-runtime-primary-num">—</strong>
+                        <span id="storage-fs-denom-wrap" class="sd-runtime-denom" hidden><span>/</span><span id="storage-fs-denom">—</span></span>
+                      </div>
+                      <span id="storage-fs-caption" class="sd-runtime-caption">statfs</span>
+                    </div>
+                    <div id="storage-fs-bar-slot"></div>
+                  </div>
+                  <div id="storage-fs-specs"></div>
+                </section>
+              </div>
+
+              <section class="context-section storage-browser-section" aria-labelledby="storage-browser-heading">
+                <div class="context-section-heading">
+                  <div class="context-section-copy">
+                    <h2 id="storage-browser-heading">文件管理</h2>
+                    <p>浏览并管理持久资源根目录下的文件与子目录；根级默认目录受保护不可删除。</p>
+                  </div>
+                </div>
+
+                <div class="storage-toolbar">
+                  <nav id="storage-breadcrumbs" class="storage-breadcrumbs" aria-label="存储目录路径"></nav>
+                  <div class="storage-toolbar-actions">
+                    <button id="storage-up-btn" type="button" class="setup-secondary sd-btn-compact" disabled>返回上级</button>
+                    <button id="storage-mkdir-btn" type="button" class="setup-secondary sd-btn-compact">新建目录</button>
+                    <button id="storage-upload-btn" type="button" class="setup-primary sd-btn-compact">上传文件</button>
+                    <input id="storage-file-input" type="file" multiple hidden />
+                    <button id="storage-rescan-btn" type="button" class="setup-secondary sd-btn-compact">重新扫描</button>
+                    <button id="storage-list-refresh-btn" type="button" class="setup-secondary sd-btn-compact">刷新</button>
+                  </div>
+                </div>
+
+                <div id="storage-upload-strip" class="storage-upload-strip" hidden>
+                  <div class="storage-upload-top">
+                    <strong id="storage-upload-name" class="storage-upload-name">正在上传…</strong>
+                    <div class="storage-upload-right">
+                      <span id="storage-upload-stats" class="storage-upload-stats">0 B</span>
+                      <button id="storage-upload-cancel" type="button" class="setup-secondary sd-btn-compact">取消上传</button>
+                    </div>
+                  </div>
+                  <div id="storage-upload-bar-slot"></div>
+                </div>
+
+                <div class="storage-table-wrap">
+                  <table class="storage-table" aria-label="存储目录条目列表">
+                    <thead>
+                      <tr>
+                        <th scope="col"><button type="button" class="storage-sort-btn" data-storage-sort="name" data-active="true"><span>名称</span><span class="storage-sort-indicator" aria-hidden="true">↑</span></button></th>
+                        <th scope="col"><button type="button" class="storage-sort-btn" data-storage-sort="type"><span>类型</span><span class="storage-sort-indicator" aria-hidden="true"></span></button></th>
+                        <th scope="col"><button type="button" class="storage-sort-btn" data-storage-sort="size"><span>大小</span><span class="storage-sort-indicator" aria-hidden="true"></span></button></th>
+                        <th scope="col"><button type="button" class="storage-sort-btn" data-storage-sort="mtime"><span>修改时间</span><span class="storage-sort-indicator" aria-hidden="true"></span></button></th>
+                        <th scope="col" class="storage-col-actions">操作</th>
+                      </tr>
+                    </thead>
+                    <tbody id="storage-table-body"></tbody>
+                  </table>
+                  <p id="storage-empty-state" class="sd-empty-note" hidden></p>
+                </div>
+
+                <div id="storage-pagination" class="storage-pagination" hidden></div>
+              </section>
+
+              <section class="context-section storage-permissions-section" aria-labelledby="storage-permissions-heading">
+                <div class="context-section-heading">
+                  <div class="context-section-copy">
+                    <h2 id="storage-permissions-heading">星核与沙盒目录权限</h2>
+                    <p>分别管理各星核通过 Storage Host 读写目录的授权，以及未来所属 Sandbox 的只读挂载计划（/mnt）。</p>
+                  </div>
+                </div>
+                <div id="storage-perm-tabs" class="storage-starcore-tabs" role="group" aria-label="选择星核"></div>
+                <div id="storage-perm-body" class="storage-perm-container"></div>
+              </section>
+
+              <dialog id="storage-settings-dialog" class="context-dialog sd-dialog-md" aria-labelledby="storage-settings-title">
+                <header class="context-dialog-head">
+                  <div>
+                    <h2 id="storage-settings-title">存储设置</h2>
+                    <p class="context-note">配置 Core 应用层空间配额、最小磁盘预留与单文件上限。</p>
+                  </div>
+                  <button class="setup-secondary" type="button" data-storage-close>关闭</button>
+                </header>
+                <p id="storage-settings-feedback" class="context-dialog-feedback" role="status"></p>
+                <div class="context-dialog-body">
+                  <form id="storage-settings-form" class="context-settings-form">
+                    <div class="context-form-section">
+                      <h3>空间限制</h3>
+                      <label class="model-check context-check-row">
+                        <input id="storage-setting-quota-enabled" type="checkbox" />
+                        <span>启用 Storage 配额<small>仅统计并限制 Storage 资源根目录内的普通文件，不限制 SQLite 数据库或系统日志。</small></span>
+                      </label>
+                      <div class="context-field-grid is-two">
+                        <div class="context-field">
+                          <label for="storage-setting-quota-value">最大容量</label>
+                          <div class="storage-unit-input-row">
+                            <input id="storage-setting-quota-value" type="number" min="0.01" step="any" required />
+                            <select id="storage-setting-quota-unit" aria-label="最大容量单位">
+                              <option value="GiB">GiB</option>
+                              <option value="MiB">MiB</option>
+                            </select>
+                          </div>
+                        </div>
+                        <div class="context-field">
+                          <label for="storage-setting-minfree-value">磁盘预留空间</label>
+                          <div class="storage-unit-input-row">
+                            <input id="storage-setting-minfree-value" type="number" min="0" step="any" required />
+                            <select id="storage-setting-minfree-unit" aria-label="磁盘预留空间单位">
+                              <option value="MiB">MiB</option>
+                              <option value="GiB">GiB</option>
+                            </select>
+                          </div>
+                          <span class="field-hint">即使关闭 Storage 配额，仍会保留该最小可用磁盘余量。</span>
+                        </div>
+                        <div class="context-field">
+                          <label for="storage-setting-maxfile-value">单文件最大大小</label>
+                          <div class="storage-unit-input-row">
+                            <input id="storage-setting-maxfile-value" type="number" min="0.01" step="any" required />
+                            <select id="storage-setting-maxfile-unit" aria-label="单文件大小单位">
+                              <option value="MiB">MiB</option>
+                              <option value="GiB">GiB</option>
+                            </select>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div class="context-form-section">
+                      <h3>容量估算预览</h3>
+                      <div id="storage-settings-live-preview"></div>
+                      <p id="storage-settings-quota-warn" class="storage-inline-warn" hidden></p>
+                    </div>
+
+                    <div class="context-dialog-foot">
+                      <button class="setup-secondary" type="button" data-storage-close>取消</button>
+                      <button class="setup-primary" type="submit">保存</button>
+                    </div>
+                  </form>
+                </div>
+              </dialog>
+
+              <dialog id="storage-action-dialog" class="context-dialog sd-dialog-sm" aria-labelledby="storage-action-title">
+                <header class="context-dialog-head">
+                  <h2 id="storage-action-title">操作</h2>
+                  <button class="setup-secondary" type="button" data-storage-close>关闭</button>
+                </header>
+                <p id="storage-action-feedback" class="context-dialog-feedback" role="status"></p>
+                <div class="context-dialog-body">
+                  <div id="storage-action-body"></div>
                 </div>
               </dialog>
             </div>

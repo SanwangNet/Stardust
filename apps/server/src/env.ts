@@ -25,7 +25,9 @@ function storageRootAtStartup(): string {
 export const storageRoot = storageRootAtStartup();
 /** Compatibility name used by storage-backed services; not the application root. */
 export const projectConfigRoot = storageRoot;
-export const runtimePaths = Object.freeze({ applicationRoot, storageRoot, configPath:join(storageRoot,"config.toml"), rootEnvPath:join(storageRoot,".env"), extensionEnvRoot:join(storageRoot,"env"), dataRoot:join(storageRoot,"data"), conversationDatabasePath:join(storageRoot,"data","conversations.sqlite") });
+/** Persistent user and starcore resource filesystem root; isolated from internal runtime files in storageRoot. */
+export const resourceStorageRoot = join(storageRoot, "storage");
+export const runtimePaths = Object.freeze({ applicationRoot, storageRoot, resourceStorageRoot, configPath:join(storageRoot,"config.toml"), rootEnvPath:join(storageRoot,".env"), extensionEnvRoot:join(storageRoot,"env"), dataRoot:join(storageRoot,"data"), conversationDatabasePath:join(storageRoot,"data","conversations.sqlite") });
 
 function isMissing(error: unknown): boolean {
   return typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT";

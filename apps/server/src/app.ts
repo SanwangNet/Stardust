@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { join } from "node:path";
 import { AlreadyInitializedError, ConfigValidationError, validateConfigUpdate, type ConfigUpdate } from "./config.js";
-import { loadCoreEnv } from "./env.js";
+import { applicationRoot, loadCoreEnv, runtimePaths } from "./env.js";
 import { setupService, type SetupService } from "./setup.js";
 import { ModelError, modelService, type ModelService } from "./model.js";
 import { ExtensionError, ExtensionManager } from "./extension-manager.js";
@@ -39,7 +39,8 @@ import { FlowPublication, resolvePublishedGraphs } from "./flow-publication.js";
 import { webContextDeclaration } from "./starcore-flow.js";
 import { builtInSkillFlow, runSkillFlow, SkillFlowError } from "./skill-flow.js";
 import { buildFlowOverview } from "./flow-overview.js";
-import { applicationRoot } from "./env.js";
+import { createStorageDownloadTicketStore, handleStorageApi } from "./storage-api.js";
+import { StorageService } from "./storage-service.js";
 
 // Resolve once when this process starts: changing current cannot change its identity.
 export function readRunningCommit(root: string = applicationRoot): string {
@@ -85,6 +86,7 @@ export interface AppOptions {
   qqToolCalling?: { enabled: boolean; policy: QQToolPolicy; maxActive?: number };
   lifecycleClock?: () => number;
   onLifecycleReady?: (coordinator: LifecycleCoordinator) => void;
+  storageService?: StorageService;
 }
 
 const defaultStaticDir = fileURLToPath(new URL("../../web/dist/", import.meta.url));
@@ -95,11 +97,17 @@ const securityHeaders = {
   "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
 };
 
-function sendJson(response: ServerResponse, statusCode: number, body: unknown): void {
+function sendJson(
+  response: ServerResponse,
+  statusCode: number,
+  body: unknown,
+  extraHeaders?: Readonly<Record<string, string>>,
+): void {
   response.writeHead(statusCode, {
     ...securityHeaders,
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
+    ...(extraHeaders ?? {}),
   });
   response.end(JSON.stringify(body));
 }
@@ -181,6 +189,7 @@ const staticFiles: Readonly<Record<string, { filename: string; contentType: stri
   "/ui-primitives.js": { filename: "ui-primitives.js", contentType: "text/javascript; charset=utf-8" },
   "/memory-ui.js": { filename: "memory-ui.js", contentType: "text/javascript; charset=utf-8" },
   "/lifecycle-ui.js": { filename: "lifecycle-ui.js", contentType: "text/javascript; charset=utf-8" },
+  "/storage-ui.js": { filename: "storage-ui.js", contentType: "text/javascript; charset=utf-8" },
   "/flow-board.js": { filename: "flow-board.js", contentType: "text/javascript; charset=utf-8" },
   "/flow-project-board.js": { filename: "flow-project-board.js", contentType: "text/javascript; charset=utf-8" },
   "/flow-project.js": { filename: "flow-project.js", contentType: "text/javascript; charset=utf-8" },
@@ -275,6 +284,30 @@ export function createStardustServer(options: AppOptions = {}): Server {
   const scopedHistory = new ScopedHistorySearch();
   const controlToken = randomBytes(32).toString("base64url");
   const peoplePreviewKey = randomBytes(32);
+  const storageDownloadTickets = createStorageDownloadTicketStore();
+  const storageDurableRoot =
+    typeof (extensions as { storageDataRoot?: unknown }).storageDataRoot === "string"
+      ? (extensions as { storageDataRoot: string }).storageDataRoot
+      : runtimePaths.storageRoot;
+  const storage =
+    options.storageService ??
+    new StorageService({
+      durableRuntimeRoot: storageDurableRoot,
+      logs,
+    });
+  storage.bindExtensionRuntime({
+    isStarcoreActive: (starcoreId) =>
+      typeof (extensions as { isStarcoreStorageActive?: unknown }).isStarcoreStorageActive === "function"
+        ? extensions.isStarcoreStorageActive(starcoreId)
+        : false,
+    listStarcores: () =>
+      typeof (extensions as { starcoreStorageDescriptors?: unknown }).starcoreStorageDescriptors === "function"
+        ? extensions.starcoreStorageDescriptors()
+        : [],
+  });
+  if (typeof (extensions as { setStorageHost?: unknown }).setStorageHost === "function") {
+    extensions.setStorageHost((starcoreId, getSignal) => storage.createStarcoreHost(starcoreId, getSignal));
+  }
   if (typeof extensions.setChannelObserver === "function") extensions.setChannelObserver((observation, signal) => peopleObserver.submit(observation, signal));
   if (typeof (extensions as { setLifecycleStateListener?: unknown }).setLifecycleStateListener === "function") {
     extensions.setLifecycleStateListener((starcoreId, event) => {
@@ -623,6 +656,31 @@ export function createStardustServer(options: AppOptions = {}): Server {
         sendJson(response, 200, { entries });
       }
       catch { sendJson(response, 500, { error: "FLOW_CATALOG_UNAVAILABLE" }); }
+      return;
+    }
+
+    if (pathname === "/api/v1/storage" || pathname.startsWith("/api/v1/storage/")) {
+      response.setHeader("Cache-Control", "no-store");
+      if (!setup.getInitializationState().initialized) {
+        sendJson(response, 403, { error: "SETUP_REQUIRED", message: "请先完成初始化。" });
+        return;
+      }
+      const isRead = request.method === "GET";
+      if (!trusted(!isRead) || !isSameOrigin(request) || (!isRead && !request.headers.origin)) {
+        sendJson(response, 403, { error: "INVALID_ORIGIN", message: "请求来源未通过校验。" });
+        return;
+      }
+      await handleStorageApi({
+        request,
+        response,
+        pathname,
+        storage,
+        tickets: storageDownloadTickets,
+        controlAuthorized,
+        readJsonBody: (limit) => readSetupBody(request, limit),
+        sendJson: (statusCode, body, extra) => sendJson(response, statusCode, body, extra),
+        securityHeaders,
+      });
       return;
     }
 

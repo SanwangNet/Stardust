@@ -14,6 +14,14 @@ import type {
   LifecycleTaskUpdate,
   LifecycleTaskView,
 } from "./lifecycle-store.js";
+import type {
+  StarcoreStorageHost,
+  StarcoreStorageWriteOptions,
+  StorageEntryInfo,
+  StorageListResult,
+  StorageOperation,
+  StoragePermissionDeclaration,
+} from "./storage-service.js";
 
 export type {
   LifecycleDefinition,
@@ -25,6 +33,12 @@ export type {
   LifecycleTaskStatus,
   LifecycleTaskUpdate,
   LifecycleTaskView,
+  StarcoreStorageHost,
+  StarcoreStorageWriteOptions,
+  StorageEntryInfo,
+  StorageListResult,
+  StorageOperation,
+  StoragePermissionDeclaration,
 };
 
 export interface ChannelMessage {
@@ -93,12 +107,13 @@ export interface ChannelContextDefinition extends ContextPolicyDefaults {
   /** Scope partitioning strategy owned by this starcore. Omit or "channel" means default channel scope unless dynamic scopes are requested. */
   scopeStrategy?: "channel" | "instance" | "conversation";
 }
-export interface ExtensionManifest { id: string; name: string; version: string; description: string; type: "channel" | "tool"; fields: ExtensionField[]; builtin?: boolean; managementPages?: ManagementPage[]; skills?: SkillDeclaration[]; context?: ChannelContextDefinition; lifecycles?: LifecycleDefinition[] }
+export interface ExtensionManifest { id: string; name: string; version: string; description: string; type: "channel" | "tool"; fields: ExtensionField[]; builtin?: boolean; managementPages?: ManagementPage[]; skills?: SkillDeclaration[]; context?: ChannelContextDefinition; lifecycles?: LifecycleDefinition[]; storage?: StoragePermissionDeclaration[] }
 export interface ChannelHost {
   message(message: ChannelMessage, signal: AbortSignal, deliver?: ChannelDeliver): Promise<ChannelResponse>;
   observeMessage?(message: ChannelMessage, signal: AbortSignal): Promise<void>;
   ensureContextScope?(request: ContextScopeRequest, signal?: AbortSignal): Promise<ContextScopeHandle>;
   lifecycle?: LifecycleHost;
+  storage?: StarcoreStorageHost;
   observe?(observation: ChannelObservation, signal: AbortSignal): void;
   qqInputFlow?(request: QQInputRequest): Promise<"allow" | "skip">;
   status(state: ExtensionStatus, error?: string): void;

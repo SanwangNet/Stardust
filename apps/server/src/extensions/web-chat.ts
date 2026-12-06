@@ -15,6 +15,10 @@ export const webChatExtension: ExtensionPackage = {
       { pageId: "config", pageKind: "config", title: "渠道状态", description: "启用或停用 Web 对话。" },
     ],
     skills: [],
+    storage: [
+      { directory: "attachments", operations: ["list", "read", "write"], description: "读取与保存对话附件" },
+      { directory: "resources", operations: ["list", "read"], description: "读取用户共享资源" },
+    ],
   },
   create(_config, host) { return { start() { host.status("connected"); }, stop() { host.status("disconnected"); } }; },
 };

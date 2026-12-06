@@ -284,3 +284,46 @@ test('real Linux files: update backs up shared, switches versions, and restores 
   const after=JSON.parse(await readFile(join(root,'management','status.json'),'utf8'));
   assert.equal(after.backups.some(x=>x.kind==='safety'),true);
 });
+
+test('real Linux files: update and manual backup fail with ARCHIVE_LIMIT without creating unrestorable backups',{skip:process.platform!=='linux'||process.getuid()!==0},async t=>{
+  const root=await temp(t);
+  for(const path of ['releases','backups','shared','management','management/private','management/inbox'])await mkdir(join(root,path),{mode:0o700});
+  await writeFile(join(root,'shared','.env'),'original');
+  await mkdir(join(root,'releases',a),{mode:0o755});
+  await writeFile(join(root,'releases',a,'version.json'),JSON.stringify(release(a,1,2)));
+  await mkdir(join(root,'releases',b),{mode:0o755});
+  await writeFile(join(root,'releases',b,'version.json'),JSON.stringify(release(b,2,2)));
+  await symlink('releases/'+a,join(root,'current'));
+  let active=true;
+  const control=async(command)=>{
+    if(command==='stop'){active=false;return {stdout:''};}
+    if(command==='start'){active=true;return {stdout:''};}
+    return {stdout:[`WorkingDirectory=${root}/current`,`Environment=STARDUST_STORAGE_ROOT=${root}/shared`,'User=stardust','Group=stardust','KillMode=control-group','Delegate=no','ActiveState=inactive','MainPID=0'].join('\n')};
+  };
+  const manager=await lifecycle({
+    root,
+    managerCode:null,
+    config:{uid:0,gid:0,enabled:true,retainVersions:3,retainAutomaticBackups:3},
+    remote:{latest:async()=>release(b,2,2),download:async()=>{}},
+    control,
+    extract:async(op)=>{
+      if(op==='backup'){
+        const err=new Error('Command failed');
+        err.stderr='ValueError ARCHIVE_LIMIT\n';
+        throw err;
+      }
+    },
+    verifyHealth:async()=>{},
+  });
+  const updateJob=await manager.run({id,operation:'update',target:b});
+  assert.equal(updateJob.result,'failed');
+  assert.equal(updateJob.reason,'ARCHIVE_LIMIT');
+  assert.equal(active,true);
+  assert.equal(await readlink(join(root,'current')),'releases/'+a);
+  const backupJob=await manager.run({id,operation:'backup'});
+  assert.equal(backupJob.result,'failed');
+  assert.equal(backupJob.reason,'ARCHIVE_LIMIT');
+  assert.equal(active,true);
+  const status=JSON.parse(await readFile(join(root,'management','status.json'),'utf8'));
+  assert.equal(status.backups.length,0);
+});

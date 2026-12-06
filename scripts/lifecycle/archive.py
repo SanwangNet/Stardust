@@ -7,6 +7,7 @@ from pathlib import Path
 
 LIMIT = 8 * 1024**3
 COUNT = 250_000
+COMPRESSED_LIMIT = 2 * 1024**3
 PACKAGE = {"apps", "node_modules", "lifecycle", "package.json", "version.json"}
 UNSAFE = {".git", ".env", "shared", "backups", "config.toml"}
 
@@ -69,15 +70,65 @@ def extract(archive, destination, kind):
         root.chmod(0o755)
 
 
+class BoundedWriter:
+    def __init__(self, stream, limit):
+        self.stream = stream
+        self.limit = limit
+        self.written = 0
+        self.name = ""
+
+    def write(self, data):
+        self.written += len(data)
+        if self.written > self.limit:
+            raise ValueError("ARCHIVE_LIMIT")
+        return self.stream.write(data)
+
+    def tell(self):
+        return self.stream.tell()
+
+    def flush(self):
+        return self.stream.flush()
+
+
 def backup(archive, shared, metadata):
+    meta_stat = Path(metadata).lstat()
+    if not os.path.isfile(metadata) or os.path.islink(metadata) or meta_stat.st_size > 32768:
+        raise ValueError("ARCHIVE_LIMIT")
+    entries = 1
+    total = meta_stat.st_size
+
     def validate(item):
-        source = Path(shared).parent.joinpath(*item.name.split("/"))
+        nonlocal entries, total
+        parts = item.name.split("/")
+        if any(not p or p in {".", ".."} or "\\" in p or ":" in p
+               or any(ord(c) < 32 or ord(c) == 127 for c in p) for p in parts):
+            raise ValueError("UNSAFE_STORAGE")
+        source = Path(shared).joinpath(*parts[1:])
         if not (item.isreg() or item.isdir()) or (item.isreg() and source.lstat().st_nlink != 1):
             raise ValueError("UNSAFE_STORAGE")
+        if item.isdir():
+            item.size = 0
+        entries += 1
+        if entries > COUNT:
+            raise ValueError("ARCHIVE_LIMIT")
+        total += item.size
+        if total > LIMIT:
+            raise ValueError("ARCHIVE_LIMIT")
         return item
-    with tarfile.open(archive, "x:gz", compresslevel=3, dereference=False) as output:
-        output.add(shared, arcname="shared", filter=validate)
-        output.add(metadata, arcname="backup.json", recursive=False)
+
+    archive_path = Path(archive)
+    try:
+        with archive_path.open("xb") as raw_file:
+            bounded = BoundedWriter(raw_file, COMPRESSED_LIMIT)
+            with tarfile.open(fileobj=bounded, mode="w:gz", compresslevel=3, dereference=False) as output:
+                output.add(shared, arcname="shared", filter=validate)
+                output.add(metadata, arcname="backup.json", recursive=False)
+    except BaseException:
+        try:
+            archive_path.unlink()
+        except FileNotFoundError:
+            pass
+        raise
 
 
 def exchange(first, second):

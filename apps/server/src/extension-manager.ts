@@ -4,7 +4,9 @@ import { isAbsolute, join, relative } from "node:path";
 import { parseEnv } from "node:util";
 import { createEnvLoader, projectConfigRoot } from "./env.js";
 import { ModelError, modelService, type ModelService } from "./model.js";
-import type { CapabilityDescriptor, CapabilityPolicy, CapabilityTestInput, ChannelInstance, ChannelMessage, ChannelDeliver, ChannelResponse, ChannelObservation, ContextScopeHandle, ContextScopeRequest, ExtensionPackage, ExtensionStatus, ToolDefinition, ToolHost, MessageTarget, ChannelSendResult, ToolInput, ToolResult } from "./channel.js";
+import type { CapabilityDescriptor, CapabilityPolicy, CapabilityTestInput, ChannelInstance, ChannelMessage, ChannelDeliver, ChannelResponse, ChannelObservation, ContextScopeHandle, ContextScopeRequest, ExtensionPackage, ExtensionStatus, StarcoreStorageHost, StorageOperation, StoragePermissionDeclaration, ToolDefinition, ToolHost, MessageTarget, ChannelSendResult, ToolInput, ToolResult } from "./channel.js";
+import { validateStorageEntryName } from "./storage-security.js";
+import type { StarcoreDescriptor } from "./storage-service.js";
 import { logger, type LogService } from "./logger.js";
 import { WEB_STARCORE_ID } from "./agent-core.js";
 import { qqInputDeclaration, resolveStarcoreInterfaces, StarcoreFlowRegistry, validateStarcoreFlow } from "./starcore-flow.js";
@@ -33,6 +35,7 @@ export class ExtensionManager {
   private readonly toolControllers = new Map<string, AbortController>();
   private readonly skillControllers = new Map<string, AbortController>();
   private readonly channelControllers = new Map<string, AbortController>();
+  private readonly retainedSignals = new WeakMap<AbortController, AbortSignal>();
   private readonly skillBindings = new Map<string, SkillBinding>();
   private queue: Promise<unknown> = Promise.resolve();
   private closed = false;
@@ -55,7 +58,9 @@ export class ExtensionManager {
     starcoreId: string,
     event: "connected" | "disconnected" | "disabled" | "uninstalled" | "reconfigured",
   ) => void;
+  private storageHostBinder?: (starcoreId: string, getSignal: () => AbortSignal | undefined) => StarcoreStorageHost;
   private readonly lifecycleDefinitions = new Map<string, Map<string, NormalizedLifecycleDefinition>>();
+  private readonly storageDeclarations = new Map<string, StoragePermissionDeclaration[]>();
   constructor(private readonly root = projectConfigRoot, private readonly model: Pick<ModelService, "chat"> = modelService, packages: ExtensionPackage[] = [], private readonly logs: LogService = logger, bindings: readonly SkillBinding[] = []) {
     if (!isAbsolute(root)) throw new Error("INVALID_ROOT");
     if (new Set(packages.map(item => item.manifest.id)).size !== packages.length) throw new Error("DUPLICATE_EXTENSION");
@@ -75,6 +80,38 @@ export class ExtensionManager {
           defs.set(normalized.id, Object.freeze(normalized));
         }
         this.lifecycleDefinitions.set(id, defs);
+      }
+      if (pkg.manifest.storage !== undefined) {
+        if (!Array.isArray(pkg.manifest.storage)) throw new Error("INVALID_STORAGE_DECLARATION");
+        const seenDirs = new Set<string>();
+        const validOps = new Set<StorageOperation>(["list", "read", "write", "delete"]);
+        const normalizedDecls: StoragePermissionDeclaration[] = [];
+        for (const decl of pkg.manifest.storage) {
+          if (!decl || typeof decl !== "object" || !Array.isArray(decl.operations) || decl.operations.length === 0) {
+            throw new Error("INVALID_STORAGE_DECLARATION");
+          }
+          let dirName: string;
+          try {
+            dirName = validateStorageEntryName(decl.directory);
+          } catch {
+            throw new Error("INVALID_STORAGE_DECLARATION");
+          }
+          if (seenDirs.has(dirName)) throw new Error("DUPLICATE_STORAGE_DECLARATION");
+          seenDirs.add(dirName);
+          const seenOps = new Set<StorageOperation>();
+          for (const op of decl.operations) {
+            if (!validOps.has(op) || seenOps.has(op)) throw new Error("INVALID_STORAGE_DECLARATION");
+            seenOps.add(op);
+          }
+          normalizedDecls.push({
+            directory: dirName,
+            operations: [...seenOps],
+            ...(typeof decl.description === "string" && decl.description.trim()
+              ? { description: decl.description.trim().slice(0, 200) }
+              : {}),
+          });
+        }
+        this.storageDeclarations.set(id, normalizedDecls);
       }
     }
     const names = new Set<string>();
@@ -212,7 +249,12 @@ export class ExtensionManager {
       const compatible = binding?.owner === owner && binding.contentHash === raw.contentHash && binding.contractHash === skillContractHash(raw);
       const available = Boolean(!this.closed && isInstalled(entry) && entry?.enabled && runtime?.state === "connected" && !runtime.controller?.signal.aborted && enabled && compatible && raw.channels.includes(channel) && raw.requiredCapabilities.length === 0);
       let controller = this.skillControllers.get(raw.id);
-      if (!controller || controller.signal.aborted) { controller = new AbortController(); this.skillControllers.set(raw.id, controller); }
+      if (!controller || controller.signal.aborted) {
+        if (controller) this.retainedSignals.delete(controller);
+        controller = new AbortController();
+        this.retainedSignals.set(controller, controller.signal);
+        this.skillControllers.set(raw.id, controller);
+      }
       const identity = JSON.stringify(raw), capturedController = controller;
       const status = !binding ? "untrusted" : !compatible ? "incompatible" : !enabled ? "disabled" : available ? "available" : "unavailable";
       result.push({ declaration, enabled, available, status, ...(compatible ? { load: binding!.load } : {}), signal: runtime?.controller ? AbortSignal.any([runtime.controller.signal, controller.signal]) : controller.signal,
@@ -338,6 +380,40 @@ export class ExtensionManager {
     ) => LifecycleHost,
   ): void {
     this.lifecycleHostBinder = binder;
+  }
+  get storageDataRoot(): string {
+    return this.root;
+  }
+  setStorageHost(binder: (starcoreId: string, getSignal: () => AbortSignal | undefined) => StarcoreStorageHost): void {
+    this.storageHostBinder = binder;
+  }
+  isStarcoreStorageActive(starcoreId: string): boolean {
+    if (this.closed) return false;
+    const pkg = this.packages.get(starcoreId);
+    if (!pkg) return false;
+    const state = this.readInstalled();
+    const entry = state[starcoreId];
+    const installed = pkg.manifest.builtin === true || starcoreId === WEB_STARCORE_ID || isInstalled(entry);
+    if (!installed || !entry?.enabled) return false;
+    const runtime = this.runtimes.get(starcoreId);
+    if (runtime?.controller?.signal.aborted) return false;
+    return true;
+  }
+  starcoreStorageDescriptors(): StarcoreDescriptor[] {
+    const state = this.readInstalled();
+    return [...this.packages.values()].map(({ manifest }) => {
+      const entry = state[manifest.id];
+      const installed = manifest.builtin === true || manifest.id === WEB_STARCORE_ID || isInstalled(entry);
+      const enabled = installed && Boolean(entry?.enabled);
+      return {
+        id: manifest.id,
+        name: manifest.name,
+        installed,
+        enabled,
+        builtin: manifest.builtin === true || manifest.id === WEB_STARCORE_ID,
+        declaredStorage: structuredClone(this.storageDeclarations.get(manifest.id) ?? []),
+      };
+    });
   }
   setLifecycleStateListener(
     listener: (
@@ -491,7 +567,13 @@ export class ExtensionManager {
     if (this.closed || runtime?.state !== "connected" || !runtime.controller || runtime.controller.signal.aborted) return undefined;
     const key = `${item.manifest.id}:${name}`;
     let controller = this.toolControllers.get(key);
-    if (!controller || controller.signal.aborted) { controller = new AbortController(); this.toolControllers.set(key, controller); }
+    if (!controller || controller.signal.aborted) {
+      if (controller) this.retainedSignals.delete(controller);
+      controller = new AbortController();
+      this.retainedSignals.set(controller, controller.signal);
+      this.toolControllers.set(key, controller);
+    }
+    this.retainedSignals.set(runtime.controller, runtime.controller.signal);
     return AbortSignal.any([runtime.controller.signal, controller.signal]);
   }
   channelSignal(id: string): AbortSignal | undefined {
@@ -501,7 +583,13 @@ export class ExtensionManager {
     const runtime = this.runtimes.get(id);
     if (this.closed || runtime?.state !== "connected" || !runtime.controller || runtime.controller.signal.aborted) return undefined;
     let controller = this.channelControllers.get(id);
-    if (!controller || controller.signal.aborted) { controller = new AbortController(); this.channelControllers.set(id, controller); }
+    if (!controller || controller.signal.aborted) {
+      if (controller) this.retainedSignals.delete(controller);
+      controller = new AbortController();
+      this.retainedSignals.set(controller, controller.signal);
+      this.channelControllers.set(id, controller);
+    }
+    this.retainedSignals.set(runtime.controller, runtime.controller.signal);
     return AbortSignal.any([runtime.controller.signal, controller.signal]);
   }
   async executeTool(name: string, input: Readonly<ToolInput>, signal: AbortSignal): Promise<ToolResult> {
@@ -545,7 +633,7 @@ export class ExtensionManager {
     if (!isInstalled(entry)) throw new ExtensionError("NOT_INSTALLED", 404);
     if (!this.packageTools(item).some((tool) => tool.name === name)) throw new ExtensionError("TOOL_NOT_FOUND", 404);
     entry!.tools = { ...entry!.tools, [name]: enabled }; this.writeInstalled(state);
-    if (!enabled) { const key = `${id}:${name}`; this.toolControllers.get(key)?.abort(); this.toolControllers.delete(key); }
+    if (!enabled) { const key = `${id}:${name}`; const ctrl = this.toolControllers.get(key); if (ctrl) { ctrl.abort(); this.retainedSignals.delete(ctrl); this.toolControllers.delete(key); } }
     this.lifecycleStateListener?.(id, "reconfigured");
   }); }
   setSkillEnabled(id: string, skillId: string, enabled: boolean): Promise<void> { return this.operation(id, "Skill 设置", () => {
@@ -553,7 +641,7 @@ export class ExtensionManager {
     if (!isInstalled(entry)) throw new ExtensionError("NOT_INSTALLED", 404);
     if (!item.manifest.skills?.some(skill => validSkill(id, skill) && skill.id === skillId)) throw new ExtensionError("SKILL_NOT_FOUND", 404);
     entry!.skills = { ...entry!.skills, [skillId]: enabled }; this.writeInstalled(state);
-    if (!enabled) { this.skillControllers.get(skillId)?.abort(); this.skillControllers.delete(skillId); }
+    if (!enabled) { const ctrl = this.skillControllers.get(skillId); if (ctrl) { ctrl.abort(); this.retainedSignals.delete(ctrl); this.skillControllers.delete(skillId); } }
     this.lifecycleStateListener?.(id, "reconfigured");
   }); }
   private exclusive<T>(action: () => T | Promise<T>): Promise<T> {
@@ -642,6 +730,7 @@ export class ExtensionManager {
         !this.closed && this.runtimes.get(id) === runtime && !controller.signal.aborted ? controller.signal : undefined;
       runtime.instance = item.create(config, {
         ...(this.lifecycleHostBinder ? { lifecycle: this.lifecycleHostBinder(id, instanceFingerprint, getLifecycleSignal) } : {}),
+        ...(this.storageHostBinder ? { storage: this.storageHostBinder(id, getLifecycleSignal) } : {}),
         observe: (observation, signal) => {
           try {
             if (this.closed || this.runtimes.get(id) !== runtime || runtime.state !== "connected" || controller.signal.aborted || signal.aborted || !this.channelObserver) return;
@@ -662,9 +751,7 @@ export class ExtensionManager {
         status: (state, error) => { if (this.runtimes.get(id) === runtime && !controller.signal.aborted) {
           const wasConnected = runtime.state === "connected";
           if (wasConnected && state !== "connected") {
-            this.channelControllers.get(id)?.abort(); this.channelControllers.delete(id);
-            for (const tool of this.packageTools(item)) { const key = `${id}:${tool.name}`; this.toolControllers.get(key)?.abort(); this.toolControllers.delete(key); }
-            for (const skill of item.manifest.skills ?? []) { this.skillControllers.get(skill.id)?.abort(); this.skillControllers.delete(skill.id); }
+            this.releaseSubControllers(id);
           }
           runtime.state = state; if (error) runtime.error = "扩展连接失败，请检查配置、网络和平台权限。";
           if (!wasConnected && state === "connected") this.lifecycleStateListener?.(id, "connected");
@@ -707,8 +794,81 @@ export class ExtensionManager {
         },
       });
       runtime.instance.start();
-    } catch { this.logs.write("ERROR", "extensions", "扩展启动异常。", { code: id }); controller.abort(); runtime.instance = undefined; runtime.state = "error"; runtime.error = "扩展启动失败，请检查配置。"; }
+    } catch {
+      this.logs.write("ERROR", "extensions", "扩展启动异常。", { code: id });
+      controller.abort();
+      this.retainedSignals.delete(controller);
+      this.releaseSubControllers(id);
+      runtime.controller = undefined;
+      runtime.instance = undefined;
+      runtime.state = "error";
+      runtime.error = "扩展启动失败，请检查配置。";
+    }
   }
-  private async stop(id: string): Promise<void> { const runtime = this.runtimes.get(id); if (!runtime) return; runtime.controller?.abort(); this.channelControllers.get(id)?.abort(); this.channelControllers.delete(id); let pending: void | Promise<void> = undefined; try { pending = runtime.instance?.stop(); } catch {} this.runtimes.set(id, { state: "disconnected" }); try { await pending; } catch {} }
-  async shutdown(): Promise<void> { this.closed = true; await Promise.all([...this.runtimes.keys()].map((id) => this.stop(id))); }
+  private releaseSubControllers(id: string): void {
+    const chCtrl = this.channelControllers.get(id);
+    if (chCtrl) {
+      chCtrl.abort();
+      this.retainedSignals.delete(chCtrl);
+      this.channelControllers.delete(id);
+    }
+    const item = this.packages.get(id);
+    if (item) {
+      for (const tool of this.packageTools(item)) {
+        const key = `${id}:${tool.name}`;
+        const tCtrl = this.toolControllers.get(key);
+        if (tCtrl) {
+          tCtrl.abort();
+          this.retainedSignals.delete(tCtrl);
+          this.toolControllers.delete(key);
+        }
+      }
+      for (const skill of item.manifest.skills ?? []) {
+        const sCtrl = this.skillControllers.get(skill.id);
+        if (sCtrl) {
+          sCtrl.abort();
+          this.retainedSignals.delete(sCtrl);
+          this.skillControllers.delete(skill.id);
+        }
+      }
+    }
+    const prefix = `${id}:`;
+    for (const [key, tCtrl] of this.toolControllers.entries()) {
+      if (key.startsWith(prefix)) {
+        tCtrl.abort();
+        this.retainedSignals.delete(tCtrl);
+        this.toolControllers.delete(key);
+      }
+    }
+  }
+  private async stop(id: string): Promise<void> {
+    const runtime = this.runtimes.get(id);
+    if (!runtime) {
+      this.releaseSubControllers(id);
+      return;
+    }
+    if (runtime.controller) {
+      runtime.controller.abort();
+      this.retainedSignals.delete(runtime.controller);
+    }
+    this.releaseSubControllers(id);
+    const instance = runtime.instance;
+    runtime.controller = undefined;
+    runtime.instance = undefined;
+    let pending: void | Promise<void> = undefined;
+    try { pending = instance?.stop(); } catch {}
+    this.runtimes.set(id, { state: "disconnected" });
+    try { await pending; } catch {}
+  }
+  async shutdown(): Promise<void> {
+    this.closed = true;
+    await Promise.all([...this.runtimes.keys()].map((id) => this.stop(id)));
+    for (const ctrl of this.channelControllers.values()) { ctrl.abort(); this.retainedSignals.delete(ctrl); }
+    for (const ctrl of this.toolControllers.values()) { ctrl.abort(); this.retainedSignals.delete(ctrl); }
+    for (const ctrl of this.skillControllers.values()) { ctrl.abort(); this.retainedSignals.delete(ctrl); }
+    this.channelControllers.clear();
+    this.toolControllers.clear();
+    this.skillControllers.clear();
+    this.runtimes.clear();
+  }
 }
