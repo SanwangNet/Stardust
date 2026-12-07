@@ -850,7 +850,13 @@ if (isMainModule) {
         ...(baseImage ? { baseImage } : {}),
         workerDelegatedAuthMode: true,
       });
-      await cleanupRt.stopAllActiveSandboxes({ reason: "systemd ExecStop 容器停机收敛。" });
+      const stopRes = await cleanupRt.stopAllActiveSandboxes({ reason: "systemd ExecStop 容器停机收敛。" });
+      if (stopRes.failedCount > 0) {
+        console.error(
+          `[Stardust Sandbox Worker] 停止活跃沙盒容器未完全收敛（已停止=${stopRes.stoppedCount}，失败=${stopRes.failedCount}）。`,
+        );
+        process.exit(1);
+      }
       process.exit(0);
     }
     if (!existsSync(tokenFile)) {

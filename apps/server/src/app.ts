@@ -97,7 +97,11 @@ export interface AppOptions {
   storageService?: StorageService;
   sandboxRuntime?: SandboxRuntime & {
     readVerificationReport?: () => Promise<SandboxVerificationReport | null>;
+    ensureInstallationId?: () => Promise<string>;
+    verificationReportFilePath?: string;
   };
+  /** In-process test seam for read-only Sandbox deployment preflight inspection. */
+  sandboxPreflightHost?: import("./sandbox-preflight.js").PreflightHostInspector;
 }
 
 const defaultStaticDir = fileURLToPath(new URL("../../web/dist/", import.meta.url));
@@ -201,6 +205,7 @@ const staticFiles: Readonly<Record<string, { filename: string; contentType: stri
   "/memory-ui.js": { filename: "memory-ui.js", contentType: "text/javascript; charset=utf-8" },
   "/lifecycle-ui.js": { filename: "lifecycle-ui.js", contentType: "text/javascript; charset=utf-8" },
   "/storage-ui.js": { filename: "storage-ui.js", contentType: "text/javascript; charset=utf-8" },
+  "/sandbox-ui.js": { filename: "sandbox-ui.js", contentType: "text/javascript; charset=utf-8" },
   "/flow-board.js": { filename: "flow-board.js", contentType: "text/javascript; charset=utf-8" },
   "/flow-project-board.js": { filename: "flow-project-board.js", contentType: "text/javascript; charset=utf-8" },
   "/flow-project.js": { filename: "flow-project.js", contentType: "text/javascript; charset=utf-8" },
@@ -739,7 +744,7 @@ export function createStardustServer(options: AppOptions = {}): Server {
       return;
     }
 
-    if (pathname === "/api/v1/sandbox/runtime" || pathname.startsWith("/api/v1/sandbox/runtime/")) {
+    if (pathname === "/api/v1/sandbox" || pathname.startsWith("/api/v1/sandbox/")) {
       response.setHeader("Cache-Control", "no-store");
       if (!setup.getInitializationState().initialized) {
         sendJson(response, 403, { error: "SETUP_REQUIRED", message: "请先完成初始化。" });
@@ -754,8 +759,12 @@ export function createStardustServer(options: AppOptions = {}): Server {
         request,
         response,
         pathname,
+        stardustSharedRoot: storageDurableRoot,
         sandboxRuntime,
+        management,
+        ...(options.sandboxPreflightHost ? { preflightHost: options.sandboxPreflightHost } : {}),
         controlAuthorized,
+        readJsonBody: (limit) => readSetupBody(request, limit),
         sendJson: (statusCode, body) => sendJson(response, statusCode, body),
       });
       return;
@@ -1164,7 +1173,7 @@ export function createStardustServer(options: AppOptions = {}): Server {
       } catch (error) {
         if (response.destroyed || response.headersSent) return;
         const code = (error as NodeJS.ErrnoException).code === "ENOENT" && action.startsWith("backups/") ? "NOT_FOUND" : error instanceof Error ? error.message : "";
-        const known: Record<string,number> = { INVALID_REQUEST:400, MANAGEMENT_BUSY:409, MANAGEMENT_DISABLED:403, UPLOAD_TOO_LARGE:413, NOT_FOUND:404 };
+        const known: Record<string,number> = { INVALID_REQUEST:400, MANAGEMENT_BUSY:409, SANDBOX_MANAGER_UNSUPPORTED:409, MANAGEMENT_DISABLED:403, UPLOAD_TOO_LARGE:413, NOT_FOUND:404 };
         sendJson(response,known[code] ?? 503,{error:Object.hasOwn(known,code)?code:"MANAGEMENT_UNAVAILABLE"});
       }
       return;

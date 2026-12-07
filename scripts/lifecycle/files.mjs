@@ -42,6 +42,15 @@ export async function atomicJson(path,value,mode=0o640,gid){
     await syncDirectory(dirname(path));
   } finally {await unlink(temp).catch(error=>{if(!missing(error))throw error;});}
 }
+export async function atomicText(path,text,mode=0o640,gid){
+  const temp=path+'.'+randomUUID()+'.tmp',file=await open(temp,'wx',mode);
+  try {
+    try{if(gid!==undefined&&(process.platform==='win32'||process.getuid()===0))await file.chown(0,gid);await file.chmod(mode);await file.writeFile(String(text),'utf8');await file.sync();}
+    finally{await file.close();}
+    await rename(temp,path);
+    await syncDirectory(dirname(path));
+  } finally {await unlink(temp).catch(error=>{if(!missing(error))throw error;});}
+}
 export async function capture(input,path,limit=archiveLimit){
   let size=0;
   const hash=createHash('sha256');

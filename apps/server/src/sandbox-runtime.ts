@@ -350,6 +350,8 @@ export interface RuntimeCapabilities {
   workerBridge: RuntimeWorkerBridgeStatus;
   baseImageName: string;
   baseImagePresent: boolean | null;
+  baseImageId?: string | null;
+  baseImageSizeBytes?: number | null;
   runtimeUser: {
     uid: number | null;
     gid: number | null;
@@ -388,6 +390,21 @@ export interface SandboxVerificationScenarioResult {
   error?: string;
 }
 
+export type SandboxStorageMode = "existing_mount" | "loopback_image" | "system_disk";
+
+export interface SandboxVerificationReportIdentity {
+  installationId: string | null;
+  baseImageId: string | null;
+  podmanVersion: string | null;
+  runtimeUid: number | null;
+  subuidRange: string | null;
+  subgidRange: string | null;
+  storageDriver: string | null;
+  cgroupVersion: string | null;
+  storageMode: SandboxStorageMode | "unknown" | null;
+  graphRootDev: number | null;
+}
+
 export interface SandboxVerificationReport {
   format: 1;
   verifiedAt: string;
@@ -396,10 +413,41 @@ export interface SandboxVerificationReport {
   arch: string;
   podmanVersion: string | null;
   baseImage: string;
+  baseImageId?: string | null;
   baseImageSizeBytes: number | null;
   overallPassed: boolean;
+  environmentIdentity?: SandboxVerificationReportIdentity;
   capabilities: RuntimeCapabilities;
   scenarios: SandboxVerificationScenarioResult[];
+}
+
+export type SandboxVerificationStatus = "unexecuted" | "running" | "passed" | "failed" | "stale";
+
+export interface SandboxVerificationCurrentIdentity {
+  runtimeInstalled: boolean;
+  installationId?: string | null;
+  baseImage?: string | null;
+  baseImagePresent?: boolean | null;
+  baseImageId?: string | null;
+  podmanVersion?: string | null;
+  runtimeUid?: number | null;
+  subuidRange?: string | null;
+  subgidRange?: string | null;
+  storageDriver?: string | null;
+  cgroupVersion?: string | null;
+  storageMode?: SandboxStorageMode | "unknown" | null;
+  dedicatedVolumeMounted?: boolean | null;
+  volumeBackingType?: VolumeBackingType | null;
+  graphRootDev?: number | null;
+}
+
+export interface SandboxVerificationEvaluation {
+  status: SandboxVerificationStatus;
+  statusLabel: string;
+  staleReasons: string[];
+  provenanceTrusted: boolean;
+  provenanceError: string | null;
+  report: SandboxVerificationReport | null;
 }
 
 export interface SandboxRuntime {
@@ -772,6 +820,8 @@ export function createInitialUnknownCapabilities(
     },
     baseImageName,
     baseImagePresent: null,
+    baseImageId: null,
+    baseImageSizeBytes: null,
     runtimeUser: {
       uid: typeof process.getuid === "function" ? process.getuid() : null,
       gid: typeof process.getgid === "function" ? process.getgid() : null,
@@ -792,5 +842,207 @@ export function createInitialUnknownCapabilities(
     },
     warnings: [],
     failureReasons: [],
+  };
+}
+
+const REQUIRED_SCENARIO_IDS = ["A", "B", "C", "D", "E", "F", "G", "H"] as const;
+
+export function detectVerificationReportDrift(
+  report: SandboxVerificationReport,
+  current: SandboxVerificationCurrentIdentity,
+): string[] {
+  const reasons: string[] = [];
+  if (!current.runtimeInstalled) {
+    reasons.push("Sandbox Runtime 当前未部署或已卸载。");
+  }
+  if (current.baseImagePresent === false) {
+    reasons.push("官方沙盒基础镜像当前不存在或尚未构建。");
+  }
+  if (current.baseImage && report.baseImage !== current.baseImage) {
+    reasons.push(`基础镜像标识已变更（报告：${report.baseImage}，当前：${current.baseImage}）。`);
+  }
+
+  const reportImageId = report.environmentIdentity?.baseImageId ?? report.baseImageId ?? report.capabilities?.baseImageId ?? null;
+  if (current.baseImageId && reportImageId && current.baseImageId !== reportImageId) {
+    reasons.push("基础镜像已重新构建或镜像摘要发生变化。");
+  }
+
+  const reportPodmanVer = report.environmentIdentity?.podmanVersion ?? report.podmanVersion ?? null;
+  if (current.podmanVersion && reportPodmanVer && current.podmanVersion !== reportPodmanVer) {
+    reasons.push(`Podman 版本已变更（报告：${reportPodmanVer}，当前：${current.podmanVersion}）。`);
+  }
+
+  const envId = report.environmentIdentity;
+  if (envId) {
+    if (current.installationId && envId.installationId && current.installationId !== envId.installationId) {
+      reasons.push("Runtime 安装实例标识已变更（如经历重新安装或数据重置）。");
+    }
+    if (
+      typeof current.runtimeUid === "number" &&
+      typeof envId.runtimeUid === "number" &&
+      current.runtimeUid !== envId.runtimeUid
+    ) {
+      reasons.push(`Runtime 账户 UID 已变更（报告：${envId.runtimeUid}，当前：${current.runtimeUid}）。`);
+    }
+    if (current.subuidRange && envId.subuidRange && current.subuidRange !== envId.subuidRange) {
+      reasons.push(`Runtime subordinate UID 范围已变更（报告：${envId.subuidRange}，当前：${current.subuidRange}）。`);
+    }
+    if (current.subgidRange && envId.subgidRange && current.subgidRange !== envId.subgidRange) {
+      reasons.push(`Runtime subordinate GID 范围已变更（报告：${envId.subgidRange}，当前：${current.subgidRange}）。`);
+    }
+    if (
+      current.storageMode &&
+      current.storageMode !== "unknown" &&
+      envId.storageMode &&
+      envId.storageMode !== "unknown" &&
+      current.storageMode !== envId.storageMode
+    ) {
+      reasons.push(`Runtime 存储配置模式已变更（报告：${envId.storageMode}，当前：${current.storageMode}）。`);
+    }
+    if (
+      typeof current.graphRootDev === "number" &&
+      typeof envId.graphRootDev === "number" &&
+      current.graphRootDev !== envId.graphRootDev
+    ) {
+      reasons.push("Runtime 数据目录所在挂载设备（st_dev）已发生变化。");
+    }
+    if (
+      typeof current.dedicatedVolumeMounted === "boolean" &&
+      typeof report.capabilities?.diskProtection?.dedicatedVolumeMounted === "boolean" &&
+      current.dedicatedVolumeMounted !== report.capabilities.diskProtection.dedicatedVolumeMounted
+    ) {
+      reasons.push("独立磁盘挂载保护状态已发生变化。");
+    }
+  }
+
+  const reportDriver = envId?.storageDriver ?? report.capabilities?.storageDriver ?? null;
+  if (current.storageDriver && reportDriver && current.storageDriver !== reportDriver) {
+    reasons.push(`Podman 存储驱动已变更（报告：${reportDriver}，当前：${current.storageDriver}）。`);
+  }
+
+  const reportCg = envId?.cgroupVersion ?? report.capabilities?.cgroupVersion ?? null;
+  if (current.cgroupVersion && reportCg && current.cgroupVersion !== reportCg) {
+    reasons.push(`cgroup 层级版本已变更（报告：${reportCg}，当前：${current.cgroupVersion}）。`);
+  }
+
+  return reasons;
+}
+
+export function evaluateSandboxVerificationState(params: {
+  report: SandboxVerificationReport | null;
+  reportFilePresent: boolean;
+  provenanceTrusted: boolean;
+  provenanceError: string | null;
+  selfCheckRunning: boolean;
+  current: SandboxVerificationCurrentIdentity;
+  requireCompleteScenarios?: boolean;
+}): SandboxVerificationEvaluation {
+  const {
+    report,
+    reportFilePresent,
+    provenanceTrusted,
+    provenanceError,
+    selfCheckRunning,
+    current,
+    requireCompleteScenarios = true,
+  } = params;
+
+  if (selfCheckRunning) {
+    return {
+      status: "running",
+      statusLabel: "执行中",
+      staleReasons: [],
+      provenanceTrusted,
+      provenanceError,
+      report: provenanceTrusted ? report : null,
+    };
+  }
+
+  if (!reportFilePresent) {
+    return {
+      status: "unexecuted",
+      statusLabel: "未执行",
+      staleReasons: [],
+      provenanceTrusted: true,
+      provenanceError: null,
+      report: null,
+    };
+  }
+
+  if (!provenanceTrusted || !report) {
+    const errText = provenanceError ?? "自检报告文件权限、所有权或结构不满足受信任来源要求。";
+    return {
+      status: "stale",
+      statusLabel: "已失效",
+      staleReasons: [errText],
+      provenanceTrusted: false,
+      provenanceError: errText,
+      report: null,
+    };
+  }
+
+  const scenarioById = new Map<string, SandboxVerificationScenarioResult>();
+  for (const sc of report.scenarios) {
+    if (
+      sc &&
+      typeof sc.id === "string" &&
+      typeof sc.name === "string" &&
+      typeof sc.passed === "boolean" &&
+      typeof sc.durationMs === "number" &&
+      sc.durationMs >= 0 &&
+      typeof sc.summary === "string"
+    ) {
+      scenarioById.set(sc.id, sc);
+    }
+  }
+
+  if (requireCompleteScenarios) {
+    const missingIds = REQUIRED_SCENARIO_IDS.filter((id) => !scenarioById.has(id));
+    if (missingIds.length > 0 || report.scenarios.length !== REQUIRED_SCENARIO_IDS.length) {
+      return {
+        status: "stale",
+        statusLabel: "已失效",
+        staleReasons: [`自检报告未完整包含 A–H 全部 8 项实机验证场景（缺失：${missingIds.join(", ") || "数量异常"}）。`],
+        provenanceTrusted: true,
+        provenanceError: null,
+        report,
+      };
+    }
+  }
+
+  const drift = detectVerificationReportDrift(report, current);
+  if (drift.length > 0) {
+    return {
+      status: "stale",
+      statusLabel: "已失效",
+      staleReasons: drift,
+      provenanceTrusted: true,
+      provenanceError: null,
+      report,
+    };
+  }
+
+  const allScenariosPassed =
+    (!requireCompleteScenarios || scenarioById.size === REQUIRED_SCENARIO_IDS.length) &&
+    report.scenarios.every((s) => s.passed === true);
+
+  if (report.overallPassed === true && allScenariosPassed) {
+    return {
+      status: "passed",
+      statusLabel: "通过",
+      staleReasons: [],
+      provenanceTrusted: true,
+      provenanceError: null,
+      report,
+    };
+  }
+
+  return {
+    status: "failed",
+    statusLabel: "失败",
+    staleReasons: [],
+    provenanceTrusted: true,
+    provenanceError: null,
+    report,
   };
 }

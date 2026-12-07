@@ -11,6 +11,8 @@ assert.deepEqual((await readdir(root)).sort(),['apps','lifecycle','node_modules'
 assert.deepEqual((await readdir(join(root,'lifecycle'))).sort(),['archive.py','files.mjs','manage.mjs','running-port.mjs']);
 for(const required of [
   'apps/server/dist/sandbox-worker.js',
+  'apps/server/dist/sandbox-preflight.js',
+  'apps/web/dist/sandbox-ui.js',
   'apps/server/dist/sandbox/scripts/install-linux-runtime.sh',
   'apps/server/dist/sandbox/scripts/build-base-image.sh',
   'apps/server/dist/sandbox/scripts/verify-linux-runtime.mjs',
@@ -38,9 +40,14 @@ try{
   assert.equal(health.status,'ok');
   assert.match(await (await fetch(base)).text(),/Stardust/);
   assert.equal((await fetch(base+'/management-ui.js')).status,200);
+  assert.equal((await fetch(base+'/sandbox-ui.js')).status,200);
   const setup=await fetch(base+'/api/v1/setup/complete',{method:'POST',headers:{Origin:base,'Content-Type':'application/json'},body:'{}'});
   assert.equal(setup.status,200,await setup.text());
   assert.equal((await (await fetch(base+'/api/v1/setup/state')).json()).initialized,true);
+  const {token}=await (await fetch(base+'/api/v1/control-session')).json();
+  const sbxOverview=await fetch(base+'/api/v1/sandbox/overview',{headers:{'X-Stardust-Control-Token':token}});
+  assert.equal(sbxOverview.status,200);
+  assert.equal((await sbxOverview.json()).agentExposureEnabled,false);
   assert.ok((await readdir(storage)).includes('config.toml'));
   console.log('Standalone Stardust package started, served WebUI, and initialized isolated storage.');
 }finally{

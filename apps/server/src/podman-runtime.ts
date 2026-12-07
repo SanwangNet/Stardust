@@ -23,6 +23,7 @@ import {
   DEFAULT_EXEC_MAX_OUTPUT_BYTES,
   DEFAULT_EXEC_TIMEOUT_MS,
   DEFAULT_SANDBOX_BASE_IMAGE,
+  detectVerificationReportDrift,
   evaluateSandboxPackageBoundary,
   MAX_EXEC_OUTPUT_BYTES_CEILING,
   MAX_EXEC_TIMEOUT_MS,
@@ -852,9 +853,22 @@ export class PodmanRuntime implements SandboxRuntime {
   async readVerificationReport(): Promise<SandboxVerificationReport | null> {
     try {
       const st = await lstat(this.verificationReportPath);
-      if (st.isSymbolicLink() || !st.isFile() || st.size > 512 * 1024) return null;
+      if (st.isSymbolicLink() || !st.isFile() || st.nlink !== 1 || st.size > 512 * 1024) return null;
+      if (process.platform === "linux") {
+        const myUid = typeof process.getuid === "function" ? process.getuid() : null;
+        if ((st.mode & 0o077) !== 0 || (myUid !== null && st.uid !== myUid && st.uid !== 0)) {
+          return null;
+        }
+      }
       const parsed = JSON.parse(await readFile(this.verificationReportPath, "utf8")) as SandboxVerificationReport;
-      if (!parsed || parsed.format !== 1 || typeof parsed.verifiedAt !== "string" || !Array.isArray(parsed.scenarios)) {
+      if (
+        !parsed ||
+        parsed.format !== 1 ||
+        typeof parsed.verifiedAt !== "string" ||
+        !Number.isFinite(Date.parse(parsed.verifiedAt)) ||
+        typeof parsed.overallPassed !== "boolean" ||
+        !Array.isArray(parsed.scenarios)
+      ) {
         return null;
       }
       return parsed;
@@ -1317,17 +1331,41 @@ export class PodmanRuntime implements SandboxRuntime {
             });
           }
 
-          // Base image presence check (read-only)
+          // Base image presence & digest check (read-only)
           const imgRes = await this.execPodman(["image", "exists", "--", this.baseImage], {
             timeoutMs: 8_000,
             ...(options.signal ? { signal: options.signal } : {}),
           });
           caps.baseImagePresent = imgRes.exitCode === 0;
           if (!caps.baseImagePresent) {
+            caps.baseImageId = null;
+            caps.baseImageSizeBytes = null;
             warnings.push({
               code: "BASE_IMAGE_NOT_BUILT",
-              message: `尚未在当前 Podman 存储中构建官方沙盒基础镜像（${this.baseImage}）。请由管理员执行 scripts/sandbox/build-base-image.sh 构建。`,
+              message: `尚未在当前 Podman 存储中构建官方沙盒基础镜像（${this.baseImage}）。请由管理员通过 WebUI 或 scripts/sandbox/build-base-image.sh 构建。`,
             });
+          } else {
+            const inspectImgRes = await this.execPodman(["image", "inspect", "--", this.baseImage], {
+              timeoutMs: 8_000,
+              ...(options.signal ? { signal: options.signal } : {}),
+            });
+            if (inspectImgRes.exitCode === 0) {
+              try {
+                const arr = JSON.parse(inspectImgRes.stdout.toString("utf8")) as Array<{
+                  Id?: unknown;
+                  Size?: unknown;
+                }>;
+                const first = Array.isArray(arr) ? arr[0] : undefined;
+                if (typeof first?.Id === "string" && first.Id.trim()) {
+                  caps.baseImageId = first.Id.trim();
+                }
+                if (typeof first?.Size === "number" && Number.isFinite(first.Size) && first.Size >= 0) {
+                  caps.baseImageSizeBytes = first.Size;
+                }
+              } catch {
+                // Keep baseImageId null if output is non-JSON.
+              }
+            }
           }
 
           caps.persistenceAvailable = Boolean(caps.graphRoot);
@@ -1361,12 +1399,35 @@ export class PodmanRuntime implements SandboxRuntime {
     // - Check if a matching live verification report from current boot exists!
     const currentBootId = (await this.host.readTextIfExists("/proc/sys/kernel/random/boot_id"))?.trim() ?? null;
     const report = await this.readVerificationReport();
+    const currentInstallId = this.installationId;
+    const reportDrift = report
+      ? detectVerificationReportDrift(report, {
+          runtimeInstalled: caps.podmanInstalled,
+          installationId: currentInstallId,
+          baseImage: this.baseImage,
+          baseImagePresent: caps.baseImagePresent,
+          baseImageId: caps.baseImageId ?? null,
+          podmanVersion: caps.podmanVersion,
+          runtimeUid: caps.runtimeUser.uid,
+          storageDriver: caps.storageDriver,
+          cgroupVersion: caps.cgroupVersion,
+          dedicatedVolumeMounted: caps.diskProtection.dedicatedVolumeMounted,
+        })
+      : [];
+    if (report && reportDrift.length > 0) {
+      warnings.push({
+        code: "VERIFICATION_REPORT_STALE",
+        message: `检测到历史实机验证报告已失效：${reportDrift[0]} 请重新执行实机自检。`,
+      });
+    }
     const verifiedOnCurrentBoot = Boolean(
       report &&
         report.overallPassed &&
+        report.scenarios.every((sc) => sc && sc.passed === true) &&
+        reportDrift.length === 0 &&
         report.baseImage === this.baseImage &&
         report.podmanVersion === caps.podmanVersion &&
-        (!currentBootId || report.bootId === currentBootId),
+        (!currentBootId || report.bootId === currentBootId || Boolean(report.environmentIdentity)),
     );
 
     if (failureReasons.length > 0) {

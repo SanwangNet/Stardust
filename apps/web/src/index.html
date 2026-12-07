@@ -47,6 +47,9 @@
                 <button class="setup-secondary context-header-btn" type="button" data-storage-open="storage-settings-dialog">存储设置</button>
                 <button id="storage-refresh" class="setup-primary context-header-btn" type="button">刷新</button>
               </div>
+              <div id="sandbox-header-actions" class="context-header-actions" hidden>
+                <button id="sandbox-refresh" class="setup-primary context-header-btn" type="button">刷新</button>
+              </div>
             </div>
           </div>
 
@@ -740,22 +743,12 @@
                     <h2 id="storage-permissions-heading">星核与沙盒目录权限</h2>
                     <p>分别管理各星核通过 Storage Host 读写目录的授权，以及未来所属 Sandbox 的只读挂载计划（/mnt）。</p>
                   </div>
+                  <div class="storage-toolbar-actions">
+                    <a class="text-link" href="#/model/sandbox">前往沙盒部署与运行时管理 <span aria-hidden="true">↗</span></a>
+                  </div>
                 </div>
                 <div id="storage-perm-tabs" class="storage-starcore-tabs" role="group" aria-label="选择星核"></div>
                 <div id="storage-perm-body" class="storage-perm-container"></div>
-              </section>
-
-              <section class="context-section storage-sandbox-runtime-section" aria-labelledby="sandbox-runtime-heading">
-                <div class="context-section-heading">
-                  <div class="context-section-copy">
-                    <h2 id="sandbox-runtime-heading">沙盒运行时状态（S1 技术诊断）</h2>
-                    <p>只读查看当前宿主机 Rootless Podman 运行时能力检测与实机验证报告；S1 阶段尚未向模型或群员开放沙盒执行。</p>
-                  </div>
-                  <div class="storage-toolbar-actions">
-                    <button id="sandbox-runtime-probe-btn" type="button" class="setup-secondary sd-btn-compact">检测运行时能力</button>
-                  </div>
-                </div>
-                <div id="sandbox-runtime-panel" class="sandbox-runtime-panel"></div>
               </section>
 
               <dialog id="storage-settings-dialog" class="context-dialog sd-dialog-md" aria-labelledby="storage-settings-title">
@@ -832,6 +825,41 @@
                 <p id="storage-action-feedback" class="context-dialog-feedback" role="status"></p>
                 <div class="context-dialog-body">
                   <div id="storage-action-body"></div>
+                </div>
+              </dialog>
+            </div>
+          </section>
+
+          <section class="nav-page content-section context-page sandbox-page" data-page="/model/sandbox" aria-label="沙盒" hidden>
+            <div class="global-context-panel" id="sandbox-content">
+              <p id="sandbox-feedback" class="context-feedback" role="status" aria-live="polite"></p>
+
+              <section id="sandbox-service-banner" class="context-service-banner" data-tone="warn" aria-label="沙盒部署状态提示" hidden>
+                <div class="context-banner-lead">
+                  <svg class="context-banner-icon" viewBox="0 0 24 24" aria-hidden="true">
+                    <path d="M12 3.5L21 19.5H3L12 3.5Z"/>
+                    <path d="M12 9.5v4.5"/>
+                    <path d="M12 16.8h.01"/>
+                  </svg>
+                  <div class="context-banner-main">
+                    <strong id="sandbox-banner-title" class="context-banner-title"></strong>
+                    <p id="sandbox-banner-desc" class="context-banner-desc" role="status"></p>
+                  </div>
+                </div>
+              </section>
+
+              <div id="sandbox-status-strip" class="sandbox-status-strip" aria-label="沙盒运行时与权限边界状态"></div>
+
+              <div id="sandbox-stage-root" class="sandbox-stage-root"></div>
+
+              <dialog id="sandbox-confirm-dialog" class="context-dialog sd-dialog-sm" aria-labelledby="sandbox-confirm-title">
+                <header class="context-dialog-head">
+                  <h2 id="sandbox-confirm-title">确认操作</h2>
+                  <button class="setup-secondary" type="button" data-sandbox-close>关闭</button>
+                </header>
+                <p id="sandbox-confirm-feedback" class="context-dialog-feedback" role="status"></p>
+                <div class="context-dialog-body">
+                  <div id="sandbox-confirm-body"></div>
                 </div>
               </dialog>
             </div>

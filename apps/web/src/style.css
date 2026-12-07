@@ -4724,3 +4724,170 @@ dialog .inline-notice-content {
 .sandbox-scenario-row:last-child {
   border-bottom: none;
 }
+
+.sandbox-status-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding-bottom: 4px;
+}
+.sandbox-stage-root {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+.sandbox-section {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.sandbox-preflight-val {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.sandbox-diag-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.sandbox-remediation-note {
+  margin: 4px 0 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text);
+}
+.sandbox-advisory-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--sd-border-subtle);
+  border-top: none;
+}
+.sandbox-advisory-row {
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--muted);
+}
+.sandbox-advisory-row strong {
+  color: var(--text);
+}
+.sandbox-option-list {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 10px;
+}
+.sandbox-option-list.is-two {
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+}
+.sandbox-option-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px 14px;
+  border: 1px solid var(--sd-border-strong);
+  background: var(--surface, transparent);
+  cursor: pointer;
+  transition: border-color 140ms ease;
+}
+.sandbox-option-card.is-selected {
+  border-color: var(--accent);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+.sandbox-option-card.is-disabled {
+  opacity: 0.72;
+  cursor: not-allowed;
+}
+.sandbox-option-top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.sandbox-option-top input[type="radio"] {
+  margin: 0;
+  accent-color: var(--accent);
+}
+.sandbox-option-reason {
+  margin: 2px 0 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+.sandbox-option-reason[data-tone="warn"] {
+  color: var(--sd-tone-warn-fg, #b45309);
+}
+.sandbox-loopback-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--sd-border-subtle);
+}
+.sandbox-loopback-input-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.sandbox-loopback-input-row input[type="number"] {
+  width: 110px;
+  font-family: "Hubot Sans", var(--mono, monospace);
+}
+.sandbox-install-footer {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.sandbox-install-action-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 14px;
+}
+.sandbox-install-hint {
+  margin: 0;
+}
+.sandbox-trust-note {
+  margin: 0;
+  font-size: 12px;
+}
+.sandbox-stage-checklist {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 6px 12px;
+  border-top: 1px solid var(--sd-border-strong);
+  border-bottom: 1px solid var(--sd-border-subtle);
+  padding-block: 10px;
+}
+.sandbox-stage-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 2px;
+  font-size: 13px;
+}
+.sandbox-stage-item[data-stage-state="pending"] .sandbox-stage-label {
+  color: var(--muted);
+}
+.sandbox-stage-item[data-stage-state="current"] .sandbox-stage-label {
+  font-weight: 600;
+  color: var(--text);
+}
+.sandbox-maintenance-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+.sandbox-log-pre {
+  max-height: 360px;
+  overflow: auto;
+}

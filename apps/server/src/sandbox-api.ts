@@ -1,4 +1,17 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { join } from "node:path";
+import {
+  isSandboxManagementOperation,
+  sandboxManagementRequest,
+  type createManagement,
+  type PublicManagementJob,
+  type SandboxJobLogSnapshot,
+} from "./management.js";
+import {
+  runSandboxDeploymentPreflight,
+  type PreflightHostInspector,
+  type SandboxPreflightReport,
+} from "./sandbox-preflight.js";
 import {
   DEFAULT_IDLE_FREEZE_SECONDS_S2_RESERVED,
   DEFAULT_MAX_PARALLEL_RUNNING_S2_RESERVED,
@@ -6,10 +19,12 @@ import {
   DEFAULT_SANDBOX_MEMORY_BYTES,
   DEFAULT_SANDBOX_PIDS_LIMIT,
   DEFAULT_SANDBOX_SHM_BYTES,
+  DEFAULT_SANDBOX_WORKER_SOCKET_PATH,
   SandboxRuntimeError,
   type RuntimeCapabilities,
   type SandboxRuntime,
   type SandboxRuntimeInstance,
+  type SandboxVerificationEvaluation,
   type SandboxVerificationReport,
 } from "./sandbox-runtime.js";
 
@@ -39,14 +54,42 @@ export interface SandboxRuntimeStatusResponse {
   };
 }
 
+export interface SandboxManagementStateView {
+  enabled: boolean;
+  sandboxProtocolSupported: boolean;
+  sandboxProtocol: number | null;
+  reason: string | null;
+  pending: boolean;
+  busy: boolean;
+  blockingOperation: string | null;
+  activeJob: PublicManagementJob | null;
+  lastSandboxJob: PublicManagementJob | null;
+}
+
+export interface SandboxOverviewResponse {
+  stage: "s1.2-webui-deployment";
+  agentExposureEnabled: false;
+  installed: boolean;
+  preflight: SandboxPreflightReport;
+  runtime: SandboxRuntimeStatusResponse;
+  verification: SandboxVerificationEvaluation;
+  management: SandboxManagementStateView;
+}
+
 export interface SandboxApiContext {
   request: IncomingMessage;
   response: ServerResponse;
   pathname: string;
+  stardustSharedRoot: string;
   sandboxRuntime: SandboxRuntime & {
     readVerificationReport?: () => Promise<SandboxVerificationReport | null>;
+    ensureInstallationId?: () => Promise<string>;
+    verificationReportFilePath?: string;
   };
+  management: ReturnType<typeof createManagement>;
+  preflightHost?: PreflightHostInspector;
   controlAuthorized: () => boolean;
+  readJsonBody: (maxBytes?: number) => Promise<unknown>;
   sendJson: (statusCode: number, body: unknown) => void;
 }
 
@@ -105,8 +148,145 @@ async function buildStatusPayload(
   };
 }
 
+async function readManagementStateSafe(
+  management: SandboxApiContext["management"],
+): Promise<SandboxManagementStateView> {
+  if (!management.enabled) {
+    return {
+      enabled: false,
+      sandboxProtocolSupported: false,
+      sandboxProtocol: null,
+      reason: "软件管理未启用，Sandbox 部署与维护功能仅以只读方式展示。",
+      pending: false,
+      busy: false,
+      blockingOperation: null,
+      activeJob: null,
+      lastSandboxJob: null,
+    };
+  }
+  try {
+    const st = await management.status();
+    const jobRunning = st.job?.result === "running";
+    const busy = Boolean(st.pending || jobRunning);
+    const activeJob =
+      st.job && isSandboxManagementOperation(st.job.operation) ? st.job : null;
+    const lastSandboxJob =
+      st.lastSandboxJob ?? (activeJob && activeJob.result !== "running" ? activeJob : null);
+    return {
+      enabled: true,
+      sandboxProtocolSupported: Boolean(st.sandboxManagementSupported),
+      sandboxProtocol: st.sandboxProtocol ?? null,
+      reason: st.sandboxManagementReason ?? null,
+      pending: Boolean(st.pending),
+      busy,
+      blockingOperation: jobRunning ? st.job!.operation : st.pending ? "pending" : null,
+      activeJob,
+      lastSandboxJob,
+    };
+  } catch {
+    return {
+      enabled: true,
+      sandboxProtocolSupported: false,
+      sandboxProtocol: null,
+      reason: "无法读取特权生命周期管理状态文件（management/status.json），暂以只读模式展示。",
+      pending: false,
+      busy: false,
+      blockingOperation: null,
+      activeJob: null,
+      lastSandboxJob: null,
+    };
+  }
+}
+
+async function buildOverviewPayload(
+  ctx: SandboxApiContext,
+  forceProbe: boolean,
+  signal?: AbortSignal,
+): Promise<SandboxOverviewResponse> {
+  const mgmt = await readManagementStateSafe(ctx.management);
+  const verificationReportPath =
+    ctx.sandboxRuntime.verificationReportFilePath ??
+    join(ctx.stardustSharedRoot, "data", "sandbox-verification-report.json");
+
+  const installationId =
+    typeof ctx.sandboxRuntime.ensureInstallationId === "function"
+      ? await ctx.sandboxRuntime.ensureInstallationId().catch(() => null)
+      : null;
+
+  const selfCheckRunning = Boolean(
+    mgmt.activeJob?.result === "running" &&
+      (mgmt.activeJob.operation === "sandbox-self-check" ||
+        (mgmt.activeJob.operation === "sandbox-install" && mgmt.activeJob.phase === "SELF_CHECK")),
+  );
+
+  let cachedCaps = ctx.sandboxRuntime.getCachedCapabilities();
+  const initialPreflight = await runSandboxDeploymentPreflight({
+    ...(ctx.preflightHost ? { host: ctx.preflightHost } : {}),
+    stardustSharedRoot: ctx.stardustSharedRoot,
+    workerSocketPath:
+      cachedCaps.workerBridge.socketPath ??
+      process.env.STARDUST_SANDBOX_SOCKET?.trim() ??
+      DEFAULT_SANDBOX_WORKER_SOCKET_PATH,
+    verificationReportPath,
+    installationId,
+    runtimeCapabilities: cachedCaps,
+    selfCheckRunning,
+    managementSupport: {
+      enabled: mgmt.enabled,
+      sandboxProtocolSupported: mgmt.sandboxProtocolSupported,
+      protocolVersion: mgmt.sandboxProtocol,
+      reason: mgmt.reason,
+    },
+  });
+
+  const shouldProbe =
+    forceProbe ||
+    (initialPreflight.deployment.installed && cachedCaps.probeMode === "unprobed" && !mgmt.busy);
+
+  const runtime = await buildStatusPayload(ctx.sandboxRuntime, shouldProbe, signal);
+  cachedCaps = runtime.capabilities;
+
+  const preflight = shouldProbe
+    ? await runSandboxDeploymentPreflight({
+        ...(ctx.preflightHost ? { host: ctx.preflightHost } : {}),
+        stardustSharedRoot: ctx.stardustSharedRoot,
+        workerSocketPath:
+          cachedCaps.workerBridge.socketPath ??
+          process.env.STARDUST_SANDBOX_SOCKET?.trim() ??
+          DEFAULT_SANDBOX_WORKER_SOCKET_PATH,
+        verificationReportPath,
+        installationId,
+        runtimeCapabilities: cachedCaps,
+        selfCheckRunning,
+        managementSupport: {
+          enabled: mgmt.enabled,
+          sandboxProtocolSupported: mgmt.sandboxProtocolSupported,
+          protocolVersion: mgmt.sandboxProtocol,
+          reason: mgmt.reason,
+        },
+      })
+    : initialPreflight;
+
+  const installed = Boolean(
+    preflight.deployment.installed ||
+      (cachedCaps.platform === "linux" &&
+        cachedCaps.podmanInstalled &&
+        (cachedCaps.workerBridge.connected || cachedCaps.executionMode === "direct")),
+  );
+
+  return {
+    stage: "s1.2-webui-deployment",
+    agentExposureEnabled: false,
+    installed,
+    preflight,
+    runtime,
+    verification: preflight.verification,
+    management: mgmt,
+  };
+}
+
 export async function handleSandboxRuntimeApi(ctx: SandboxApiContext): Promise<void> {
-  const { request, response, pathname, sandboxRuntime, controlAuthorized, sendJson } = ctx;
+  const { request, response, pathname, sandboxRuntime, management, controlAuthorized, readJsonBody, sendJson } = ctx;
   const method = request.method ?? "GET";
   const rawUrl = request.url ?? "/";
 
@@ -115,11 +295,10 @@ export async function handleSandboxRuntimeApi(ctx: SandboxApiContext): Promise<v
     return;
   }
 
-  // Reject unexpected query parameters
   if (rawUrl.includes("?")) {
     const queryPart = rawUrl.slice(rawUrl.indexOf("?") + 1);
     if (queryPart.length > 0) {
-      sendJson(400, { error: "SANDBOX_INVALID_INPUT", message: "该只读状态接口不接受查询参数。" });
+      sendJson(400, { error: "SANDBOX_INVALID_INPUT", message: "该接口不接受未定义的查询参数。" });
       return;
     }
   }
@@ -151,7 +330,103 @@ export async function handleSandboxRuntimeApi(ctx: SandboxApiContext): Promise<v
       return;
     }
 
-    sendJson(404, { error: "NOT_FOUND", message: "请求的沙盒运行时状态接口不存在。" });
+    if (pathname === "/api/v1/sandbox/overview") {
+      if (method !== "GET") {
+        sendJson(405, { error: "METHOD_NOT_ALLOWED", message: "仅支持 GET 读取沙盒部署与运行时概览。" });
+        return;
+      }
+      const payload = await buildOverviewPayload(ctx, false, abortController.signal);
+      sendJson(200, payload);
+      return;
+    }
+
+    if (pathname === "/api/v1/sandbox/preflight") {
+      if (method !== "POST") {
+        sendJson(405, { error: "METHOD_NOT_ALLOWED", message: "仅支持 POST 触发只读环境预检与能力探测。" });
+        return;
+      }
+      const payload = await buildOverviewPayload(ctx, true, abortController.signal);
+      sendJson(200, payload);
+      return;
+    }
+
+    if (pathname === "/api/v1/sandbox/job-log") {
+      if (method !== "GET") {
+        sendJson(405, { error: "METHOD_NOT_ALLOWED", message: "仅支持 GET 读取有界沙盒管理任务日志。" });
+        return;
+      }
+      let snapshot: SandboxJobLogSnapshot;
+      try {
+        snapshot = await management.readSandboxJobLog();
+      } catch {
+        sendJson(503, { error: "SANDBOX_LOG_UNAVAILABLE", message: "无法读取沙盒管理任务日志。" });
+        return;
+      }
+      sendJson(200, snapshot);
+      return;
+    }
+
+    if (pathname === "/api/v1/sandbox/manage") {
+      if (method !== "POST") {
+        sendJson(405, { error: "METHOD_NOT_ALLOWED", message: "仅支持 POST 提交受控沙盒管理任务。" });
+        return;
+      }
+      if (!/^application\/json(?:\s*;|\s*$)/i.test(request.headers["content-type"] ?? "")) {
+        sendJson(415, { error: "INVALID_CONTENT_TYPE", message: "管理请求必须使用 application/json。" });
+        return;
+      }
+      let rawBody: unknown;
+      try {
+        rawBody = await readJsonBody(2048);
+      } catch {
+        sendJson(400, { error: "INVALID_REQUEST", message: "请求体格式无效或超出大小限制。" });
+        return;
+      }
+
+      let validated;
+      try {
+        validated = sandboxManagementRequest(rawBody);
+      } catch {
+        sendJson(400, {
+          error: "INVALID_REQUEST",
+          message: "非法的 Sandbox 管理请求参数（仅接受预定义操作与严格类型配置）。",
+        });
+        return;
+      }
+
+      try {
+        const id = await management.submit(validated);
+        sendJson(202, { id, operation: validated.operation });
+      } catch (err) {
+        const code = err instanceof Error ? err.message : "";
+        if (code === "INVALID_REQUEST") {
+          sendJson(400, { error: "INVALID_REQUEST", message: "Sandbox 管理请求参数校验未通过。" });
+          return;
+        }
+        if (code === "MANAGEMENT_DISABLED") {
+          sendJson(403, { error: "MANAGEMENT_DISABLED", message: "软件管理未启用，禁止提交特权部署请求。" });
+          return;
+        }
+        if (code === "SANDBOX_MANAGER_UNSUPPORTED") {
+          sendJson(409, {
+            error: "SANDBOX_MANAGER_UNSUPPORTED",
+            message: "当前特权生命周期管理服务不支持 Sandbox 管理协议，请先升级软件或刷新管理器。",
+          });
+          return;
+        }
+        if (code === "MANAGEMENT_BUSY") {
+          sendJson(409, {
+            error: "MANAGEMENT_BUSY",
+            message: "已有软件更新、备份恢复或沙盒管理任务正在执行，请等待当前任务完成后再试。",
+          });
+          return;
+        }
+        sendJson(503, { error: "MANAGEMENT_UNAVAILABLE", message: "无法向特权生命周期管理服务提交任务。" });
+      }
+      return;
+    }
+
+    sendJson(404, { error: "NOT_FOUND", message: "请求的沙盒管理接口不存在。" });
   } catch (error) {
     if (response.destroyed || response.headersSent) return;
     if (error instanceof SandboxRuntimeError) {

@@ -1,9 +1,9 @@
-# Stardust Sandbox S1 / S1.1 — Linux Sandbox Runtime 与受控部署桥接
+# Stardust Sandbox S1 / S1.1 / S1.2 — Linux Sandbox Runtime、受控部署桥接与 WebUI 可视化管理
 
-`Sandbox` 是 Stardust 的**受控、持久 Linux 开发环境基础设施**，采用 **Rootless Podman + 精简 Debian 13 OCI 基础镜像 + 受控 Unix Socket Runtime Worker + Core `SandboxRuntime` 接口** 构建。
+`Sandbox` 是 Stardust 的**受控、持久 Linux 开发环境基础设施**，采用 **Rootless Podman + 精简 Debian 13 OCI 基础镜像 + 受控 Unix Socket Runtime Worker + Core `SandboxRuntime` 接口 + 特权分离 WebUI 可视化部署管理** 构建。
 
 > [!IMPORTANT]
-> 本阶段（S1 + S1.1）交付**底层 Linux Sandbox Runtime、独立低权限 Runtime Worker 桥接、跨账户最小权限 Storage ACL 机制、授权撤销即时收敛、完整容器可写层保留重配置、四层进程回收、可选管理员部署脚本与实机自检工具**。本轮**不实现**调度器队列（S2）、主 Agent Tool 开放（S3）或 Multi-Agent 协作。在未完成真实 Linux 安全能力验收前，Sandbox 默认不可用于 Agent 自动执行；当 Worker 未安装或不可用时，Stardust Core 的普通对话、记忆、人物、软件生命周期与 Storage 功能均完全正常可用。
+> 本阶段（S1 + S1.1 + S1.2）交付**底层 Linux Sandbox Runtime、独立低权限 Runtime Worker 桥接、跨账户最小权限 Storage ACL 机制、授权撤销即时收敛、完整容器可写层保留重配置、四层进程回收、以及复用 root 生命周期管理服务的 WebUI 可视化部署/预检/镜像构建/实机自检/修复/卸载功能**。本轮**不实现**调度器队列（S2）、主 Agent Tool 开放（S3）或 Multi-Agent 协作。即使 A–H 实机验证全部通过，本阶段仍保持 Agent 自动执行关闭；当 Worker 未安装或不可用时，Stardust Core 的普通对话、记忆、人物、软件生命周期与 Storage 功能均完全正常可用。
 
 ---
 
@@ -238,6 +238,42 @@ sudo bash /opt/stardust/current/apps/server/dist/sandbox/scripts/install-linux-r
    # 先停止活跃沙盒容器，卸载 Worker 服务、Unix Socket 配置并剥离 Storage 跨账户 ACL（保留持久沙盒数据卷）
    sudo bash /opt/stardust/current/apps/server/dist/sandbox/scripts/install-linux-runtime.sh uninstall
 
-   # 如需连同独立数据卷与 stardust-sandbox 账户一并彻底清理：
+   # 如需连同独立数据卷与 stardust-sandbox 账户一并彻底清理（仅限宿主机人工执行，WebUI 不开放 --purge-data）：
    sudo bash /opt/stardust/current/apps/server/dist/sandbox/scripts/install-linux-runtime.sh uninstall --purge-data
    ```
+
+---
+
+## 十、WebUI 可视化部署与运行时管理（S1.2）
+
+### 10.1 特权分离架构与信任边界
+
+管理员无需通过 SSH 手工运行部署命令，可直接在 Web 管理端独立页面 **「沙盒」**（`#/model/sandbox`）完成预检、配置、一键安装、基础镜像构建、A–H 实机自检、修复与卸载。底层完整复用现有软件管理特权分离链路：
+
+```text
+WebUI (#/model/sandbox)
+  → Stardust Core (本地可信访问 + X-Stardust-Control-Token + Origin 校验 + 严格 Schema 校验)
+  → management/inbox/request.json (固定有限操作，共享 flock 与管理任务互斥锁)
+  → stardust-lifecycle.path → stardust-lifecycle.service (独立 root oneshot 单元)
+  → manage.mjs 独立核验 /opt/stardust/releases/<active-sha>/apps/server/dist/sandbox/ 下所有目录与脚本归属 root、无写权限(0o022=0)、无符号链接
+  → 固定 argv 调用 install-linux-runtime.sh (禁止 Shell 字符串拼接、自定义路径、自定义包名或任意命令)
+```
+
+- **Core 权限零扩张**：Stardust Core 仍运行于低权限 `stardust` 用户，不获得 `root` 或 `sudo`，不修改 `Delegate=no` 与 `CapabilityBoundingSet=CAP_NET_BIND_SERVICE`。
+- **信任边界如实声明**：WebUI 弹窗与勾选确认用于防止管理员误操作，不是独立于 Core 进程之外的安全隔离机制（若 Core 自身被完全攻陷，攻击者同样可向 `inbox/request.json` 投递预定义固定操作集合内的请求，但无法注入任意命令、路径或执行非 root 正式发布包脚本）。当软件管理禁用（`STARDUST_MANAGEMENT_ENABLED=0`）时，沙盒页面仅提供只读状态展示，绝不自行启用特权服务。
+- **有界脱敏任务日志**：部署日志由 root 管理服务过滤 IPC Token、API Key、Bearer 凭据与敏感变量后写入 `management/sandbox-job.log`（`0640 root:stardust`，严格限制在 `64 KiB` 以内），独立于浏览器请求与 Core 重启生命周期，且**绝不写入模型上下文、记忆或聊天历史**。
+
+### 10.2 三种 Runtime 存储模式与非特权 LXC 预检
+
+V1 固定使用宿主机路径 `/var/lib/stardust-sandbox`：
+
+1. **模式 A（`existing_mount`，推荐）**：使用管理员预先挂载在 `/var/lib/stardust-sandbox` 的独立磁盘、LVM 卷或 PVE LXC 独立挂载卷（`mpX`）。安装前强制核验其确实为独立挂载点，绝不静默回退至系统根磁盘；当外层可能为 LVM-thin 或 ZFS 共享存储池时，界面明确区分“单文件系统容量边界”与“外层共享存储池物理耗尽保护（容器内未核实）”。
+2. **模式 B（`loopback_image`）**：物理预分配指定整数 GiB（默认建议 `8 GiB`，须管理员显式勾选确认且保留至少 `2 GiB` 宿主机余量）的非稀疏 `ext4` 回环镜像并挂载。在非特权用户命名空间（如 PVE 非特权 LXC）或缺少 `/dev/loop-control` 的环境中自动禁用并说明内核限制原因。
+3. **模式 C（`system_disk`，仅供技术验证）**：使用系统磁盘目录，明确标记无独立磁盘保护，绝不启用 Agent 自动执行，且绝不覆盖或格式化已有挂载点。
+
+针对 **PVE 非特权 LXC**，预检与安装阶段均解析实际 `/proc/self/uid_map` 与 `/proc/self/gid_map`，确保分配给 `stardust-sandbox` 的 `65536` 个从属 UID/GID（例如 `100000-165535`）100% 落在当前命名空间有效映射内；不满足时直接阻止安装并给出外层 `lxc.idmap` 建议，绝不自动修改 PVE 宿主机或要求特权 LXC / 关闭 AppArmor / seccomp。
+
+### 10.3 正式版本升级兼容与报告失效绑定
+
+- **S1.1 → S1.2 平滑更新**：保持 `stardustManagerContract = 1` 与 `archive.py` 严格白名单不变，现有 S1.1 实例通过 WebUI「软件更新」即可由 `prepareManager` / `exchangeManager` 原子升级 root 管理服务至 `SANDBOX_MANAGEMENT_PROTOCOL = 1`。Core 显式核验运行中 root 管理器的协议支持标识后才允许提交 `sandbox-*` 任务。
+- **实机验证报告防伪与变更自动失效**：报告须具备受信任文件权限与所有权（`0600`、`stardust`/`root` 持有、完整 A–H 场景），并绑定 `environmentIdentity`（`installationId`、`baseImageId`、`podmanVersion`、`runtimeUid`、`subuidRange`、`storageDriver`、`cgroupVersion`、`storageMode`、`graphRootDev`）。一旦 Runtime 重装、基础镜像更新重建或隔离/存储配置变更，旧报告自动标记为 **「已失效」**，直至重新通过实机自检。

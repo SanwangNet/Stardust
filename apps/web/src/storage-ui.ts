@@ -951,8 +951,6 @@ export function initializeStorageUI(): void {
 
   const permTabsEl = el("storage-perm-tabs");
   const permBodyEl = el("storage-perm-body");
-  const sandboxProbeBtn = document.getElementById("sandbox-runtime-probe-btn") as HTMLButtonElement | null;
-  const sandboxRuntimePanel = document.getElementById("sandbox-runtime-panel");
 
   // Settings Modal
   const settingsDialog = el<HTMLDialogElement>("storage-settings-dialog");
@@ -1455,203 +1453,6 @@ export function initializeStorageUI(): void {
     );
   }
 
-  function formatTriStateBool(val: boolean | null): string {
-    if (val === null) return "待检测";
-    return val ? "可用" : "不可用";
-  }
-
-  function renderSandboxRuntimeStatus(data: SandboxRuntimeStatusView): void {
-    if (!sandboxRuntimePanel) return;
-    sandboxRuntimePanel.replaceChildren();
-
-    const caps = data.capabilities;
-    const moduleCard = document.createElement("div");
-    moduleCard.className = "sd-runtime-module sandbox-runtime-card";
-
-    const head = document.createElement("header");
-    head.className = "sd-runtime-head";
-    const titleWrap = document.createElement("div");
-    titleWrap.className = "storage-perm-status-tags";
-    const h3 = document.createElement("h3");
-    h3.textContent = "Rootless Podman 运行时能力";
-
-    const statusLabelMap: Record<SandboxRuntimeCapabilitiesView["status"], { text: string; tone: StatusTagTone }> = {
-      available: { text: "已验证可用", tone: "ok" },
-      degraded: { text: "受限 / 待实机自检", tone: "warn" },
-      unavailable: { text: "当前不可用", tone: "err" },
-      unknown: { text: "尚未探测", tone: "neutral" },
-    };
-    const stInfo = statusLabelMap[caps.status] ?? statusLabelMap.unknown;
-    titleWrap.append(h3, createStatusTag(stInfo.text, stInfo.tone), createAttrTag("S1.1 受控 Worker 桥接"));
-    head.append(titleWrap);
-    moduleCard.append(head);
-
-    const quarantined = (data.discoveredInstances ?? []).filter((inst) => inst.adminInterventionRequired);
-    if (caps.failureReasons.length > 0 || caps.warnings.length > 0 || quarantined.length > 0) {
-      const diagBox = document.createElement("div");
-      diagBox.className = "sandbox-diag-list";
-      for (const inst of quarantined) {
-        const row = document.createElement("p");
-        row.className = "sd-alert-banner";
-        row.dataset.tone = "err";
-        row.textContent = `[SANDBOX_ADMIN_INTERVENTION_REQUIRED] 沙盒 ${inst.id} 在挂载授权撤销时未能完成运行时停止收敛，已阻断后续执行：${inst.adminInterventionReason ?? "需管理员检查 Runtime Worker 状态并完成恢复。"}`;
-        diagBox.append(row);
-      }
-      for (const item of caps.failureReasons) {
-        const row = document.createElement("p");
-        row.className = "sd-alert-banner";
-        row.dataset.tone = "err";
-        row.textContent = `[${item.code}] ${item.message}`;
-        diagBox.append(row);
-      }
-      for (const item of caps.warnings) {
-        const row = document.createElement("p");
-        row.className = "sd-alert-banner";
-        row.dataset.tone = "warn";
-        row.textContent = `[${item.code}] ${item.message}`;
-        diagBox.append(row);
-      }
-      moduleCard.append(diagBox);
-    }
-
-    const wb = caps.workerBridge;
-    const dp = caps.diskProtection;
-    const workerValue = !wb
-      ? "待检测"
-      : wb.configured
-        ? wb.connected
-          ? `已连接 (${wb.socketPath ?? "Unix Socket"})${wb.workerPid !== null ? ` · PID ${wb.workerPid}` : ""}${wb.versionMatched === false ? " · 版本不一致" : wb.versionMatched === true ? " · 版本匹配" : ""}`
-          : `未连接 (${wb.socketPath ?? "Unix Socket"})`
-        : caps.executionMode === "direct"
-          ? "直连模式（开发/自检环境）"
-          : "未配置（Core 普通功能不受影响）";
-
-    const diskProtectionValue =
-      caps.probeMode === "unprobed"
-        ? "尚未检测"
-        : dp
-          ? dp.effectiveProtectionLevel === "per_sandbox_hard_quota"
-            ? `单沙盒硬配额 (${caps.storageDriver ?? "overlay"})${dp.runtimeTotalLimitBytes !== null ? ` · 卷上限 ${formatBinaryBytes(dp.runtimeTotalLimitBytes)}` : ""}`
-            : dp.effectiveProtectionLevel === "dedicated_runtime_volume"
-              ? `独立 Runtime 数据卷${dp.volumeBackingType === "preallocated_loopback" ? "（已预分配物理空间）" : ""}${dp.runtimeTotalLimitBytes !== null ? ` · 上限 ${formatBinaryBytes(dp.runtimeTotalLimitBytes)}` : ""}${dp.directoryUsageBytes !== null ? ` · 当前占用统计 ${formatBinaryBytes(dp.directoryUsageBytes)}` : ""}`
-              : dp.volumeBackingType === "sparse_loopback"
-                ? `${caps.storageDriver ?? "未知"} · 稀疏回环卷未隔离宿主机空间（仅限管理员验证）`
-                : `${caps.storageDriver ?? "未知"} · 缺少已验证独立卷或硬配额（仅允许管理员技术验证）`
-          : `${caps.storageDriver ?? "未知"} · 硬配额:${caps.diskHardQuotaAvailable ? "已支持" : "不支持（仅限管理员验证）"}`;
-
-    const kvItems: KvItem[] = [
-      {
-        key: "Runtime Worker 桥接",
-        value: workerValue,
-        mono: true,
-        ...(wb?.configured && (!wb.connected || wb.versionMatched === false) ? { tone: "warn" as const } : {}),
-      },
-      {
-        key: "宿主机平台与运行账户",
-        value: `${caps.platform} (${caps.arch})${caps.runtimeUser.username ? ` · ${caps.runtimeUser.username}` : ""}${caps.runtimeUser.uid !== null ? ` (UID ${caps.runtimeUser.uid})` : ""}`,
-        mono: true,
-      },
-      {
-        key: "Podman 与 OCI 运行时",
-        value:
-          caps.probeMode === "unprobed"
-            ? "尚未检测"
-            : caps.podmanInstalled
-              ? `Podman ${caps.podmanVersion ?? "已安装"}${caps.ociRuntime ? ` · ${caps.ociRuntime}` : ""}`
-              : "未安装",
-        mono: true,
-        ...(caps.probeMode !== "unprobed" && !caps.podmanInstalled ? { tone: "warn" as const } : {}),
-      },
-      {
-        key: "Rootless 与 UserNS",
-        value:
-          caps.probeMode === "unprobed"
-            ? "尚未检测"
-            : `Rootless: ${formatTriStateBool(caps.rootless)} / UserNS: ${formatTriStateBool(caps.userNamespace)}`,
-        ...(caps.userNamespace === false ? { tone: "err" as const } : {}),
-      },
-      {
-        key: "cgroup 与资源硬限制",
-        value:
-          caps.probeMode === "unprobed"
-            ? "尚未检测"
-            : `${caps.cgroupVersion ?? "未知"} · CPU:${formatTriStateBool(caps.cpuLimitAvailable)} / 内存:${formatTriStateBool(caps.memoryLimitAvailable)} / PIDs:${formatTriStateBool(caps.pidsLimitAvailable)}`,
-      },
-      {
-        key: "冻结恢复与网络隔离",
-        value:
-          caps.probeMode === "unprobed"
-            ? "尚未检测"
-            : `Freeze:${formatTriStateBool(caps.freezeResumeAvailable)} · 只读挂载:${formatTriStateBool(caps.readonlyMountAvailable)} · 网络默认关闭(--network=none)`,
-      },
-      {
-        key: "磁盘隔离与配额保护",
-        value: diskProtectionValue,
-        ...(caps.probeMode !== "unprobed" && (dp ? dp.effectiveProtectionLevel === "none" : !caps.diskHardQuotaAvailable)
-          ? { tone: "warn" as const }
-          : {}),
-      },
-      {
-        key: "官方基础镜像",
-        value:
-          caps.baseImagePresent === null
-            ? `${caps.baseImageName}（待检测）`
-            : `${caps.baseImageName}（${caps.baseImagePresent ? "已就绪" : "未构建"}）`,
-        mono: true,
-      },
-      {
-        key: "systemd 部署边界说明",
-        value: caps.systemdCompatibility.summary,
-      },
-    ];
-    moduleCard.append(createKvGrid(kvItems));
-
-    const reportWrap = document.createElement("div");
-    reportWrap.className = "sandbox-report-box";
-    const reportHead = document.createElement("div");
-    reportHead.className = "storage-mount-preview-head";
-    const reportLabel = document.createElement("span");
-    reportLabel.className = "small-label";
-    reportLabel.textContent = "VERIFICATION REPORT · Linux 实机自检报告";
-    reportHead.append(reportLabel);
-    reportWrap.append(reportHead);
-
-    if (!data.verificationReport) {
-      const emptyNote = document.createElement("p");
-      emptyNote.className = "context-note";
-      emptyNote.textContent =
-        "当前尚未生成 Linux 实机自检报告。在已部署 Sandbox Runtime 的 Linux 主机上，管理员可执行 install-linux-runtime.sh self-check（或运行 apps/server/dist/sandbox/scripts/verify-linux-runtime.mjs --confirm-linux-self-check）验证 A–H 全部场景。";
-      reportWrap.append(emptyNote);
-    } else {
-      const rep = data.verificationReport;
-      const summaryLine = document.createElement("p");
-      summaryLine.className = "context-note";
-      const passCount = rep.scenarios.filter((s) => s.passed).length;
-      summaryLine.textContent = `验证时间：${formatShortMtime(rep.verifiedAt)} · 结果：${passCount}/${rep.scenarios.length} 项通过${rep.baseImageSizeBytes !== null ? ` · 镜像大小：${formatBinaryBytes(rep.baseImageSizeBytes)}` : ""}`;
-      reportWrap.append(summaryLine);
-
-      const list = document.createElement("div");
-      list.className = "sandbox-scenario-list";
-      for (const sc of rep.scenarios) {
-        const itemRow = document.createElement("div");
-        itemRow.className = "sandbox-scenario-row";
-        itemRow.append(
-          createStatusTag(sc.passed ? "通过" : "失败", sc.passed ? "ok" : "err"),
-          createAttrTag(`场景 ${sc.id}`),
-        );
-        const txt = document.createElement("span");
-        txt.className = "context-note";
-        txt.textContent = `${sc.name} — ${sc.error ? sc.error : sc.summary}`;
-        itemRow.append(txt);
-        list.append(itemRow);
-      }
-      reportWrap.append(list);
-    }
-
-    moduleCard.append(reportWrap);
-    sandboxRuntimePanel.append(moduleCard);
-  }
-
   async function refreshDirectoryOnly(): Promise<void> {
     const q = new URLSearchParams({
       path: currentDir,
@@ -1685,7 +1486,7 @@ export function initializeStorageUI(): void {
       order: currentOrder,
     });
     try {
-      const [overview, list, perms, sbxStatus] = await Promise.all([
+      const [overview, list, perms] = await Promise.all([
         storageApi<StorageOverview>("/api/v1/storage"),
         storageApi<StorageListResult>(`/api/v1/storage/list?${q.toString()}`).catch(async (err: unknown) => {
           if (err instanceof StorageClientError && err.code === "DIRECTORY_NOT_FOUND" && currentDir !== "") {
@@ -1696,13 +1497,11 @@ export function initializeStorageUI(): void {
           throw err;
         }),
         storageApi<StoragePermissionsOverview>("/api/v1/storage/permissions"),
-        storageApi<SandboxRuntimeStatusView>("/api/v1/sandbox/runtime").catch(() => null),
       ]);
       if (gen !== loadGeneration) return;
       renderOverview(overview);
       renderFileList(list);
       renderPermissionsSection(perms);
-      if (sbxStatus) renderSandboxRuntimeStatus(sbxStatus);
       if (showToast) {
         pageNotice.show("存储状态已刷新。", "ok");
       }
@@ -2420,23 +2219,6 @@ export function initializeStorageUI(): void {
   });
   headerRefreshBtn?.addEventListener("click", () => {
     void refreshAll(true);
-  });
-
-  sandboxProbeBtn?.addEventListener("click", () => {
-    sandboxProbeBtn.disabled = true;
-    void storageApi<SandboxRuntimeStatusView>("/api/v1/sandbox/runtime/probe", {
-      method: "POST",
-    })
-      .then((res) => {
-        renderSandboxRuntimeStatus(res);
-        pageNotice.show("已完成宿主机沙盒运行时轻量能力检测。", "ok");
-      })
-      .catch((err: unknown) => {
-        pageNotice.show(err instanceof Error ? err.message : "检测沙盒运行时能力失败。", "error");
-      })
-      .finally(() => {
-        sandboxProbeBtn.disabled = false;
-      });
   });
 
   pageSection.querySelectorAll<HTMLButtonElement>("[data-storage-sort]").forEach((btn) => {

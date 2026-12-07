@@ -18,6 +18,8 @@ const reasons: Record<string,string> = {
   INTERRUPTED:"操作中断，请由部署者检查日志。", NO_PUBLISHED_RELEASE:"还没有可安装的发布包。",
   NETWORK_RESET:"连接发布服务时被重置，已重试，请检查代理或网络。", NETWORK_TIMEOUT:"连接发布服务超时，已重试，请检查代理或网络。",
   NETWORK_UNAVAILABLE:"发布服务网络暂不可用，已重试，请检查代理或网络。", NETWORK_REQUEST_FAILED:"无法连接发布服务，请检查网络和代理配置。",
+  SANDBOX_MANAGER_UNSUPPORTED:"当前特权生命周期管理服务不支持沙盒管理协议，请先完成软件更新或由部署者执行 install.sh --refresh-manager。",
+  UNSAFE_SANDBOX_SCRIPT:"沙盒部署脚本所有权或权限校验未通过。",
   INVALID_BACKUP_METADATA:"备份缺少有效的版本信息。", UNSAFE_ARCHIVE:"归档包含不支持的文件或链接。", ARCHIVE_LIMIT:"归档解压超过大小限制。", VERSION_NOT_AVAILABLE:"备份对应的程序版本已不可用。", SHARED_RESTORE_INCOMPLETE:"恢复中断，原数据和备份已保留，请联系部署者。",
 };
 const completed: Record<string,string> = {check:"检查完成。",update:"更新成功。",backup:"备份已创建。",restore:"恢复成功。",rollback:"回滚成功。",upload:"备份已上传。",delete:"备份已删除。"};
@@ -43,7 +45,7 @@ export function initManagement(): void {
   function activePage(): Page { return pending?.operation ? pageFor(pending.operation) : state?.job?.result === "running" ? pageFor(state.job.operation) : location.hash === "#/settings/backups" ? "backup" : "update"; }
   function expectedStop(): boolean {
     const operation = pending?.operation ?? (state?.job?.result === "running" ? state.job.operation : undefined);
-    return !!operation && ["backup","restore","update","rollback"].includes(operation);
+    return !!operation && ["backup","restore","update","rollback","sandbox-install","sandbox-repair","sandbox-uninstall"].includes(operation);
   }
   function showError(text: string): void {
     const page = activePage();
@@ -83,10 +85,12 @@ export function initManagement(): void {
     element("update-current").textContent = `${state.version} · ${state.runningSha}`;
     element("update-latest").textContent = latest ? `${latest.version} · ${latest.sha}` : "尚未检查";
     element("update-message").textContent = (latest?.message || "—") + ((latest?.manager ?? 1) > 1 ? " 此版本需要部署者先更新生命周期管理器。" : "");
-    if (state.job && (!pending || state.job.id !== pending.previous)) results[pageFor(state.job.operation)] = resultText(state, state.job, false);
+    const sandboxRunning = state.job?.operation?.startsWith("sandbox-") && state.job.result === "running";
+    if (state.job && !state.job.operation?.startsWith("sandbox-") && (!pending || state.job.id !== pending.previous)) results[pageFor(state.job.operation)] = resultText(state, state.job, false);
     if (pending?.operation && (state.pending || !state.job || state.job.id === pending.previous)) results[pageFor(pending.operation)] = state.pending ? "等待服务处理请求…" : "正在确认请求是否已受理…";
-    feedback.textContent = messages.update || (!state.enabled ? "请由部署者启用软件管理。" : results.update);
-    backupFeedback.textContent = messages.backup || (!state.enabled ? "请由部署者启用软件管理。" : results.backup);
+    const sandboxMutexNote = sandboxRunning ? "正在执行沙盒运行时管理任务，软件更新与备份操作暂已锁定。" : "";
+    feedback.textContent = messages.update || (!state.enabled ? "请由部署者启用软件管理。" : (sandboxMutexNote || results.update));
+    backupFeedback.textContent = messages.backup || (!state.enabled ? "请由部署者启用软件管理。" : (sandboxMutexNote || results.backup));
     const deployment = state.job && ["update","install","rollback","restore"].includes(state.job.operation) ? state.job : state.lastDeployment;
     element("update-result").textContent = resultText(state, deployment, false);
     const signature = JSON.stringify([state.versions,state.backups,state.runningSha,busy]);

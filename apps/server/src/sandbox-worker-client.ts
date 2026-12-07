@@ -11,6 +11,7 @@ import {
   DEFAULT_SANDBOX_BASE_IMAGE,
   DEFAULT_SANDBOX_WORKER_SOCKET_PATH,
   DEFAULT_SANDBOX_WORKER_TOKEN_PATH,
+  detectVerificationReportDrift,
   evaluateSandboxPackageBoundary,
   MAX_EXEC_TIMEOUT_MS,
   SANDBOX_WORKER_PROTOCOL_VERSION,
@@ -67,6 +68,8 @@ export interface WorkerSandboxRuntimeClientOptions {
   dataRoot?: string;
   socketPath?: string;
   tokenFilePath?: string;
+  /** Alias for tokenFilePath for CLI self-check compatibility. */
+  authTokenPath?: string;
   /** Optional explicit token for isolated unit tests. */
   explicitAuthToken?: string;
   baseImage?: string;
@@ -199,6 +202,7 @@ export class WorkerSandboxRuntimeClient implements SandboxRuntime {
       DEFAULT_SANDBOX_WORKER_SOCKET_PATH;
     this.tokenFilePath =
       options.tokenFilePath ??
+      options.authTokenPath ??
       process.env.STARDUST_SANDBOX_TOKEN_FILE?.trim() ??
       DEFAULT_SANDBOX_WORKER_TOKEN_PATH;
     this.explicitAuthToken = options.explicitAuthToken ?? null;
@@ -232,6 +236,10 @@ export class WorkerSandboxRuntimeClient implements SandboxRuntime {
 
   get verificationReportFilePath(): string {
     return this.verificationReportPath;
+  }
+
+  get baseImageName(): string {
+    return this.baseImage;
   }
 
   getCachedCapabilities(): RuntimeCapabilities {
@@ -274,9 +282,22 @@ export class WorkerSandboxRuntimeClient implements SandboxRuntime {
   async readVerificationReport(): Promise<SandboxVerificationReport | null> {
     try {
       const st = await lstat(this.verificationReportPath);
-      if (st.isSymbolicLink() || !st.isFile() || st.size > 512 * 1024) return null;
+      if (st.isSymbolicLink() || !st.isFile() || st.nlink !== 1 || st.size > 512 * 1024) return null;
+      if (process.platform === "linux") {
+        const myUid = typeof process.getuid === "function" ? process.getuid() : null;
+        if ((st.mode & 0o077) !== 0 || (myUid !== null && st.uid !== myUid && st.uid !== 0)) {
+          return null;
+        }
+      }
       const parsed = JSON.parse(await readFile(this.verificationReportPath, "utf8")) as SandboxVerificationReport;
-      if (!parsed || parsed.format !== 1 || typeof parsed.verifiedAt !== "string" || !Array.isArray(parsed.scenarios)) {
+      if (
+        !parsed ||
+        parsed.format !== 1 ||
+        typeof parsed.verifiedAt !== "string" ||
+        !Number.isFinite(Date.parse(parsed.verifiedAt)) ||
+        typeof parsed.overallPassed !== "boolean" ||
+        !Array.isArray(parsed.scenarios)
+      ) {
         return null;
       }
       return parsed;
@@ -630,8 +651,29 @@ export class WorkerSandboxRuntimeClient implements SandboxRuntime {
         });
       }
 
-      // Check Core's verification report as well if Worker itself hasn't loaded one
+      // Check Core's verification report with provenance & drift validation
       const coreReport = await this.readVerificationReport();
+      const installId = await this.ensureInstallationId().catch(() => null);
+      const reportDrift = coreReport
+        ? detectVerificationReportDrift(coreReport, {
+            runtimeInstalled: merged.podmanInstalled,
+            installationId: installId,
+            baseImage: this.baseImage,
+            baseImagePresent: merged.baseImagePresent,
+            baseImageId: merged.baseImageId ?? null,
+            podmanVersion: merged.podmanVersion,
+            runtimeUid: merged.runtimeUser.uid,
+            storageDriver: merged.storageDriver,
+            cgroupVersion: merged.cgroupVersion,
+            dedicatedVolumeMounted: merged.diskProtection.dedicatedVolumeMounted,
+          })
+        : [];
+      if (coreReport && reportDrift.length > 0 && !merged.warnings.some((w) => w.code === "VERIFICATION_REPORT_STALE")) {
+        merged.warnings.push({
+          code: "VERIFICATION_REPORT_STALE",
+          message: `检测到历史实机验证报告已失效：${reportDrift[0]} 请重新执行实机自检。`,
+        });
+      }
       if (
         merged.status === "degraded" &&
         merged.failureReasons.length === 0 &&
@@ -642,12 +684,17 @@ export class WorkerSandboxRuntimeClient implements SandboxRuntime {
         merged.freezeResumeAvailable &&
         merged.diskProtection.effectiveProtectionLevel !== "none" &&
         coreReport?.overallPassed &&
+        coreReport.scenarios.every((sc) => sc && sc.passed === true) &&
+        reportDrift.length === 0 &&
         coreReport.baseImage === this.baseImage &&
         coreReport.podmanVersion === merged.podmanVersion
       ) {
         merged.status = "available";
         merged.probeMode = "verified";
         merged.warnings = merged.warnings.filter((w) => w.code !== "LIVE_SELF_CHECK_REQUIRED");
+      } else if (merged.status === "available" && coreReport && reportDrift.length > 0) {
+        merged.status = "degraded";
+        merged.probeMode = "lightweight";
       }
 
       this.cachedCapabilities = merged;

@@ -166,7 +166,7 @@ if (args.viaWorker) {
   runtime = new WorkerSandboxRuntimeClient({
     durableRuntimeRoot: mockDurableRoot,
     socketPath: ipcSocketPath,
-    authTokenPath: ipcTokenPath,
+    tokenFilePath: ipcTokenPath,
     ...(args.baseImage ? { baseImage: args.baseImage } : {}),
     storageService: mockStorage,
     logs,
@@ -305,14 +305,19 @@ try {
     process.exit(1);
   }
 
+  let baseImageId = initialCaps.baseImageId ?? null;
   if (initialCaps.podmanBinary) {
-    const sizeCheck = spawnSync(
+    const imgCheck = spawnSync(
       initialCaps.podmanBinary,
-      [...buildPodmanCliPrefix(), "image", "inspect", "--format", "{{.Size}}", "--", runtime.baseImageName],
+      [...buildPodmanCliPrefix(), "image", "inspect", "--format", "{{.Id}} {{.Size}}", "--", runtime.baseImageName],
       { encoding: "utf8", env: buildPodmanCliEnv() },
     );
-    if (sizeCheck.status === 0 && /^\d+$/.test(sizeCheck.stdout.trim())) {
-      baseImageSizeBytes = Number(sizeCheck.stdout.trim());
+    if (imgCheck.status === 0) {
+      const parts = imgCheck.stdout.trim().split(/\s+/);
+      if (parts[0]) baseImageId = parts[0];
+      if (parts[1] && /^\d+$/.test(parts[1])) {
+        baseImageSizeBytes = Number(parts[1]);
+      }
     }
   }
 
@@ -747,10 +752,13 @@ try {
     arch: process.arch,
     podmanVersion: initialCaps.podmanVersion,
     baseImage: runtime.baseImageName,
+    baseImageId,
     baseImageSizeBytes,
     overallPassed,
     capabilities: {
       ...initialCaps,
+      baseImageId,
+      baseImageSizeBytes,
       status: overallPassed ? "available" : "degraded",
       probeMode: overallPassed ? "verified" : "lightweight",
     },

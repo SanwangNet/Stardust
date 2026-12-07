@@ -84,5 +84,5 @@ echo "[Stardust Sandbox] 正在使用 Rootless Podman 构建基础镜像：${IMA
   --tag "${IMAGE_TAG}" \
   "${CONTEXT_DIR}"
 
-IMAGE_INFO="$("$PODMAN_BIN" "${PODMAN_GLOBAL_ARGS[@]}" image inspect --format '{{.Id}} {{.Size}}' -- "${IMAGE_TAG}")"
+IMAGE_INFO="$("$PODMAN_BIN" "${PODMAN_GLOBAL_ARGS[@]}" image inspect --format 'sha256:{{.Id}} size={{.Size}}' -- "${IMAGE_TAG}")"
 echo "[Stardust Sandbox] 构建完成：${IMAGE_TAG} (${IMAGE_INFO})"

@@ -1,12 +1,18 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { chmod, chown, lstat, mkdir, mkdtemp, open, readdir, readlink, realpath, rename, rm, rmdir, symlink, unlink } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { networkInterfaces } from 'node:os';
 import { promisify } from 'node:util';
-import { archiveLimit, atomicJson, capture, digest, digestPattern, idPattern, missing, openFile, packageName, readJson, releases, shaPattern, syncDirectory, version } from './files.mjs';
+import { archiveLimit, atomicJson, atomicText, capture, digest, digestPattern, idPattern, missing, openFile, packageName, readJson, releases, shaPattern, syncDirectory, version } from './files.mjs';
 import { runningEndpoints } from './running-port.mjs';
+
+export const SANDBOX_MANAGEMENT_PROTOCOL=1;
+export const MAX_SANDBOX_LOG_BYTES=64*1024;
+export const FIXED_SANDBOX_RUNTIME_ROOT='/var/lib/stardust-sandbox';
+export const LIFECYCLE_OPERATIONS=['check','update','backup','restore','rollback','upload','delete'];
+export const SANDBOX_OPERATIONS=['sandbox-preflight','sandbox-install','sandbox-build-image','sandbox-self-check','sandbox-repair','sandbox-uninstall'];
 
 const systemRoot='/opt/stardust', command=promisify(execFile), service='stardust.service';
 const helper=fileURLToPath(new URL('./archive.py',import.meta.url));
@@ -14,16 +20,77 @@ const python=(...args)=>command('/usr/bin/python3',['-I',helper,...args],{timeou
 const systemctl=(...args)=>command('/usr/bin/systemctl',[...args,service],{timeout:90000,env:{PATH:'/usr/bin:/bin',LANG:'C'}});
 const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 const absent=error=>{if(!missing(error))throw error;return null;};
+
 export function parseSystemdProperties(stdout){
   return Object.fromEntries(stdout.trim().split(/\r?\n/).map(line=>{const i=line.indexOf('=');return [line.slice(0,i),line.slice(i+1)];}));
 }
+
 export function validateRequest(value){
-  if(!value||typeof value.id!=='string'||!idPattern.test(value.id)||!['check','update','backup','restore','rollback','upload','delete'].includes(value.operation))throw Error('INVALID_REQUEST');
+  if(!value||typeof value!=='object'||Array.isArray(value)||typeof value.id!=='string'||!idPattern.test(value.id)||typeof value.operation!=='string')throw Error('INVALID_REQUEST');
+  if(SANDBOX_OPERATIONS.includes(value.operation)){
+    const keys=Object.keys(value).sort().join(',');
+    if(['sandbox-preflight','sandbox-build-image','sandbox-self-check','sandbox-uninstall'].includes(value.operation)){
+      if(keys!=='id,operation')throw Error('INVALID_REQUEST');
+      return {id:value.id,operation:value.operation};
+    }
+    if(value.operation==='sandbox-repair'){
+      if(keys==='id,operation')return {id:value.id,operation:value.operation};
+      if(keys==='id,operation,socketActivation'&&typeof value.socketActivation==='boolean')return {id:value.id,operation:value.operation,socketActivation:value.socketActivation};
+      throw Error('INVALID_REQUEST');
+    }
+    if(value.operation==='sandbox-install'){
+      if(!['existing_mount','loopback_image','system_disk'].includes(value.storageMode)||typeof value.socketActivation!=='boolean')throw Error('INVALID_REQUEST');
+      if(value.storageMode==='loopback_image'){
+        if(keys!=='id,loopbackSizeGb,operation,socketActivation,storageMode'||!Number.isSafeInteger(value.loopbackSizeGb)||value.loopbackSizeGb<2||value.loopbackSizeGb>512)throw Error('INVALID_REQUEST');
+        return {id:value.id,operation:value.operation,storageMode:value.storageMode,loopbackSizeGb:value.loopbackSizeGb,socketActivation:value.socketActivation};
+      }
+      if(keys!=='id,operation,socketActivation,storageMode')throw Error('INVALID_REQUEST');
+      return {id:value.id,operation:value.operation,storageMode:value.storageMode,socketActivation:value.socketActivation};
+    }
+    throw Error('INVALID_REQUEST');
+  }
+  if(!LIFECYCLE_OPERATIONS.includes(value.operation))throw Error('INVALID_REQUEST');
   const key={update:'target',rollback:'target',restore:'backup',delete:'backup'}[value.operation];
   if(Object.keys(value).sort().join(',')!==['id','operation',...(key?[key]:[])].sort().join(',') ||
     (key==='target'&&(typeof value[key]!=='string'||!shaPattern.test(value[key]))) || (key==='backup'&&(typeof value[key]!=='string'||!idPattern.test(value[key]))))throw Error('INVALID_REQUEST');
   return {id:value.id,operation:value.operation,...(key?{[key]:value[key]}:{})};
 }
+
+export function sanitizeSandboxLogText(raw,extraSecrets=[]){
+  let text=String(raw??'').replace(/\r\n?/g,'\n').replace(/\x1b\[[0-9;]*[A-Za-z]/g,'').replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g,'');
+  for(const secret of extraSecrets){
+    if(typeof secret==='string'&&secret.trim().length>=12){
+      text=text.split(secret.trim()).join('[REDACTED_SECRET]');
+    }
+  }
+  text=text
+    .replace(/\bsk-[A-Za-z0-9_-]{12,}\b/g,'[REDACTED_API_KEY]')
+    .replace(/\b(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,})\b/g,'[REDACTED_API_KEY]')
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi,'Bearer [REDACTED_TOKEN]')
+    .replace(/\b(https?:\/\/)([^/\s:@]+):([^/\s@]+)@/gi,'$1[REDACTED_USER]:[REDACTED_CREDENTIAL]@')
+    .replace(/("(?:authToken|ipcToken|apiKey|api_key|secret|password|token|accessToken|refreshToken)"\s*:\s*)"[^"]*"/gi,'$1"[REDACTED]"')
+    .replace(/\b([A-Za-z0-9_]*(?:TOKEN|API_KEY|APIKEY|SECRET|PASSWORD|PASSWD|CREDENTIAL|PRIVATE_KEY|AUTH)[A-Za-z0-9_]*)\s*([=:])\s*([^\s"'`]+|"[^"]*"|'[^']*')/gi,'$1$2[REDACTED]')
+    .replace(/(?<!sha256:)(?<!releases\/)\b[a-fA-F0-9]{64}\b/g,'[REDACTED_IPC_TOKEN]');
+  return text;
+}
+
+export function trimUtf8LogTail(text,maxBytes=MAX_SANDBOX_LOG_BYTES){
+  const totalBytes=Buffer.byteLength(text,'utf8');
+  if(totalBytes<=maxBytes)return {content:text,truncated:false,bytes:totalBytes};
+  const header='[... 较早安装日志已按 64 KiB 安全上限裁剪 ...]\n';
+  const headerBytes=Buffer.byteLength(header,'utf8');
+  const budget=Math.max(256,maxBytes-headerBytes);
+  const rawBuf=Buffer.from(text,'utf8');
+  let sliceStart=Math.max(0,rawBuf.length-budget);
+  // Advance past any UTF-8 continuation bytes (10xxxxxx)
+  while(sliceStart<rawBuf.length&&(rawBuf[sliceStart]&0xc0)===0x80)sliceStart++;
+  let tail=rawBuf.subarray(sliceStart).toString('utf8');
+  const firstNl=tail.indexOf('\n');
+  if(firstNl>=0&&firstNl<256)tail=tail.slice(firstNl+1);
+  const content=header+tail;
+  return {content,truncated:true,bytes:Buffer.byteLength(content,'utf8')};
+}
+
 export function canRollback(current,target){return !!current?.dataFormat&&current.dataFormat===target?.dataFormat;}
 function backupMetadata(value,id){
   if(!value||![1,2].includes(value.format)||!shaPattern.test(value.version)||!Number.isFinite(Date.parse(value.createdAt)))throw Error('INVALID_BACKUP_METADATA');
@@ -32,9 +99,114 @@ function backupMetadata(value,id){
 }
 export async function directory(path,owner=0,groupWritable=false){
   const stat=await lstat(path);
-  if(!stat.isDirectory()||stat.uid!==owner||(stat.mode&(groupWritable?0o002:0o022))||await realpath(path)!==path)throw Error('UNSAFE_DIRECTORY');
+  if(!stat.isDirectory()||stat.uid!==owner||((process.platform!=='win32')&&(stat.mode&(groupWritable?0o002:0o022)))||await realpath(path)!==path)throw Error('UNSAFE_DIRECTORY');
   return stat;
 }
+export async function verifyTrustedRootFile(path,max=2*1024*1024,owner=0){
+  const file=await openFile(path,max,owner);
+  try{
+    const stat=await file.stat();
+    if((process.platform!=='win32'&&(stat.mode&0o022)!==0)||await realpath(path)!==path)throw Error('UNSAFE_FILE');
+  }finally{await file.close();}
+}
+export async function verifyTrustedSandboxReleaseAssets(root,activeSha,owner=0){
+  if(!shaPattern.test(activeSha))throw Error('UNSAFE_SANDBOX_SCRIPT');
+  try{
+    const releaseRoot=join(root,'releases',activeSha);
+    const dirs=[
+      root,
+      join(root,'releases'),
+      releaseRoot,
+      join(releaseRoot,'apps'),
+      join(releaseRoot,'apps','server'),
+      join(releaseRoot,'apps','server','dist'),
+      join(releaseRoot,'apps','server','dist','sandbox'),
+      join(releaseRoot,'apps','server','dist','sandbox','scripts'),
+      join(releaseRoot,'apps','server','dist','sandbox','containers'),
+      join(releaseRoot,'apps','server','dist','sandbox','containers','sandbox-base'),
+    ];
+    for(const dirPath of dirs)await directory(dirPath,owner);
+    const files=[
+      [join(releaseRoot,'apps','server','dist','sandbox-worker.js'),8*1024*1024],
+      [join(releaseRoot,'apps','server','dist','sandbox','scripts','install-linux-runtime.sh'),512*1024],
+      [join(releaseRoot,'apps','server','dist','sandbox','scripts','build-base-image.sh'),256*1024],
+      [join(releaseRoot,'apps','server','dist','sandbox','scripts','verify-linux-runtime.mjs'),512*1024],
+      [join(releaseRoot,'apps','server','dist','sandbox','containers','sandbox-base','Containerfile'),256*1024],
+      [join(releaseRoot,'apps','server','dist','sandbox','containers','sandbox-base','stardust-sandbox-hold'),64*1024],
+    ];
+    for(const [filePath,maxSize] of files)await verifyTrustedRootFile(filePath,maxSize,owner);
+    return join(releaseRoot,'apps','server','dist','sandbox','scripts','install-linux-runtime.sh');
+  }catch{
+    throw Error('UNSAFE_SANDBOX_SCRIPT');
+  }
+}
+export function buildSandboxCommandArgv(scriptPath,root,request){
+  const base=[scriptPath];
+  const rootArgs=['--stardust-root',root,'--runtime-root',FIXED_SANDBOX_RUNTIME_ROOT];
+  if(request.operation==='sandbox-preflight')return [...base,'preflight',...rootArgs];
+  if(request.operation==='sandbox-build-image')return [...base,'build-image',...rootArgs];
+  if(request.operation==='sandbox-self-check')return [...base,'self-check',...rootArgs,'--install-report'];
+  if(request.operation==='sandbox-uninstall')return [...base,'uninstall',...rootArgs];
+  if(request.operation==='sandbox-repair'){
+    const modeArgs=typeof request.socketActivation==='boolean'?[request.socketActivation?'--socket-activation':'--resident-worker']:[];
+    return [...base,'repair',...rootArgs,...modeArgs];
+  }
+  if(request.operation==='sandbox-install'){
+    const storageArgs=['--storage-mode',request.storageMode,...(request.storageMode==='loopback_image'?['--disk-limit-gb',String(request.loopbackSizeGb)]:[])];
+    const workerArg=request.socketActivation?'--socket-activation':'--resident-worker';
+    return [...base,'install',...rootArgs,...storageArgs,'--install-packages','--build-base-image','--run-self-check',workerArg];
+  }
+  throw Error('INVALID_REQUEST');
+}
+async function defaultSandboxExec(argv,{onLine}){
+  let bashBin='/usr/bin/bash';
+  try{await lstat(bashBin);}catch{bashBin='/bin/bash';}
+  return await new Promise((resolveExec,rejectExec)=>{
+    const child=spawn(bashBin,argv,{
+      shell:false,
+      stdio:['ignore','pipe','pipe'],
+      env:{
+        PATH:'/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+        LANG:'C.UTF-8',
+        LC_ALL:'C.UTF-8',
+        DEBIAN_FRONTEND:'noninteractive',
+      },
+    });
+    let killedByTimeout=false;
+    const timer=setTimeout(()=>{
+      killedByTimeout=true;
+      child.kill('SIGTERM');
+      setTimeout(()=>child.kill('SIGKILL'),5000).unref?.();
+    },3600000);
+    timer.unref?.();
+
+    const makeLineReader=(stream)=>{
+      let buf='';
+      stream.setEncoding('utf8');
+      stream.on('data',chunk=>{
+        buf+=chunk;
+        let nl=buf.indexOf('\n');
+        while(nl!==-1){
+          const line=buf.slice(0,nl).replace(/\r$/,'');
+          buf=buf.slice(nl+1);
+          nl=buf.indexOf('\n');
+          onLine(line);
+        }
+      });
+      stream.on('end',()=>{if(buf.length>0){onLine(buf.replace(/\r$/,''));buf='';}});
+    };
+    makeLineReader(child.stdout);
+    makeLineReader(child.stderr);
+
+    child.once('error',err=>{clearTimeout(timer);rejectExec(err);});
+    child.once('close',code=>{
+      clearTimeout(timer);
+      if(killedByTimeout){onLine('@@STARDUST_ERROR:SANDBOX_JOB_TIMEOUT@@ 沙盒部署任务执行超过 1 小时安全上限，已中止。');resolveExec({exitCode:124});return;}
+      resolveExec({exitCode:code??1});
+    });
+  });
+}
+
 export function retainedVersions(versions,current,retain){
   return versions.filter(v=>v.sha!==current).sort((a,b)=>b.sequence-a.sequence).slice(retain-1);
 }
@@ -75,26 +247,38 @@ export async function prepareManager(source,code){
 export async function exchangeManager(stage,code){
   await command('/usr/bin/python3',['-I',helper,'exchange',code,stage,'-'],{timeout:30000});
 }
-export async function lifecycle({root=systemRoot,config,remote=releases(config.token),control=systemctl,extract=python,verifyHealth,managerCode=root===systemRoot?'/usr/local/lib/stardust-lifecycle':null}){
+export async function lifecycle({root=systemRoot,config,remote=releases(config.token),control=systemctl,extract=python,verifyHealth,managerCode=root===systemRoot?'/usr/local/lib/stardust-lifecycle':null,sandboxExec=defaultSandboxExec,owner=0}){
   const releasesDir=join(root,'releases'), backupsDir=join(root,'backups'), shared=join(root,'shared');
   const management=join(root,'management'),inbox=join(management,'inbox'),privateDir=join(management,'private');
   const statusPath=join(management,'status.json');
+  const sandboxLogPath=join(management,'sandbox-job.log');
+  const sandboxMetaPath=join(management,'sandbox-job.json');
   const gid=config.gid, uid=config.uid;
   const bootId=await openFile('/proc/sys/kernel/random/boot_id',128).then(async file=>{try{return (await file.readFile('utf8')).trim();}finally{await file.close();}}).catch(()=>null);
-  let status={format:1,job:null,lastDeployment:null,latest:null,versions:[],backups:[]};
-  const previous=await readJson(statusPath,512*1024,0).catch(absent);
-  if(previous?.format===1)status=previous;
-  const persist=()=>atomicJson(statusPath,status,0o640,gid);
+  let status={format:1,sandboxProtocol:SANDBOX_MANAGEMENT_PROTOCOL,job:null,lastDeployment:null,lastSandboxJob:null,latest:null,versions:[],backups:[]};
+  const previous=await readJson(statusPath,512*1024,owner).catch(absent);
+  if(previous?.format===1)status={...previous,sandboxProtocol:SANDBOX_MANAGEMENT_PROTOCOL,lastSandboxJob:previous.lastSandboxJob??null};
+  const persist=()=>{status.sandboxProtocol=SANDBOX_MANAGEMENT_PROTOCOL;return atomicJson(statusPath,status,0o640,gid);};
   async function installed(sha){
     if(!shaPattern.test(sha))throw Error('INVALID_VERSION');
     const path=join(releasesDir,sha);
-    await directory(path);
-    const release=version(await readJson(join(path,'version.json'),4096,0));
+    await directory(path,owner);
+    const release=version(await readJson(join(path,'version.json'),4096,owner));
     if(release.sha!==sha)throw Error('INVALID_VERSION');return release;
   }
   async function current(){
     const pointer=await readlink(join(root,'current')).catch(absent);
     if(pointer===null)return null;
+    if(process.platform==='win32'){
+      const clean=pointer.replace(/[\\/]+$/,'');
+      const relMatch=/^releases[\\/]([a-f0-9]{40})$/.exec(clean);
+      if(relMatch)return installed(relMatch[1]);
+      if(clean.startsWith(releasesDir+'\\')||clean.startsWith(releasesDir+'/')){
+        const tail=clean.slice(releasesDir.length+1);
+        if(shaPattern.test(tail))return installed(tail);
+      }
+      throw Error('INVALID_CURRENT');
+    }
     const match=/^releases\/([a-f0-9]{40})$/.exec(pointer);
     if(!match)throw Error('INVALID_CURRENT');
     return installed(match[1]);
@@ -109,8 +293,8 @@ export async function lifecycle({root=systemRoot,config,remote=releases(config.t
     for(const name of (await readdir(backupsDir)).filter(x=>x.endsWith('.tar.gz'))){
       const id=name.slice(0,-7);if(!idPattern.test(id))continue;
       try{
-        const f=await openFile(join(backupsDir,name),archiveLimit,0);const info=await f.stat();await f.close();
-        const meta=await readJson(join(backupsDir,id+'.json'),32768,0).catch(absent);
+        const f=await openFile(join(backupsDir,name),archiveLimit,owner);const info=await f.stat();await f.close();
+        const meta=await readJson(join(backupsDir,id+'.json'),32768,owner).catch(absent);
         let entry={id,size:info.size,kind:'legacy',createdAt:info.mtime.toISOString(),version:null,restorable:false};
         try{const valid=backupMetadata(meta,id);entry={...entry,...valid,kind:meta.format===1?'legacy':meta.kind,restorable:(versions.some(v=>v.sha===valid.version&&v.dataFormat===valid.dataFormat)||!!valid.sequence)&&digestPattern.test(meta.sha256)&&info.size===meta.size};}catch{}
         backups.push(entry);
@@ -121,7 +305,123 @@ export async function lifecycle({root=systemRoot,config,remote=releases(config.t
     status.backups=backups.sort((a,b)=>b.createdAt.localeCompare(a.createdAt));
     await persist();
   }
-  async function stage(phase){status.job={...status.job,phase};await persist();}
+  async function stage(phase){
+    const completed=Array.isArray(status.job?.completedPhases)?[...status.job.completedPhases]:[];
+    if(status.job?.phase&&status.job.phase!==phase&&!completed.includes(status.job.phase)){
+      completed.push(status.job.phase);
+    }
+    status.job={...status.job,phase,...(Array.isArray(status.job?.completedPhases)?{completedPhases:completed}:{})};
+    await persist();
+  }
+  async function readKnownIpcSecrets(){
+    const secrets=[];
+    const f=await openFile('/etc/stardust-sandbox/ipc.token',4096).catch(()=>null);
+    if(f){
+      try{
+        const v=(await f.readFile('utf8')).trim();
+        if(v.length>=12)secrets.push(v);
+      }catch{}finally{await f.close().catch(()=>{});}
+    }
+    return secrets;
+  }
+  async function runSandboxJob(request,active){
+    if(!active)throw Error('NO_CURRENT_VERSION');
+    const scriptPath=await verifyTrustedSandboxReleaseAssets(root,active.sha,owner);
+    const argv=buildSandboxCommandArgv(scriptPath,root,request);
+    let knownSecrets=await readKnownIpcSecrets();
+    let logBuffer='';
+    let logTruncated=false;
+    let explicitErrorCode=null;
+    let explicitErrorDetail=null;
+    let flushChain=Promise.resolve();
+
+    const flushLog=async()=>{
+      const trimmed=trimUtf8LogTail(logBuffer,MAX_SANDBOX_LOG_BYTES);
+      logBuffer=trimmed.content;
+      logTruncated=logTruncated||trimmed.truncated;
+      await atomicText(sandboxLogPath,logBuffer,0o640,gid);
+      await atomicJson(sandboxMetaPath,{
+        format:1,
+        id:request.id,
+        operation:request.operation,
+        logTruncated,
+        logBytes:trimmed.bytes,
+        updatedAt:new Date().toISOString(),
+      },0o640,gid);
+    };
+    const queueFlush=()=>{
+      flushChain=flushChain.then(flushLog,flushLog);
+      return flushChain;
+    };
+
+    status.job={
+      ...status.job,
+      targetSha:active.sha,
+      phase:'PREFLIGHT',
+      completedPhases:[],
+      failedPhase:null,
+      detail:null,
+    };
+    await persist();
+    await queueFlush();
+
+    let pendingLines=0;
+    let stageChain=Promise.resolve();
+    const onLine=(rawLine)=>{
+      const stageMatch=/^@@STARDUST_STAGE:([A-Z][A-Z0-9_]{1,31})@@\s*$/.exec(rawLine.trim());
+      if(stageMatch){
+        const nextStage=stageMatch[1];
+        stageChain=stageChain.then(async()=>{
+          knownSecrets=await readKnownIpcSecrets();
+          await stage(nextStage);
+          await queueFlush();
+        });
+        return;
+      }
+      const errMatch=/^@@STARDUST_ERROR:([A-Z][A-Z0-9_]{1,64})@@\s*(.*)$/.exec(rawLine.trim());
+      if(errMatch){
+        const errCode=errMatch[1];
+        const rawErrMsg=errMatch[2]??'';
+        stageChain=stageChain.then(async()=>{
+          explicitErrorCode=errCode;
+          const cleanDetail=sanitizeSandboxLogText(rawErrMsg,knownSecrets).trim();
+          explicitErrorDetail=cleanDetail?cleanDetail.slice(0,400):null;
+          logBuffer+=`[错误 ${explicitErrorCode}] ${cleanDetail||'操作未通过校验'}\n`;
+          const trimmed=trimUtf8LogTail(logBuffer,MAX_SANDBOX_LOG_BYTES);
+          logBuffer=trimmed.content;
+          logTruncated=logTruncated||trimmed.truncated;
+          await queueFlush();
+        });
+        return;
+      }
+      stageChain=stageChain.then(async()=>{
+        const sanitized=sanitizeSandboxLogText(rawLine,knownSecrets);
+        logBuffer+=sanitized+'\n';
+        const trimmed=trimUtf8LogTail(logBuffer,MAX_SANDBOX_LOG_BYTES);
+        logBuffer=trimmed.content;
+        logTruncated=logTruncated||trimmed.truncated;
+        if(++pendingLines>=8){
+          pendingLines=0;
+          await queueFlush();
+        }
+      });
+    };
+
+    const execRes=await sandboxExec(argv,{onLine});
+    await stageChain;
+    knownSecrets=await readKnownIpcSecrets();
+    logBuffer=sanitizeSandboxLogText(logBuffer,knownSecrets);
+    await queueFlush();
+
+    if(execRes.exitCode!==0){
+      status.job.failedPhase=status.job.phase;
+      status.job.detail=explicitErrorDetail;
+      throw Error(explicitErrorCode??'SANDBOX_OPERATION_FAILED');
+    }
+    const doneList=Array.isArray(status.job.completedPhases)?[...status.job.completedPhases]:[];
+    if(status.job.phase&&!doneList.includes(status.job.phase))doneList.push(status.job.phase);
+    status.job.completedPhases=doneList;
+  }
   async function stop(){
     const {stdout}=await control('show','--property=User,Group,WorkingDirectory,KillMode,Delegate,Environment,EnvironmentFiles');
     const properties=parseSystemdProperties(stdout);
@@ -170,7 +470,7 @@ export async function lifecycle({root=systemRoot,config,remote=releases(config.t
     await directory(shared,uid);
     await atomicJson(metadata,meta,0o600);
     await extract('backup',archive,shared,metadata);
-    const f=await openFile(archive,archiveLimit,0);
+    const f=await openFile(archive,archiveLimit,owner);
     try{meta.size=(await f.stat()).size;meta.sha256=await digest(archive);await f.chown(0,gid);await f.chmod(0o640);await f.sync();}finally{await f.close();}
     await rename(archive,join(backupsDir,id+'.tar.gz'));
     await atomicJson(join(backupsDir,id+'.json'),meta,0o640,gid);
@@ -187,11 +487,11 @@ export async function lifecycle({root=systemRoot,config,remote=releases(config.t
     await stage('DOWNLOAD');await remote.download(target,archive);
     await stage('EXTRACT');await mkdir(out);
     await extract('extract',archive,out,'package');
-    const meta=version(await readJson(join(out,'version.json'),4096,0));
-    const pkg=await readJson(join(out,'package.json'),65536,0);
+    const meta=version(await readJson(join(out,'version.json'),4096,owner));
+    const pkg=await readJson(join(out,'package.json'),65536,owner);
     if(JSON.stringify(meta)!==JSON.stringify(version(target))||pkg.version!==meta.version)throw Error('INVALID_RELEASE');
     for(const item of ['apps/server/dist/main.js','apps/web/dist/index.html','node_modules/@iarna/toml/package.json','node_modules/@tencent-connect/qqbot-nodejs/package.json']){
-      const file=await openFile(join(out,item),32*1024**2,0);await file.close();
+      const file=await openFile(join(out,item),32*1024**2,owner);await file.close();
     }
     if(found)throw Error('VERSION_CONFLICT');
     await rename(out,join(releasesDir,target.sha));
@@ -203,8 +503,8 @@ export async function lifecycle({root=systemRoot,config,remote=releases(config.t
     await unlink(join(backupsDir,id+'.json')).catch(absent);
   }
   async function prepareRestore(work,id){
-    const meta=await readJson(join(backupsDir,id+'.json'),32768,0),info=backupMetadata(meta,id);
-    const archive=join(backupsDir,id+'.tar.gz'),f=await openFile(archive,archiveLimit,0);
+    const meta=await readJson(join(backupsDir,id+'.json'),32768,owner),info=backupMetadata(meta,id);
+    const archive=join(backupsDir,id+'.tar.gz'),f=await openFile(archive,archiveLimit,owner);
     try{if((await f.stat()).size!==meta.size||await digest(archive)!==meta.sha256)throw Error('BACKUP_CHECKSUM_MISMATCH');}finally{await f.close();}
     let target=await installed(info.version).catch(absent);
     if(!target){
@@ -232,12 +532,28 @@ export async function lifecycle({root=systemRoot,config,remote=releases(config.t
   }
   async function run(request){
     const {id,operation}=request;
-    status.job={id,operation,phase:'CHECK',result:'running',reason:null,targetSha:null,bootId};
+    const isSandboxOp=SANDBOX_OPERATIONS.includes(operation);
+    const startedAt=new Date().toISOString();
+    status.job={
+      id,
+      operation,
+      phase:isSandboxOp?'PREFLIGHT':'CHECK',
+      result:'running',
+      reason:null,
+      targetSha:null,
+      bootId,
+      startedAt,
+      finishedAt:null,
+      ...(isSandboxOp?{completedPhases:[],failedPhase:null,detail:null}:{}),
+    };
     await persist();
     let work,keepWork=false,managerStage,managerExchangeAttempted=false;
     try{
       const active=await current();
-      if(operation==='check'){status.latest=await remote.latest();delete status.latest.assetId;delete status.latest.sha256;delete status.latest.size;}
+      if(isSandboxOp){
+        await runSandboxJob(request,active);
+      }
+      else if(operation==='check'){status.latest=await remote.latest();delete status.latest.assetId;delete status.latest.sha256;delete status.latest.size;}
       else if(operation==='delete')await deleteBackup(request.backup);
       else{
         work=await mkdtemp(join(privateDir,'job-'));
@@ -247,7 +563,7 @@ export async function lifecycle({root=systemRoot,config,remote=releases(config.t
           const path=join(work,'upload.tar.gz');
           const checksum=await capture(file.createReadStream(),path);
           const out=join(work,'archive');await mkdir(out,{mode:0o700});await extract('extract',path,out,'backup');
-          const supplied=await readJson(join(out,'backup.json'),32768,0).catch(absent);
+          const supplied=await readJson(join(out,'backup.json'),32768,owner).catch(absent);
           const meta=supplied?{format:supplied.format,...backupMetadata(supplied,id),kind:'uploaded',...checksum}:null;
           await chown(path,0,gid);await chmod(path,0o640);
           await rename(path,join(backupsDir,id+'.tar.gz'));
@@ -320,10 +636,13 @@ export async function lifecycle({root=systemRoot,config,remote=releases(config.t
         await syncDirectory(dirname(managerCode));
       }
       if(status.job.result==='running')status.job.result='success';
+      status.job.finishedAt=new Date().toISOString();
       keepWork=false;
     }catch(error){
       console.error(operation,status.job.phase,error.message,String(error.stderr??'').slice(-1000));
       status.job.result='failed';
+      status.job.finishedAt=new Date().toISOString();
+      if(isSandboxOp&&!status.job.failedPhase)status.job.failedPhase=status.job.phase;
       const archiveError=error.stderr?.match(/(?:^|\s)(UNSAFE_ARCHIVE|ARCHIVE_LIMIT|INVALID_BACKUP|UNSAFE_STORAGE)(?:$|\s)/m)?.[1];
       status.job.reason=archiveError??(/^[A-Z][A-Z0-9_]{1,80}$/.test(error.message)?error.message:error.code==='ENOENT'?'FILE_MISSING':'OPERATION_FAILED');
       await inventory(await current().catch(()=>null)).catch(()=>{});
@@ -332,12 +651,13 @@ export async function lifecycle({root=systemRoot,config,remote=releases(config.t
       if(work&&!keepWork)await rm(work,{recursive:true,force:true}).catch(()=>{});
       if(operation==='upload')await unlink(join(inbox,id+'.tar.gz')).catch(()=>{});
       if(['update','install','restore','rollback'].includes(operation)) status.lastDeployment=status.job;
+      if(isSandboxOp) status.lastSandboxJob=status.job;
       await persist();
     }
     return status.job;
   }
   async function consume(){
-    await directory(inbox,0,true);await directory(privateDir);
+    await directory(inbox,owner,true);await directory(privateDir,owner);
     const path=join(inbox,'request.json'),claimed=join(privateDir,'request-'+randomUUID());
     // Remove the trigger before inspecting its content. A malformed request is consumed once.
     try{await rename(path,claimed);}catch(error){if(missing(error))return;throw error;}
@@ -354,8 +674,9 @@ export async function lifecycle({root=systemRoot,config,remote=releases(config.t
   }
   async function interrupted(){
     if(status.job?.result!=='running')return;
-    status.job={...status.job,result:'failed',reason:'INTERRUPTED'};
+    status.job={...status.job,result:'failed',reason:'INTERRUPTED',finishedAt:new Date().toISOString(),...(SANDBOX_OPERATIONS.includes(status.job.operation)?{failedPhase:status.job.phase}:{})};
     if(['update','install','restore','rollback'].includes(status.job.operation))status.lastDeployment=status.job;
+    if(SANDBOX_OPERATIONS.includes(status.job.operation))status.lastSandboxJob=status.job;
     await inventory(await current().catch(()=>null));
   }
   return {run,consume,inventory,current,interrupted};
