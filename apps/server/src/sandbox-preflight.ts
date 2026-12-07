@@ -1,5 +1,5 @@
 import { constants as fsConstants } from "node:fs";
-import { access, lstat, readFile, statfs } from "node:fs/promises";
+import { access, lstat, open, statfs } from "node:fs/promises";
 import { availableParallelism, cpus, freemem, release as osRelease, totalmem } from "node:os";
 import { dirname, resolve } from "node:path";
 import {
@@ -245,17 +245,33 @@ export function createDefaultPreflightHostInspector(): PreflightHostInspector {
     freeMemoryBytes: freemem(),
     getProcessUid: () => (typeof process.getuid === "function" ? process.getuid() : null),
     readText: async (path: string, maxBytes = 256 * 1024) => {
+      let fh: Awaited<ReturnType<typeof open>> | null = null;
       try {
-        const st = await lstat(path);
-        if (st.isSymbolicLink() || st.isDirectory() || st.size > maxBytes) {
-          // Note: /proc and /sys pseudo-files often report st.size === 0
-          if (st.isSymbolicLink() || st.isDirectory()) return null;
+        fh = await open(path, fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0));
+        const st = await fh.stat();
+        // Follow valid system file symlinks (e.g. Debian /etc/os-release -> ../usr/lib/os-release),
+        // while rejecting directories, FIFOs, sockets, and device nodes.
+        if (!st.isFile() || st.size > maxBytes) {
+          return null;
         }
-        const buf = await readFile(path);
-        if (buf.byteLength > maxBytes) return buf.subarray(0, maxBytes).toString("utf8");
-        return buf.toString("utf8");
+        const cap = Math.max(1, Math.min(maxBytes, 1024 * 1024));
+        const chunks: Buffer[] = [];
+        let total = 0;
+        while (total < cap) {
+          const sliceLen = Math.min(16_384, cap - total);
+          const buf = Buffer.allocUnsafe(sliceLen);
+          const { bytesRead } = await fh.read(buf, 0, sliceLen, null);
+          if (bytesRead <= 0) break;
+          chunks.push(buf.subarray(0, bytesRead));
+          total += bytesRead;
+        }
+        return Buffer.concat(chunks, total).toString("utf8");
       } catch {
         return null;
+      } finally {
+        if (fh) {
+          await fh.close().catch(() => {});
+        }
       }
     },
     statPath: async (path: string): Promise<PreflightStatInfo> => {
@@ -633,27 +649,33 @@ function findGoverningMount(targetPath: string, mounts: readonly ParsedMountEntr
   return best;
 }
 
-function parseOsRelease(text: string | null): {
+export function parseOsRelease(text: string | null): {
   id: string | null;
   versionId: string | null;
+  versionCodename: string | null;
   prettyName: string | null;
 } {
-  if (!text) return { id: null, versionId: null, prettyName: null };
+  if (!text) return { id: null, versionId: null, versionCodename: null, prettyName: null };
   const map = new Map<string, string>();
   for (const raw of text.split(/\r?\n/)) {
-    const idx = raw.indexOf("=");
+    const line = raw.trim();
+    if (!line || line.startsWith("#")) continue;
+    const idx = line.indexOf("=");
     if (idx <= 0) continue;
-    const k = raw.slice(0, idx).trim();
-    let v = raw.slice(idx + 1).trim();
-    if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) {
+    const k = line.slice(0, idx).trim();
+    let v = line.slice(idx + 1).trim();
+    if (v.length >= 2 && v.startsWith('"') && v.endsWith('"')) {
+      v = v.slice(1, -1).replace(/\\(["\\$`])/g, "$1");
+    } else if (v.length >= 2 && v.startsWith("'") && v.endsWith("'")) {
       v = v.slice(1, -1);
     }
     map.set(k, v);
   }
   return {
-    id: map.get("ID") ?? null,
-    versionId: map.get("VERSION_ID") ?? null,
-    prettyName: map.get("PRETTY_NAME") ?? null,
+    id: map.get("ID")?.trim().toLowerCase() || null,
+    versionId: map.get("VERSION_ID")?.trim() || null,
+    versionCodename: map.get("VERSION_CODENAME")?.trim().toLowerCase() || null,
+    prettyName: map.get("PRETTY_NAME")?.trim() || null,
   };
 }
 
@@ -975,7 +997,7 @@ export async function runSandboxDeploymentPreflight(
     coreDropinStat,
     workerSockStat,
   ] = await Promise.all([
-    host.readText("/etc/os-release", 16_384),
+    host.readText("/etc/os-release", 16_384).then((v) => v ?? host.readText("/usr/lib/os-release", 16_384)),
     host.readText("/proc/1/comm", 256),
     host.readText("/run/systemd/container", 256),
     host.readText("/proc/1/environ", 32_768),
@@ -1395,9 +1417,12 @@ export async function runSandboxDeploymentPreflight(
   const missingControllers = requiredControllers.filter((c) => !cgroupControllers.includes(c));
   const cgroupOk = cgroupV2 && missingControllers.length === 0;
 
-  const isDebian13X64 = Boolean(
-    isLinux && host.arch === "x64" && osInfo.id === "debian" && osInfo.versionId?.startsWith("13"),
+  const isDebian13 = Boolean(
+    osInfo.id === "debian" &&
+      ((osInfo.versionId !== null && /^13(?:\.|$)/.test(osInfo.versionId)) ||
+        osInfo.versionCodename === "trixie"),
   );
+  const isDebian13X64 = Boolean(isLinux && host.arch === "x64" && isDebian13);
   const osStatus: PreflightItemStatus = !isLinux
     ? "unsupported"
     : host.arch !== "x64" && host.arch !== "arm64"

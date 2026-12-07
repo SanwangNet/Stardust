@@ -90,7 +90,7 @@ const pageDescriptions: Record<string, string> = {
   "/model/memory": "查看星尘从经历中沉淀的长期认知、人物印象与定期反思任务。",
   "/model/lifecycle": "查看与管理各星核注册的持久化定时任务、主 Agent 唤起状态与执行诊断。",
   "/model/storage": "管理持久资源目录、文件系统与配额占用、星核访问权限及未来沙盒只读挂载计划。",
-  "/model/sandbox": "部署、验证与维护具有持久文件系统的独立 Linux Rootless Podman 沙盒运行时；当前阶段尚未开放 Agent 自动执行。",
+  "/model/sandbox": "独立、持久化的 Linux 执行环境。",
   "/model/service/config": "连接模型，调整请求方式与访问凭证。",
   "/model/service/test": "确认当前模型配置可以正常响应。",
   "/model/logs": "观察服务、模型与扩展的实时运行记录。",

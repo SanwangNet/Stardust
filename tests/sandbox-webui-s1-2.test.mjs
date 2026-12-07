@@ -32,9 +32,11 @@ import {
 } from "../apps/server/dist/management.js";
 import { PodmanRuntime } from "../apps/server/dist/podman-runtime.js";
 import {
+  createDefaultPreflightHostInspector,
   evaluateSubordinateIdCompatibility,
   FIXED_SANDBOX_RUNTIME_ROOT,
   inspectVerificationReportFile,
+  parseOsRelease,
   runSandboxDeploymentPreflight,
 } from "../apps/server/dist/sandbox-preflight.js";
 import {
@@ -48,6 +50,8 @@ import {
   computeStageChecklist,
   initializeSandboxUI,
   SANDBOX_INSTALL_STAGES,
+  selectRecommendedStorageMode,
+  summarizePreflightEnvironment,
   validateInstallFormInput,
 } from "../apps/web/dist/sandbox-ui.js";
 import {
@@ -1628,5 +1632,694 @@ test("9. Embedded install-linux-runtime.sh Python helpers (PYSUB LXC subid alloc
   const cAfterRebuild = await rt.probe();
   assert.equal(cAfterRebuild.status, "degraded");
   assert.equal(cAfterRebuild.warnings.some((w) => w.code === "VERIFICATION_REPORT_STALE"), true);
+});
+
+test("10. Debian 13.6 + PVE Kernel 7.0.14-25-pve OS detection follows /etc/os-release -> ../usr/lib/os-release symlink without hardcoding", async (t) => {
+  const dir = makeTempDir("stardust-s12-osrelease-");
+  t.after(() => safeRm(dir));
+
+  const debian13OsRelease = [
+    'PRETTY_NAME="Debian GNU/Linux 13 (trixie)"',
+    'NAME="Debian GNU/Linux"',
+    'VERSION_ID="13"',
+    'VERSION="13 (trixie)"',
+    "VERSION_CODENAME=trixie",
+    "DEBIAN_VERSION_FULL=13.6",
+    "ID=debian",
+    'HOME_URL="https://www.debian.org/"',
+    "",
+  ].join("\n");
+
+  // 10.1 Real default PreflightHostInspector.readText follows /etc/os-release -> ../usr/lib/os-release symlink
+  const etcDir = join(dir, "etc");
+  const usrLibDir = join(dir, "usr", "lib");
+  mkdirSync(etcDir, { recursive: true, mode: 0o755 });
+  mkdirSync(usrLibDir, { recursive: true, mode: 0o755 });
+  const usrLibFile = join(usrLibDir, "os-release");
+  const etcSymlink = join(etcDir, "os-release");
+  writeFileSync(usrLibFile, debian13OsRelease, { mode: 0o644 });
+
+  const realInspector = createDefaultPreflightHostInspector();
+  assert.equal(await realInspector.readText(etcDir), null, "Directories must never be read as text");
+
+  let symlinkCreated = false;
+  try {
+    if (process.platform === "win32") {
+      symlinkSync(usrLibFile, etcSymlink, "file");
+    } else {
+      symlinkSync("../usr/lib/os-release", etcSymlink);
+    }
+    symlinkCreated = true;
+  } catch (err) {
+    if (process.platform === "linux") throw err;
+  }
+
+  if (symlinkCreated) {
+    const textThroughSymlink = await realInspector.readText(etcSymlink, 16_384);
+    assert.equal(textThroughSymlink, debian13OsRelease, "Default host inspector MUST read symlinked /etc/os-release");
+
+    // Meanwhile verification report provenance check MUST STILL reject symlinks!
+    const reportCheck = await inspectVerificationReportFile(etcSymlink, realInspector, {
+      enforcePosixPermissions: false,
+    });
+    assert.equal(reportCheck.provenanceTrusted, false, "Verification report symlink check must remain strict");
+  } else {
+    assert.equal(await realInspector.readText(usrLibFile, 16_384), debian13OsRelease);
+  }
+
+  // 10.2 Quote unescaping, comments, case normalization, and PVE kernel 7.0.14-25-pve compatibility
+  const parsed = parseOsRelease('# Comment line\nID="Debian"\nVERSION_ID="13"\nPRETTY_NAME="Debian GNU/Linux 13 \\"trixie\\""\n');
+  assert.equal(parsed.id, "debian");
+  assert.equal(parsed.versionId, "13");
+  assert.equal(parsed.prettyName, 'Debian GNU/Linux 13 "trixie"');
+
+  // Simulate real Debian 13.6 PVE LXC where /etc/os-release is a symlink read via realInspector (or fallback /usr/lib/os-release)
+  const pveHost = createMockPreflightHost({
+    extraFiles: [
+      ["/etc/os-release", debian13OsRelease],
+    ],
+  });
+  pveHost.kernelRelease = "7.0.14-25-pve";
+  const pveReport = await runSandboxDeploymentPreflight({
+    host: pveHost,
+    stardustSharedRoot: "/opt/stardust/shared",
+    verificationReportPath: "/opt/stardust/shared/data/sandbox-verification-report.json",
+    managementSupport: { enabled: true, sandboxProtocolSupported: true, protocolVersion: 1, reason: null },
+  });
+  const osCheck = pveReport.checks.find((c) => c.id === "os_kernel");
+  assert.equal(osCheck?.status, "satisfied");
+  assert.equal(osCheck?.value, "Debian GNU/Linux 13 (trixie) · x64 · Kernel 7.0.14-25-pve");
+
+  // 10.3 Fallback to /usr/lib/os-release when /etc/os-release is missing
+  const fallbackHost = createMockPreflightHost({
+    extraFiles: [["/usr/lib/os-release", debian13OsRelease]],
+  });
+  const origRead = fallbackHost.readText;
+  fallbackHost.readText = async (p, max) => (p === "/etc/os-release" ? null : origRead(p, max));
+  fallbackHost.kernelRelease = "7.0.14-25-pve";
+  const fallbackReport = await runSandboxDeploymentPreflight({
+    host: fallbackHost,
+    stardustSharedRoot: "/opt/stardust/shared",
+    verificationReportPath: "/opt/stardust/shared/data/sandbox-verification-report.json",
+    managementSupport: { enabled: true, sandboxProtocolSupported: true, protocolVersion: 1, reason: null },
+  });
+  assert.equal(fallbackReport.checks.find((c) => c.id === "os_kernel")?.status, "satisfied");
+
+  // 10.4 Genuine OS detection failure (both /etc/os-release and /usr/lib/os-release missing) MUST NOT hardcode Debian 13
+  const missingOsHost = createMockPreflightHost();
+  const baseRead = missingOsHost.readText;
+  missingOsHost.readText = async (p, max) =>
+    p === "/etc/os-release" || p === "/usr/lib/os-release" ? null : baseRead(p, max);
+  const missingReport = await runSandboxDeploymentPreflight({
+    host: missingOsHost,
+    stardustSharedRoot: "/opt/stardust/shared",
+    verificationReportPath: "/opt/stardust/shared/data/sandbox-verification-report.json",
+    managementSupport: { enabled: true, sandboxProtocolSupported: true, protocolVersion: 1, reason: null },
+  });
+  assert.equal(missingReport.checks.find((c) => c.id === "os_kernel")?.status, "admin_required");
+});
+
+test("11. Refactored Sandbox S1.2 UI: compact layout, expandable details, pending deps vs blockers, storage modal, Worker select, install confirm, running/installed states & theme/responsive CSS", async (t) => {
+  const root = makeTempDir("stardust-s12-ui-refactor-");
+  const managerDir = join(root, "manager");
+  t.after(() => safeRm(root));
+
+  for (const sub of ["releases", "backups", "shared", "management", "management/private", "management/inbox", "manager"]) {
+    mkdirSync(join(root, sub), { recursive: true, mode: 0o755 });
+  }
+  await seedTrustedReleaseFixtures(root, TEST_SHA_A);
+  writeFileSync(
+    join(managerDir, "manage.mjs"),
+    readFileSync(join(process.cwd(), "scripts", "lifecycle", "manage.mjs"), "utf8"),
+    { mode: 0o644 },
+  );
+  writeFileSync(
+    join(root, "management", "status.json"),
+    JSON.stringify({
+      format: 1,
+      sandboxProtocol: 1,
+      job: null,
+      lastDeployment: null,
+      lastSandboxJob: null,
+      versions: [],
+      backups: [],
+      latest: null,
+    }),
+    { mode: 0o640 },
+  );
+
+  // Verify light/dark theme tokens & narrow viewport CSS rules exist and avoid hardcoded light backgrounds
+  const cssText = readFileSync(join(process.cwd(), "apps", "web", "dist", "style.css"), "utf8");
+  const mainJsText = readFileSync(join(process.cwd(), "apps", "web", "dist", "main.js"), "utf8");
+  assert.equal(mainJsText.includes("独立、持久化的 Linux 执行环境。"), true, "Page subtitle matches design");
+  assert.equal(cssText.includes(":root[data-theme=\"dark\"]"), true, "Dark theme root variables present");
+  assert.equal(cssText.includes(".sandbox-num"), true, "Hubot Sans numeral class defined");
+  assert.equal(cssText.includes("@media (max-width: 680px)"), true, "Narrow viewport layout media query present");
+  assert.equal(cssText.includes("@media (max-width: 440px)"), true, "Compact mobile spec grid media query present");
+
+  // Pure helper checks: missing auto-installable Podman is NOT reported as an admin-required problem
+  let scenario = "lxc_dedicated_missing_podman";
+  const buildHostForScenario = () => {
+    if (scenario === "lxc_blocked_subid") {
+      return createMockPreflightHost({
+        uidMap: "         0     100000      65536\n",
+        gidMap: "         0     100000      65536\n",
+      });
+    }
+    if (scenario === "kvm_loopback_available") {
+      return createMockPreflightHost({
+        containerType: "\n",
+        uidMap: "         0          0 4294967295\n",
+        gidMap: "         0          0 4294967295\n",
+        subuid: "stardust-sandbox:100000:65536\n",
+        subgid: "stardust-sandbox:100000:65536\n",
+        loopControlExists: true,
+        mountinfo: "32 1 0:28 / / rw,relatime - ext4 /dev/vda1 rw\n",
+      });
+    }
+    const isInstalled = scenario === "installed_ready";
+    return createMockPreflightHost({
+      executables: isInstalled
+        ? ["/usr/bin/apt-get", "/usr/bin/podman", "/usr/bin/newuidmap", "/usr/bin/newgidmap", "/usr/bin/setfacl", "/usr/bin/fuse-overlayfs", "/usr/bin/pasta"]
+        : ["/usr/bin/apt-get"], // Podman & uidmap not yet installed -> auto-installable via apt!
+      mountinfo: [
+        "32 1 0:28 / / rw,relatime - ext4 /dev/mapper/pve-vm--101--disk--0 rw",
+        "45 32 0:49 / /var/lib/stardust-sandbox rw,nosuid,nodev,relatime - ext4 /dev/mapper/pve-vm--101--disk--1 rw",
+      ].join("\n"),
+      passwd: isInstalled
+        ? "root:x:0:0:root:/root:/bin/bash\nstardust:x:999:999::/nonexistent:/usr/sbin/nologin\nstardust-sandbox:x:995:995::/var/lib/stardust-sandbox/home:/usr/sbin/nologin\n"
+        : undefined,
+      extraFiles: isInstalled
+        ? [["/etc/stardust-sandbox/deployment.json", JSON.stringify({ format: 1, storageMode: "existing_mount", socketActivation: false })]]
+        : [],
+      extraStats: [
+        ["/var/lib/stardust-sandbox", { exists: true, isDirectory: true, dev: 49 }],
+        ...(isInstalled
+          ? [
+              ["/etc/systemd/system/stardust-sandbox-worker.service", { exists: true, isFile: true }],
+              ["/etc/systemd/system/stardust.service.d/sandbox.conf", { exists: true, isFile: true }],
+              ["/run/stardust-sandbox/worker.sock", { exists: true, isSocket: true }],
+            ]
+          : []),
+      ],
+    });
+  };
+
+  const isolatedPodmanRoot = join(root, "mock-podman-ui");
+  mkdirSync(isolatedPodmanRoot, { recursive: true, mode: 0o755 });
+  const mockRt = new PodmanRuntime({
+    durableRuntimeRoot: join(root, "shared"),
+    sandboxRuntimeRoot: isolatedPodmanRoot,
+    hostInspector: {
+      platform: "linux",
+      arch: "x64",
+      getUid: () => 995,
+      getGid: () => 995,
+      getUsername: () => "stardust-sandbox",
+      getHomeDir: () => join(isolatedPodmanRoot, "home"),
+      getXdgRuntimeDir: () => "/run/user/995",
+      readTextIfExists: async (rawPath) => {
+        const p = rawPath.replaceAll("\\", "/");
+        if (p === "/proc/self/status") return "CapBnd:\t00000000000000c0\n";
+        if (p === "/etc/subuid" || p === "/etc/subgid") return "stardust-sandbox:100000:65536\n";
+        if (p === "/sys/fs/cgroup/cgroup.controllers" || p.endsWith("/cgroup.controllers")) return "cpu memory pids\n";
+        if (p === "/proc/self/cgroup") return "0::/user.slice/user-995.slice/service\n";
+        if (p.endsWith("/cgroup.freeze")) return "0\n";
+        if (p === "/proc/sys/kernel/random/boot_id") return "boot-s12-ui\n";
+        return null;
+      },
+      pathReadableWritable: async () => ({ exists: true, readable: true, writable: true }),
+      resolveBinary: async (cands) => (scenario === "installed_ready" ? (cands[0] ?? null) : null),
+      statfsBytes: async () => ({ totalBytes: 8 * 1024 ** 3, freeBytes: 7.4 * 1024 ** 3, availableBytes: Math.round(7.4 * 1024 ** 3) }),
+      statDeviceId: async (p) => (p.includes("mock-podman-ui") ? 49 : 28),
+      inspectVolumeBacking: async () => ({ backingType: "dedicated_block_device", verified: true }),
+      computeDirectoryBytesBounded: async () => 128 * 1024 ** 2,
+    },
+    runner: async (_bin, argv) => {
+      const sub = argv.filter(
+        (a) => !a.startsWith("--events-backend") && !a.startsWith("--syslog") && a !== "--root" && a !== "--runroot" && !a.includes("mock-podman-ui"),
+      );
+      if (sub[0] === "info") {
+        return {
+          exitCode: 0,
+          stdout: Buffer.from(
+            JSON.stringify({
+              version: { Version: "5.4.0" },
+              host: { ociRuntime: { name: "crun" }, security: { rootless: true }, cgroupVersion: "v2" },
+              store: { graphDriverName: "overlay", graphRoot: join(isolatedPodmanRoot, "graphroot"), runRoot: "/run/user/995/runroot" },
+            }),
+          ),
+          stderr: Buffer.alloc(0),
+          timedOut: false,
+          cancelled: false,
+        };
+      }
+      if (sub[0] === "image" && sub[1] === "exists") {
+        return { exitCode: 0, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), timedOut: false, cancelled: false };
+      }
+      if (sub[0] === "image" && sub[1] === "inspect") {
+        return { exitCode: 0, stdout: Buffer.from(JSON.stringify([{ Id: "img-ui-11", Size: 180_000_000 }])), stderr: Buffer.alloc(0), timedOut: false, cancelled: false };
+      }
+      if (sub[0] === "container" && sub[1] === "ls") {
+        return { exitCode: 0, stdout: Buffer.from("[]"), stderr: Buffer.alloc(0), timedOut: false, cancelled: false };
+      }
+      return { exitCode: 0, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), timedOut: false, cancelled: false };
+    },
+  });
+
+  const logs = new LogService(100, () => {});
+  const setup = new SetupService(createConfigStore(join(root, "shared")));
+  await setup.completeInitialization({ service: { description: "S1.2 UI Test" }, web: { title: "Stardust" } });
+  const extensions = new ExtensionManager(join(root, "shared"), { chat: async () => "ok" }, [webChatExtension], logs);
+  const mgmt = createManagement(true, root, CURRENT_OWNER, { managerCode: managerDir });
+
+  // Dynamic host proxy delegates to current `scenario`
+  const dynamicPreflightHost = {
+    get platform() { return buildHostForScenario().platform; },
+    get arch() { return buildHostForScenario().arch; },
+    get kernelRelease() { return "7.0.14-25-pve"; },
+    get cpuCount() { return 1; },
+    get totalMemoryBytes() { return 2 * 1024 ** 3; },
+    get freeMemoryBytes() { return Math.round(1.6 * 1024 ** 3); },
+    getProcessUid: () => buildHostForScenario().getProcessUid(),
+    readText: (p, m) => buildHostForScenario().readText(p, m),
+    statPath: (p) => buildHostForScenario().statPath(p),
+    statFs: async () => ({
+      totalBytes: Math.round(7.8 * 1024 ** 3),
+      freeBytes: Math.round(7.4 * 1024 ** 3),
+      availableBytes: Math.round(7.4 * 1024 ** 3),
+    }),
+    resolveExecutable: (cands) => buildHostForScenario().resolveExecutable(cands),
+  };
+
+  const server = createStardustServer({
+    management: mgmt,
+    setupService: setup,
+    extensionManager: extensions,
+    logService: logs,
+    sandboxRuntime: mockRt,
+    sandboxPreflightHost: dynamicPreflightHost,
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise((r) => server.close(r));
+    await extensions.shutdown();
+  });
+
+  // Rich queryable FakeElement DOM tree for full interactive UI tests
+  function matchesSimpleSelector(node, sel) {
+    if (!node || typeof node !== "object" || !node.tagName) return false;
+    const dataMatch = /^\[data-([a-z0-9-]+)(?:=['"]?([^'"\]]+)['"]?)?\]$/i.exec(sel);
+    if (dataMatch) {
+      const camel = dataMatch[1].replace(/-([a-z])/g, (_m, c) => c.toUpperCase());
+      if (dataMatch[2] === undefined) return node.dataset?.[camel] !== undefined;
+      return String(node.dataset?.[camel]) === dataMatch[2];
+    }
+    if (sel.startsWith(".")) {
+      const cls = sel.slice(1);
+      return node.className.split(/\s+/).includes(cls) || Boolean(node.classList?.contains(cls));
+    }
+    if (sel.startsWith("#")) return node.id === sel.slice(1);
+    return node.tagName.toLowerCase() === sel.toLowerCase();
+  }
+
+  class InteractiveElement extends EventTarget {
+    constructor(tag = "div") {
+      super();
+      this.tagName = tag.toUpperCase();
+      this.children = [];
+      this.parent = null;
+      this.dataset = {};
+      this.attributes = new Map();
+      this.style = { setProperty() {} };
+      this.classList = {
+        add: (...xs) => {
+          const s = new Set(this.className.split(/\s+/).filter(Boolean));
+          xs.forEach((x) => s.add(x));
+          this.className = [...s].join(" ");
+        },
+        remove: (...xs) => {
+          const s = new Set(this.className.split(/\s+/).filter(Boolean));
+          xs.forEach((x) => s.delete(x));
+          this.className = [...s].join(" ");
+        },
+        toggle: (x, f) => (f ? this.classList.add(x) : this.classList.remove(x)),
+        contains: (x) => this.className.split(/\s+/).filter(Boolean).includes(x),
+      };
+    }
+    id = "";
+    className = "";
+    hidden = false;
+    disabled = false;
+    checked = false;
+    selected = false;
+    open = false;
+    value = "";
+    _text = "";
+    scrollTop = 0;
+    scrollHeight = 100;
+    clientHeight = 100;
+    get textContent() {
+      return `${this._text}${this.children.map((c) => (typeof c === "string" ? c : c.textContent)).join("")}`;
+    }
+    set textContent(v) {
+      this._text = String(v ?? "");
+      this.children = [];
+    }
+    setAttribute(k, v) {
+      const sv = String(v);
+      this.attributes.set(k, sv);
+      if (k === "id") this.id = sv;
+      if (k === "class") this.className = sv;
+      if (k.startsWith("data-")) {
+        const camel = k.slice(5).replace(/-([a-z])/g, (_m, c) => c.toUpperCase());
+        this.dataset[camel] = sv;
+      }
+    }
+    getAttribute(k) { return this.attributes.get(k) ?? null; }
+    removeAttribute(k) { this.attributes.delete(k); }
+    append(...nodes) {
+      for (const n of nodes) {
+        if (n && typeof n === "object") n.parent = this;
+        this.children.push(n);
+      }
+    }
+    replaceChildren(...nodes) {
+      this.children = [];
+      this.append(...nodes);
+    }
+    querySelectorAll(sel) {
+      const out = [];
+      const visit = (el) => {
+        for (const ch of el.children || []) {
+          if (ch && typeof ch === "object") {
+            if (matchesSimpleSelector(ch, sel)) out.push(ch);
+            visit(ch);
+          }
+        }
+      };
+      visit(this);
+      return out;
+    }
+    querySelector(sel) {
+      return this.querySelectorAll(sel)[0] ?? null;
+    }
+    closest(sel) {
+      let cur = this;
+      while (cur) {
+        if (matchesSimpleSelector(cur, sel)) return cur;
+        cur = cur.parent;
+      }
+      return null;
+    }
+    click() {
+      if (this.disabled) return;
+      this.dispatchEvent(new Event("click"));
+    }
+    focus() {}
+    showModal() { this.open = true; }
+    close() { this.open = false; }
+  }
+
+  function visibleText(node) {
+    if (!node) return "";
+    if (typeof node === "string") return node;
+    if (node.hidden) return "";
+    if (node.tagName === "DETAILS" && !node.open) {
+      const sum = node.children.find((c) => c?.tagName === "SUMMARY");
+      return visibleText(sum);
+    }
+    return `${node._text || ""} ${(node.children || []).map(visibleText).join(" ")}`;
+  }
+
+  const byId = new Map();
+  const pageEl = new InteractiveElement("section");
+  const confirmDialog = new InteractiveElement("dialog");
+  confirmDialog.id = "sandbox-confirm-dialog";
+  byId.set("sandbox-confirm-dialog", confirmDialog);
+
+  for (const childId of ["sandbox-confirm-title", "sandbox-confirm-feedback", "sandbox-confirm-body"]) {
+    const child = new InteractiveElement(childId === "sandbox-confirm-title" ? "h2" : "div");
+    child.id = childId;
+    byId.set(childId, child);
+    confirmDialog.append(child);
+  }
+
+  const closeBtn = new InteractiveElement("button");
+  closeBtn.dataset.sandboxClose = "true";
+  confirmDialog.append(closeBtn);
+
+  const fakeDoc = {
+    hidden: false,
+    body: new InteractiveElement("body"),
+    documentElement: new InteractiveElement("html"),
+    getElementById(id) {
+      if (!byId.has(id)) {
+        const el = new InteractiveElement();
+        el.id = id;
+        byId.set(id, el);
+        pageEl.append(el);
+      }
+      return byId.get(id);
+    },
+    createElement(tag) {
+      return new InteractiveElement(tag);
+    },
+    querySelector(sel) {
+      return sel === '[data-page="/model/sandbox"]' ? pageEl : pageEl.querySelector(sel);
+    },
+    querySelectorAll(sel) {
+      if (sel === "[data-sandbox-close]") return [closeBtn];
+      return pageEl.querySelectorAll(sel);
+    },
+  };
+  pageEl.append(confirmDialog);
+
+  const fakeWin = new EventTarget();
+  const fakeLoc = { hash: "#/model/sandbox", origin };
+  const realFetch = globalThis.fetch;
+  const submittedPayloads = [];
+
+  const overrides = {
+    document: fakeDoc,
+    window: fakeWin,
+    location: fakeLoc,
+    sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    setInterval: () => 0,
+    fetch: async (url, init) => {
+      const targetUrl = String(url).startsWith("/") ? `${origin}${url}` : String(url);
+      if (targetUrl.endsWith("/api/v1/sandbox/manage") && init?.method === "POST" && init.body) {
+        submittedPayloads.push(JSON.parse(String(init.body)));
+      }
+      return realFetch(targetUrl, init);
+    },
+  };
+  const saved = Object.fromEntries(
+    Object.keys(overrides).map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]),
+  );
+  for (const [k, v] of Object.entries(overrides)) {
+    Object.defineProperty(globalThis, k, { value: v, configurable: true });
+  }
+  t.after(() => {
+    for (const [k, desc] of Object.entries(saved)) {
+      if (desc) Object.defineProperty(globalThis, k, desc);
+      else delete globalThis[k];
+    }
+  });
+
+  // Switch theme attribute between light and dark without error
+  fakeDoc.documentElement.setAttribute("data-theme", "light");
+  const ui = initializeSandboxUI();
+  assert.ok(ui);
+  await ui.refresh();
+
+  const stageRoot = byId.get("sandbox-stage-root");
+
+  // 11.1 Compact install layout: unnumbered headings, pending Podman not treated as admin error, 3-col specs, details collapsed
+  const defaultVisible = visibleText(stageRoot);
+  assert.doesNotMatch(defaultVisible, /1\.\s*环境检测|2\.\s*Runtime|3\.\s*Worker/, "Section numbering must be removed");
+  assert.doesNotMatch(defaultVisible, /一键安装并验证 Sandbox Runtime/, "Old verbose install CTA must be removed");
+  assert.match(defaultVisible, /基本环境满足部署要求/);
+  assert.match(defaultVisible, /存在待安装的系统依赖/);
+  assert.match(defaultVisible, /LXC/);
+  assert.match(defaultVisible, /1 核/);
+  assert.match(defaultVisible, /2\.0 GiB/);
+  assert.match(defaultVisible, /7\.4 GiB 可用/);
+  assert.match(defaultVisible, /7\.8 GiB/);
+  assert.match(defaultVisible, /\/var\/lib\/stardust-sandbox/);
+  assert.match(defaultVisible, /已检测到独立挂载点/);
+  assert.match(defaultVisible, /Rootless Podman/);
+  assert.match(defaultVisible, /Debian 13 Slim/);
+  assert.match(defaultVisible, /安装沙盒/);
+  assert.match(defaultVisible, /安装系统依赖、构建镜像并执行自检。/);
+  assert.equal(defaultVisible.includes("已满足"), false, "Normal items must not spam 已满足 badges");
+  assert.equal(byId.get("sandbox-status-strip").hidden, true, "Top status tag strip hidden in clean Uninstalled view");
+
+  // 11.2 Expand & collapse Environment Details
+  const detailsEl = stageRoot.querySelector("[data-sandbox-env-details]");
+  const toggleBtn = stageRoot.querySelector('[data-sandbox-toggle="env-details"]');
+  assert.equal(detailsEl.hidden, true);
+  assert.equal(toggleBtn.getAttribute("aria-expanded"), "false");
+  toggleBtn.click();
+  assert.equal(detailsEl.hidden, false);
+  assert.equal(toggleBtn.getAttribute("aria-expanded"), "true");
+  assert.match(visibleText(detailsEl), /Debian GNU\/Linux 13\.6 \(trixie\)/);
+  toggleBtn.click();
+  assert.equal(detailsEl.hidden, true);
+  assert.equal(toggleBtn.getAttribute("aria-expanded"), "false");
+
+  // 11.3 Blocked state disables "安装沙盒" and displays actual blocking reason
+  scenario = "lxc_blocked_subid";
+  await ui.refresh();
+  const blockedBtn = stageRoot.querySelector('[data-sandbox-action="install"]');
+  assert.equal(blockedBtn.disabled, true);
+  assert.match(visibleText(stageRoot), /存在阻止安装的问题/);
+  assert.match(visibleText(stageRoot), /65536/);
+
+  // 11.4 Auto-recommended Loopback storage on KVM requires explicit capacity confirmation via Storage Modal before install
+  scenario = "kvm_loopback_available";
+  await ui.refresh();
+  const loopInstallBtnBefore = stageRoot.querySelector('[data-sandbox-action="install"]');
+  assert.equal(loopInstallBtnBefore.disabled, true, "Loopback mode must never auto-preallocate without admin confirmation");
+  assert.match(visibleText(stageRoot), /请点击「更改」确认预分配容量/);
+
+  // Open Storage Config Modal -> verify unavailable existing_mount radio is disabled, confirm loopback allocation
+  stageRoot.querySelector('[data-sandbox-action="open-storage-modal"]').click();
+  assert.equal(confirmDialog.open, true);
+  const existingMountOpt = confirmDialog.querySelector('[data-sandbox-storage-option="existing_mount"]');
+  assert.equal(existingMountOpt.querySelector("input").disabled, true, "Unavailable storage option must be disabled");
+  assert.match(visibleText(existingMountOpt), /未在 \/var\/lib\/stardust-sandbox 检测到独立挂载点/);
+
+  // Saving loopback without checking physical preallocation checkbox is rejected inside modal
+  confirmDialog.querySelector("[data-sandbox-save-storage]").click();
+  assert.equal(confirmDialog.open, true, "Modal must block saving unconfirmed loopback preallocation");
+
+  const sizeInput = confirmDialog.querySelector("[data-sandbox-loopback-size]");
+  sizeInput.value = "5";
+  sizeInput.dispatchEvent(new Event("input"));
+  const loopChk = confirmDialog.querySelector("[data-sandbox-loopback-confirm]");
+  loopChk.checked = true;
+  loopChk.dispatchEvent(new Event("change"));
+  confirmDialog.querySelector("[data-sandbox-save-storage]").click();
+  assert.equal(confirmDialog.open, false);
+
+  const loopInstallBtnAfter = stageRoot.querySelector('[data-sandbox-action="install"]');
+  assert.equal(loopInstallBtnAfter.disabled, false);
+  assert.match(visibleText(stageRoot), /已确认创建 5 GiB 独立磁盘镜像/);
+
+  // 11.5 Switch back to LXC dedicated mount, switch Worker select to "常驻运行", and verify Install Confirmation Modal
+  fakeDoc.documentElement.setAttribute("data-theme", "dark");
+  scenario = "lxc_dedicated_missing_podman";
+  await ui.refresh();
+
+  // Verify loopback option is disabled inside LXC Storage Config Modal
+  stageRoot.querySelector('[data-sandbox-action="open-storage-modal"]').click();
+  const lxcLoopOpt = confirmDialog.querySelector('[data-sandbox-storage-option="loopback_image"]');
+  assert.equal(lxcLoopOpt.querySelector("input").disabled, true);
+  assert.match(visibleText(lxcLoopOpt), /非特权容器环境不支持挂载 ext4 回环块设备/);
+  closeBtn.click();
+  assert.equal(confirmDialog.open, false);
+
+  const workerSelect = stageRoot.querySelector("[data-sandbox-worker-select]");
+  assert.equal(workerSelect.value, "on_demand");
+  workerSelect.value = "always_on";
+  workerSelect.dispatchEvent(new Event("change"));
+  assert.match(visibleText(stageRoot), /保持后台常驻运行/);
+
+  // Clicking "安装沙盒" opens confirmation dialog first (does NOT bypass confirmation!)
+  stageRoot.querySelector('[data-sandbox-action="install"]').click();
+  assert.equal(confirmDialog.open, true);
+  assert.equal(submittedPayloads.length, 0, "Clicking primary button must open confirmation dialog before submitting");
+  assert.match(visibleText(confirmDialog), /常驻运行/);
+
+  confirmDialog.querySelector("[data-sandbox-confirm-install]").click();
+  const submitDeadline = Date.now() + 4000;
+  while (Date.now() < submitDeadline && (submittedPayloads.length < 1 || confirmDialog.open)) {
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  assert.equal(submittedPayloads.length, 1);
+  assert.deepEqual(submittedPayloads[0], {
+    operation: "sandbox-install",
+    storageMode: "existing_mount",
+    socketActivation: false,
+  });
+
+  // 11.6 Installing view: current stage highlighted, log disclosure collapsed by default with copy button, zero fake %
+  const queuedReq = JSON.parse(readFileSync(join(root, "management", "inbox", "request.json"), "utf8"));
+  unlinkSync(join(root, "management", "inbox", "request.json"));
+  writeFileSync(
+    join(root, "management", "status.json"),
+    JSON.stringify({
+      format: 1,
+      sandboxProtocol: 1,
+      job: {
+        id: queuedReq.id,
+        operation: "sandbox-install",
+        phase: "PACKAGES",
+        completedPhases: ["PREFLIGHT", "CONFIG"],
+        failedPhase: null,
+        startedAt: new Date().toISOString(),
+        finishedAt: null,
+        result: "running",
+        reason: null,
+        targetSha: TEST_SHA_A,
+      },
+      lastDeployment: null,
+      lastSandboxJob: null,
+      versions: [],
+      backups: [],
+      latest: null,
+    }),
+    { mode: 0o640 },
+  );
+  writeFileSync(join(root, "management", "sandbox-job.log"), "apt-get install podman ok\n", { mode: 0o640 });
+  await ui.refresh();
+
+  const runningLogDetails = stageRoot.querySelector("[data-sandbox-log-disclosure]");
+  assert.equal(runningLogDetails.open, false, "Detailed install log must be collapsed by default");
+  assert.ok(runningLogDetails.querySelector('[data-sandbox-action="copy-log"]'), "Copy log button preserved");
+  assert.match(visibleText(stageRoot), /安装沙盒 · 安装系统依赖/);
+  assert.doesNotMatch(visibleText(stageRoot), /\d+%/, "Must never fabricate percentage progress");
+
+  // 11.7 Installed view: folded technical details, real disk stats, separated danger Uninstall action & confirmation modal
+  const preInstalledCaps = await mockRt.probe();
+  scenario = "installed_ready";
+  const readyCaps = await mockRt.probe();
+  writeMockVerificationReport(mockRt.verificationReportFilePath, readyCaps.podmanInstalled ? readyCaps : preInstalledCaps, {
+    bootId: "boot-s12-ui",
+    baseImageId: "img-ui-11",
+    baseImageSizeBytes: 180_000_000,
+    graphRootDev: 49,
+  });
+  writeFileSync(
+    join(root, "management", "status.json"),
+    JSON.stringify({
+      format: 1,
+      sandboxProtocol: 1,
+      job: { id: queuedReq.id, operation: "sandbox-install", phase: "SELF_CHECK", result: "success", reason: null, targetSha: TEST_SHA_A },
+      lastDeployment: null,
+      lastSandboxJob: { id: queuedReq.id, operation: "sandbox-install", phase: "SELF_CHECK", result: "success", reason: null, targetSha: TEST_SHA_A },
+      versions: [],
+      backups: [],
+      latest: null,
+    }),
+    { mode: 0o640 },
+  );
+  await ui.refresh();
+
+  const installedVis = visibleText(stageRoot);
+  assert.match(installedVis, /运行时状态/);
+  assert.match(installedVis, /运行时存储/);
+  assert.match(installedVis, /实机验证结果/);
+  assert.match(installedVis, /运行时维护操作/);
+  assert.ok(stageRoot.querySelector(".sandbox-danger-actions")?.querySelector('[data-sandbox-action="uninstall"]'));
+
+  stageRoot.querySelector('[data-sandbox-action="uninstall"]').click();
+  assert.equal(confirmDialog.open, true);
+  assert.ok(confirmDialog.querySelector("[data-sandbox-confirm-uninstall]"));
+  closeBtn.click();
 });
 
