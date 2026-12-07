@@ -9,6 +9,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   symlinkSync,
   unlinkSync,
   writeFileSync,
@@ -59,11 +60,13 @@ import {
   validateRequest,
   verifyTrustedSandboxReleaseAssets,
 } from "../scripts/lifecycle/manage.mjs";
+import { createAllEightScenarios, writeMockVerificationReport } from "./fixtures/sandbox-verification-report.mjs";
 
 const TEST_UUID = "11111111-2222-4333-8444-555555555555";
 const TEST_SHA_A = "a".repeat(40);
 const TEST_SHA_B = "b".repeat(40);
 const CURRENT_OWNER = typeof process.getuid === "function" ? process.getuid() : 0;
+const CURRENT_GID = typeof process.getgid === "function" ? process.getgid() : 0;
 
 function makeTempDir(prefix) {
   return realpathSync(mkdtempSync(join(tmpdir(), prefix)));
@@ -73,17 +76,6 @@ function safeRm(dir) {
   try {
     rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   } catch {}
-}
-
-function createAllEightScenarios(overrideFailedId = null) {
-  return ["A", "B", "C", "D", "E", "F", "G", "H"].map((id) => ({
-    id,
-    name: `Scenario ${id}`,
-    passed: id !== overrideFailedId,
-    durationMs: 120,
-    summary: id !== overrideFailedId ? `${id} passed` : `${id} failed`,
-    ...(id === overrideFailedId ? { error: `Scenario ${id} assertion failed` } : {}),
-  }));
 }
 
 function createMockPreflightHost(overrides = {}) {
@@ -413,7 +405,7 @@ test("2. Root manager rejects untrusted scripts, symlinks, hardlinks, and wrong 
   const mgr = await lifecycle({
     root,
     owner: CURRENT_OWNER,
-    config: { uid: CURRENT_OWNER, gid: 0, enabled: true, retainVersions: 3, retainAutomaticBackups: 3 },
+    config: { uid: CURRENT_OWNER, gid: CURRENT_GID, enabled: true, retainVersions: 3, retainAutomaticBackups: 3 },
     managerCode: null,
     sandboxExec: async () => {
       executed = true;
@@ -650,7 +642,7 @@ test("5. Install failure recording, idempotent retry, container convergence on u
   const mgr = await lifecycle({
     root,
     owner: CURRENT_OWNER,
-    config: { uid: CURRENT_OWNER, gid: 0, enabled: true, retainVersions: 3, retainAutomaticBackups: 3 },
+    config: { uid: CURRENT_OWNER, gid: CURRENT_GID, enabled: true, retainVersions: 3, retainAutomaticBackups: 3 },
     managerCode: null,
     sandboxExec: async (argv, { onLine }) => {
       if (execScenario === "fail_build") {
@@ -716,6 +708,14 @@ test("5. Install failure recording, idempotent retry, container convergence on u
   const stAfterFail = await mgmtClient.status();
   assert.equal(stAfterFail.lastDeployment, null, "Sandbox job must NOT overwrite software lastDeployment");
   assert.equal(stAfterFail.lastSandboxJob?.reason, "BASE_IMAGE_BUILD_FAILED");
+  if (process.platform === "linux") {
+    for (const managedFile of ["status.json", "sandbox-job.log", "sandbox-job.json"]) {
+      const st = statSync(join(root, "management", managedFile));
+      assert.equal(st.mode & 0o777, 0o640, `${managedFile} must retain strict 0640 permissions`);
+      assert.equal(st.uid, CURRENT_OWNER);
+      assert.equal(st.gid, CURRENT_GID);
+    }
+  }
 
   // Verify zero log content ever enters ConversationService / Memory / Context
   const conv = new ConversationService(
@@ -970,6 +970,89 @@ test("7. Core restart task recovery, HTTP API security, WebUI state transitions,
       ],
     });
 
+  const isolatedPodmanRoot = join(root, "mock-podman-ext");
+  mkdirSync(isolatedPodmanRoot, { recursive: true, mode: 0o755 });
+
+  const createMockSandboxRuntime = () =>
+    new PodmanRuntime({
+      durableRuntimeRoot: join(root, "shared"),
+      sandboxRuntimeRoot: isolatedPodmanRoot,
+      hostInspector: {
+        platform: "linux",
+        arch: "x64",
+        getUid: () => 995,
+        getGid: () => 995,
+        getUsername: () => "stardust-sandbox",
+        getHomeDir: () => join(isolatedPodmanRoot, "home"),
+        getXdgRuntimeDir: () => "/run/user/995",
+        readTextIfExists: async (rawPath) => {
+          const p = rawPath.replaceAll("\\", "/");
+          if (p === "/proc/self/status") return "CapBnd:\t00000000000000c0\n";
+          if (p === "/etc/subuid" || p === "/etc/subgid") return "stardust-sandbox:100000:65536\n";
+          if (p === "/sys/fs/cgroup/cgroup.controllers" || p.endsWith("/cgroup.controllers")) return "cpu memory pids\n";
+          if (p === "/proc/self/cgroup") return "0::/user.slice/user-995.slice/service\n";
+          if (p.endsWith("/cgroup.freeze")) return "0\n";
+          if (p === "/proc/sys/kernel/random/boot_id") return "boot-s12-test7\n";
+          return null;
+        },
+        pathReadableWritable: async () => ({ exists: true, readable: true, writable: true }),
+        resolveBinary: async (cands) => (mockInstalled ? (cands[0] ?? null) : null),
+        statfsBytes: async () => ({
+          totalBytes: 10 * 1024 ** 3,
+          freeBytes: 8 * 1024 ** 3,
+          availableBytes: 8 * 1024 ** 3,
+        }),
+        statDeviceId: async (p) => (p.includes("mock-podman-ext") ? 49 : 28),
+        inspectVolumeBacking: async () => ({ backingType: "dedicated_block_device", verified: true }),
+        computeDirectoryBytesBounded: async () => 4096,
+      },
+      runner: async (_bin, argv) => {
+        const sub = argv.filter(
+          (a) =>
+            !a.startsWith("--events-backend") &&
+            !a.startsWith("--syslog") &&
+            a !== "--root" &&
+            a !== "--runroot" &&
+            !a.includes("mock-podman-ext"),
+        );
+        if (sub[0] === "info") {
+          return {
+            exitCode: 0,
+            stdout: Buffer.from(
+              JSON.stringify({
+                version: { Version: "5.4.0" },
+                host: { ociRuntime: { name: "crun" }, security: { rootless: true }, cgroupVersion: "v2" },
+                store: {
+                  graphDriverName: "overlay",
+                  graphRoot: join(isolatedPodmanRoot, "graphroot"),
+                  runRoot: "/run/user/995/runroot",
+                },
+              }),
+            ),
+            stderr: Buffer.alloc(0),
+            timedOut: false,
+            cancelled: false,
+          };
+        }
+        if (sub[0] === "image" && sub[1] === "exists") {
+          return { exitCode: 0, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), timedOut: false, cancelled: false };
+        }
+        if (sub[0] === "image" && sub[1] === "inspect") {
+          return {
+            exitCode: 0,
+            stdout: Buffer.from(JSON.stringify([{ Id: "img-s12-test7", Size: 180_000_000 }])),
+            stderr: Buffer.alloc(0),
+            timedOut: false,
+            cancelled: false,
+          };
+        }
+        if (sub[0] === "container" && sub[1] === "ls") {
+          return { exitCode: 0, stdout: Buffer.from("[]"), stderr: Buffer.alloc(0), timedOut: false, cancelled: false };
+        }
+        return { exitCode: 0, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), timedOut: false, cancelled: false };
+      },
+    });
+
   const startCoreInstance = async () => {
     const logs = new LogService(100, () => {});
     const setup = new SetupService(createConfigStore(join(root, "shared")));
@@ -983,6 +1066,7 @@ test("7. Core restart task recovery, HTTP API security, WebUI state transitions,
       setupService: setup,
       extensionManager: extensions,
       logService: logs,
+      sandboxRuntime: createMockSandboxRuntime(),
       sandboxPreflightHost: makeHost(),
     });
     server.listen(0, "127.0.0.1");
@@ -1180,6 +1264,7 @@ test("7. Core restart task recovery, HTTP API security, WebUI state transitions,
   const fakeWin = new EventTarget();
   const fakeLoc = { hash: "#/model/sandbox", origin: core.origin };
   const realFetch = globalThis.fetch;
+  let overviewDelayGate = null;
 
   const overrides = {
     document: fakeDoc,
@@ -1187,7 +1272,17 @@ test("7. Core restart task recovery, HTTP API security, WebUI state transitions,
     location: fakeLoc,
     sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
     setInterval: () => 0,
-    fetch: (url, init) => realFetch(String(url).startsWith("/") ? `${core.origin}${url}` : url, init),
+    fetch: async (url, init) => {
+      const targetUrl = String(url).startsWith("/") ? `${core.origin}${url}` : String(url);
+      const res = await realFetch(targetUrl, init);
+      if (overviewDelayGate && targetUrl.endsWith("/api/v1/sandbox/overview")) {
+        const gate = overviewDelayGate;
+        overviewDelayGate = null;
+        gate.notifyInFlight();
+        await gate.releasePromise;
+      }
+      return res;
+    },
   };
   const saved = Object.fromEntries(
     Object.keys(overrides).map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]),
@@ -1202,21 +1297,52 @@ test("7. Core restart task recovery, HTTP API security, WebUI state transitions,
     }
   });
 
+  async function waitForCondition(predicate, label, timeoutMs = 4000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (predicate()) return;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.ok(predicate(), `Timed out waiting for condition: ${label}`);
+  }
+
   // Initialize both Management UI and Sandbox UI while BUILD_IMAGE is running
   initManagement();
-  initializeSandboxUI();
+  const sandboxUi = initializeSandboxUI();
+  assert.ok(sandboxUi, "initializeSandboxUI must return refresh handle when page element exists");
+  await sandboxUi.refresh();
+
   fakeLoc.hash = "#/settings/update";
   fakeWin.dispatchEvent(new Event("hashchange"));
-  await new Promise((r) => setTimeout(r, 120));
+  await waitForCondition(
+    () => byId.get("update-check").disabled === true && /沙盒/.test(byId.get("update-feedback").textContent),
+    "Management UI locks software update while sandbox task runs",
+  );
   assert.equal(byId.get("update-check").disabled, true, "Software update button locked while sandbox task runs");
   assert.match(byId.get("update-feedback").textContent, /沙盒/);
 
   fakeLoc.hash = "#/model/sandbox";
   fakeWin.dispatchEvent(new Event("hashchange"));
-  await new Promise((r) => setTimeout(r, 120));
+  await sandboxUi.refresh();
   assert.match(flattenText(byId.get("sandbox-stage-root")), /构建基础镜像/);
 
-  // Complete job -> Sandbox UI transitions to Installed view with real stats & Agent 未开放
+  // Simulate slow in-flight overview fetch returning pre-completion BUILD_IMAGE while status.json transitions to success
+  // and hashchange fires concurrently -> coalesced refresh MUST NOT drop the completion update!
+  let releaseDelayedOverview;
+  let notifyOverviewInFlight;
+  const overviewInFlightPromise = new Promise((r) => {
+    notifyOverviewInFlight = r;
+  });
+  overviewDelayGate = {
+    notifyInFlight: notifyOverviewInFlight,
+    releasePromise: new Promise((r) => {
+      releaseDelayedOverview = r;
+    }),
+  };
+  const inFlightRefresh = sandboxUi.refresh();
+  await overviewInFlightPromise;
+
+  // Complete job while the older overview response is still held in flight!
   writeFileSync(
     join(root, "management", "status.json"),
     JSON.stringify({
@@ -1246,8 +1372,11 @@ test("7. Core restart task recovery, HTTP API security, WebUI state transitions,
     }),
     { mode: 0o640 },
   );
+  // Trigger hashchange WHILE `inFlightRefresh` is still in flight (reproducing the dropped-refresh race)
   fakeWin.dispatchEvent(new Event("hashchange"));
-  await new Promise((r) => setTimeout(r, 120));
+  releaseDelayedOverview();
+  await inFlightRefresh;
+
   const installedText = flattenText(byId.get("sandbox-stage-root"));
   assert.match(installedText, /运行时维护操作/);
   assert.match(installedText, /未开放/);
@@ -1484,37 +1613,12 @@ test("9. Embedded install-linux-runtime.sh Python helpers (PYSUB LXC subid alloc
   assert.equal(c0.status, "degraded");
   assert.equal(c0.baseImageId, "img-sha-old");
 
-  mkdirSync(join(rtDir, "data"), { recursive: true, mode: 0o700 });
-  writeFileSync(
-    rt.verificationReportFilePath,
-    JSON.stringify({
-      format: 1,
-      verifiedAt: new Date().toISOString(),
-      bootId: "boot-xyz",
-      platform: "linux",
-      arch: "x64",
-      podmanVersion: "5.4.0",
-      baseImage: DEFAULT_SANDBOX_BASE_IMAGE,
-      baseImageId: "img-sha-old",
-      baseImageSizeBytes: 180_000_000,
-      overallPassed: true,
-      environmentIdentity: {
-        installationId: null,
-        baseImageId: "img-sha-old",
-        podmanVersion: "5.4.0",
-        runtimeUid: 995,
-        subuidRange: "100000-165535",
-        subgidRange: "100000-165535",
-        storageDriver: "overlay",
-        cgroupVersion: "v2",
-        storageMode: "existing_mount",
-        graphRootDev: 49,
-      },
-      capabilities: c0,
-      scenarios: createAllEightScenarios(),
-    }),
-    { mode: 0o600 },
-  );
+  writeMockVerificationReport(rt.verificationReportFilePath, c0, {
+    bootId: "boot-xyz",
+    baseImageId: "img-sha-old",
+    baseImageSizeBytes: 180_000_000,
+    graphRootDev: 49,
+  });
 
   const cVerified = await rt.probe();
   assert.equal(cVerified.status, "available");

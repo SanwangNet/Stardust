@@ -38,6 +38,7 @@ import { encodeWorkerFrame, parseAndValidateIncomingFrame } from "../apps/server
 import { SetupService } from "../apps/server/dist/setup.js";
 import { StorageService } from "../apps/server/dist/storage-service.js";
 import { parseSystemdProperties } from "../scripts/lifecycle/manage.mjs";
+import { writeMockVerificationReport } from "./fixtures/sandbox-verification-report.mjs";
 
 function makeTempDir(prefix = "stardust-sbx-s11-") {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -1008,23 +1009,10 @@ test("6. Controlled package boundary (4 scopes), dedicated volume disk protectio
     hostInspector: sharedFsHarness.hostInspector,
   });
   const initSharedCaps = await sharedRt.probe();
-  mkdirSync(dirname(sharedRt.verificationReportFilePath), { recursive: true, mode: 0o700 });
-  writeFileSync(
-    sharedRt.verificationReportFilePath,
-    JSON.stringify({
-      format: 1,
-      verifiedAt: new Date().toISOString(),
-      bootId: "boot-s1-1-uuid",
-      platform: "linux",
-      arch: "x64",
-      podmanVersion: "5.4.0",
-      baseImage: DEFAULT_SANDBOX_BASE_IMAGE,
-      baseImageSizeBytes: 200_000_000,
-      overallPassed: true,
-      capabilities: initSharedCaps,
-      scenarios: [{ id: "A", name: "Dev", passed: true, durationMs: 10, summary: "ok" }],
-    }),
-  );
+  writeMockVerificationReport(sharedRt.verificationReportFilePath, initSharedCaps, {
+    bootId: "boot-s1-1-uuid",
+    baseImageSizeBytes: 200_000_000,
+  });
   const afterReportSharedCaps = await sharedRt.probe();
   assert.equal(afterReportSharedCaps.diskProtection.effectiveProtectionLevel, "none");
   assert.equal(afterReportSharedCaps.diskProtection.perSandboxHardQuotaAvailable, false);
@@ -1033,12 +1021,19 @@ test("6. Controlled package boundary (4 scopes), dedicated volume disk protectio
   await assert.rejects(sharedRt.create({ id: "sbx-no-disk-guard" }), { code: "SANDBOX_CAPABILITY_DEGRADED" });
 
   // Dedicated volume (distinct st_dev) -> effectiveProtectionLevel === "dedicated_runtime_volume" -> upgrades to "available"
+  const dedicatedDurableRoot = makeTempDir("stardust-sbx-s11-ded-");
+  t.after(() => safeRm(dedicatedDurableRoot));
   const dedicatedHarness = createMockPodmanHarness({ sharedFilesystem: false, totalBytes: 20 * 1024 ** 3 });
   const dedicatedRt = new PodmanRuntime({
-    durableRuntimeRoot: root,
+    durableRuntimeRoot: dedicatedDurableRoot,
     sandboxRuntimeRoot: podmanRoot,
     runner: dedicatedHarness.runner,
     hostInspector: dedicatedHarness.hostInspector,
+  });
+  const initDedCaps = await dedicatedRt.probe();
+  writeMockVerificationReport(dedicatedRt.verificationReportFilePath, initDedCaps, {
+    bootId: "boot-s1-1-uuid",
+    baseImageSizeBytes: 200_000_000,
   });
   const dedCaps = await dedicatedRt.probe();
   assert.equal(dedCaps.diskProtection.dedicatedVolumeMounted, true);
@@ -1629,23 +1624,10 @@ test("11. Disk protection distinguishes sparse loopback & unverified mounts from
   });
 
   const initCaps = await rt.probe();
-  mkdirSync(dirname(rt.verificationReportFilePath), { recursive: true, mode: 0o700 });
-  writeFileSync(
-    rt.verificationReportFilePath,
-    JSON.stringify({
-      format: 1,
-      verifiedAt: new Date().toISOString(),
-      bootId: "boot-s1-1-uuid",
-      platform: "linux",
-      arch: "x64",
-      podmanVersion: "5.4.0",
-      baseImage: DEFAULT_SANDBOX_BASE_IMAGE,
-      baseImageSizeBytes: 200_000_000,
-      overallPassed: true,
-      capabilities: initCaps,
-      scenarios: [{ id: "A", name: "Dev", passed: true, durationMs: 10, summary: "ok" }],
-    }),
-  );
+  writeMockVerificationReport(rt.verificationReportFilePath, initCaps, {
+    bootId: "boot-s1-1-uuid",
+    baseImageSizeBytes: 200_000_000,
+  });
 
   // 11.1 Sparse loopback file on Core's partition -> MUST NOT claim host disk protection (`effectiveProtectionLevel === "none"`, `status === "degraded"`)!
   const sparseCaps = await rt.probe();

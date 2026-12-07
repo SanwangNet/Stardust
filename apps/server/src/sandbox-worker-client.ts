@@ -11,8 +11,8 @@ import {
   DEFAULT_SANDBOX_BASE_IMAGE,
   DEFAULT_SANDBOX_WORKER_SOCKET_PATH,
   DEFAULT_SANDBOX_WORKER_TOKEN_PATH,
-  detectVerificationReportDrift,
   evaluateSandboxPackageBoundary,
+  evaluateSandboxVerificationState,
   MAX_EXEC_TIMEOUT_MS,
   SANDBOX_WORKER_PROTOCOL_VERSION,
   SandboxRuntimeError,
@@ -250,9 +250,8 @@ export class WorkerSandboxRuntimeClient implements SandboxRuntime {
     return evaluateSandboxPackageBoundary(request);
   }
 
-  async ensureInstallationId(): Promise<string> {
+  private async readExistingInstallationId(): Promise<string | null> {
     if (this.installationId) return this.installationId;
-    await mkdir(this.dataRoot, { recursive: true, mode: 0o700 });
     try {
       const st = await lstat(this.installationFilePath);
       if (!st.isSymbolicLink() && st.isFile()) {
@@ -267,8 +266,15 @@ export class WorkerSandboxRuntimeClient implements SandboxRuntime {
         }
       }
     } catch {
-      // Generate fresh installation ID below.
+      // Read-only lookup: return null if absent or unreadable.
     }
+    return null;
+  }
+
+  async ensureInstallationId(): Promise<string> {
+    const existing = await this.readExistingInstallationId();
+    if (existing) return existing;
+    await mkdir(this.dataRoot, { recursive: true, mode: 0o700 });
     const fresh = randomUUID().toLowerCase();
     await atomicWriteJson0600(this.installationFilePath, {
       format: 1,
@@ -279,16 +285,54 @@ export class WorkerSandboxRuntimeClient implements SandboxRuntime {
     return fresh;
   }
 
-  async readVerificationReport(): Promise<SandboxVerificationReport | null> {
+  private async inspectVerificationReportOnDisk(): Promise<{
+    filePresent: boolean;
+    provenanceTrusted: boolean;
+    provenanceError: string | null;
+    report: SandboxVerificationReport | null;
+  }> {
+    let st: Awaited<ReturnType<typeof lstat>>;
     try {
-      const st = await lstat(this.verificationReportPath);
-      if (st.isSymbolicLink() || !st.isFile() || st.nlink !== 1 || st.size > 512 * 1024) return null;
-      if (process.platform === "linux") {
-        const myUid = typeof process.getuid === "function" ? process.getuid() : null;
-        if ((st.mode & 0o077) !== 0 || (myUid !== null && st.uid !== myUid && st.uid !== 0)) {
-          return null;
-        }
+      st = await lstat(this.verificationReportPath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        return { filePresent: false, provenanceTrusted: true, provenanceError: null, report: null };
       }
+      return {
+        filePresent: true,
+        provenanceTrusted: false,
+        provenanceError: "自检报告文件状态无法安全核实。",
+        report: null,
+      };
+    }
+    if (st.isSymbolicLink() || !st.isFile() || st.nlink !== 1 || st.size > 512 * 1024) {
+      return {
+        filePresent: true,
+        provenanceTrusted: false,
+        provenanceError: "自检报告文件类型、硬链接计数或体积超出安全边界。",
+        report: null,
+      };
+    }
+    if (process.platform === "linux") {
+      const myUid = typeof process.getuid === "function" ? process.getuid() : null;
+      if ((st.mode & 0o077) !== 0) {
+        return {
+          filePresent: true,
+          provenanceTrusted: false,
+          provenanceError: "自检报告文件包含组或其他用户访问权限位，拒绝作为可信实机报告加载。",
+          report: null,
+        };
+      }
+      if (myUid !== null && st.uid !== myUid && st.uid !== 0) {
+        return {
+          filePresent: true,
+          provenanceTrusted: false,
+          provenanceError: `自检报告文件所有者 UID (${st.uid}) 非当前服务账户或 root，拒绝加载。`,
+          report: null,
+        };
+      }
+    }
+    try {
       const parsed = JSON.parse(await readFile(this.verificationReportPath, "utf8")) as SandboxVerificationReport;
       if (
         !parsed ||
@@ -298,12 +342,32 @@ export class WorkerSandboxRuntimeClient implements SandboxRuntime {
         typeof parsed.overallPassed !== "boolean" ||
         !Array.isArray(parsed.scenarios)
       ) {
-        return null;
+        return {
+          filePresent: true,
+          provenanceTrusted: false,
+          provenanceError: "自检报告 JSON 结构不符合 format v1 契约。",
+          report: null,
+        };
       }
-      return parsed;
+      return {
+        filePresent: true,
+        provenanceTrusted: true,
+        provenanceError: null,
+        report: parsed,
+      };
     } catch {
-      return null;
+      return {
+        filePresent: true,
+        provenanceTrusted: false,
+        provenanceError: "无法读取或解析自检报告文件内容。",
+        report: null,
+      };
     }
+  }
+
+  async readVerificationReport(): Promise<SandboxVerificationReport | null> {
+    const inspected = await this.inspectVerificationReportOnDisk();
+    return inspected.provenanceTrusted ? inspected.report : null;
   }
 
   private async loadAuthToken(): Promise<string> {
@@ -651,29 +715,40 @@ export class WorkerSandboxRuntimeClient implements SandboxRuntime {
         });
       }
 
-      // Check Core's verification report with provenance & drift validation
-      const coreReport = await this.readVerificationReport();
-      const installId = await this.ensureInstallationId().catch(() => null);
-      const reportDrift = coreReport
-        ? detectVerificationReportDrift(coreReport, {
-            runtimeInstalled: merged.podmanInstalled,
-            installationId: installId,
-            baseImage: this.baseImage,
-            baseImagePresent: merged.baseImagePresent,
-            baseImageId: merged.baseImageId ?? null,
-            podmanVersion: merged.podmanVersion,
-            runtimeUid: merged.runtimeUser.uid,
-            storageDriver: merged.storageDriver,
-            cgroupVersion: merged.cgroupVersion,
-            dedicatedVolumeMounted: merged.diskProtection.dedicatedVolumeMounted,
-          })
-        : [];
-      if (coreReport && reportDrift.length > 0 && !merged.warnings.some((w) => w.code === "VERIFICATION_REPORT_STALE")) {
+      // Check Core's verification report with unified provenance, A–H completeness & drift validation
+      const reportInspect = await this.inspectVerificationReportOnDisk();
+      const installId = await this.readExistingInstallationId();
+      const verificationEval = evaluateSandboxVerificationState({
+        report: reportInspect.report,
+        reportFilePresent: reportInspect.filePresent,
+        provenanceTrusted: reportInspect.provenanceTrusted,
+        provenanceError: reportInspect.provenanceError,
+        selfCheckRunning: false,
+        current: {
+          runtimeInstalled: merged.podmanInstalled,
+          installationId: installId,
+          baseImage: this.baseImage,
+          baseImagePresent: merged.baseImagePresent,
+          baseImageId: merged.baseImageId ?? null,
+          podmanVersion: merged.podmanVersion,
+          runtimeUid: merged.runtimeUser.uid,
+          storageDriver: merged.storageDriver,
+          cgroupVersion: merged.cgroupVersion,
+          dedicatedVolumeMounted: merged.diskProtection.dedicatedVolumeMounted,
+        },
+        requireCompleteScenarios: true,
+      });
+      if (
+        reportInspect.filePresent &&
+        verificationEval.status === "stale" &&
+        !merged.warnings.some((w) => w.code === "VERIFICATION_REPORT_STALE")
+      ) {
         merged.warnings.push({
           code: "VERIFICATION_REPORT_STALE",
-          message: `检测到历史实机验证报告已失效：${reportDrift[0]} 请重新执行实机自检。`,
+          message: `检测到历史实机验证报告已失效：${verificationEval.staleReasons[0] ?? "报告权限、所有权或场景不满足契约。"} 请重新执行实机自检。`,
         });
       }
+      const coreReport = verificationEval.report;
       if (
         merged.status === "degraded" &&
         merged.failureReasons.length === 0 &&
@@ -683,16 +758,15 @@ export class WorkerSandboxRuntimeClient implements SandboxRuntime {
         merged.pidsLimitAvailable &&
         merged.freezeResumeAvailable &&
         merged.diskProtection.effectiveProtectionLevel !== "none" &&
-        coreReport?.overallPassed &&
-        coreReport.scenarios.every((sc) => sc && sc.passed === true) &&
-        reportDrift.length === 0 &&
+        coreReport !== null &&
+        verificationEval.status === "passed" &&
         coreReport.baseImage === this.baseImage &&
         coreReport.podmanVersion === merged.podmanVersion
       ) {
         merged.status = "available";
         merged.probeMode = "verified";
         merged.warnings = merged.warnings.filter((w) => w.code !== "LIVE_SELF_CHECK_REQUIRED");
-      } else if (merged.status === "available" && coreReport && reportDrift.length > 0) {
+      } else if (merged.status === "available" && verificationEval.status !== "passed") {
         merged.status = "degraded";
         merged.probeMode = "lightweight";
       }

@@ -425,6 +425,7 @@ export type SandboxVerificationStatus = "unexecuted" | "running" | "passed" | "f
 
 export interface SandboxVerificationCurrentIdentity {
   runtimeInstalled: boolean;
+  bootId?: string | null;
   installationId?: string | null;
   baseImage?: string | null;
   baseImagePresent?: boolean | null;
@@ -845,7 +846,8 @@ export function createInitialUnknownCapabilities(
   };
 }
 
-const REQUIRED_SCENARIO_IDS = ["A", "B", "C", "D", "E", "F", "G", "H"] as const;
+export const REQUIRED_SANDBOX_SCENARIO_IDS = ["A", "B", "C", "D", "E", "F", "G", "H"] as const;
+const REQUIRED_SCENARIO_IDS = REQUIRED_SANDBOX_SCENARIO_IDS;
 
 export function detectVerificationReportDrift(
   report: SandboxVerificationReport,
@@ -873,6 +875,9 @@ export function detectVerificationReportDrift(
   }
 
   const envId = report.environmentIdentity;
+  if (!envId && current.bootId && report.bootId && current.bootId !== report.bootId) {
+    reasons.push("历史报告缺少环境身份绑定且宿主机已重启（boot_id 已变更）。");
+  }
   if (envId) {
     if (current.installationId && envId.installationId && current.installationId !== envId.installationId) {
       reasons.push("Runtime 安装实例标识已变更（如经历重新安装或数据重置）。");
@@ -906,13 +911,14 @@ export function detectVerificationReportDrift(
     ) {
       reasons.push("Runtime 数据目录所在挂载设备（st_dev）已发生变化。");
     }
-    if (
-      typeof current.dedicatedVolumeMounted === "boolean" &&
-      typeof report.capabilities?.diskProtection?.dedicatedVolumeMounted === "boolean" &&
-      current.dedicatedVolumeMounted !== report.capabilities.diskProtection.dedicatedVolumeMounted
-    ) {
-      reasons.push("独立磁盘挂载保护状态已发生变化。");
-    }
+  }
+
+  if (
+    typeof current.dedicatedVolumeMounted === "boolean" &&
+    typeof report.capabilities?.diskProtection?.dedicatedVolumeMounted === "boolean" &&
+    current.dedicatedVolumeMounted !== report.capabilities.diskProtection.dedicatedVolumeMounted
+  ) {
+    reasons.push("独立磁盘挂载保护状态已发生变化。");
   }
 
   const reportDriver = envId?.storageDriver ?? report.capabilities?.storageDriver ?? null;

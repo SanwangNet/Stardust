@@ -22,6 +22,7 @@ import {
 } from "../apps/server/dist/sandbox-runtime.js";
 import { SetupService } from "../apps/server/dist/setup.js";
 import { StorageService } from "../apps/server/dist/storage-service.js";
+import { writeMockVerificationReport } from "./fixtures/sandbox-verification-report.mjs";
 
 function makeTempDir(prefix = "stardust-sbx-s1-") {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -514,25 +515,21 @@ test("2. Capability probing accurately diagnoses systemd CapabilityBoundingSet r
     { code: "SANDBOX_CAPABILITY_DEGRADED" },
   );
 
-  // 2.3 Write matching current-boot verification report -> probe upgrades to "available" (with diskHardQuotaAvailable still honestly false!)
-  mkdirSync(dirname(unverifiedRt.verificationReportFilePath), { recursive: true, mode: 0o700 });
-  writeFileSync(
-    unverifiedRt.verificationReportFilePath,
-    JSON.stringify({
-      format: 1,
-      verifiedAt: new Date().toISOString(),
-      bootId: "boot-s1-test-uuid",
-      platform: "linux",
-      arch: "x64",
-      podmanVersion: "5.4.0",
-      baseImage: DEFAULT_SANDBOX_BASE_IMAGE,
-      baseImageSizeBytes: 210_000_000,
-      overallPassed: true,
-      capabilities: uCaps,
-      scenarios: [{ id: "A", name: "DevEnv", passed: true, durationMs: 120, summary: "ok" }],
-    }),
-    { mode: 0o600 },
-  );
+  // 2.3 Incomplete scenarios (< 8 A–H items) MUST remain "degraded" with VERIFICATION_REPORT_STALE (matching WebUI!)
+  writeMockVerificationReport(unverifiedRt.verificationReportFilePath, uCaps, {
+    bootId: "boot-s1-test-uuid",
+    baseImageSizeBytes: 210_000_000,
+    scenarios: [{ id: "A", name: "DevEnv", passed: true, durationMs: 120, summary: "ok" }],
+  });
+  const incompleteCaps = await unverifiedRt.probe();
+  assert.equal(incompleteCaps.status, "degraded");
+  assert.ok(incompleteCaps.warnings.some((w) => w.code === "VERIFICATION_REPORT_STALE"));
+
+  // Write full S1.2-compliant 0600 verification report (all A–H scenarios + environmentIdentity) -> upgrades to "available"
+  writeMockVerificationReport(unverifiedRt.verificationReportFilePath, uCaps, {
+    bootId: "boot-s1-test-uuid",
+    baseImageSizeBytes: 210_000_000,
+  });
   const vCaps = await unverifiedRt.probe();
   assert.equal(vCaps.status, "available");
   assert.equal(vCaps.probeMode, "verified");
@@ -577,26 +574,14 @@ test("3. Podman CLI clean-room security, input validation, resource flags, state
     hostInspector: harness.hostInspector,
   });
 
-  // Seed verification receipt
+  // Seed S1.2-compliant 0600 verification receipt (all A–H passed scenarios + environmentIdentity)
   const preCaps = await rt.probe();
-  mkdirSync(dirname(rt.verificationReportFilePath), { recursive: true, mode: 0o700 });
-  writeFileSync(
-    rt.verificationReportFilePath,
-    JSON.stringify({
-      format: 1,
-      verifiedAt: new Date().toISOString(),
-      bootId: "boot-s1-test-uuid",
-      platform: "linux",
-      arch: "x64",
-      podmanVersion: "5.4.0",
-      baseImage: DEFAULT_SANDBOX_BASE_IMAGE,
-      baseImageSizeBytes: 200_000_000,
-      overallPassed: true,
-      capabilities: preCaps,
-      scenarios: [],
-    }),
-  );
-  await rt.probe();
+  writeMockVerificationReport(rt.verificationReportFilePath, preCaps, {
+    bootId: "boot-s1-test-uuid",
+    baseImageSizeBytes: 200_000_000,
+  });
+  const verifiedPreCaps = await rt.probe();
+  assert.equal(verifiedPreCaps.status, "available");
 
   // Create sandbox
   const created = await rt.create({

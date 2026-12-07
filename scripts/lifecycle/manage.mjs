@@ -258,7 +258,7 @@ export async function lifecycle({root=systemRoot,config,remote=releases(config.t
   let status={format:1,sandboxProtocol:SANDBOX_MANAGEMENT_PROTOCOL,job:null,lastDeployment:null,lastSandboxJob:null,latest:null,versions:[],backups:[]};
   const previous=await readJson(statusPath,512*1024,owner).catch(absent);
   if(previous?.format===1)status={...previous,sandboxProtocol:SANDBOX_MANAGEMENT_PROTOCOL,lastSandboxJob:previous.lastSandboxJob??null};
-  const persist=()=>{status.sandboxProtocol=SANDBOX_MANAGEMENT_PROTOCOL;return atomicJson(statusPath,status,0o640,gid);};
+  const persist=()=>{status.sandboxProtocol=SANDBOX_MANAGEMENT_PROTOCOL;return atomicJson(statusPath,status,0o640,gid,owner);};
   async function installed(sha){
     if(!shaPattern.test(sha))throw Error('INVALID_VERSION');
     const path=join(releasesDir,sha);
@@ -339,7 +339,7 @@ export async function lifecycle({root=systemRoot,config,remote=releases(config.t
       const trimmed=trimUtf8LogTail(logBuffer,MAX_SANDBOX_LOG_BYTES);
       logBuffer=trimmed.content;
       logTruncated=logTruncated||trimmed.truncated;
-      await atomicText(sandboxLogPath,logBuffer,0o640,gid);
+      await atomicText(sandboxLogPath,logBuffer,0o640,gid,owner);
       await atomicJson(sandboxMetaPath,{
         format:1,
         id:request.id,
@@ -347,7 +347,7 @@ export async function lifecycle({root=systemRoot,config,remote=releases(config.t
         logTruncated,
         logBytes:trimmed.bytes,
         updatedAt:new Date().toISOString(),
-      },0o640,gid);
+      },0o640,gid,owner);
     };
     const queueFlush=()=>{
       flushChain=flushChain.then(flushLog,flushLog);
@@ -471,9 +471,9 @@ export async function lifecycle({root=systemRoot,config,remote=releases(config.t
     await atomicJson(metadata,meta,0o600);
     await extract('backup',archive,shared,metadata);
     const f=await openFile(archive,archiveLimit,owner);
-    try{meta.size=(await f.stat()).size;meta.sha256=await digest(archive);await f.chown(0,gid);await f.chmod(0o640);await f.sync();}finally{await f.close();}
+    try{meta.size=(await f.stat()).size;meta.sha256=await digest(archive);await f.chown(owner,gid);await f.chmod(0o640);await f.sync();}finally{await f.close();}
     await rename(archive,join(backupsDir,id+'.tar.gz'));
-    await atomicJson(join(backupsDir,id+'.json'),meta,0o640,gid);
+    await atomicJson(join(backupsDir,id+'.json'),meta,0o640,gid,owner);
     return id;
   }
   async function prepareRelease(work,target){
@@ -565,9 +565,9 @@ export async function lifecycle({root=systemRoot,config,remote=releases(config.t
           const out=join(work,'archive');await mkdir(out,{mode:0o700});await extract('extract',path,out,'backup');
           const supplied=await readJson(join(out,'backup.json'),32768,owner).catch(absent);
           const meta=supplied?{format:supplied.format,...backupMetadata(supplied,id),kind:'uploaded',...checksum}:null;
-          await chown(path,0,gid);await chmod(path,0o640);
+          await chown(path,owner,gid);await chmod(path,0o640);
           await rename(path,join(backupsDir,id+'.tar.gz'));
-          if(meta)await atomicJson(join(backupsDir,id+'.json'),meta,0o640,gid);
+          if(meta)await atomicJson(join(backupsDir,id+'.json'),meta,0o640,gid,owner);
         } else if(operation==='install'||operation==='update'){
           const latest=await remote.latest();
           if(operation==='update'&&request.target!==latest.sha)throw Error('RELEASE_CHANGED');

@@ -519,9 +519,9 @@ function storageModeShortLabel(mode: SandboxStorageMode | null | undefined): str
   }
 }
 
-export function initializeSandboxUI(): void {
+export function initializeSandboxUI(): { refresh: () => Promise<void> } | undefined {
   const pageSection = document.querySelector<HTMLElement>('[data-page="/model/sandbox"]');
-  if (!pageSection) return;
+  if (!pageSection) return undefined;
 
   const el = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 
@@ -556,7 +556,8 @@ export function initializeSandboxUI(): void {
   let pendingSubmittedJob: { id: string; operation: SandboxManagementOperation; submittedAt: number } | null = null;
   let reconnectingAfterRestart = false;
   let submittingTask = false;
-  let pollingInFlight = false;
+  let activeRefreshPromise: Promise<void> | null = null;
+  let queuedRefresh: { showToast: boolean } | null = null;
   let lastObservedCompletedJobId: string | null = null;
 
   function isPageVisible(): boolean {
@@ -636,7 +637,11 @@ export function initializeSandboxUI(): void {
     if (data.management.activeJob?.result === "running") return true;
     if (pendingSubmittedJob) {
       const active = data.management.activeJob;
-      if (active && active.id === pendingSubmittedJob.id && active.result !== "running") {
+      const last = data.management.lastSandboxJob;
+      if (
+        (active && active.id === pendingSubmittedJob.id && active.result !== "running") ||
+        (last && last.id === pendingSubmittedJob.id && last.result !== "running")
+      ) {
         return false;
       }
       if (data.management.pending) return true;
@@ -1722,9 +1727,7 @@ export function initializeSandboxUI(): void {
     }
   }
 
-  async function refreshOverviewAndLogs(showToast = false): Promise<void> {
-    if (pollingInFlight) return;
-    pollingInFlight = true;
+  async function performSingleRefresh(showToast: boolean): Promise<void> {
     const expectingRestart =
       hasActiveSandboxTask(latestOverview) || Boolean(pendingSubmittedJob);
     try {
@@ -1737,11 +1740,11 @@ export function initializeSandboxUI(): void {
       if (jobLog) latestJobLog = jobLog;
 
       const active = overview.management.activeJob;
+      const finishedJob = overview.management.lastSandboxJob;
       if (
         pendingSubmittedJob &&
-        active &&
-        active.id === pendingSubmittedJob.id &&
-        active.result !== "running"
+        ((active && active.id === pendingSubmittedJob.id && active.result !== "running") ||
+          (finishedJob && finishedJob.id === pendingSubmittedJob.id && finishedJob.result !== "running"))
       ) {
         pendingSubmittedJob = null;
       } else if (
@@ -1753,7 +1756,6 @@ export function initializeSandboxUI(): void {
         pendingSubmittedJob = null;
       }
 
-      const finishedJob = overview.management.lastSandboxJob;
       if (
         finishedJob &&
         finishedJob.result !== "running" &&
@@ -1795,8 +1797,29 @@ export function initializeSandboxUI(): void {
       bannerDesc.textContent = message;
       if (showToast) pageNotice.show(message, "error");
     } finally {
-      pollingInFlight = false;
+      window.dispatchEvent(new Event("stardust-sandbox-rendered"));
     }
+  }
+
+  function refreshOverviewAndLogs(showToast = false): Promise<void> {
+    if (activeRefreshPromise) {
+      queuedRefresh = {
+        showToast: Boolean(queuedRefresh?.showToast || showToast),
+      };
+      return activeRefreshPromise;
+    }
+    activeRefreshPromise = (async () => {
+      let nextToast = showToast;
+      while (true) {
+        await performSingleRefresh(nextToast);
+        if (!queuedRefresh) break;
+        nextToast = queuedRefresh.showToast;
+        queuedRefresh = null;
+      }
+    })().finally(() => {
+      activeRefreshPromise = null;
+    });
+    return activeRefreshPromise;
   }
 
   document.querySelectorAll<HTMLElement>("[data-sandbox-close]").forEach((btn) => {
@@ -1827,4 +1850,7 @@ export function initializeSandboxUI(): void {
   }, 1800);
 
   queueMicrotask(syncRouteVisibility);
+  return {
+    refresh: () => refreshOverviewAndLogs(false),
+  };
 }

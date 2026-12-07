@@ -33,19 +33,19 @@ export async function syncDirectory(path){
   const file=await open(path,constants.O_RDONLY|constants.O_DIRECTORY);
   try{await file.sync();}finally{await file.close();}
 }
-export async function atomicJson(path,value,mode=0o640,gid){
+export async function atomicJson(path,value,mode=0o640,gid,owner=0){
   const temp=path+'.'+randomUUID()+'.tmp',file=await open(temp,'wx',mode);
   try {
-    try{if(gid!==undefined)await file.chown(0,gid);await file.chmod(mode);await file.writeFile(JSON.stringify(value)+'\n');await file.sync();}
+    try{if(gid!==undefined)await file.chown(owner,gid);await file.chmod(mode);await file.writeFile(JSON.stringify(value)+'\n');await file.sync();}
     finally{await file.close();}
     await rename(temp,path);
     await syncDirectory(dirname(path));
   } finally {await unlink(temp).catch(error=>{if(!missing(error))throw error;});}
 }
-export async function atomicText(path,text,mode=0o640,gid){
+export async function atomicText(path,text,mode=0o640,gid,owner=0){
   const temp=path+'.'+randomUUID()+'.tmp',file=await open(temp,'wx',mode);
   try {
-    try{if(gid!==undefined&&(process.platform==='win32'||process.getuid()===0))await file.chown(0,gid);await file.chmod(mode);await file.writeFile(String(text),'utf8');await file.sync();}
+    try{if(gid!==undefined)await file.chown(owner,gid);await file.chmod(mode);await file.writeFile(String(text),'utf8');await file.sync();}
     finally{await file.close();}
     await rename(temp,path);
     await syncDirectory(dirname(path));
