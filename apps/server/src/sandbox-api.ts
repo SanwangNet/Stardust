@@ -24,6 +24,9 @@ export interface SandboxRuntimeStatusResponse {
     starcoreId: string | null;
     state: SandboxRuntimeInstance["state"];
     reconfigurationRequired: boolean;
+    adminInterventionRequired: boolean;
+    adminInterventionReason: string | null;
+    rootfsPreservationMode: "base_image" | "committed_rootfs_snapshot";
   }[];
   baselinePolicy: {
     defaultCpus: number;
@@ -86,6 +89,9 @@ async function buildStatusPayload(
       starcoreId: item.starcoreId,
       state: item.state,
       reconfigurationRequired: item.mountStatus.reconfigurationRequired,
+      adminInterventionRequired: Boolean(item.adminInterventionRequired),
+      adminInterventionReason: item.adminInterventionReason ?? null,
+      rootfsPreservationMode: item.rootfsPreservationMode ?? "base_image",
     })),
     baselinePolicy: {
       defaultCpus: DEFAULT_SANDBOX_CPUS,

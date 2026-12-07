@@ -162,6 +162,7 @@ interface SandboxRuntimeCapabilitiesView {
   status: "available" | "degraded" | "unavailable" | "unknown";
   checkedAt: string | null;
   probeMode: "unprobed" | "lightweight" | "verified";
+  executionMode?: "worker_bridge" | "direct" | "unconfigured";
   platform: string;
   arch: string;
   podmanInstalled: boolean;
@@ -185,6 +186,29 @@ interface SandboxRuntimeCapabilitiesView {
   networkIsolationAvailable: boolean | null;
   diskHardQuotaAvailable: boolean;
   diskHardQuotaDetail: string;
+  diskProtection?: {
+    dedicatedVolumeMounted: boolean;
+    volumeBackingType?: "dedicated_block_device" | "preallocated_loopback" | "sparse_loopback" | "unverified_mount" | "shared_filesystem";
+    volumeProtectionVerified?: boolean;
+    runtimeTotalLimitBytes: number | null;
+    perSandboxHardQuotaAvailable: boolean;
+    directoryUsageBytes: number | null;
+    filesystemFreeBytes: number | null;
+    filesystemAvailableBytes: number | null;
+    effectiveProtectionLevel: "per_sandbox_hard_quota" | "dedicated_runtime_volume" | "none";
+    detail: string;
+  };
+  workerBridge?: {
+    configured: boolean;
+    connected: boolean;
+    socketPath: string | null;
+    protocolVersion: string | null;
+    workerPid: number | null;
+    workerSha: string | null;
+    coreSha: string | null;
+    versionMatched: boolean | null;
+    socketActivation: boolean | null;
+  };
   baseImageName: string;
   baseImagePresent: boolean | null;
   runtimeUser: {
@@ -213,6 +237,16 @@ interface SandboxRuntimeStatusView {
   stage: string;
   agentExposureEnabled: boolean;
   capabilities: SandboxRuntimeCapabilitiesView;
+  discoveredInstances?: {
+    id: string;
+    displayName: string | null;
+    starcoreId: string | null;
+    state: string;
+    reconfigurationRequired: boolean;
+    adminInterventionRequired: boolean;
+    adminInterventionReason: string | null;
+    rootfsPreservationMode: "base_image" | "committed_rootfs_snapshot";
+  }[];
   verificationReport: {
     verifiedAt: string;
     podmanVersion: string | null;
@@ -1448,13 +1482,21 @@ export function initializeStorageUI(): void {
       unknown: { text: "尚未探测", tone: "neutral" },
     };
     const stInfo = statusLabelMap[caps.status] ?? statusLabelMap.unknown;
-    titleWrap.append(h3, createStatusTag(stInfo.text, stInfo.tone), createAttrTag("S1 仅底层运行时"));
+    titleWrap.append(h3, createStatusTag(stInfo.text, stInfo.tone), createAttrTag("S1.1 受控 Worker 桥接"));
     head.append(titleWrap);
     moduleCard.append(head);
 
-    if (caps.failureReasons.length > 0 || caps.warnings.length > 0) {
+    const quarantined = (data.discoveredInstances ?? []).filter((inst) => inst.adminInterventionRequired);
+    if (caps.failureReasons.length > 0 || caps.warnings.length > 0 || quarantined.length > 0) {
       const diagBox = document.createElement("div");
       diagBox.className = "sandbox-diag-list";
+      for (const inst of quarantined) {
+        const row = document.createElement("p");
+        row.className = "sd-alert-banner";
+        row.dataset.tone = "err";
+        row.textContent = `[SANDBOX_ADMIN_INTERVENTION_REQUIRED] 沙盒 ${inst.id} 在挂载授权撤销时未能完成运行时停止收敛，已阻断后续执行：${inst.adminInterventionReason ?? "需管理员检查 Runtime Worker 状态并完成恢复。"}`;
+        diagBox.append(row);
+      }
       for (const item of caps.failureReasons) {
         const row = document.createElement("p");
         row.className = "sd-alert-banner";
@@ -1472,9 +1514,40 @@ export function initializeStorageUI(): void {
       moduleCard.append(diagBox);
     }
 
+    const wb = caps.workerBridge;
+    const dp = caps.diskProtection;
+    const workerValue = !wb
+      ? "待检测"
+      : wb.configured
+        ? wb.connected
+          ? `已连接 (${wb.socketPath ?? "Unix Socket"})${wb.workerPid !== null ? ` · PID ${wb.workerPid}` : ""}${wb.versionMatched === false ? " · 版本不一致" : wb.versionMatched === true ? " · 版本匹配" : ""}`
+          : `未连接 (${wb.socketPath ?? "Unix Socket"})`
+        : caps.executionMode === "direct"
+          ? "直连模式（开发/自检环境）"
+          : "未配置（Core 普通功能不受影响）";
+
+    const diskProtectionValue =
+      caps.probeMode === "unprobed"
+        ? "尚未检测"
+        : dp
+          ? dp.effectiveProtectionLevel === "per_sandbox_hard_quota"
+            ? `单沙盒硬配额 (${caps.storageDriver ?? "overlay"})${dp.runtimeTotalLimitBytes !== null ? ` · 卷上限 ${formatBinaryBytes(dp.runtimeTotalLimitBytes)}` : ""}`
+            : dp.effectiveProtectionLevel === "dedicated_runtime_volume"
+              ? `独立 Runtime 数据卷${dp.volumeBackingType === "preallocated_loopback" ? "（已预分配物理空间）" : ""}${dp.runtimeTotalLimitBytes !== null ? ` · 上限 ${formatBinaryBytes(dp.runtimeTotalLimitBytes)}` : ""}${dp.directoryUsageBytes !== null ? ` · 当前占用统计 ${formatBinaryBytes(dp.directoryUsageBytes)}` : ""}`
+              : dp.volumeBackingType === "sparse_loopback"
+                ? `${caps.storageDriver ?? "未知"} · 稀疏回环卷未隔离宿主机空间（仅限管理员验证）`
+                : `${caps.storageDriver ?? "未知"} · 缺少已验证独立卷或硬配额（仅允许管理员技术验证）`
+          : `${caps.storageDriver ?? "未知"} · 硬配额:${caps.diskHardQuotaAvailable ? "已支持" : "不支持（仅限管理员验证）"}`;
+
     const kvItems: KvItem[] = [
       {
-        key: "宿主机平台与用户",
+        key: "Runtime Worker 桥接",
+        value: workerValue,
+        mono: true,
+        ...(wb?.configured && (!wb.connected || wb.versionMatched === false) ? { tone: "warn" as const } : {}),
+      },
+      {
+        key: "宿主机平台与运行账户",
         value: `${caps.platform} (${caps.arch})${caps.runtimeUser.username ? ` · ${caps.runtimeUser.username}` : ""}${caps.runtimeUser.uid !== null ? ` (UID ${caps.runtimeUser.uid})` : ""}`,
         mono: true,
       },
@@ -1512,12 +1585,11 @@ export function initializeStorageUI(): void {
             : `Freeze:${formatTriStateBool(caps.freezeResumeAvailable)} · 只读挂载:${formatTriStateBool(caps.readonlyMountAvailable)} · 网络默认关闭(--network=none)`,
       },
       {
-        key: "存储驱动与磁盘硬配额",
-        value:
-          caps.probeMode === "unprobed"
-            ? "尚未检测"
-            : `${caps.storageDriver ?? "未知"} · 硬配额:${caps.diskHardQuotaAvailable ? "已支持" : "不支持（仅限管理员验证）"}`,
-        ...(!caps.diskHardQuotaAvailable && caps.probeMode !== "unprobed" ? { tone: "warn" as const } : {}),
+        key: "磁盘隔离与配额保护",
+        value: diskProtectionValue,
+        ...(caps.probeMode !== "unprobed" && (dp ? dp.effectiveProtectionLevel === "none" : !caps.diskHardQuotaAvailable)
+          ? { tone: "warn" as const }
+          : {}),
       },
       {
         key: "官方基础镜像",
@@ -1548,7 +1620,7 @@ export function initializeStorageUI(): void {
       const emptyNote = document.createElement("p");
       emptyNote.className = "context-note";
       emptyNote.textContent =
-        "当前尚未生成 Linux 实机自检报告。在满足条件的 Linux 环境中，管理员可主动运行 scripts/sandbox/verify-linux-runtime.mjs --confirm-linux-self-check 验证 A–H 全部场景。";
+        "当前尚未生成 Linux 实机自检报告。在已部署 Sandbox Runtime 的 Linux 主机上，管理员可执行 install-linux-runtime.sh self-check（或运行 apps/server/dist/sandbox/scripts/verify-linux-runtime.mjs --confirm-linux-self-check）验证 A–H 全部场景。";
       reportWrap.append(emptyNote);
     } else {
       const rep = data.verificationReport;

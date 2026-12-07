@@ -23,6 +23,7 @@ import {
   DEFAULT_EXEC_MAX_OUTPUT_BYTES,
   DEFAULT_EXEC_TIMEOUT_MS,
   DEFAULT_SANDBOX_BASE_IMAGE,
+  evaluateSandboxPackageBoundary,
   MAX_EXEC_OUTPUT_BYTES_CEILING,
   MAX_EXEC_TIMEOUT_MS,
   normalizeSandboxResourceLimits,
@@ -31,7 +32,9 @@ import {
   validateSandboxEnvMap,
   validateSandboxId,
   validateSandboxPosixCwd,
+  type DiskProtectionLevel,
   type ExecConvergenceAction,
+  type RootfsPreservationMode,
   type RuntimeCapabilities,
   type RuntimeDiagnosticItem,
   type RuntimeProbeOptions,
@@ -40,14 +43,20 @@ import {
   type SandboxExecuteRequest,
   type SandboxExecuteResult,
   type SandboxMountStatus,
+  type SandboxPackageBoundaryEvaluation,
+  type SandboxPackageBoundaryRequest,
   type SandboxResourceLimits,
+  type SandboxRevocationConvergenceItem,
+  type SandboxRevocationConvergenceReport,
   type SandboxRuntime,
   type SandboxRuntimeInstance,
   type SandboxRuntimeState,
   type SandboxState,
   type SandboxVerificationReport,
   type VerifiedReadonlyMount,
+  type VolumeBackingType,
 } from "./sandbox-runtime.js";
+import { SandboxQuarantineStore } from "./sandbox-worker-client.js";
 import { computeVerifiedMountsFingerprint, type StorageService } from "./storage-service.js";
 
 const TRUSTED_PODMAN_CANDIDATES = ["/usr/bin/podman", "/usr/local/bin/podman"] as const;
@@ -63,21 +72,68 @@ const LABEL_DISPLAY_NAME_B64 = "io.stardust.display_name_b64";
 const LABEL_MOUNT_FINGERPRINT = "io.stardust.mount_fingerprint";
 const LABEL_MOUNTS_B64 = "io.stardust.mounts_b64";
 const LABEL_RESOURCES_B64 = "io.stardust.resources_b64";
+const LABEL_ROOTFS_MODE = "io.stardust.rootfs_mode";
+const LABEL_IMAGE_ROLE = "io.stardust.image_role";
 
 // Linux capability bit positions (<linux/capability.h>): CAP_SETGID = 6, CAP_SETUID = 7
 const CAP_SETGID_BIT = 1n << 6n;
 const CAP_SETUID_BIT = 1n << 7n;
 
-const IN_CONTAINER_REAPER_SCRIPT = [
+export const IN_CONTAINER_EXEC_WRAPPER_SCRIPT = [
+  'exec_id="$1"',
+  'shift',
+  '[ "${1:-}" = "--" ] && shift',
+  'base_file="/dev/shm/.stardust-base-$exec_id"',
+  'leader_file="/dev/shm/.stardust-leader-$exec_id"',
+  'sent_file="/dev/shm/.stardust-exec-$exec_id"',
+  'awk \'{print $1":"$22}\' /proc/[0-9]*/stat > "$base_file" 2>/dev/null || : > "$base_file"',
+  'printf "%s\\n" "$$" > "$leader_file" 2>/dev/null || true',
+  'exec 9>"$sent_file"',
+  'rm -f "$sent_file" 2>/dev/null || true',
+  '"$@"',
+  'rc=$?',
+  'exec 9>&- 2>/dev/null || true',
+  'rm -f "$base_file" "$leader_file" 2>/dev/null || true',
+  'exit "$rc"',
+].join("\n");
+
+export const IN_CONTAINER_REAPER_SCRIPT = [
   'target="$1"',
+  'other_csv="${2:-}"',
   '[ -n "$target" ] || exit 2',
+  'base_file="/dev/shm/.stardust-base-$target"',
+  'leader_file="/dev/shm/.stardust-leader-$target"',
+  'leader_pid=""',
+  '[ -r "$leader_file" ] && read -r leader_pid < "$leader_file" || true',
+  'match_target_pid() {',
+  '  p="$1"',
+  '  [ "$p" = "$$" ] && return 1',
+  '  [ "$p" = "1" ] && return 1',
+  '  if [ -r "/proc/$p/environ" ] && tr "\\000" "\\n" < "/proc/$p/environ" 2>/dev/null | grep -qx "__STARDUST_EXEC_ID=$target"; then',
+  '    return 0',
+  '  fi',
+  '  if [ -d "/proc/$p/fd" ] && ls -l "/proc/$p/fd" 2>/dev/null | grep -Fq ".stardust-exec-$target"; then',
+  '    return 0',
+  '  fi',
+  '  if [ -n "$leader_pid" ] && [ -r "/proc/$p/stat" ]; then',
+  '    [ "$p" = "$leader_pid" ] && return 0',
+  '    stat_tail="$(sed \'s/^.*)//\' "/proc/$p/stat" 2>/dev/null || true)"',
+  '    if [ -n "$stat_tail" ]; then',
+  '      ppid="$(printf "%s" "$stat_tail" | awk \'{print $2}\')"',
+  '      pgrp="$(printf "%s" "$stat_tail" | awk \'{print $3}\')"',
+  '      sess="$(printf "%s" "$stat_tail" | awk \'{print $4}\')"',
+  '      if [ "$ppid" = "$leader_pid" ] || [ "$pgrp" = "$leader_pid" ] || [ "$sess" = "$leader_pid" ]; then',
+  '        return 0',
+  '      fi',
+  '    fi',
+  '  fi',
+  '  return 1',
+  '}',
   'find_pids() {',
-  '  for envf in /proc/[0-9]*/environ; do',
-  '    pid="${envf#/proc/}"',
-  '    pid="${pid%/environ}"',
-  '    [ "$pid" = "$$" ] && continue',
-  '    [ "$pid" = "1" ] && continue',
-  '    if tr "\\000" "\\n" < "$envf" 2>/dev/null | grep -qx "__STARDUST_EXEC_ID=$target"; then',
+  '  for d in /proc/[0-9]*; do',
+  '    pid="${d#/proc/}"',
+  '    case "$pid" in *[!0-9]*|"") continue ;; esac',
+  '    if match_target_pid "$pid"; then',
   '      printf "%s\\n" "$pid"',
   '    fi',
   '  done',
@@ -93,7 +149,68 @@ const IN_CONTAINER_REAPER_SCRIPT = [
   '  fi',
   'fi',
   'final="$(find_pids)"',
-  '[ -z "$final" ]',
+  'if [ -n "$final" ]; then',
+  '  rm -f "$base_file" "$leader_file" 2>/dev/null || true',
+  '  exit 3',
+  'fi',
+  'if [ ! -r "$base_file" ]; then',
+  '  rm -f "$leader_file" 2>/dev/null || true',
+  '  exit 42',
+  'fi',
+  'hold_pid=""',
+  'for d in /proc/[0-9]*; do',
+  '  hp="${d#/proc/}"',
+  '  case "$hp" in *[!0-9]*|"") continue ;; esac',
+  '  hcmd="$(tr "\\000" " " < "/proc/$hp/cmdline" 2>/dev/null || true)"',
+  '  case "$hcmd" in *stardust-sandbox-hold*) hold_pid="$hp"; break ;; esac',
+  'done',
+  'belongs_to_other() {',
+  '  p="$1"',
+  '  [ -z "$other_csv" ] && return 1',
+  '  OLD_IFS="$IFS"',
+  '  IFS=","',
+  '  for oid in $other_csv; do',
+  '    [ -z "$oid" ] && continue',
+  '    if [ -r "/proc/$p/environ" ] && tr "\\000" "\\n" < "/proc/$p/environ" 2>/dev/null | grep -qx "__STARDUST_EXEC_ID=$oid"; then',
+  '      IFS="$OLD_IFS"',
+  '      return 0',
+  '    fi',
+  '    if [ -d "/proc/$p/fd" ] && ls -l "/proc/$p/fd" 2>/dev/null | grep -Fq ".stardust-exec-$oid"; then',
+  '      IFS="$OLD_IFS"',
+  '      return 0',
+  '    fi',
+  '  done',
+  '  IFS="$OLD_IFS"',
+  '  return 1',
+  '}',
+  'unaccounted=0',
+  'for d in /proc/[0-9]*; do',
+  '  p="${d#/proc/}"',
+  '  case "$p" in *[!0-9]*|"") continue ;; esac',
+  '  [ "$p" = "$$" ] && continue',
+  '  [ "$p" = "1" ] && continue',
+  '  [ -n "$hold_pid" ] && [ "$p" = "$hold_pid" ] && continue',
+  '  [ -r "/proc/$p/stat" ] || continue',
+  '  st_tail="$(sed \'s/^.*)//\' "/proc/$p/stat" 2>/dev/null || true)"',
+  '  [ -z "$st_tail" ] && continue',
+  '  st_ch="$(printf "%s" "$st_tail" | awk \'{print $1}\')"',
+  '  [ "$st_ch" = "Z" ] && continue',
+  '  st_ppid="$(printf "%s" "$st_tail" | awk \'{print $2}\')"',
+  '  [ -n "$hold_pid" ] && [ "$st_ppid" = "$hold_pid" ] && continue',
+  '  pair="$(awk \'{print $1":"$22}\' "/proc/$p/stat" 2>/dev/null || true)"',
+  '  [ -z "$pair" ] && continue',
+  '  if grep -Fqx "$pair" "$base_file" 2>/dev/null; then',
+  '    continue',
+  '  fi',
+  '  if belongs_to_other "$p"; then',
+  '    continue',
+  '  fi',
+  '  unaccounted=1',
+  '  break',
+  'done',
+  'rm -f "$base_file" "$leader_file" 2>/dev/null || true',
+  '[ "$unaccounted" -eq 0 ] || exit 42',
+  'exit 0',
 ].join("\n");
 
 export interface CommandRunOptions {
@@ -135,7 +252,16 @@ export interface HostProbeInspector {
   resolveBinary: (candidates: readonly string[]) => Promise<string | null>;
   readTextIfExists: (filePath: string) => Promise<string | null>;
   pathReadableWritable: (dirPath: string) => Promise<{ exists: boolean; writable: boolean }>;
-  statfsBytes: (targetPath: string) => Promise<{ freeBytes: number | null; availableBytes: number | null }>;
+  statfsBytes: (targetPath: string) => Promise<{
+    totalBytes?: number | null;
+    freeBytes: number | null;
+    availableBytes: number | null;
+  }>;
+  statDeviceId?: (targetPath: string) => Promise<number | null>;
+  inspectVolumeBacking?: (
+    targetPath: string,
+    corePath: string,
+  ) => Promise<{ backingType: VolumeBackingType; verified: boolean }>;
   computeDirectoryBytesBounded: (dirPath: string, maxEntries?: number) => Promise<number | null>;
 }
 
@@ -145,10 +271,19 @@ export interface PodmanRuntimeOptions {
   appRoot?: string;
   /** Optional isolated directory OUTSIDE STARDUST_STORAGE_ROOT for Podman graphroot/state. */
   sandboxRuntimeRoot?: string;
+  /** Optional explicit tmpfs runroot path (e.g. /run/user/<uid>/stardust-podman-runroot). */
+  sandboxRunRoot?: string;
   podmanBinary?: string;
   baseImage?: string;
   cgroupManager?: "systemd" | "cgroupfs";
-  storageService?: Pick<StorageService, "verifySandboxMountSources" | "resolveSandboxMountPlan">;
+  storageService?: Pick<StorageService, "verifySandboxMountSources" | "resolveSandboxMountPlan"> & {
+    registerSandboxGrantChangeListener?: StorageService["registerSandboxGrantChangeListener"];
+  };
+  /**
+   * Set to true ONLY inside `SandboxWorkerServer`, where Core (`WorkerSandboxRuntimeClient`) enforces
+   * `StorageService` authorization policy over IPC while Worker enforces filesystem inode/ACL/subtree safety.
+   */
+  workerDelegatedAuthMode?: boolean;
   logs?: LogService;
   runner?: PodmanCommandRunner;
   hostInspector?: HostProbeInspector;
@@ -425,15 +560,84 @@ function createDefaultHostInspector(): HostProbeInspector {
       try {
         const raw = await statfs(targetPath, { bigint: true });
         const bsize = BigInt(raw.bsize);
+        const total = BigInt(raw.blocks) * bsize;
         const free = BigInt(raw.bfree) * bsize;
         const avail = BigInt(raw.bavail) * bsize;
         const maxSafe = BigInt(Number.MAX_SAFE_INTEGER);
         return {
+          totalBytes: total <= maxSafe ? Number(total) : Number.MAX_SAFE_INTEGER,
           freeBytes: free <= maxSafe ? Number(free) : Number.MAX_SAFE_INTEGER,
           availableBytes: avail <= maxSafe ? Number(avail) : Number.MAX_SAFE_INTEGER,
         };
       } catch {
-        return { freeBytes: null, availableBytes: null };
+        return { totalBytes: null, freeBytes: null, availableBytes: null };
+      }
+    },
+    statDeviceId: async (targetPath) => {
+      try {
+        const st = await lstat(targetPath);
+        return st.dev;
+      } catch {
+        return null;
+      }
+    },
+    inspectVolumeBacking: async (targetPath, corePath) => {
+      try {
+        const [targetSt, coreSt] = await Promise.all([lstat(targetPath), lstat(corePath)]);
+        if (targetSt.dev === coreSt.dev) {
+          return { backingType: "shared_filesystem", verified: true };
+        }
+        if (process.platform !== "linux") {
+          return { backingType: "unverified_mount", verified: false };
+        }
+        const mountInfo = await readFile("/proc/self/mountinfo", "utf8").catch(() => null);
+        if (!mountInfo) {
+          return { backingType: "unverified_mount", verified: false };
+        }
+        const resolvedTarget = resolve(targetPath);
+        let bestMountPoint = "";
+        let bestSource = "";
+        for (const line of mountInfo.split(/\r?\n/)) {
+          if (!line.trim()) continue;
+          const sepPos = line.indexOf(" - ");
+          if (sepPos === -1) continue;
+          const left = line.slice(0, sepPos).trim().split(/\s+/);
+          const right = line.slice(sepPos + 3).trim().split(/\s+/);
+          const mp = (left[4] ?? "").replace(/\\040/g, " ");
+          const src = (right[1] ?? "").replace(/\\040/g, " ");
+          if (!mp) continue;
+          if (resolvedTarget === mp || (mp === "/" && bestMountPoint === "") || resolvedTarget.startsWith(`${mp}/`)) {
+            if (mp.length >= bestMountPoint.length) {
+              bestMountPoint = mp;
+              bestSource = src;
+            }
+          }
+        }
+        if (!bestMountPoint || !bestSource) {
+          return { backingType: "unverified_mount", verified: false };
+        }
+        const loopMatch = /^\/dev\/(loop\d+)$/.exec(bestSource);
+        if (!loopMatch) {
+          return { backingType: "dedicated_block_device", verified: true };
+        }
+        const loopName = loopMatch[1]!;
+        const backingPathRaw = await readFile(`/sys/block/${loopName}/loop/backing_file`, "utf8").catch(() => null);
+        const backingPath = backingPathRaw?.trim();
+        if (!backingPath) {
+          return { backingType: "unverified_mount", verified: false };
+        }
+        const backingSt = await lstat(backingPath).catch(() => null);
+        if (!backingSt || typeof backingSt.blocks !== "number") {
+          return { backingType: "unverified_mount", verified: false };
+        }
+        // Distinguish sparse loopback file (`st_blocks * 512 < st_size`) from physically preallocated space!
+        const allocatedBytes = backingSt.blocks * 512;
+        if (backingSt.dev === coreSt.dev && allocatedBytes < backingSt.size) {
+          return { backingType: "sparse_loopback", verified: true };
+        }
+        return { backingType: "preallocated_loopback", verified: true };
+      } catch {
+        return { backingType: "unverified_mount", verified: false };
       }
     },
     computeDirectoryBytesBounded: async (dirPath, maxEntries = 25_000) => {
@@ -530,16 +734,20 @@ export class PodmanRuntime implements SandboxRuntime {
   private readonly durableRuntimeRoot: string;
   private readonly appRoot: string;
   private readonly configuredSandboxRoot: string | null;
+  private readonly configuredSandboxRunRoot: string | null;
   private readonly configuredPodmanBinary: string | null;
   private readonly baseImage: string;
   private readonly explicitCgroupManager: "systemd" | "cgroupfs" | undefined;
-  private readonly storageService: Pick<StorageService, "verifySandboxMountSources" | "resolveSandboxMountPlan"> | undefined;
+  private readonly storageService: PodmanRuntimeOptions["storageService"];
+  private readonly workerDelegatedAuthMode: boolean;
   private readonly logs: LogService;
   private readonly runner: PodmanCommandRunner;
   private readonly host: HostProbeInspector;
 
   private readonly installationFilePath: string;
   private readonly verificationReportPath: string;
+  private readonly quarantineStore: SandboxQuarantineStore;
+  private readonly activeExecsBySandbox = new Map<string, Map<string, AbortController>>();
   private installationId: string | null = null;
   private cachedCapabilities: RuntimeCapabilities;
   private resolvedPodmanBinary: string | null = null;
@@ -556,6 +764,12 @@ export class PodmanRuntime implements SandboxRuntime {
       : envSandboxRoot
         ? resolve(envSandboxRoot)
         : null;
+    const envRunRoot = process.env.STARDUST_SANDBOX_RUNROOT?.trim();
+    this.configuredSandboxRunRoot = options.sandboxRunRoot
+      ? resolve(options.sandboxRunRoot)
+      : envRunRoot
+        ? resolve(envRunRoot)
+        : null;
     const envPodmanBin = process.env.STARDUST_PODMAN_BINARY?.trim();
     this.configuredPodmanBinary = options.podmanBinary ?? (envPodmanBin || null);
     const candidateImage = options.baseImage ?? process.env.STARDUST_SANDBOX_BASE_IMAGE?.trim() ?? DEFAULT_SANDBOX_BASE_IMAGE;
@@ -565,13 +779,32 @@ export class PodmanRuntime implements SandboxRuntime {
     this.baseImage = candidateImage;
     this.explicitCgroupManager = options.cgroupManager;
     this.storageService = options.storageService;
+    this.workerDelegatedAuthMode = Boolean(options.workerDelegatedAuthMode);
     this.logs = options.logs ?? logger;
     this.runner = options.runner ?? defaultPodmanCommandRunner;
     this.host = options.hostInspector ?? createDefaultHostInspector();
 
     this.installationFilePath = join(this.dataRoot, "sandbox-installation.json");
     this.verificationReportPath = join(this.dataRoot, "sandbox-verification-report.json");
+    this.quarantineStore = new SandboxQuarantineStore(this.dataRoot);
     this.cachedCapabilities = createInitialUnknownCapabilities(this.baseImage);
+
+    if (typeof this.storageService?.registerSandboxGrantChangeListener === "function") {
+      this.storageService.registerSandboxGrantChangeListener(async (ev) => {
+        await this.convergeRevokedMounts({
+          ...(ev.starcoreId ? { starcoreId: ev.starcoreId } : {}),
+          reason: ev.reason,
+        });
+      });
+    }
+  }
+
+  bindExpectedInstallationId(installationId: string): void {
+    this.installationId = installationId.toLowerCase();
+  }
+
+  evaluatePackageInstallBoundary(request: SandboxPackageBoundaryRequest): SandboxPackageBoundaryEvaluation {
+    return evaluateSandboxPackageBoundary(request);
   }
 
   get verificationReportFilePath(): string {
@@ -660,6 +893,10 @@ export class PodmanRuntime implements SandboxRuntime {
     };
     if (xdgRuntime) {
       env.XDG_RUNTIME_DIR = xdgRuntime;
+      env.DBUS_SESSION_BUS_ADDRESS =
+        process.env.DBUS_SESSION_BUS_ADDRESS?.startsWith("unix:path=")
+          ? process.env.DBUS_SESSION_BUS_ADDRESS
+          : `unix:path=${xdgRuntime}/bus`;
     }
     if (this.configuredSandboxRoot) {
       env.XDG_DATA_HOME = join(this.configuredSandboxRoot, "xdg-data");
@@ -673,12 +910,17 @@ export class PodmanRuntime implements SandboxRuntime {
     const args: string[] = ["--events-backend=file", "--syslog=false"];
     if (this.configuredSandboxRoot) {
       this.assertIsolatedSandboxRoot(this.configuredSandboxRoot);
+      const effectiveRunRoot = this.configuredSandboxRunRoot ?? join(this.configuredSandboxRoot, "runroot");
+      this.assertIsolatedSandboxRoot(effectiveRunRoot);
       args.push(
         "--root",
         join(this.configuredSandboxRoot, "graphroot"),
         "--runroot",
-        join(this.configuredSandboxRoot, "runroot"),
+        effectiveRunRoot,
       );
+    } else if (this.configuredSandboxRunRoot) {
+      this.assertIsolatedSandboxRoot(this.configuredSandboxRunRoot);
+      args.push("--runroot", this.configuredSandboxRunRoot);
     }
     if (this.explicitCgroupManager) {
       args.push("--cgroup-manager", this.explicitCgroupManager);
@@ -970,25 +1212,108 @@ export class PodmanRuntime implements SandboxRuntime {
             });
           }
 
+          let dedicatedVolumeMounted = false;
+          let volumeBackingType: VolumeBackingType = "shared_filesystem";
+          let volumeProtectionVerified = false;
+          let fsTotalBytes: number | null = null;
+          let dirUsageBytes: number | null = null;
+
           if (caps.graphRoot) {
             const fsBytes = await this.host.statfsBytes(dirname(caps.graphRoot));
             caps.filesystemFreeBytes = fsBytes.freeBytes;
             caps.filesystemAvailableBytes = fsBytes.availableBytes;
+            fsTotalBytes = fsBytes.totalBytes ?? null;
+            dirUsageBytes = await this.host.computeDirectoryBytesBounded(caps.graphRoot, 10_000);
+
+            if (typeof this.host.statDeviceId === "function") {
+              const [graphDev, coreDev] = await Promise.all([
+                this.host.statDeviceId(dirname(caps.graphRoot)),
+                this.host.statDeviceId(this.durableRuntimeRoot),
+              ]);
+              dedicatedVolumeMounted =
+                graphDev !== null && coreDev !== null && graphDev !== coreDev;
+            } else {
+              // Mock inspector without statDeviceId: treat isolated non-overlapping graphRoot as dedicated
+              dedicatedVolumeMounted = !isInsideOrSamePath(this.durableRuntimeRoot, caps.graphRoot);
+            }
+
+            if (!dedicatedVolumeMounted) {
+              volumeBackingType = "shared_filesystem";
+              volumeProtectionVerified = false;
+            } else if (typeof this.host.inspectVolumeBacking === "function") {
+              const backing = await this.host.inspectVolumeBacking(dirname(caps.graphRoot), this.durableRuntimeRoot);
+              volumeBackingType = backing.backingType;
+              volumeProtectionVerified =
+                backing.verified &&
+                (backing.backingType === "dedicated_block_device" || backing.backingType === "preallocated_loopback");
+            } else {
+              volumeBackingType = "dedicated_block_device";
+              volumeProtectionVerified = true;
+            }
           }
 
-          // Honest check for per-sandbox hard disk quota support (Section 十四):
-          // Rootless overlay / fuse-overlayfs on ext4/btrfs does NOT provide unprivileged per-container hard disk quotas;
-          // only XFS mounted with pquota and explicit overlay.size storage option supports hard quota.
+          // Honest check for per-sandbox hard disk quota support & Runtime volume isolation (Section 7 / 十四):
           const graphOptsJson = JSON.stringify(info.store?.graphOptions ?? {});
           if (caps.storageDriver === "overlay" && /size/i.test(graphOptsJson)) {
             caps.diskHardQuotaAvailable = true;
             caps.diskHardQuotaDetail = "底层存储驱动已配置 overlay size 配额参数（仍需实机验证 XFS pquota 强制生效）。";
           } else {
             caps.diskHardQuotaAvailable = false;
-            caps.diskHardQuotaDetail = `当前存储驱动为 ${caps.storageDriver ?? "未知"}（Rootless 模式），底层未提供单沙盒独立磁盘硬配额；S1 仅开放受控管理员技术验证，禁止面向不可信用户开放自动执行。`;
+            caps.diskHardQuotaDetail = `当前存储驱动为 ${caps.storageDriver ?? "未知"}（Rootless 模式），底层未提供单沙盒独立磁盘硬配额；${
+              volumeProtectionVerified
+                ? "已挂载并验证独立物理/预分配 Sandbox 数据卷，不会耗尽 Core 数据库所在分区空间。"
+                : volumeBackingType === "sparse_loopback"
+                  ? "检测到沙盒卷使用稀疏（sparse）回环文件且与 Core 同处底层分区，写满时仍可能影响宿主机与数据库。"
+                  : dedicatedVolumeMounted
+                    ? "检测到独立挂载卷但尚未核实底层预分配状态，暂不视为完整宿主机磁盘保护。"
+                    : "且当前与 Core 共享同一文件系统，仅开放受控管理员技术验证。"
+            }`;
             warnings.push({
               code: "DISK_HARD_QUOTA_UNAVAILABLE",
               message: caps.diskHardQuotaDetail,
+            });
+          }
+
+          const protectionLevel: DiskProtectionLevel = caps.diskHardQuotaAvailable
+            ? "per_sandbox_hard_quota"
+            : dedicatedVolumeMounted && volumeProtectionVerified
+              ? "dedicated_runtime_volume"
+              : "none";
+
+          caps.diskProtection = {
+            dedicatedVolumeMounted,
+            volumeBackingType,
+            volumeProtectionVerified,
+            runtimeTotalLimitBytes: dedicatedVolumeMounted ? fsTotalBytes : null,
+            perSandboxHardQuotaAvailable: caps.diskHardQuotaAvailable,
+            directoryUsageBytes: dirUsageBytes,
+            filesystemFreeBytes: caps.filesystemFreeBytes,
+            filesystemAvailableBytes: caps.filesystemAvailableBytes,
+            effectiveProtectionLevel: protectionLevel,
+            detail:
+              protectionLevel === "per_sandbox_hard_quota"
+                ? "具备单沙盒底层磁盘硬配额保护。"
+                : protectionLevel === "dedicated_runtime_volume"
+                  ? volumeBackingType === "preallocated_loopback"
+                    ? "Podman 数据位于已完整预分配物理空间（fallocate + nodiscard）的独立回环数据卷，写满自身卷不会耗尽 Core 数据库与 Storage 空间。"
+                    : "Podman 数据位于独立物理/LVM 块设备数据卷，沙盒写满自身卷不会影响 Core 数据库与 Storage 分区。"
+                  : volumeBackingType === "sparse_loopback"
+                    ? "检测到沙盒数据卷为稀疏（sparse）回环镜像且位于 Core 同一底层分区，写满时仍会耗尽宿主机及数据库空间；当前仅允许管理员技术验证。"
+                    : dedicatedVolumeMounted && !volumeProtectionVerified
+                      ? "虽挂载独立卷但未能验证底层物理空间预分配状态，未视为完整宿主机磁盘保护；当前仅允许管理员技术验证。"
+                      : "缺少有效磁盘隔离保护（Sandbox 与 Core 共享同一挂载分区且无单沙盒硬配额），当前仅允许管理员技术验证。",
+          };
+
+          if (volumeBackingType === "sparse_loopback") {
+            warnings.push({
+              code: "SPARSE_LOOPBACK_NOT_PROTECTED",
+              message: caps.diskProtection.detail,
+            });
+          }
+          if (protectionLevel === "none") {
+            warnings.push({
+              code: "DISK_PROTECTION_INSUFFICIENT",
+              message: caps.diskProtection.detail,
             });
           }
 
@@ -1063,6 +1388,8 @@ export class PodmanRuntime implements SandboxRuntime {
         code: "RESOURCE_LIMITS_DEGRADED",
         message: "CPU、内存、PIDs 或 Freezer cgroup 控制未完整就绪，环境仅处于受限降级状态，不得标记为完整可用。",
       });
+    } else if (caps.diskProtection.effectiveProtectionLevel === "none") {
+      caps.status = "degraded";
     } else if (verifiedOnCurrentBoot) {
       caps.probeMode = "verified";
       caps.status = "available";
@@ -1231,30 +1558,32 @@ export class PodmanRuntime implements SandboxRuntime {
       mode: "ro" as const,
     }));
 
-    if (!starcoreId) {
-      // Explicit/unmounted sandboxes still verify that any explicit mount's underlying inode has not changed on host!
-      for (const m of storedMounts) {
-        try {
-          const st = await lstat(m.sourceRealPath);
-          if (!st.isDirectory() || st.isSymbolicLink() || (m.ino !== 0 && st.ino !== 0 && (st.ino !== m.ino || st.dev !== m.dev))) {
-            return {
-              appliedFingerprint,
-              currentFingerprint: null,
-              mounts: mountSummary,
-              reconfigurationRequired: true,
-              reason: `挂载目录 ${m.directory} 底层节点已变更或不可访问，必须重新配置挂载。`,
-            };
-          }
-        } catch {
+    // Always verify on disk that every mounted directory still exists, is a real non-symlink directory,
+    // and its underlying (dev, ino) matches what was bound at container creation!
+    for (const m of storedMounts) {
+      try {
+        const st = await lstat(m.sourceRealPath);
+        if (!st.isDirectory() || st.isSymbolicLink() || (m.ino !== 0 && st.ino !== 0 && (st.ino !== m.ino || st.dev !== m.dev))) {
           return {
             appliedFingerprint,
             currentFingerprint: null,
             mounts: mountSummary,
             reconfigurationRequired: true,
-            reason: `挂载目录 ${m.directory} 已不存在，必须重新配置挂载。`,
+            reason: `挂载目录 ${m.directory} 底层节点已变更或不可访问，必须重新配置挂载。`,
           };
         }
+      } catch {
+        return {
+          appliedFingerprint,
+          currentFingerprint: null,
+          mounts: mountSummary,
+          reconfigurationRequired: true,
+          reason: `挂载目录 ${m.directory} 已不存在或无访问权限，必须重新配置挂载。`,
+        };
       }
+    }
+
+    if (!starcoreId) {
       return {
         appliedFingerprint,
         currentFingerprint: appliedFingerprint,
@@ -1264,6 +1593,14 @@ export class PodmanRuntime implements SandboxRuntime {
     }
 
     if (!this.storageService) {
+      if (this.workerDelegatedAuthMode) {
+        return {
+          appliedFingerprint,
+          currentFingerprint: appliedFingerprint,
+          mounts: mountSummary,
+          reconfigurationRequired: false,
+        };
+      }
       return {
         appliedFingerprint,
         currentFingerprint: null,
@@ -1345,6 +1682,8 @@ export class PodmanRuntime implements SandboxRuntime {
     const resources =
       decodeLabelJson<SandboxResourceLimits>(labels[LABEL_RESOURCES_B64]) ?? normalizeSandboxResourceLimits();
     const starcoreRaw = labels[LABEL_STARCORE_ID] ?? "";
+    const rootfsMode: RootfsPreservationMode =
+      labels[LABEL_ROOTFS_MODE] === "committed_rootfs_snapshot" ? "committed_rootfs_snapshot" : "base_image";
 
     return {
       id: labels[LABEL_SANDBOX_ID] ?? "",
@@ -1355,6 +1694,7 @@ export class PodmanRuntime implements SandboxRuntime {
       displayName: displayNameObj?.name ?? null,
       starcoreId: starcoreRaw || null,
       image: config.Image ?? this.baseImage,
+      rootfsPreservationMode: rootfsMode,
       state,
       createdAt: typeof raw.Created === "string" ? raw.Created : null,
       startedAt: stateObj.StartedAt && !stateObj.StartedAt.startsWith("0001-") ? stateObj.StartedAt : null,
@@ -1477,6 +1817,9 @@ export class PodmanRuntime implements SandboxRuntime {
 
   private async createContainerInternal(params: {
     id: string;
+    containerNameOverride?: string;
+    imageOverride?: string;
+    rootfsMode?: RootfsPreservationMode;
     installationId: string;
     displayName: string | null;
     starcoreId: string | null;
@@ -1485,7 +1828,8 @@ export class PodmanRuntime implements SandboxRuntime {
     fingerprint: string;
     signal?: AbortSignal;
   }): Promise<void> {
-    const cName = this.containerNameFor(params.id);
+    const cName = params.containerNameOverride ?? this.containerNameFor(params.id);
+    const targetImage = params.imageOverride ?? this.baseImage;
     const homeVol = this.homeVolumeNameFor(params.id);
     const outVol = this.outputVolumeNameFor(params.id);
 
@@ -1510,6 +1854,7 @@ export class PodmanRuntime implements SandboxRuntime {
       [LABEL_MOUNT_FINGERPRINT, params.fingerprint],
       [LABEL_MOUNTS_B64, encodeLabelJson(storedMounts)],
       [LABEL_RESOURCES_B64, encodeLabelJson(params.resources)],
+      [LABEL_ROOTFS_MODE, params.rootfsMode ?? "base_image"],
     ];
     if (params.displayName) {
       labels.push([LABEL_DISPLAY_NAME_B64, encodeLabelJson({ name: params.displayName })]);
@@ -1561,7 +1906,7 @@ export class PodmanRuntime implements SandboxRuntime {
       createArgs.push("--label", `${k}=${v}`);
     }
 
-    createArgs.push("--", this.baseImage);
+    createArgs.push("--", targetImage);
 
     const res = await this.execPodman(createArgs, {
       timeoutMs: 30_000,
@@ -1629,13 +1974,51 @@ export class PodmanRuntime implements SandboxRuntime {
     return await this.inspect(id, { ...(request.signal ? { signal: request.signal } : {}) });
   }
 
-  private async quarantineAndStopOnMountDrift(id: string, currentState: SandboxState, reason: string): Promise<never> {
+  private async assertNotLockedByFailedRevocation(id: string): Promise<void> {
+    const qRec = await this.quarantineStore.get(id);
+    if (qRec?.adminInterventionRequired) {
+      throw new SandboxRuntimeError(
+        "SANDBOX_ADMIN_INTERVENTION_REQUIRED",
+        409,
+        `沙盒 ${id} 因目录授权撤销后未能确认安全停止而处于强制锁定状态，需管理员处理（reconfigureMounts 或 destroy）：${qRec.reason}`,
+      );
+    }
+  }
+
+  private async quarantineAndStopOnMountDrift(
+    id: string,
+    starcoreId: string | null,
+    currentState: SandboxState,
+    reason: string,
+  ): Promise<never> {
     const cName = this.containerNameFor(id);
     if (currentState === "frozen") {
       await this.execPodman(["container", "unpause", "--", cName], { timeoutMs: 8_000 }).catch(() => {});
     }
     if (currentState === "running" || currentState === "frozen") {
-      await this.execPodman(["container", "stop", "-t", "2", "--", cName], { timeoutMs: 12_000 }).catch(() => {});
+      const stopRes = await this.execPodman(["container", "stop", "-t", "2", "--", cName], { timeoutMs: 12_000 }).catch(() => null);
+      if (!stopRes || stopRes.exitCode !== 0) {
+        const killRes = await this.execPodman(["container", "kill", "--", cName], { timeoutMs: 8_000 }).catch(() => null);
+        if (!killRes || killRes.exitCode !== 0) {
+          await this.quarantineStore.markAdminInterventionRequired({
+            sandboxId: id,
+            starcoreId,
+            adminInterventionRequired: true,
+            reason,
+            failedAt: new Date().toISOString(),
+            lastError: "无法确认过期挂载沙盒已终止",
+          });
+          this.logs.write("ERROR", "sandbox", "沙盒挂载授权变更后自动停止失败，已进入需要管理员处理状态。", {
+            code: "SANDBOX_REVOCATION_CONVERGENCE_FAILED",
+            scope: id,
+          });
+          throw new SandboxRuntimeError(
+            "SANDBOX_ADMIN_INTERVENTION_REQUIRED",
+            409,
+            `${reason}（自动停止旧挂载环境失败，已锁定沙盒等待管理员介入）`,
+          );
+        }
+      }
     }
     this.logs.write("WARN", "sandbox", "沙盒挂载目录授权已变更或失效，已隔离停止旧容器并阻止继续执行。", {
       code: "SANDBOX_MOUNT_RECONFIG_REQUIRED",
@@ -1646,12 +2029,14 @@ export class PodmanRuntime implements SandboxRuntime {
 
   async start(id: string, options: { signal?: AbortSignal; allowDegradedForAdminVerify?: boolean } = {}): Promise<void> {
     const validId = validateSandboxId(id);
+    await this.assertNotLockedByFailedRevocation(validId);
     await this.ensureRuntimePermitsOperation(Boolean(options.allowDegradedForAdminVerify), options.signal);
     const state = await this.inspect(validId, { signal: options.signal });
 
     if (state.mountStatus.reconfigurationRequired) {
       await this.quarantineAndStopOnMountDrift(
         validId,
+        state.starcoreId,
         state.state,
         state.mountStatus.reason ?? "沙盒挂载授权已过期，需重新配置挂载后方可启动。",
       );
@@ -1724,12 +2109,14 @@ export class PodmanRuntime implements SandboxRuntime {
 
   async resume(id: string, options: { signal?: AbortSignal; allowDegradedForAdminVerify?: boolean } = {}): Promise<void> {
     const validId = validateSandboxId(id);
+    await this.assertNotLockedByFailedRevocation(validId);
     await this.ensureRuntimePermitsOperation(Boolean(options.allowDegradedForAdminVerify), options.signal);
     const pre = await this.inspect(validId, { signal: options.signal });
 
     if (pre.mountStatus.reconfigurationRequired) {
       await this.quarantineAndStopOnMountDrift(
         validId,
+        pre.starcoreId,
         pre.state,
         pre.mountStatus.reason ?? "沙盒冻结期间目录挂载授权已变更，已阻止在旧挂载下恢复并安全停止容器。",
       );
@@ -1789,6 +2176,7 @@ export class PodmanRuntime implements SandboxRuntime {
         `停止沙盒失败：${sanitizeDiagnosticLine(res.stderr.toString("utf8"))}`,
       );
     }
+    await this.quarantineStore.clear(validId);
     this.logs.write("INFO", "sandbox", "沙盒已停止（持久文件系统保留）。", { code: "SANDBOX_STOPPED", scope: validId });
   }
 
@@ -1831,6 +2219,10 @@ export class PodmanRuntime implements SandboxRuntime {
       runtimeDataRootBytes,
       filesystemFreeBytes: fsStats.freeBytes,
       filesystemAvailableBytes: fsStats.availableBytes,
+      runtimeTotalLimitBytes: this.cachedCapabilities.diskProtection.dedicatedVolumeMounted
+        ? (fsStats.totalBytes ?? null)
+        : null,
+      dedicatedVolumeMounted: this.cachedCapabilities.diskProtection.dedicatedVolumeMounted,
     };
   }
 
@@ -1862,17 +2254,39 @@ export class PodmanRuntime implements SandboxRuntime {
     const appliedFp = labels[LABEL_MOUNT_FINGERPRINT] ?? "";
     const storedMounts = decodeLabelJson<StoredMountSummaryItem[]>(labels[LABEL_MOUNTS_B64]) ?? [];
 
-    const [mountStatus, cgTelemetry, diskUsage] = await Promise.all([
+    const [mountStatus, cgTelemetry, diskUsage, qRec] = await Promise.all([
       this.evaluateLiveMountStatus(starcoreId, appliedFp, storedMounts),
       this.readContainerCgroupTelemetry(raw),
       options.includeDiskUsage ? this.queryDiskUsageForSandbox(validId, raw, options.signal) : Promise.resolve(null),
+      this.quarantineStore.get(validId),
     ]);
 
-    return this.mapRawInspectToState(raw, mountStatus, {
+    const mapped = this.mapRawInspectToState(raw, mountStatus, {
       memoryUsageBytes: cgTelemetry.memoryUsageBytes,
       effectiveCgroupLimits: cgTelemetry.effectiveCgroupLimits,
       diskUsage,
     });
+
+    if (qRec?.adminInterventionRequired) {
+      return {
+        ...mapped,
+        state: "error",
+        mountStatus: {
+          ...mapped.mountStatus,
+          reconfigurationRequired: true,
+          reason: qRec.reason,
+        },
+        adminInterventionRequired: true,
+        adminInterventionReason: `${qRec.reason}（${qRec.lastError}）`,
+        errorDiagnostic: qRec.lastError || mapped.errorDiagnostic,
+      };
+    }
+
+    return {
+      ...mapped,
+      adminInterventionRequired: false,
+      adminInterventionReason: null,
+    };
   }
 
   async execute(id: string, request: SandboxExecuteRequest): Promise<SandboxExecuteResult> {
@@ -1917,10 +2331,12 @@ export class PodmanRuntime implements SandboxRuntime {
         ? Math.min(Math.max(256, Math.trunc(request.maxOutputBytes)), MAX_EXEC_OUTPUT_BYTES_CEILING)
         : DEFAULT_EXEC_MAX_OUTPUT_BYTES;
 
+    await this.assertNotLockedByFailedRevocation(validId);
     const currentState = await this.inspect(validId, { signal: request.signal });
     if (currentState.mountStatus.reconfigurationRequired) {
       await this.quarantineAndStopOnMountDrift(
         validId,
+        currentState.starcoreId,
         currentState.state,
         currentState.mountStatus.reason ?? "沙盒挂载授权已变更，已阻止在过期挂载下执行命令。",
       );
@@ -1935,6 +2351,20 @@ export class PodmanRuntime implements SandboxRuntime {
 
     const execId = randomUUID();
     const cName = this.containerNameFor(validId);
+
+    const execAbort = new AbortController();
+    const onReqAbort = () => execAbort.abort();
+    if (request.signal) {
+      if (request.signal.aborted) execAbort.abort();
+      else request.signal.addEventListener("abort", onReqAbort, { once: true });
+    }
+
+    let sandboxExecMap = this.activeExecsBySandbox.get(validId);
+    if (!sandboxExecMap) {
+      sandboxExecMap = new Map();
+      this.activeExecsBySandbox.set(validId, sandboxExecMap);
+    }
+    sandboxExecMap.set(execId, execAbort);
 
     const execArgs: string[] = ["container", "exec"];
     if (request.stdin !== undefined) {
@@ -1963,44 +2393,88 @@ export class PodmanRuntime implements SandboxRuntime {
       execArgs.push("--env", `${k}=${v}`);
     }
 
-    execArgs.push(cName, "--", ...commandArgv);
+    // Wrap execution with 4-layer tracking (unlinked FD 9 sentinel + pre-exec baseline + __STARDUST_EXEC_ID + PGID/SID)
+    execArgs.push(cName, "--", "/bin/sh", "-c", IN_CONTAINER_EXEC_WRAPPER_SCRIPT, "stardust-exec", execId, "--", ...commandArgv);
 
     const startedMs = Date.now();
     const startedAt = new Date(startedMs).toISOString();
 
-    const runRes = await this.execPodman(execArgs, {
-      timeoutMs,
-      maxOutputBytes,
-      ...(request.stdin !== undefined ? { stdin: request.stdin } : {}),
-      ...(request.signal ? { signal: request.signal } : {}),
-      ...(request.onStdoutChunk ? { onStdoutChunk: request.onStdoutChunk } : {}),
-      ...(request.onStderrChunk ? { onStderrChunk: request.onStderrChunk } : {}),
-    });
+    let runRes: CommandRunResult;
+    try {
+      runRes = await this.execPodman(execArgs, {
+        timeoutMs,
+        maxOutputBytes,
+        ...(request.stdin !== undefined ? { stdin: request.stdin } : {}),
+        signal: execAbort.signal,
+        ...(request.onStdoutChunk ? { onStdoutChunk: request.onStdoutChunk } : {}),
+        ...(request.onStderrChunk ? { onStderrChunk: request.onStderrChunk } : {}),
+      });
+    } finally {
+      request.signal?.removeEventListener("abort", onReqAbort);
+      sandboxExecMap.delete(execId);
+      if (sandboxExecMap.size === 0) {
+        this.activeExecsBySandbox.delete(validId);
+      }
+    }
 
     let processConverged = true;
     let convergenceAction: ExecConvergenceAction = "none";
+    let stoppedSandboxToConverge = false;
+    const interruptedConcurrentExecIds: string[] = [];
 
-    // CRITICAL (Section 十九): Killing host `podman exec` does NOT guarantee in-sandbox processes exited!
-    // Actively reap every in-sandbox process bearing __STARDUST_EXEC_ID; if PID table is saturated, stop container safely.
+    // CRITICAL (Section 8 / 十九): Killing host `podman exec` does NOT guarantee in-sandbox processes exited!
+    // Multi-layer reaper kills __STARDUST_EXEC_ID, FD-9 sentinel (`env -i`), and leader PGID/SID/PPID descendants,
+    // AND runs a post-reap baseline audit (exit 42 if any unattributed setsid+env-wiped+close_fds process survived!).
     if (runRes.timedOut || runRes.cancelled) {
+      const remainingMap = this.activeExecsBySandbox.get(validId);
+      const otherActiveIds = remainingMap ? [...remainingMap.keys()].filter((k) => k !== execId) : [];
+
       const reapRes = await this.execPodman(
-        ["container", "exec", "--user", "1000:1000", cName, "--", "/bin/sh", "-c", IN_CONTAINER_REAPER_SCRIPT, "reap", execId],
-        { timeoutMs: 5_000 },
+        [
+          "container",
+          "exec",
+          "--user",
+          "1000:1000",
+          cName,
+          "--",
+          "/bin/sh",
+          "-c",
+          IN_CONTAINER_REAPER_SCRIPT,
+          "reap",
+          execId,
+          otherActiveIds.join(","),
+        ],
+        { timeoutMs: 6_000 },
       ).catch(() => null);
 
       if (reapRes && reapRes.exitCode === 0) {
         processConverged = true;
         convergenceAction = "reaped_exec_tree";
       } else {
-        // Fallback safe convergence: forcibly kill & stop container so no untracked runaway process survives on host!
+        // Fallback safe convergence: stop entire sandbox container and explicitly report impact on concurrent execs!
+        stoppedSandboxToConverge = true;
+        if (remainingMap) {
+          for (const [otherId, otherCtrl] of remainingMap.entries()) {
+            if (otherId !== execId) {
+              interruptedConcurrentExecIds.push(otherId);
+              otherCtrl.abort();
+            }
+          }
+        }
         const killRes = await this.execPodman(["container", "kill", "--", cName], { timeoutMs: 8_000 }).catch(() => null);
-        await this.execPodman(["container", "stop", "-t", "1", "--", cName], { timeoutMs: 8_000 }).catch(() => null);
-        processConverged = Boolean(killRes && killRes.exitCode === 0);
+        const stopRes = await this.execPodman(["container", "stop", "-t", "1", "--", cName], { timeoutMs: 8_000 }).catch(() => null);
+        processConverged = Boolean((killRes && killRes.exitCode === 0) || (stopRes && stopRes.exitCode === 0));
         convergenceAction = processConverged ? "container_stopped" : "unverified";
-        this.logs.write("WARN", "sandbox", "命令超时或取消后无法单点回收子进程树，已安全停止整个沙盒容器以收敛负载。", {
-          code: "SANDBOX_EXEC_CONVERGED_BY_STOP",
-          scope: validId,
-        });
+        this.logs.write(
+          "WARN",
+          "sandbox",
+          "命令超时或取消后检测到脱离环境变量追踪的子进程或回收失败，已安全停止整个沙盒容器以收敛负载。",
+          {
+            code: "SANDBOX_EXEC_CONVERGED_BY_STOP",
+            scope: validId,
+            inputCount: interruptedConcurrentExecIds.length,
+          },
+        );
       }
     }
 
@@ -2022,7 +2496,44 @@ export class PodmanRuntime implements SandboxRuntime {
       cancelled: runRes.cancelled,
       processConverged,
       convergenceAction,
+      stoppedSandboxToConverge,
+      interruptedConcurrentExecIds,
     };
+  }
+
+  private snapshotImagePrefixFor(sandboxId: string): string {
+    return `localhost/stardust-sbx-rootfs-${sandboxId}:`;
+  }
+
+  private async removeOwnedSnapshotImageIfPresent(
+    imageName: string,
+    sandboxId: string,
+    installationId: string,
+  ): Promise<void> {
+    if (!imageName.startsWith(this.snapshotImagePrefixFor(sandboxId)) || imageName === this.baseImage) {
+      return;
+    }
+    const inspectRes = await this.execPodman(["image", "inspect", "--format", "json", "--", imageName], {
+      timeoutMs: 8_000,
+    }).catch(() => null);
+    if (!inspectRes || inspectRes.exitCode !== 0) return;
+    try {
+      const arr = JSON.parse(inspectRes.stdout.toString("utf8")) as {
+        Labels?: Record<string, string>;
+        Config?: { Labels?: Record<string, string> };
+      }[];
+      const labels = arr[0]?.Labels ?? arr[0]?.Config?.Labels ?? {};
+      if (
+        labels[LABEL_MANAGED] === "true" &&
+        labels[LABEL_INSTALLATION_ID] === installationId &&
+        labels[LABEL_SANDBOX_ID] === sandboxId &&
+        labels[LABEL_IMAGE_ROLE] === "rootfs_snapshot"
+      ) {
+        await this.execPodman(["image", "rm", "--", imageName], { timeoutMs: 12_000 }).catch(() => {});
+      }
+    } catch {
+      // Never delete unverified images.
+    }
   }
 
   async reconfigureMounts(
@@ -2036,47 +2547,348 @@ export class PodmanRuntime implements SandboxRuntime {
     const validId = validateSandboxId(id);
     await this.ensureRuntimePermitsOperation(Boolean(options.allowDegradedForAdminVerify), options.signal);
     const installationId = await this.ensureInstallationId();
-    const existing = await this.inspect(validId, { signal: options.signal });
+    const rawExisting = await this.inspectOwnedRawContainer(validId, options.signal);
+    const rawLabels = ((rawExisting.Config as { Labels?: Record<string, string> } | undefined)?.Labels) ?? {};
+    const prevImage = ((rawExisting.Config as { Image?: string } | undefined)?.Image) ?? this.baseImage;
+    const starcoreId = rawLabels[LABEL_STARCORE_ID] || null;
+    const displayName = decodeLabelJson<{ name: string }>(rawLabels[LABEL_DISPLAY_NAME_B64])?.name ?? null;
+    const resources =
+      decodeLabelJson<SandboxResourceLimits>(rawLabels[LABEL_RESOURCES_B64]) ?? normalizeSandboxResourceLimits();
 
-    // 1. Validate new desired mount set BEFORE touching the existing container!
-    const { mounts, fingerprint } = await this.resolveDesiredMounts(
-      existing.starcoreId,
-      options.explicitVerifiedMounts,
-    );
+    // 1. Validate new desired mount set BEFORE stopping or modifying the existing container!
+    const { mounts, fingerprint } = await this.resolveDesiredMounts(starcoreId, options.explicitVerifiedMounts);
 
-    // 2. Stop existing container cleanly and remove ONLY the container shell (keeping persistent /home/agent and /output volumes intact!).
+    // 2. Stop existing container cleanly (process memory & /dev/shm do not persist across mount reconfiguration,
+    //    while ALL persistent files in /, /etc, /usr, /var, /opt, /tmp, /home/agent, and /output are preserved!).
     await this.stop(validId, { signal: options.signal });
+
     const cName = this.containerNameFor(validId);
-    const rmRes = await this.execPodman(["container", "rm", "--", cName], {
-      timeoutMs: 15_000,
-      ...(options.signal ? { signal: options.signal } : {}),
-    });
-    if (rmRes.exitCode !== 0) {
+    const token = randomUUID().replace(/-/g, "").slice(0, 8);
+    const snapshotImage = `${this.snapshotImagePrefixFor(validId)}g${Date.now()}-${token}`;
+    const stagingName = `stardust-sbx-stage-${validId}-${token}`;
+    const backupName = `stardust-sbx-old-${validId}-${token}`;
+
+    // 3. Snapshot ONLY the stopped container's rootfs writable layer (`upperdir`).
+    //    Podman `container commit` NEVER includes bind mounts (/mnt/*) or named volumes (/home/agent, /output)!
+    //    Old container `cName` remains untouched if commit fails.
+    const commitRes = await this.execPodman(
+      [
+        "container",
+        "commit",
+        "--pause=false",
+        "--change",
+        `LABEL ${LABEL_MANAGED}=true`,
+        "--change",
+        `LABEL ${LABEL_INSTALLATION_ID}=${installationId}`,
+        "--change",
+        `LABEL ${LABEL_SANDBOX_ID}=${validId}`,
+        "--change",
+        `LABEL ${LABEL_IMAGE_ROLE}=rootfs_snapshot`,
+        "--",
+        cName,
+        snapshotImage,
+      ],
+      { timeoutMs: 60_000, ...(options.signal ? { signal: options.signal } : {}) },
+    );
+    if (commitRes.exitCode !== 0) {
       throw new SandboxRuntimeError(
         "SANDBOX_COMMAND_FAILED",
         503,
-        `移除旧挂载容器壳失败：${sanitizeDiagnosticLine(rmRes.stderr.toString("utf8"))}`,
+        `提交沙盒根文件系统快照失败（原有沙盒环境完整保留未删除）：${sanitizeDiagnosticLine(commitRes.stderr.toString("utf8"))}`,
       );
     }
 
-    // 3. Recreate container re-attaching existing persistent volumes + newly verified /mnt/* read-only mounts.
-    await this.createContainerInternal({
-      id: validId,
-      installationId,
-      displayName: existing.displayName,
-      starcoreId: existing.starcoreId,
-      resources: existing.resources,
-      mounts,
-      fingerprint,
-      ...(options.signal ? { signal: options.signal } : {}),
-    });
+    // 4. Create the replacement container under temporary `stagingName` BEFORE touching `cName`!
+    try {
+      await this.createContainerInternal({
+        id: validId,
+        containerNameOverride: stagingName,
+        imageOverride: snapshotImage,
+        rootfsMode: "committed_rootfs_snapshot",
+        installationId,
+        displayName,
+        starcoreId,
+        resources,
+        mounts,
+        fingerprint,
+        ...(options.signal ? { signal: options.signal } : {}),
+      });
+    } catch (createErr) {
+      await this.execPodman(["container", "rm", "-f", "--", stagingName], { timeoutMs: 10_000 }).catch(() => {});
+      await this.removeOwnedSnapshotImageIfPresent(snapshotImage, validId, installationId);
+      throw createErr;
+    }
 
-    this.logs.write("INFO", "sandbox", "已完成沙盒只读挂载配置更新（保留 /home/agent 与 /output 持久卷）。", {
-      code: "SANDBOX_MOUNTS_RECONFIGURED",
-      scope: validId,
+    // 5. Safe two-step rename swap (`cName -> backupName`, `stagingName -> cName`), rolling back if swap fails!
+    const renameOldRes = await this.execPodman(["container", "rename", "--", cName, backupName], {
+      timeoutMs: 10_000,
     });
+    if (renameOldRes.exitCode !== 0) {
+      await this.execPodman(["container", "rm", "-f", "--", stagingName], { timeoutMs: 10_000 }).catch(() => {});
+      await this.removeOwnedSnapshotImageIfPresent(snapshotImage, validId, installationId);
+      throw new SandboxRuntimeError(
+        "SANDBOX_COMMAND_FAILED",
+        503,
+        `重命名旧沙盒容器失败（原有环境未删除）：${sanitizeDiagnosticLine(renameOldRes.stderr.toString("utf8"))}`,
+      );
+    }
+
+    const renameNewRes = await this.execPodman(["container", "rename", "--", stagingName, cName], {
+      timeoutMs: 10_000,
+    });
+    if (renameNewRes.exitCode !== 0) {
+      // Roll back old container back to canonical name!
+      await this.execPodman(["container", "rename", "--", backupName, cName], { timeoutMs: 10_000 }).catch(() => {});
+      await this.execPodman(["container", "rm", "-f", "--", stagingName], { timeoutMs: 10_000 }).catch(() => {});
+      await this.removeOwnedSnapshotImageIfPresent(snapshotImage, validId, installationId);
+      throw new SandboxRuntimeError(
+        "SANDBOX_COMMAND_FAILED",
+        503,
+        `切换新挂载沙盒容器失败，已自动回滚保留原有沙盒环境：${sanitizeDiagnosticLine(renameNewRes.stderr.toString("utf8"))}`,
+      );
+    }
+
+    // 6. Replacement container is now active under `cName`! Clean up `backupName` and superseded snapshot image.
+    await this.execPodman(["container", "rm", "--", backupName], { timeoutMs: 15_000 }).catch(() => {});
+    if (prevImage !== snapshotImage) {
+      await this.removeOwnedSnapshotImageIfPresent(prevImage, validId, installationId);
+    }
+    await this.quarantineStore.clear(validId);
+
+    this.logs.write(
+      "INFO",
+      "sandbox",
+      "已完成沙盒只读挂载配置无损更新（完整保留根文件系统可写层、/etc、已装软件及 /home/agent、/output 持久卷）。",
+      {
+        code: "SANDBOX_MOUNTS_RECONFIGURED",
+        scope: validId,
+      },
+    );
 
     return await this.inspect(validId, { signal: options.signal });
+  }
+
+  async convergeRevokedMounts(
+    options: { starcoreId?: string; reason?: string; signal?: AbortSignal } = {},
+  ): Promise<SandboxRevocationConvergenceReport> {
+    const items: SandboxRevocationConvergenceItem[] = [];
+    const listRes = await this.list({ signal: options.signal });
+    let isolatedCount = 0;
+    let failedCount = 0;
+
+    for (const inst of listRes) {
+      if (!inst.starcoreId) continue;
+      if (options.starcoreId && inst.starcoreId !== options.starcoreId) continue;
+      if (!inst.mountStatus.reconfigurationRequired) continue;
+
+      if (inst.state !== "running" && inst.state !== "frozen") {
+        items.push({
+          sandboxId: inst.id,
+          starcoreId: inst.starcoreId,
+          previousState: inst.state,
+          action: "already_stopped",
+          converged: true,
+        });
+        continue;
+      }
+
+      const cName = this.containerNameFor(inst.id);
+      try {
+        if (inst.state === "frozen") {
+          await this.execPodman(["container", "unpause", "--", cName], { timeoutMs: 8_000 }).catch(() => {});
+        }
+        const stopRes = await this.execPodman(["container", "stop", "-t", "2", "--", cName], { timeoutMs: 12_000 });
+        if (stopRes.exitCode !== 0) {
+          const killRes = await this.execPodman(["container", "kill", "--", cName], { timeoutMs: 8_000 });
+          if (killRes.exitCode !== 0) {
+            throw new Error(sanitizeDiagnosticLine(stopRes.stderr.toString("utf8") || "PODMAN_STOP_FAILED"));
+          }
+        }
+        const verifyState = await this.inspect(inst.id);
+        if (verifyState.running || verifyState.paused) {
+          throw new Error("CONTAINER_STILL_RUNNING_AFTER_STOP");
+        }
+        await this.quarantineStore.clear(inst.id);
+        isolatedCount++;
+        items.push({
+          sandboxId: inst.id,
+          starcoreId: inst.starcoreId,
+          previousState: inst.state,
+          action: "stopped_isolated",
+          converged: true,
+        });
+        this.logs.write("WARN", "sandbox", "因 Storage 目录授权变更或撤销，已立即停止运行/冻结中的关联沙盒。", {
+          code: "SANDBOX_REVOKED_MOUNT_STOPPED",
+          scope: inst.id,
+          channel: inst.starcoreId,
+        });
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : "STOP_FAILED";
+        failedCount++;
+        await this.quarantineStore.markAdminInterventionRequired({
+          sandboxId: inst.id,
+          starcoreId: inst.starcoreId,
+          adminInterventionRequired: true,
+          reason: options.reason ?? inst.mountStatus.reason ?? "目录授权已撤销",
+          failedAt: new Date().toISOString(),
+          lastError: errMsg,
+        });
+        items.push({
+          sandboxId: inst.id,
+          starcoreId: inst.starcoreId,
+          previousState: inst.state,
+          action: "failed_admin_required",
+          converged: false,
+          error: errMsg,
+        });
+        this.logs.write("ERROR", "sandbox", "撤销目录授权后自动停止沙盒失败，已锁定环境并标记需管理员处理。", {
+          code: "SANDBOX_REVOCATION_CONVERGENCE_FAILED",
+          scope: inst.id,
+        });
+      }
+    }
+
+    return {
+      checkedCount: items.length,
+      isolatedCount,
+      failedCount,
+      items,
+    };
+  }
+
+  /**
+   * Stop ALL running or frozen Stardust-managed containers (`io.stardust.managed=true`),
+   * optionally filtering only containers belonging to a displaced/mismatched `installationId`
+   * (e.g., after backup restore), while preserving every sandbox's persistent rootfs & volumes.
+   */
+  async stopAllActiveSandboxes(
+    options: { reason?: string; onlyMismatchedInstallationId?: string; signal?: AbortSignal } = {},
+  ): Promise<{ stoppedCount: number; failedCount: number }> {
+    const caps =
+      this.cachedCapabilities.probeMode === "unprobed"
+        ? await this.probe({ signal: options.signal })
+        : this.cachedCapabilities;
+    if (!caps.podmanInstalled || this.host.platform !== "linux") {
+      return { stoppedCount: 0, failedCount: 0 };
+    }
+
+    const psRes = await this.execPodman(
+      [
+        "container",
+        "ls",
+        "--all",
+        "--filter",
+        `label=${LABEL_MANAGED}=true`,
+        "--format",
+        "{{.Names}}",
+      ],
+      { timeoutMs: 12_000, ...(options.signal ? { signal: options.signal } : {}) },
+    );
+    if (psRes.exitCode !== 0) {
+      return { stoppedCount: 0, failedCount: 0 };
+    }
+
+    const names = psRes.stdout
+      .toString("utf8")
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter((s) => s.startsWith("stardust-sbx-"));
+
+    let stoppedCount = 0;
+    let failedCount = 0;
+
+    for (const cName of names) {
+      try {
+        const inspectRes = await this.execPodman(["container", "inspect", "--format", "json", "--", cName], {
+          timeoutMs: 8_000,
+          ...(options.signal ? { signal: options.signal } : {}),
+        });
+        if (inspectRes.exitCode !== 0) continue;
+        const arr = JSON.parse(inspectRes.stdout.toString("utf8")) as Record<string, unknown>[];
+        const raw = arr[0];
+        if (!raw) continue;
+        const labels = ((raw.Config as { Labels?: Record<string, string> } | undefined)?.Labels) ?? {};
+        if (labels[LABEL_MANAGED] !== "true") continue;
+
+        if (
+          options.onlyMismatchedInstallationId &&
+          labels[LABEL_INSTALLATION_ID] === options.onlyMismatchedInstallationId
+        ) {
+          continue;
+        }
+
+        const stObj = (raw.State as { Running?: boolean; Paused?: boolean } | undefined) ?? {};
+        if (!stObj.Running && !stObj.Paused) {
+          continue;
+        }
+
+        // Abort any in-flight execs tracked for this sandbox
+        const sbId = labels[LABEL_SANDBOX_ID];
+        if (sbId) {
+          const activeMap = this.activeExecsBySandbox.get(sbId);
+          if (activeMap) {
+            for (const ctrl of activeMap.values()) ctrl.abort();
+          }
+        }
+
+        if (stObj.Paused) {
+          await this.execPodman(["container", "unpause", "--", cName], { timeoutMs: 8_000 }).catch(() => {});
+        }
+        const stopRes = await this.execPodman(["container", "stop", "-t", "3", "--", cName], { timeoutMs: 15_000 });
+        if (stopRes.exitCode !== 0) {
+          const killRes = await this.execPodman(["container", "kill", "--", cName], { timeoutMs: 8_000 });
+          if (killRes.exitCode !== 0) {
+            failedCount++;
+            continue;
+          }
+        }
+        stoppedCount++;
+        this.logs.write("INFO", "sandbox", "已在生命周期停机/恢复阶段安全停止运行中的沙盒容器（持久文件系统保留）。", {
+          code: "SANDBOX_LIFECYCLE_STOPPED",
+          scope: sbId ?? cName,
+        });
+      } catch {
+        failedCount++;
+      }
+    }
+
+    return { stoppedCount, failedCount };
+  }
+
+  async hasActiveManagedContainers(): Promise<boolean> {
+    if (this.host.platform !== "linux" || !this.cachedCapabilities.podmanInstalled) return false;
+    const psRes = await this.execPodman(
+      [
+        "container",
+        "ls",
+        "--all",
+        "--filter",
+        `label=${LABEL_MANAGED}=true`,
+        "--format",
+        "{{.Names}}",
+      ],
+      { timeoutMs: 8_000 },
+    ).catch(() => null);
+    if (!psRes || psRes.exitCode !== 0) return false;
+    const names = psRes.stdout
+      .toString("utf8")
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter((s) => s.startsWith("stardust-sbx-"));
+    for (const cName of names) {
+      const inspectRes = await this.execPodman(["container", "inspect", "--format", "json", "--", cName], {
+        timeoutMs: 6_000,
+      }).catch(() => null);
+      if (!inspectRes || inspectRes.exitCode !== 0) continue;
+      try {
+        const arr = JSON.parse(inspectRes.stdout.toString("utf8")) as Record<string, unknown>[];
+        const stObj = (arr[0]?.State as { Running?: boolean; Paused?: boolean } | undefined) ?? {};
+        if (stObj.Running || stObj.Paused) return true;
+      } catch {
+        continue;
+      }
+    }
+    return false;
   }
 
   async list(options: { signal?: AbortSignal } = {}): Promise<SandboxRuntimeInstance[]> {
@@ -2113,7 +2925,12 @@ export class PodmanRuntime implements SandboxRuntime {
       .toString("utf8")
       .split(/\r?\n/)
       .map((s) => s.trim())
-      .filter((s) => s.startsWith("stardust-sbx-"));
+      .filter(
+        (s) =>
+          s.startsWith("stardust-sbx-") &&
+          !s.startsWith("stardust-sbx-stage-") &&
+          !s.startsWith("stardust-sbx-old-"),
+      );
 
     const results: SandboxRuntimeInstance[] = [];
     for (const cName of names) {
@@ -2176,6 +2993,11 @@ export class PodmanRuntime implements SandboxRuntime {
         }
       }
     }
+
+    if (existing.image !== this.baseImage) {
+      await this.removeOwnedSnapshotImageIfPresent(existing.image, validId, installationId);
+    }
+    await this.quarantineStore.clear(validId);
 
     this.logs.write("INFO", "sandbox", "已销毁沙盒实例及其专属工作卷（Storage 已导出资源不受影响）。", {
       code: "SANDBOX_DESTROYED",

@@ -1,6 +1,6 @@
-import { cp, copyFile, mkdir } from "node:fs/promises";
+import { cp, copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const webRoot = join(root, "apps", "web");
@@ -9,4 +9,21 @@ for (const filename of ["index.html", "style.css", "favicon.svg"]) {
   await copyFile(join(webRoot, "src", filename), join(webRoot, "dist", filename));
 }
 await cp(join(webRoot, "src", "fonts"), join(webRoot, "dist", "fonts"), { recursive: true, force: true });
+
+const sandboxDistRoot = join(root, "apps", "server", "dist", "sandbox");
+const sandboxAssets = [
+  ["scripts/sandbox/install-linux-runtime.sh", "scripts/install-linux-runtime.sh"],
+  ["scripts/sandbox/build-base-image.sh", "scripts/build-base-image.sh"],
+  ["scripts/sandbox/verify-linux-runtime.mjs", "scripts/verify-linux-runtime.mjs"],
+  ["containers/sandbox-base/Containerfile", "containers/sandbox-base/Containerfile"],
+  ["containers/sandbox-base/stardust-sandbox-hold", "containers/sandbox-base/stardust-sandbox-hold"],
+  ["docs/sandbox-runtime-s1.md", "docs/sandbox-runtime-s1.md"],
+];
+for (const [srcRel, dstRel] of sandboxAssets) {
+  const dstPath = join(sandboxDistRoot, dstRel);
+  await mkdir(dirname(dstPath), { recursive: true });
+  const text = (await readFile(join(root, srcRel), "utf8")).replaceAll("\r\n", "\n");
+  await writeFile(dstPath, text, "utf8");
+}
+
 console.log("[Stardust] 前端静态文件已准备好");

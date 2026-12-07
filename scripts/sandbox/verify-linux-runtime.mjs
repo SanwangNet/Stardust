@@ -16,28 +16,43 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { Readable } from "node:stream";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const repoRoot = resolve(__dirname, "..", "..");
+// Support both packaged release layout (`/opt/stardust/current/apps/server/dist/sandbox/scripts`)
+// and repository source layout (`<repo>/scripts/sandbox`).
+const packagedServerDist = resolve(__dirname, "..", "..");
+const repoServerDist = resolve(__dirname, "..", "..", "apps", "server", "dist");
+const serverDistDir = existsSync(join(packagedServerDist, "podman-runtime.js"))
+  ? packagedServerDist
+  : repoServerDist;
 
 function parseArgs(argv) {
   const opts = {
     confirmed: false,
+    viaWorker: true,
     reportOut: null,
     runtimeRoot: process.env.STARDUST_SANDBOX_RUNTIME_ROOT ?? null,
+    runRoot: process.env.STARDUST_SANDBOX_RUNROOT ?? null,
     baseImage: process.env.STARDUST_SANDBOX_BASE_IMAGE ?? undefined,
   };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--confirm-linux-self-check") {
       opts.confirmed = true;
+    } else if (arg === "--via-worker") {
+      opts.viaWorker = true;
+    } else if (arg === "--direct") {
+      opts.viaWorker = false;
     } else if (arg === "--report-out") {
       opts.reportOut = argv[++i] ?? null;
       if (!opts.reportOut) throw new Error("--report-out 需要指定输出 JSON 路径。");
     } else if (arg === "--runtime-root") {
       opts.runtimeRoot = argv[++i] ?? null;
       if (!opts.runtimeRoot) throw new Error("--runtime-root 需要指定隔离目录路径。");
+    } else if (arg === "--runroot") {
+      opts.runRoot = argv[++i] ?? null;
+      if (!opts.runRoot) throw new Error("--runroot 需要指定运行态目录路径。");
     } else if (arg === "--base-image") {
       opts.baseImage = argv[++i] ?? undefined;
       if (!opts.baseImage) throw new Error("--base-image 需要指定镜像标签。");
@@ -86,22 +101,33 @@ if (typeof process.getuid === "function" && process.getuid() === 0) {
   process.exit(1);
 }
 
-const distPodmanPath = join(repoRoot, "apps", "server", "dist", "podman-runtime.js");
-const distStoragePath = join(repoRoot, "apps", "server", "dist", "storage-service.js");
+const distPodmanPath = join(serverDistDir, "podman-runtime.js");
+const distStoragePath = join(serverDistDir, "storage-service.js");
 if (!existsSync(distPodmanPath) || !existsSync(distStoragePath)) {
-  console.error("[Stardust Sandbox S1] 未找到编译产物 apps/server/dist，请先执行 `npm run build`。");
+  console.error("[Stardust Sandbox S1] 未找到编译产物 podman-runtime.js，请确认在已构建的发布目录或执行 `npm run build` 后运行。");
   process.exit(1);
 }
 
-const { PodmanRuntime } = await import(new URL("../../apps/server/dist/podman-runtime.js", import.meta.url).href);
-const { StorageService } = await import(new URL("../../apps/server/dist/storage-service.js", import.meta.url).href);
-const { LogService } = await import(new URL("../../apps/server/dist/logger.js", import.meta.url).href);
+const { PodmanRuntime } = await import(pathToFileURL(join(serverDistDir, "podman-runtime.js")).href);
+const { SandboxWorkerServer } = await import(pathToFileURL(join(serverDistDir, "sandbox-worker.js")).href);
+const { WorkerSandboxRuntimeClient } = await import(pathToFileURL(join(serverDistDir, "sandbox-worker-client.js")).href);
+const { StorageService } = await import(pathToFileURL(join(serverDistDir, "storage-service.js")).href);
+const { LogService } = await import(pathToFileURL(join(serverDistDir, "logger.js")).href);
 
 const workRoot = mkdtempSync(join(tmpdir(), "stardust-s1-selfcheck-"));
 const mockDurableRoot = join(workRoot, "mock-shared");
+const mockWorkerRuntimeRoot = args.runtimeRoot ? resolve(args.runtimeRoot) : join(workRoot, "mock-worker-runtime");
 const outsideSecretDir = join(workRoot, "outside-secrets");
+const ipcDir = join(workRoot, "ipc");
 mkdirSync(mockDurableRoot, { recursive: true, mode: 0o700 });
+mkdirSync(mockWorkerRuntimeRoot, { recursive: true, mode: 0o700 });
 mkdirSync(outsideSecretDir, { recursive: true, mode: 0o700 });
+mkdirSync(ipcDir, { recursive: true, mode: 0o700 });
+
+const ipcSocketPath = join(ipcDir, "worker.sock");
+const ipcTokenPath = join(ipcDir, "ipc.token");
+const ipcSharedToken = `${randomUUID().replace(/-/g, "")}${randomUUID().replace(/-/g, "")}`;
+writeFileSync(ipcTokenPath, `${ipcSharedToken}\n`, { mode: 0o600 });
 
 const logs = new LogService(500, () => {});
 const starcoreList = [
@@ -116,13 +142,45 @@ const mockStorage = new StorageService({
 });
 await mockStorage.initialize();
 
-const runtime = new PodmanRuntime({
-  durableRuntimeRoot: mockDurableRoot,
-  ...(args.runtimeRoot ? { sandboxRuntimeRoot: resolve(args.runtimeRoot) } : {}),
-  ...(args.baseImage ? { baseImage: args.baseImage } : {}),
-  storageService: mockStorage,
-  logs,
-});
+let activeWorkerServer = null;
+async function startSelfCheckWorkerServer() {
+  const srv = new SandboxWorkerServer({
+    socketPath: ipcSocketPath,
+    authToken: ipcSharedToken,
+    sandboxRuntimeRoot: mockWorkerRuntimeRoot,
+    allowedMountParent: join(mockDurableRoot, "storage"),
+    forbiddenCoreRoot: mockDurableRoot,
+    podmanOptions: {
+      ...(args.baseImage ? { baseImage: args.baseImage } : {}),
+      ...(args.runRoot ? { sandboxRunRoot: resolve(args.runRoot) } : {}),
+    },
+    logs,
+  });
+  await srv.start();
+  return srv;
+}
+
+let runtime;
+if (args.viaWorker) {
+  activeWorkerServer = await startSelfCheckWorkerServer();
+  runtime = new WorkerSandboxRuntimeClient({
+    durableRuntimeRoot: mockDurableRoot,
+    socketPath: ipcSocketPath,
+    authTokenPath: ipcTokenPath,
+    ...(args.baseImage ? { baseImage: args.baseImage } : {}),
+    storageService: mockStorage,
+    logs,
+  });
+} else {
+  runtime = new PodmanRuntime({
+    durableRuntimeRoot: mockDurableRoot,
+    ...(args.runtimeRoot ? { sandboxRuntimeRoot: resolve(args.runtimeRoot) } : {}),
+    ...(args.runRoot ? { sandboxRunRoot: resolve(args.runRoot) } : {}),
+    ...(args.baseImage ? { baseImage: args.baseImage } : {}),
+    storageService: mockStorage,
+    logs,
+  });
+}
 
 const createdSandboxIds = new Set();
 const externalContainerNames = new Set();
@@ -136,28 +194,32 @@ function makeTestSandboxId(tag) {
 
 function buildPodmanCliPrefix() {
   const prefix = ["--events-backend=file", "--syslog=false"];
-  if (args.runtimeRoot) {
-    const r = resolve(args.runtimeRoot);
-    prefix.push("--root", join(r, "graphroot"), "--runroot", join(r, "runroot"));
+  const effectiveRoot = args.viaWorker ? mockWorkerRuntimeRoot : (args.runtimeRoot ? resolve(args.runtimeRoot) : null);
+  if (effectiveRoot) {
+    const effectiveRunRoot = args.runRoot ? resolve(args.runRoot) : join(effectiveRoot, "runroot");
+    prefix.push("--root", join(effectiveRoot, "graphroot"), "--runroot", effectiveRunRoot);
+  } else if (args.runRoot) {
+    prefix.push("--runroot", resolve(args.runRoot));
   }
   return prefix;
 }
 
 function buildPodmanCliEnv() {
+  const effectiveRoot = args.viaWorker ? mockWorkerRuntimeRoot : (args.runtimeRoot ? resolve(args.runtimeRoot) : null);
   const env = {
     PATH: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-    HOME: args.runtimeRoot ? join(resolve(args.runtimeRoot), "home") : (process.env.HOME ?? "/tmp"),
+    HOME: effectiveRoot ? join(effectiveRoot, "home") : (process.env.HOME ?? "/tmp"),
     LANG: "C.UTF-8",
     LC_ALL: "C.UTF-8",
   };
   if (process.env.XDG_RUNTIME_DIR) {
     env.XDG_RUNTIME_DIR = process.env.XDG_RUNTIME_DIR;
+    env.DBUS_SESSION_BUS_ADDRESS = `unix:path=${process.env.XDG_RUNTIME_DIR}/bus`;
   }
-  if (args.runtimeRoot) {
-    const r = resolve(args.runtimeRoot);
-    env.XDG_DATA_HOME = join(r, "xdg-data");
-    env.XDG_CONFIG_HOME = join(r, "xdg-config");
-    env.TMPDIR = join(r, "tmp");
+  if (effectiveRoot) {
+    env.XDG_DATA_HOME = join(effectiveRoot, "xdg-data");
+    env.XDG_CONFIG_HOME = join(effectiveRoot, "xdg-config");
+    env.TMPDIR = join(effectiveRoot, "tmp");
   }
   return env;
 }
@@ -180,6 +242,12 @@ async function cleanupAllTestArtifacts() {
       });
     } catch {}
     externalContainerNames.delete(extName);
+  }
+  if (activeWorkerServer) {
+    try {
+      await activeWorkerServer.stop();
+    } catch {}
+    activeWorkerServer = null;
   }
   try {
     rmSync(workRoot, { recursive: true, force: true });
@@ -391,37 +459,48 @@ try {
     await runtime.create({ id, starcoreId: "selfcheck-star", allowDegradedForAdminVerify: true });
     await runtime.start(id, { allowDegradedForAdminVerify: true });
 
-    // Authorized dir readable, write fails with EROFS, unauthorized dir absent
+    // Authorized dir readable, write fails with EROFS, unauthorized dir absent;
+    // also write rootfs writable-layer state (/var/tmp) + volume state (/home/agent, /output) and spawn a background job
     const roCheck = await runtime.execute(id, {
       shellCommand: [
         'test "$(cat /mnt/allowed-pack/readme.txt)" = "RO_MOUNT_OK"',
         "! touch /mnt/allowed-pack/write-attempt.txt 2>/dev/null",
         "test ! -e /mnt/forbidden-pack",
         "test ! -e /mnt/.env",
+        "echo 'home-kept' > /home/agent/reconf-home.txt",
+        "echo 'output-kept' > /output/reconf-out.txt",
+        "echo 'rootfs-upperdir-kept' > /var/tmp/reconf-rootfs.txt",
+        "nohup sleep 120 >/dev/null 2>&1 &",
       ].join(" && "),
       allowDegradedForAdminVerify: true,
     });
     assert.equal(roCheck.exitCode, 0, "Storage 只读挂载或未授权隔离校验失败");
 
-    // Revoking directory grant immediately quarantines/stops sandbox and blocks further execute/resume
+    // Revoking directory grant MUST IMMEDIATELY stop the running sandbox (without waiting for next execute!)
     await mockStorage.updateStarcorePermissions("selfcheck-star", {
       sandboxDirectories: [],
     });
+    const quarantinedImmediately = await runtime.inspect(id);
+    assert.equal(quarantinedImmediately.state, "stopped", "授权撤销后正在运行且存在后台进程的旧挂载容器必须被立即停止隔离");
     await assert.rejects(
       runtime.execute(id, { shellCommand: "cat /mnt/allowed-pack/readme.txt", allowDegradedForAdminVerify: true }),
       { code: "SANDBOX_MOUNT_RECONFIG_REQUIRED" },
     );
-    const quarantined = await runtime.inspect(id);
-    assert.equal(quarantined.state, "stopped", "授权撤销后旧挂载容器必须被自动停止隔离");
 
-    // Reconfigure mounts without losing /home/agent persistent files
-    await runtime.reconfigureMounts(id, { allowDegradedForAdminVerify: true });
+    // Reconfigure mounts preserving /home/agent, /output AND container rootfs writable layer (/var/tmp/reconf-rootfs.txt)
+    const reconfigured = await runtime.reconfigureMounts(id, { allowDegradedForAdminVerify: true });
+    assert.equal(reconfigured.rootfsPreservationMode, "committed_rootfs_snapshot");
     await runtime.start(id, { allowDegradedForAdminVerify: true });
     const postReconf = await runtime.execute(id, {
-      shellCommand: "test ! -e /mnt/allowed-pack",
+      shellCommand: [
+        "test ! -e /mnt/allowed-pack",
+        'test "$(cat /home/agent/reconf-home.txt)" = "home-kept"',
+        'test "$(cat /output/reconf-out.txt)" = "output-kept"',
+        'test "$(cat /var/tmp/reconf-rootfs.txt)" = "rootfs-upperdir-kept"',
+      ].join(" && "),
       allowDegradedForAdminVerify: true,
     });
-    assert.equal(postReconf.exitCode, 0);
+    assert.equal(postReconf.exitCode, 0, "重配置挂载后持久工作目录或容器根文件系统可写层丢失");
 
     // Symlink inside Storage directory must block mount creation before container launch
     symlinkSync(join(outsideSecretDir, "outside.txt"), join(mockDurableRoot, "storage", "allowed-pack", "escape.lnk"));
@@ -542,6 +621,25 @@ try {
     });
     assert.equal(psCheck.exitCode, 0, "超时或取消后沙盒内部仍残留后台子进程");
 
+    // Also verify process that detaches (setsid), wipes environment (env={}), AND closes FDs (close_fds=True):
+    // Reaper must never blindly assume convergence when environ match is empty; it must converge (by reaping or stopping container).
+    const stealthRes = await runtime.execute(id, {
+      shellCommand:
+        "python3 -c 'import subprocess,time; subprocess.Popen([\"sleep\",\"120\"], start_new_session=True, env={}, close_fds=True); time.sleep(120)'",
+      timeoutMs: 700,
+      allowDegradedForAdminVerify: true,
+    });
+    assert.equal(stealthRes.timedOut, true);
+    assert.equal(stealthRes.processConverged, true);
+    if (stealthRes.stoppedSandboxToConverge) {
+      await runtime.start(id, { allowDegradedForAdminVerify: true });
+    }
+    const postStealthPs = await runtime.execute(id, {
+      shellCommand: "! ps -ef | grep '[s]leep 120'",
+      allowDegradedForAdminVerify: true,
+    });
+    assert.equal(postStealthPs.exitCode, 0, "清除环境变量并脱离会话的子进程未被彻底收敛");
+
     await runtime.destroy(id);
     createdSandboxIds.delete(id);
     return { summary: "退出码、stdin、流截断、超时及取消均正常，后台派生的子进程树已被完全回收清零。" };
@@ -594,14 +692,30 @@ try {
       allowDegradedForAdminVerify: true,
     });
 
-    // Create a brand-new PodmanRuntime pointing to the same durableRuntimeRoot
-    const restartedRuntime = new PodmanRuntime({
-      durableRuntimeRoot: mockDurableRoot,
-      ...(args.runtimeRoot ? { sandboxRuntimeRoot: resolve(args.runtimeRoot) } : {}),
-      ...(args.baseImage ? { baseImage: args.baseImage } : {}),
-      storageService: mockStorage,
-      logs,
-    });
+    let restartedRuntime;
+    if (args.viaWorker && activeWorkerServer) {
+      // Simulate Sandbox Runtime Worker restart and fresh Core client reconnection
+      await activeWorkerServer.stop();
+      activeWorkerServer = await startSelfCheckWorkerServer();
+      restartedRuntime = new WorkerSandboxRuntimeClient({
+        durableRuntimeRoot: mockDurableRoot,
+        socketPath: ipcSocketPath,
+        authTokenPath: ipcTokenPath,
+        ...(args.baseImage ? { baseImage: args.baseImage } : {}),
+        storageService: mockStorage,
+        logs,
+      });
+    } else {
+      // Create a brand-new PodmanRuntime pointing to the same durableRuntimeRoot
+      restartedRuntime = new PodmanRuntime({
+        durableRuntimeRoot: mockDurableRoot,
+        ...(args.runtimeRoot ? { sandboxRuntimeRoot: resolve(args.runtimeRoot) } : {}),
+        ...(args.runRoot ? { sandboxRunRoot: resolve(args.runRoot) } : {}),
+        ...(args.baseImage ? { baseImage: args.baseImage } : {}),
+        storageService: mockStorage,
+        logs,
+      });
+    }
     await restartedRuntime.probe({ mode: "lightweight" });
 
     const discovered = await restartedRuntime.list();

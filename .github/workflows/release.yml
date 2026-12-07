@@ -35,11 +35,14 @@ jobs:
         run: |
           node --experimental-sqlite --test --test-reporter=tap tests/storage-v1.test.mjs | tee "$RUNNER_TEMP/storage-v1-test.tap"
           grep -qx '# skipped 0' "$RUNNER_TEMP/storage-v1-test.tap"
-      - name: Verify Linux sandbox S1 runtime tests and scripts
+      - name: Verify Linux sandbox S1 & S1.1 runtime tests and scripts
         run: |
           bash -n scripts/sandbox/build-base-image.sh
+          bash -n scripts/sandbox/install-linux-runtime.sh
           node --experimental-sqlite --test --test-reporter=tap tests/sandbox-runtime-s1.test.mjs | tee "$RUNNER_TEMP/sandbox-s1-test.tap"
           grep -qx '# skipped 0' "$RUNNER_TEMP/sandbox-s1-test.tap"
+          node --experimental-sqlite --test --test-reporter=tap tests/sandbox-runtime-s1-1.test.mjs | tee "$RUNNER_TEMP/sandbox-s1-1-test.tap"
+          grep -qx '# skipped 0' "$RUNNER_TEMP/sandbox-s1-1-test.tap"
       - name: Package production files
         run: |
           stage="$RUNNER_TEMP/stardust-package"
@@ -55,6 +58,9 @@ jobs:
           (cd "$output" && sha256sum -c SHA256SUMS && bash -n install.sh)
           unpacked=$(mktemp -d)
           python3 -I scripts/lifecycle/archive.py extract "$output/stardust-linux-x64.tar.gz" "$unpacked" package
+          bash -n "$unpacked/apps/server/dist/sandbox/scripts/install-linux-runtime.sh"
+          bash -n "$unpacked/apps/server/dist/sandbox/scripts/build-base-image.sh"
+          node --check "$unpacked/apps/server/dist/sandbox/scripts/verify-linux-runtime.mjs"
           node --experimental-sqlite scripts/smoke-release.mjs "$unpacked"
       - uses: actions/upload-artifact@v4
         with:

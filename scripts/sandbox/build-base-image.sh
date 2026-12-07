@@ -48,20 +48,32 @@ if [[ -z "$PODMAN_BIN" ]]; then
 fi
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
-CONTEXT_DIR="$(cd -- "${SCRIPT_DIR}/../../containers/sandbox-base" && pwd -P)"
+if [[ -d "${SCRIPT_DIR}/../containers/sandbox-base" ]]; then
+  CONTEXT_DIR="$(cd -- "${SCRIPT_DIR}/../containers/sandbox-base" && pwd -P)"
+elif [[ -d "${SCRIPT_DIR}/../../containers/sandbox-base" ]]; then
+  CONTEXT_DIR="$(cd -- "${SCRIPT_DIR}/../../containers/sandbox-base" && pwd -P)"
+else
+  echo "错误：未找到容器镜像构建目录 containers/sandbox-base。" >&2
+  exit 1
+fi
 
 PODMAN_GLOBAL_ARGS=(--events-backend=file --syslog=false)
 if [[ -n "${STARDUST_SANDBOX_RUNTIME_ROOT:-}" ]]; then
-  mkdir -p "${STARDUST_SANDBOX_RUNTIME_ROOT}"/{graphroot,runroot,home,xdg-data,xdg-config,tmp}
-  chmod 0700 "${STARDUST_SANDBOX_RUNTIME_ROOT}" "${STARDUST_SANDBOX_RUNTIME_ROOT}"/{graphroot,runroot,home,xdg-data,xdg-config,tmp}
+  EFFECTIVE_RUNROOT="${STARDUST_SANDBOX_RUNROOT:-${STARDUST_SANDBOX_RUNTIME_ROOT}/runroot}"
+  mkdir -p "${STARDUST_SANDBOX_RUNTIME_ROOT}"/{graphroot,home,xdg-data,xdg-config,tmp} "${EFFECTIVE_RUNROOT}"
+  chmod 0700 "${STARDUST_SANDBOX_RUNTIME_ROOT}" "${STARDUST_SANDBOX_RUNTIME_ROOT}"/{graphroot,home,xdg-data,xdg-config,tmp} "${EFFECTIVE_RUNROOT}"
   export HOME="${STARDUST_SANDBOX_RUNTIME_ROOT}/home"
   export XDG_DATA_HOME="${STARDUST_SANDBOX_RUNTIME_ROOT}/xdg-data"
   export XDG_CONFIG_HOME="${STARDUST_SANDBOX_RUNTIME_ROOT}/xdg-config"
   export TMPDIR="${STARDUST_SANDBOX_RUNTIME_ROOT}/tmp"
   PODMAN_GLOBAL_ARGS+=(
     --root "${STARDUST_SANDBOX_RUNTIME_ROOT}/graphroot"
-    --runroot "${STARDUST_SANDBOX_RUNTIME_ROOT}/runroot"
+    --runroot "${EFFECTIVE_RUNROOT}"
   )
+elif [[ -n "${STARDUST_SANDBOX_RUNROOT:-}" ]]; then
+  mkdir -p "${STARDUST_SANDBOX_RUNROOT}"
+  chmod 0700 "${STARDUST_SANDBOX_RUNROOT}"
+  PODMAN_GLOBAL_ARGS+=(--runroot "${STARDUST_SANDBOX_RUNROOT}")
 fi
 
 echo "[Stardust Sandbox] 正在使用 Rootless Podman 构建基础镜像：${IMAGE_TAG}"

@@ -10,6 +10,21 @@ COUNT = 250_000
 COMPRESSED_LIMIT = 2 * 1024**3
 PACKAGE = {"apps", "node_modules", "lifecycle", "package.json", "version.json"}
 UNSAFE = {".git", ".env", "shared", "backups", "config.toml"}
+SANDBOX_DIST_DIRS = {
+    "apps/server/dist/sandbox",
+    "apps/server/dist/sandbox/scripts",
+    "apps/server/dist/sandbox/containers",
+    "apps/server/dist/sandbox/containers/sandbox-base",
+    "apps/server/dist/sandbox/docs",
+}
+SANDBOX_DIST_FILES = {
+    "apps/server/dist/sandbox/scripts/install-linux-runtime.sh",
+    "apps/server/dist/sandbox/scripts/build-base-image.sh",
+    "apps/server/dist/sandbox/scripts/verify-linux-runtime.mjs",
+    "apps/server/dist/sandbox/containers/sandbox-base/Containerfile",
+    "apps/server/dist/sandbox/containers/sandbox-base/stardust-sandbox-hold",
+    "apps/server/dist/sandbox/docs/sandbox-runtime-s1.md",
+}
 
 
 class BoundedHeader(tarfile.TarInfo):
@@ -44,7 +59,10 @@ def extract(archive, destination, kind):
                     or (parts[0] == "lifecycle" and not (len(parts) == 1 and item.isdir() or len(parts) == 2 and item.isreg() and parts[1] in {"manage.mjs", "files.mjs", "running-port.mjs", "archive.py"}))
                     or (parts[0] == "apps" and parts[:3] not in
                         [["apps"], ["apps", "server"], ["apps", "web"],
-                         ["apps", "server", "dist"], ["apps", "web", "dist"]])):
+                         ["apps", "server", "dist"], ["apps", "web", "dist"]])
+                    or (parts[:4] == ["apps", "server", "dist", "sandbox"]
+                        and not ((item.isdir() and item.name in SANDBOX_DIST_DIRS)
+                                 or (item.isreg() and item.name in SANDBOX_DIST_FILES)))):
                 raise ValueError("UNSAFE_ARCHIVE")
             if (parts[0] in {"shared", "apps", "node_modules"} and len(parts) == 1 and not item.isdir()
                     or parts[0] in {"backup.json", "package.json", "version.json"} and (len(parts) != 1 or not item.isreg())):

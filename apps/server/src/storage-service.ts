@@ -19,9 +19,11 @@ import type { ReadableStream as WebReadableStream } from "node:stream/web";
 import { applicationRoot, runtimePaths } from "./env.js";
 import { logger, type LogService } from "./logger.js";
 import type { VerifiedReadonlyMount } from "./sandbox-runtime.js";
+import { SandboxStorageAccessController, type SandboxStorageAclOptions } from "./sandbox-acl.js";
 import {
   checkRealPathContainment,
   classifyFsStats,
+  INTERNAL_STORAGE_STAGING_DIR,
   INTERNAL_UPLOAD_TEMP_PREFIX,
   isExactUploadTempFileName,
   isInternalUploadTempName,
@@ -232,6 +234,9 @@ interface ActiveUploadTempRecord {
   tempName: string;
   parentRelPath: string;
   inStaging?: boolean;
+  localStageTempName?: string;
+  localStageIno?: number;
+  localStageDev?: number;
   createdAt: string;
   state: "opening" | "created";
   intentAtMs: number;
@@ -354,12 +359,23 @@ export interface VerifiedSandboxMountSet {
   errorMessage?: string;
 }
 
+export interface SandboxGrantChangeEvent {
+  starcoreId?: string;
+  reason: string;
+}
+
+export type SandboxGrantChangeListener = (event: SandboxGrantChangeEvent) => void | Promise<void>;
+export type RenameFunction = (oldPath: string, newPath: string) => Promise<void>;
+
 export interface StorageServiceOptions {
   resourceRoot?: string;
   dataRoot?: string;
   durableRuntimeRoot?: string;
   appRoot?: string;
   statfsFn?: StatFsReader;
+  renameFn?: RenameFunction;
+  sandboxAcl?: SandboxStorageAclOptions | SandboxStorageAccessController;
+  onSandboxGrantsChanged?: SandboxGrantChangeListener;
   logs?: LogService;
   isStarcoreActive?: (starcoreId: string) => boolean;
   listStarcores?: () => StarcoreDescriptor[];
@@ -508,6 +524,9 @@ export class StorageService {
   private readonly uploadStagingRoot: string;
   private readonly statfsFn: StatFsReader;
   private readonly hasCustomStatfs: boolean;
+  private readonly renameFn: RenameFunction;
+  private readonly aclController: SandboxStorageAccessController;
+  private readonly grantChangeListeners = new Set<SandboxGrantChangeListener>();
   private readonly logs: LogService;
   private readonly maxScanEntries: number;
   private readonly maxScanDepth: number;
@@ -560,6 +579,14 @@ export class StorageService {
     this.uploadStagingRoot = join(this.dataRoot, "upload-staging");
     this.hasCustomStatfs = Boolean(options.statfsFn);
     this.statfsFn = options.statfsFn ?? ((target, opts) => statfs(target, { bigint: opts?.bigint ?? true }));
+    this.renameFn = options.renameFn ?? ((oldPath, newPath) => rename(oldPath, newPath));
+    this.aclController =
+      options.sandboxAcl instanceof SandboxStorageAccessController
+        ? options.sandboxAcl
+        : new SandboxStorageAccessController(options.sandboxAcl);
+    if (options.onSandboxGrantsChanged) {
+      this.grantChangeListeners.add(options.onSandboxGrantsChanged);
+    }
     this.logs = options.logs ?? logger;
     this.maxScanEntries =
       typeof options.maxScanEntries === "number" && Number.isSafeInteger(options.maxScanEntries) && options.maxScanEntries >= 1
@@ -583,6 +610,65 @@ export class StorageService {
 
   get configuredResourceRoot(): string {
     return this.resourceRoot;
+  }
+
+  get sandboxAccessController(): SandboxStorageAccessController {
+    return this.aclController;
+  }
+
+  registerSandboxGrantChangeListener(listener: SandboxGrantChangeListener): () => void {
+    this.grantChangeListeners.add(listener);
+    return () => {
+      this.grantChangeListeners.delete(listener);
+    };
+  }
+
+  async notifySandboxGrantsChanged(event: SandboxGrantChangeEvent): Promise<void> {
+    for (const listener of [...this.grantChangeListeners]) {
+      try {
+        await listener(event);
+      } catch (err) {
+        this.logs.write("ERROR", "storage", "通知沙盒运行时收敛挂载变更时发生异常。", {
+          code: "SANDBOX_GRANT_NOTIFY_ERROR",
+          ...(event.starcoreId ? { channel: event.starcoreId } : {}),
+        });
+        void err;
+      }
+    }
+  }
+
+  private computeActiveSandboxGrantedRootDirs(): Set<string> {
+    const activeDirs = new Set<string>();
+    const starcoreList = this.listStarcoresFn();
+    const starcoreMap = new Map(starcoreList.map((s) => [s.id, s]));
+
+    for (const [starcoreId, grants] of Object.entries(this.config.sandboxGrants)) {
+      const desc = starcoreMap.get(starcoreId);
+      const runnable = desc ? desc.installed && desc.enabled : this.isStarcoreActiveFn(starcoreId);
+      if (!runnable) continue;
+      for (const [dirName, grant] of Object.entries(grants)) {
+        const reg = this.config.directoryRegistry[dirName];
+        if (reg && reg.id === grant.directoryId) {
+          activeDirs.add(dirName);
+        }
+      }
+    }
+    return activeDirs;
+  }
+
+  async syncCrossAccountSandboxAcls(realRootArg?: string): Promise<void> {
+    if (!this.aclController.isCrossAccountSyncRequired()) return;
+    const realRoot = realRootArg ?? (await this.initialize());
+    const activeGrantedDirs = this.computeActiveSandboxGrantedRootDirs();
+    const allRegisteredDirs = [
+      ...new Set([...DEFAULT_STORAGE_DIRECTORIES, ...Object.keys(this.config.directoryRegistry)]),
+    ];
+    await this.aclController.syncAllRootDirectories({
+      durableRuntimeRoot: this.durableRuntimeRoot,
+      realStorageRoot: realRoot,
+      allRegisteredDirs,
+      activeGrantedDirs,
+    });
   }
 
   async initialize(): Promise<string> {
@@ -665,6 +751,7 @@ export class StorageService {
 
       await this.cleanupOwnedOrphanedTemps(realRoot);
       await this.syncRootDirectoryIdentities(realRoot);
+      await this.syncCrossAccountSandboxAcls(realRoot).catch(() => {});
 
       // Start initial usage scan asynchronously if not already running.
       if (!this.usageSnapshot && !this.activeScanPromise) {
@@ -796,6 +883,11 @@ export class StorageService {
                 tempName: rec.tempName,
                 parentRelPath: rec.parentRelPath,
                 ...(typeof rec.inStaging === "boolean" ? { inStaging: rec.inStaging } : {}),
+                ...(typeof rec.localStageTempName === "string" && isExactUploadTempFileName(rec.localStageTempName)
+                  ? { localStageTempName: rec.localStageTempName }
+                  : {}),
+                ...(typeof rec.localStageIno === "number" ? { localStageIno: rec.localStageIno } : {}),
+                ...(typeof rec.localStageDev === "number" ? { localStageDev: rec.localStageDev } : {}),
                 createdAt: typeof rec.createdAt === "string" ? rec.createdAt : new Date().toISOString(),
                 state: rec.state,
                 intentAtMs: typeof rec.intentAtMs === "number" && Number.isFinite(rec.intentAtMs) ? rec.intentAtMs : 0,
@@ -887,6 +979,21 @@ export class StorageService {
     }
   }
 
+  private async ensureStorageLocalStagingDir(realRoot: string): Promise<string> {
+    const localStageDir = join(realRoot, INTERNAL_STORAGE_STAGING_DIR);
+    await mkdir(localStageDir, { recursive: true, mode: 0o700 });
+    const st = await lstat(localStageDir);
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new StorageError("UNSAFE_FILE_TYPE", 422, "内部跨卷暂存目录类型异常。");
+    }
+    const realLocal = await realpath(localStageDir);
+    const containment = checkRealPathContainment(realRoot, realLocal);
+    if (!containment.inside || containment.isRoot) {
+      throw new StorageError("UNSAFE_FILE_TYPE", 422, "内部跨卷暂存目录越出 Storage 边界。");
+    }
+    return realLocal;
+  }
+
   private async cleanupOwnedOrphanedTemps(realRoot: string): Promise<void> {
     if (this.activeTemps.size === 0) return;
     let cleaned = 0;
@@ -898,6 +1005,35 @@ export class StorageService {
           this.activeTemps.delete(id);
           continue;
         }
+
+        // Also clean up any interrupted EXDEV local-staging copy in storage/.stardust-staging/
+        if (rec.localStageTempName && isExactUploadTempFileName(rec.localStageTempName)) {
+          const localStageDir = join(realRoot, INTERNAL_STORAGE_STAGING_DIR);
+          const localCandidate = join(localStageDir, rec.localStageTempName);
+          try {
+            const lst = await lstat(localCandidate);
+            const uidOk =
+              typeof process.getuid !== "function" ||
+              (lst.uid === process.getuid() && (lst.mode & 0o177) === 0);
+            const inoOk =
+              rec.localStageIno === undefined ||
+              rec.localStageIno === 0 ||
+              lst.ino === 0 ||
+              (lst.ino === rec.localStageIno && (rec.localStageDev === undefined || lst.dev === rec.localStageDev));
+            if (classifyFsStats(lst).kind === "file" && uidOk && inoOk) {
+              const realLocalCandidate = await realpath(localCandidate);
+              const cCheck = checkRealPathContainment(realRoot, realLocalCandidate);
+              if (cCheck.inside && !cCheck.isRoot) {
+                await unlink(localCandidate);
+                cleaned++;
+              }
+            }
+          } catch {
+            // Ignore if local stage file was already absent.
+          }
+          await rmdir(localStageDir).catch(() => {});
+        }
+
         let candidateDir: string;
         let expectedRoot: string;
         if (rec.inStaging) {
@@ -941,6 +1077,7 @@ export class StorageService {
         this.activeTemps.delete(id);
       }
     }
+    await rmdir(join(realRoot, INTERNAL_STORAGE_STAGING_DIR)).catch(() => {});
     await this.saveUploadJournal().catch(() => {});
     if (cleaned > 0) {
       this.logs.write("INFO", "storage", "已清理上次中断遗留的受控上传临时文件。", { code: "TEMP_CLEANED", inputCount: cleaned });
@@ -1023,7 +1160,7 @@ export class StorageService {
 
     const validDiskDirs = new Map<string, Stats>();
     for (const name of entries) {
-      if (isInternalUploadTempName(name)) continue;
+      if (isInternalUploadTempName(name) || name === INTERNAL_STORAGE_STAGING_DIR) continue;
       try {
         validateStorageEntryName(name);
       } catch {
@@ -1336,6 +1473,9 @@ export class StorageService {
                 await new Promise<void>((r) => setImmediate(r));
               }
 
+              if (dirNode.relPath === "" && name === INTERNAL_STORAGE_STAGING_DIR) {
+                continue;
+              }
               if (isInternalUploadTempName(name)) {
                 if (this.isOwnedActiveTemp(dirNode.relPath, name)) {
                   continue;
@@ -1876,8 +2016,8 @@ export class StorageService {
       if (options.signal?.aborted) {
         throw new StorageError("STORAGE_UNAVAILABLE", 400, "目录读取已取消。");
       }
-      // Hide Storage-owned active temp files from ordinary listing.
-      if (this.isOwnedActiveTemp(parsed.normalized, name)) {
+      // Hide Storage-owned active temp files and internal cross-mount staging dir from ordinary listing.
+      if ((parsed.isRoot && name === INTERNAL_STORAGE_STAGING_DIR) || this.isOwnedActiveTemp(parsed.normalized, name)) {
         continue;
       }
       const entryRel = parsed.isRoot ? name : `${parsed.normalized}/${name}`;
@@ -2151,6 +2291,10 @@ export class StorageService {
       }
 
       const finalStat = await lstat(currentDir);
+      const topSeg = parsed.segments[0]!;
+      if (this.computeActiveSandboxGrantedRootDirs().has(topSeg)) {
+        await this.aclController.grantSubtree(realRoot, join(realRoot, topSeg)).catch(() => {});
+      }
       this.logs.write("INFO", "storage", "已创建存储目录。", { code: "MKDIR", scope: actor });
       return this.buildEntryInfo(
         parsed.segments[parsed.segments.length - 1]!,
@@ -2273,23 +2417,44 @@ export class StorageService {
 
       const tempId = randomUUID();
       const tempName = `${INTERNAL_UPLOAD_TEMP_PREFIX}${tempId}.tmp`;
-      // Stage in-flight upload temp files outside storage/ inside data/upload-staging/ whenever on the same filesystem,
-      // so read-only Sandbox bind mounts of storage/<dir> never see partial or unpublished upload temp files!
+      // Stage in-flight upload temp files outside storage/ inside data/upload-staging/ whenever available
+      // (even if data/ and storage/ are on different mount points!), so read-only Sandbox bind mounts of
+      // storage/<dir> NEVER see partial or unpublished upload temp files.
       let useStaging = false;
+      let crossMountStaging = false;
       let tempDir = realParent;
       const realStaging = await this.ensureUploadStagingDir();
       if (realStaging) {
         try {
           const [stagingStat, parentStat] = await Promise.all([lstat(realStaging), lstat(realParent)]);
-          if (stagingStat.dev === parentStat.dev) {
-            useStaging = true;
-            tempDir = realStaging;
-          }
+          useStaging = true;
+          tempDir = realStaging;
+          crossMountStaging = stagingStat.dev !== parentStat.dev;
         } catch {
           useStaging = false;
         }
       }
+
+      if (useStaging && realStaging) {
+        const stagingFs = await this.readStatfsBigInt(realStaging);
+        if (stagingFs.ok) {
+          const neededBig = BigInt(options.declaredLength ?? 0);
+          if (
+            stagingFs.availableBig < minFreeBig + neededBig ||
+            (options.declaredLength === undefined && stagingFs.availableBig <= minFreeBig)
+          ) {
+            throw new StorageError(
+              "DISK_SPACE_INSUFFICIENT",
+              507,
+              "上传暂存目录所在文件系统可用空间不足（需保留最小磁盘预留空间）。",
+            );
+          }
+        }
+      }
+
       const tempPath = join(tempDir, tempName);
+      let localStagePath: string | null = null;
+      let localStageHandle: FileHandle | undefined;
       const intentAtMs = Date.now();
       const currentUid = typeof process.getuid === "function" ? process.getuid() : undefined;
 
@@ -2363,6 +2528,12 @@ export class StorageService {
             const liveFs = await this.readStatfsBigInt(realRoot);
             if (liveFs.ok && liveFs.availableBig < minFreeBig + chunkBig) {
               throw new StorageError("DISK_SPACE_INSUFFICIENT", 507, "写入过程中所在文件系统可用空间不足。");
+            }
+            if (useStaging && realStaging) {
+              const liveStageFs = await this.readStatfsBigInt(realStaging);
+              if (liveStageFs.ok && liveStageFs.availableBig < minFreeBig + chunkBig) {
+                throw new StorageError("DISK_SPACE_INSUFFICIENT", 507, "写入过程中上传暂存文件系统可用空间不足。");
+              }
             }
             bytesSinceStatfs = 0n;
           } else {
@@ -2443,16 +2614,92 @@ export class StorageService {
         }
 
         try {
-          await rename(tempPath, targetPath);
+          await this.renameFn(tempPath, targetPath);
           published = true;
         } catch (error) {
-          throw mapSystemStorageError(error, "file");
+          const errCode =
+            error && typeof error === "object" && "code" in error ? String((error as { code?: unknown }).code) : "";
+          if (errCode !== "EXDEV") {
+            throw mapSystemStorageError(error, "file");
+          }
+
+          // Cross-filesystem safe commit (data/upload-staging -> storage/.stardust-staging -> atomic rename to targetPath):
+          // Never touches or truncates existing targetPath on mid-copy failure, and never exposes partial files in storage/<dir>!
+          const realLocalStageDir = await this.ensureStorageLocalStagingDir(realRoot);
+          localStagePath = join(realLocalStageDir, tempName);
+          tempRecord.localStageTempName = tempName;
+          await this.saveUploadJournal();
+
+          let srcReadHandle: FileHandle | undefined;
+          try {
+            localStageHandle = await open(
+              localStagePath,
+              fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | noFollowFlag,
+              0o600,
+            );
+            const lst = await localStageHandle.stat();
+            tempRecord.localStageIno = lst.ino;
+            tempRecord.localStageDev = lst.dev;
+            await this.saveUploadJournal();
+
+            srcReadHandle = await open(tempPath, fsConstants.O_RDONLY | noFollowFlag);
+            const copyBuf = Buffer.allocUnsafe(128 * 1024);
+            let copiedBig = 0n;
+            while (true) {
+              if (options.signal?.aborted) {
+                throw new StorageError("UPLOAD_INTERRUPTED", 400, "跨文件系统提交期间上传已取消。");
+              }
+              const { bytesRead } = await srcReadHandle.read(copyBuf, 0, copyBuf.byteLength, null);
+              if (bytesRead === 0) break;
+              const liveTargetFs = await this.readStatfsBigInt(realRoot);
+              if (liveTargetFs.ok && liveTargetFs.availableBig < minFreeBig + BigInt(bytesRead)) {
+                throw new StorageError("DISK_SPACE_INSUFFICIENT", 507, "跨卷复制过程中目标文件系统可用空间不足。");
+              }
+              let wOff = 0;
+              while (wOff < bytesRead) {
+                const { bytesWritten } = await localStageHandle.write(copyBuf, wOff, bytesRead - wOff);
+                if (bytesWritten <= 0) {
+                  throw new StorageError("STORAGE_UNAVAILABLE", 503, "跨卷暂存文件写入提前终止。");
+                }
+                wOff += bytesWritten;
+              }
+              copiedBig += BigInt(bytesRead);
+            }
+            if (copiedBig !== writtenBig) {
+              throw new StorageError("STORAGE_UNAVAILABLE", 503, "跨卷暂存文件字节校验不一致，已回滚。");
+            }
+            await localStageHandle.sync();
+            await localStageHandle.close();
+            localStageHandle = undefined;
+            await srcReadHandle.close();
+            srcReadHandle = undefined;
+
+            const postCopyFs = await this.readStatfsBigInt(realRoot);
+            if (postCopyFs.ok && postCopyFs.availableBig < minFreeBig) {
+              throw new StorageError("DISK_SPACE_INSUFFICIENT", 507, "跨卷写入后目标磁盘空间低于最小预留阈值，已回滚。");
+            }
+
+            await this.renameFn(localStagePath, targetPath);
+            published = true;
+            localStagePath = null;
+            await unlink(tempPath).catch(() => {});
+            await rmdir(realLocalStageDir).catch(() => {});
+          } catch (copyErr) {
+            if (srcReadHandle) await srcReadHandle.close().catch(() => {});
+            throw mapSystemStorageError(copyErr, "file");
+          }
         }
 
         this.activeTemps.delete(tempId);
         await this.saveUploadJournal().catch(() => {});
 
         const finalStat = await lstat(targetPath);
+        if (!parentParsed.isRoot) {
+          const topRootDir = parentParsed.segments[0]!;
+          if (this.computeActiveSandboxGrantedRootDirs().has(topRootDir)) {
+            await this.aclController.grantSubtree(realRoot, targetPath).catch(() => {});
+          }
+        }
         this.applyIncrementalDelta(
           parentParsed.normalized,
           writtenBig - replacedOldBytesBig,
@@ -2483,7 +2730,14 @@ export class StorageService {
         if (tempHandle) {
           await tempHandle.close().catch(() => {});
         }
+        if (localStageHandle) {
+          await localStageHandle.close().catch(() => {});
+        }
         if (!published) {
+          if (localStagePath) {
+            await unlink(localStagePath).catch(() => {});
+            await rmdir(join(realRoot, INTERNAL_STORAGE_STAGING_DIR)).catch(() => {});
+          }
           if (tempCreated) {
             try {
               const st = await lstat(tempPath);
@@ -2603,6 +2857,7 @@ export class StorageService {
         realTargetDir = await realpath(targetFull);
         // Custom root directory rename invalidates old directory grants and registers new ungranted directoryId!
         if (parsed.segments.length === 1) {
+          const hadGrants = this.hasGrantsForDirectory(oldName);
           this.invalidateDirectoryGrantsByName(oldName);
           this.config.directoryRegistry[newName] = {
             id: randomUUID(),
@@ -2612,6 +2867,12 @@ export class StorageService {
             birthtimeMs: finalStat.birthtimeMs,
           };
           await this.savePersistedConfig();
+          if (hadGrants) {
+            await this.syncCrossAccountSandboxAcls(realRoot).catch(() => {});
+            await this.notifySandboxGrantsChanged({
+              reason: `根目录 ${oldName} 已重命名为 ${newName}，原有挂载授权已自动撤销。`,
+            });
+          }
         }
         this.markUsageStale();
         void this.rescan().catch(() => {});
@@ -2733,6 +2994,21 @@ export class StorageService {
       }
       if (registryChanged) {
         await this.savePersistedConfig();
+        await this.syncCrossAccountSandboxAcls(realRoot).catch(() => {});
+        await this.notifySandboxGrantsChanged({
+          reason: `根目录 ${sourceLeaf} 已发生移动，原有沙盒挂载授权已失效。`,
+        });
+      } else {
+        const activeGranted = this.computeActiveSandboxGrantedRootDirs();
+        const srcTop = sourceParsed.segments[0]!;
+        const dstTop = targetDirParsed.isRoot ? finalName : targetDirParsed.segments[0]!;
+        const wasGranted = activeGranted.has(srcTop);
+        const nowGranted = !targetDirParsed.isRoot && activeGranted.has(dstTop);
+        if (nowGranted) {
+          await this.aclController.grantSubtree(realRoot, targetFull).catch(() => {});
+        } else if (wasGranted && !nowGranted) {
+          await this.aclController.revokeSubtree(realRoot, targetFull).catch(() => {});
+        }
       }
 
       this.markUsageStale();
@@ -2874,8 +3150,15 @@ export class StorageService {
         }
 
         if (parsed.segments.length === 1) {
+          const hadGrants = this.hasGrantsForDirectory(leafName);
           if (this.invalidateDirectoryGrantsByName(leafName)) {
             await this.savePersistedConfig();
+          }
+          if (hadGrants) {
+            await this.syncCrossAccountSandboxAcls(realRoot).catch(() => {});
+            await this.notifySandboxGrantsChanged({
+              reason: `根目录 ${leafName} 已被删除，关联沙盒挂载授权已撤销。`,
+            });
           }
         }
 
@@ -3192,6 +3475,24 @@ export class StorageService {
       });
     }
 
+    if (this.aclController.isCrossAccountSyncRequired()) {
+      try {
+        await this.syncCrossAccountSandboxAcls(realRoot);
+      } catch (err) {
+        return {
+          ok: false,
+          starcoreId,
+          mounts: [],
+          fingerprint: "",
+          errorCode: "SANDBOX_MOUNT_INVALID",
+          errorMessage:
+            err instanceof Error
+              ? err.message
+              : "无法向独立沙盒运行账户（stardust-sandbox）同步只读 POSIX ACL，已拒绝挂载。",
+        };
+      }
+    }
+
     verified.sort((a, b) => a.directory.localeCompare(b.directory, "en"));
     const fingerprint = computeVerifiedMountsFingerprint(verified);
     return {
@@ -3371,6 +3672,19 @@ export class StorageService {
     }
 
     await this.savePersistedConfig();
+    if (body.sandboxDirectories !== undefined) {
+      await this.syncCrossAccountSandboxAcls(realRoot).catch((err) => {
+        this.logs.write("WARN", "storage", "同步跨账户沙盒目录只读 ACL 未完成。", {
+          code: "SANDBOX_ACL_SYNC_WARNING",
+          channel: starcoreId,
+        });
+        void err;
+      });
+      await this.notifySandboxGrantsChanged({
+        starcoreId,
+        reason: `管理员更新了星核 ${starcoreId} 的沙盒只读目录授权。`,
+      });
+    }
     this.logs.write("INFO", "storage", "已更新星核资源访问与沙盒只读目录授权。", {
       code: "PERMISSIONS_UPDATED",
       channel: starcoreId,

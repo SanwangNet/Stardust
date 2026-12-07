@@ -9,6 +9,15 @@ const root=await realpath(process.argv[2]);
 const expected=JSON.parse(await readFile(join(root,'version.json'),'utf8'));
 assert.deepEqual((await readdir(root)).sort(),['apps','lifecycle','node_modules','package.json','version.json']);
 assert.deepEqual((await readdir(join(root,'lifecycle'))).sort(),['archive.py','files.mjs','manage.mjs','running-port.mjs']);
+for(const required of [
+  'apps/server/dist/sandbox-worker.js',
+  'apps/server/dist/sandbox/scripts/install-linux-runtime.sh',
+  'apps/server/dist/sandbox/scripts/build-base-image.sh',
+  'apps/server/dist/sandbox/scripts/verify-linux-runtime.mjs',
+  'apps/server/dist/sandbox/containers/sandbox-base/Containerfile',
+  'apps/server/dist/sandbox/containers/sandbox-base/stardust-sandbox-hold',
+  'apps/server/dist/sandbox/docs/sandbox-runtime-s1.md',
+])await access(join(root,required));
 for(const name of ['node_modules/typescript','node_modules/vite','apps/server/src','apps/web/src','.env','data','shared'])await assert.rejects(access(join(root,name)),{code:'ENOENT'});
 const storage=await mkdtemp(join(tmpdir(),'stardust-release-smoke-'));
 const probe=createServer();probe.listen(0,'127.0.0.1');await once(probe,'listening');

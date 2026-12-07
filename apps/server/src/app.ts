@@ -1,5 +1,5 @@
 import { readFile } from "node:fs/promises";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { fileURLToPath } from "node:url";
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
@@ -43,7 +43,12 @@ import { createStorageDownloadTicketStore, handleStorageApi } from "./storage-ap
 import { StorageService } from "./storage-service.js";
 import { handleSandboxRuntimeApi } from "./sandbox-api.js";
 import { PodmanRuntime } from "./podman-runtime.js";
-import type { SandboxRuntime, SandboxVerificationReport } from "./sandbox-runtime.js";
+import {
+  DEFAULT_SANDBOX_WORKER_SOCKET_PATH,
+  type SandboxRuntime,
+  type SandboxVerificationReport,
+} from "./sandbox-runtime.js";
+import { WorkerSandboxRuntimeClient } from "./sandbox-worker-client.js";
 
 // Resolve once when this process starts: changing current cannot change its identity.
 export function readRunningCommit(root: string = applicationRoot): string {
@@ -314,17 +319,54 @@ export function createStardustServer(options: AppOptions = {}): Server {
   if (typeof (extensions as { setStorageHost?: unknown }).setStorageHost === "function") {
     extensions.setStorageHost((starcoreId, getSignal) => storage.createStarcoreHost(starcoreId, getSignal));
   }
+  const useWorkerBridge =
+    Boolean(process.env.STARDUST_SANDBOX_SOCKET?.trim()) ||
+    process.env.STARDUST_MANAGED_ENDPOINT === "1" ||
+    (process.platform === "linux" && existsSync(DEFAULT_SANDBOX_WORKER_SOCKET_PATH));
+
   const sandboxRuntime =
     options.sandboxRuntime ??
-    new PodmanRuntime({
-      durableRuntimeRoot: storageDurableRoot,
-      storageService: storage,
-      logs,
+    (useWorkerBridge
+      ? new WorkerSandboxRuntimeClient({
+          durableRuntimeRoot: storageDurableRoot,
+          storageService: storage,
+          coreSha: runningSha,
+          logs,
+        })
+      : new PodmanRuntime({
+          durableRuntimeRoot: storageDurableRoot,
+          storageService: storage,
+          logs,
+        }));
+
+  // If a custom sandboxRuntime was injected via options, bind grant revocation convergence hook
+  if (
+    options.sandboxRuntime &&
+    typeof options.sandboxRuntime.convergeRevokedMounts === "function"
+  ) {
+    storage.registerSandboxGrantChangeListener(async (ev) => {
+      await options.sandboxRuntime!.convergeRevokedMounts!({
+        ...(ev.starcoreId ? { starcoreId: ev.starcoreId } : {}),
+        reason: ev.reason,
+      });
     });
+  }
+
   if (typeof extensions.setChannelObserver === "function") extensions.setChannelObserver((observation, signal) => peopleObserver.submit(observation, signal));
   if (typeof (extensions as { setLifecycleStateListener?: unknown }).setLifecycleStateListener === "function") {
     extensions.setLifecycleStateListener((starcoreId, event) => {
       lifecycleCoordinator?.onStarcoreEvent(starcoreId, event);
+      if (event === "connected") {
+        void storage.syncCrossAccountSandboxAcls().catch(() => {});
+      } else if (event === "disabled" || event === "uninstalled") {
+        void storage.syncCrossAccountSandboxAcls().catch(() => {});
+        void sandboxRuntime
+          .convergeRevokedMounts?.({
+            starcoreId,
+            reason: `星核 ${starcoreId} 已停用或卸载，关联沙盒只读挂载即时隔离。`,
+          })
+          .catch(() => {});
+      }
     });
   }
   if (typeof (extensions as { setLifecycleHost?: unknown }).setLifecycleHost === "function") {
@@ -1357,11 +1399,27 @@ export function createStardustServer(options: AppOptions = {}): Server {
       sendJson(response, 500, { error: "STATIC_FILE_UNAVAILABLE" });
     }
   });
+  const hasActiveSandboxRuntime =
+    storage.sandboxAccessController.isCrossAccountSyncRequired() ||
+    useWorkerBridge ||
+    Boolean(options.sandboxRuntime);
+
   server.on("listening", () => {
     try {
       if (setup.getInitializationState().initialized) {
         void (async () => {
           try { await extensions.restore(); } catch { logs.write("ERROR", "extensions", "恢复已启用扩展失败。"); }
+          if (!serverClosing && hasActiveSandboxRuntime) {
+            try {
+              await storage.initialize();
+              await storage.syncCrossAccountSandboxAcls();
+              await sandboxRuntime.convergeRevokedMounts?.({
+                reason: "服务启动或备份恢复后核验目录标识与沙盒只读挂载。",
+              });
+            } catch {
+              logs.write("WARN", "storage", "启动阶段同步沙盒目录权限或收敛挂载未完成。");
+            }
+          }
           if (!serverClosing && (options.startConversations || options.conversationService)) {
             try { await openConversations(); } catch { logs.write("ERROR", "global-context", "无法打开会话数据库。"); }
           }
@@ -1369,7 +1427,7 @@ export function createStardustServer(options: AppOptions = {}): Server {
       }
     } catch { logs.write("ERROR", "server", "读取初始化状态失败。"); }
   });
-  server.on("close", () => { serverClosing = true; lifecycleCoordinator?.stopSync(); peopleObserver.shutdown(); peopleReader.shutdown(); scopedHistory.shutdown(); contextService?.shutdown(); qqRuns.shutdown(); toolRuns.shutdown(); void extensions.shutdown(); try { conversations?.close(); } catch { logs.write("ERROR", "server", "会话数据库关闭失败。"); } });
+  server.on("close", () => { serverClosing = true; lifecycleCoordinator?.stopSync(); peopleObserver.shutdown(); peopleReader.shutdown(); scopedHistory.shutdown(); contextService?.shutdown(); qqRuns.shutdown(); toolRuns.shutdown(); if (hasActiveSandboxRuntime) { void sandboxRuntime.stopAllActiveSandboxes?.({ reason: "Core 服务停止，同步停止活跃沙盒容器。" }).catch(() => {}); } void extensions.shutdown(); try { conversations?.close(); } catch { logs.write("ERROR", "server", "会话数据库关闭失败。"); } });
   const closeServer = server.close.bind(server);
   server.close = ((callback?: (error?: Error) => void) => { for (const stream of streams) stream.end(); return closeServer(callback); }) as typeof server.close;
   return server;

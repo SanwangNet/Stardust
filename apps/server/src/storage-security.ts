@@ -33,6 +33,7 @@ export class StorageError extends Error {
 }
 
 export const INTERNAL_UPLOAD_TEMP_PREFIX = ".stardust-upload-";
+export const INTERNAL_STORAGE_STAGING_DIR = ".stardust-staging";
 const INTERNAL_UPLOAD_TEMP_EXACT_RE =
   /^\.stardust-upload-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp$/;
 export const MAX_STORAGE_PATH_BYTES = 1024;
@@ -79,6 +80,9 @@ export function validateStorageEntryName(raw: unknown, allowInternalTemp = false
   }
   if (WINDOWS_RESERVED_NAME_RE.test(raw)) {
     throw new StorageError("INVALID_STORAGE_PATH", 400, "不允许使用系统保留设备名称。");
+  }
+  if (raw === INTERNAL_STORAGE_STAGING_DIR) {
+    throw new StorageError("INVALID_STORAGE_PATH", 400, "不允许使用内部跨卷暂存保留目录名称。");
   }
   if (!allowInternalTemp && isInternalUploadTempName(raw)) {
     throw new StorageError("INVALID_STORAGE_PATH", 400, "不允许使用内部临时文件保留前缀。");

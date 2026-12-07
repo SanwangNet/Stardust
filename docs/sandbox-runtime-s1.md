@@ -1,239 +1,243 @@
-# Stardust Sandbox S1 — Linux Sandbox Runtime
+# Stardust Sandbox S1 / S1.1 — Linux Sandbox Runtime 与受控部署桥接
 
-`Sandbox` 是 Stardust 的**受控、持久 Linux 开发环境基础设施**，采用 **Rootless Podman + 精简 Debian 13 OCI 基础镜像 + Core `SandboxRuntime` 受控接口** 构建。
+`Sandbox` 是 Stardust 的**受控、持久 Linux 开发环境基础设施**，采用 **Rootless Podman + 精简 Debian 13 OCI 基础镜像 + 受控 Unix Socket Runtime Worker + Core `SandboxRuntime` 接口** 构建。
 
 > [!IMPORTANT]
-> 本阶段（S1）仅交付**底层 Linux Sandbox Runtime、安全边界校验、能力探测、基础 OCI 镜像定义与管理员独立实机验证工具**，**尚未实现**调度队列（S2）或主 Agent / 星核沙盒工具接入（S3）。当前版本不向模型、星核或外部群员开放任意代码执行能力；当宿主机未安装或不支持 Rootless Podman 时，Stardust 的对话、上下文、记忆、人物、生命周期与存储（Storage）功能均完全正常运行。
+> 本阶段（S1 + S1.1）交付**底层 Linux Sandbox Runtime、独立低权限 Runtime Worker 桥接、跨账户最小权限 Storage ACL 机制、授权撤销即时收敛、完整容器可写层保留重配置、四层进程回收、可选管理员部署脚本与实机自检工具**。本轮**不实现**调度器队列（S2）、主 Agent Tool 开放（S3）或 Multi-Agent 协作。在未完成真实 Linux 安全能力验收前，Sandbox 默认不可用于 Agent 自动执行；当 Worker 未安装或不可用时，Stardust Core 的普通对话、记忆、人物、软件生命周期与 Storage 功能均完全正常可用。
 
 ---
 
-## 一、产品定位
+## 一、整体架构与独立 Runtime Worker（S1.1）
 
-Stardust Sandbox 既不是每次调用即销毁的简单 Shell 执行器，也不是面向多租户托管的通用 Linux 服务器平台（不引入 Kubernetes、K3s、Incus 集群或系统级 systemd 容器）：
+### 1.1 为什么采用独立 Runtime Worker
 
-- **持久开发环境**：每个沙盒拥有独立可写根文件系统及专属 `/home/agent`、`/output` 持久卷；编写的代码、Python 虚拟环境、项目依赖与工作产物在停止重启后完整保留。
-- **按需冻结与恢复**：支持通过 Linux cgroup v2 freezer（`podman pause` / `unpause`）在保留进程内存态的前提下暂停 CPU 执行，为未来 S2 的单运行槽位与 180 秒空闲冻结奠定真实内核能力基础。
-- **低资源开销导向**：面向个人自部署（小型物理机、轻量云主机或受控 VM），容器内仅运行 `tini`（PID 1）与零负载信号等待进程，无任何多余常驻后台服务。
+在正式 Linux 部署中，`stardust.service`（运行身份 `stardust`）强制配置了：
+- `Delegate=no`
+- `CapabilityBoundingSet=CAP_NET_BIND_SERVICE`
+- `KillMode=control-group`
 
----
+其中 `CapabilityBoundingSet=CAP_NET_BIND_SERVICE` 剥离了 `CAP_SETUID` 与 `CAP_SETGID`，导致 `stardust.service` 直接派生的子进程无法调用 `/usr/bin/newuidmap` 与 `/usr/bin/newgidmap` 建立用户命名空间；同时 `scripts/lifecycle/manage.mjs` 在每次更新/备份停止服务前都会严格校验上述 `stardust.service` 属性。
 
-## 二、`SandboxRuntime` 接口契约
+为**不削弱 Core 的最小权限边界**，S1.1 采用受控桥接架构：
 
-Core 在 `apps/server/src/sandbox-runtime.ts` 中定义统一运行时接口，并在 `apps/server/src/podman-runtime.ts` 中提供唯一真实实现 `PodmanRuntime`（未实现虚假的 Docker/K8s 适配器）：
-
-- `getCachedCapabilities(): RuntimeCapabilities`：无副作用读取最近一次探测快照（初始为 `status: "unknown"`, `probeMode: "unprobed"`）。
-- `probe(options?): Promise<RuntimeCapabilities>`：执行宿主机平台、用户命名空间、`CapabilityBoundingSet`、`/etc/subuid`、cgroup v2 控制器委派、Freezer、存储驱动、基础镜像与验证报告核查（轻量模式绝不在正式服务器上创建测试容器）。
-- `create(request): Promise<SandboxRuntimeInstance>`：校验 Core 生成的 `sbx-*` 标识、星核 Storage 挂载源与资源配额，创建带实例归属标签的持久沙盒容器与 `/home/agent`、`/output` 专属卷。
-- `start(id)` / `stop(id)`：启动或停止沙盒进程（停止仅终止进程，保留持久文件系统）。
-- `freeze(id)` / `resume(id)`：调用真实 `podman pause` / `unpause` 并二次执行 `inspect` 核验内核 `Paused` 状态；`resume` 前强制重验 Storage 目录授权指纹。
-- `inspect(id, options?)`：读取经过所有权标签验证的真实状态、冻结态/运行态 `memory.current` 内存占用、生效的 cgroup 配额及可选磁盘分层占用。
-- `execute(id, request)`：在已验证 `running` 沙盒内部以 `1000:1000` 执行有界命令（支持 `argv` 或沙盒内部 `/bin/bash -lc`、自定义 `cwd`、`stdin`、白名单 `env`、超时、流式截断及取消后的子进程树强制回收）。
-- `reconfigureMounts(id, options?)`：当管理员变更或撤销 Storage 沙盒目录授权后，在不丢失 `/home/agent` 与 `/output` 持久卷的前提下安全重建容器挂载壳。
-- `list()` / `destroy(id)`：仅枚举或销毁携带当前 Stardust `installationId` 标签的受控沙盒及其专属卷，绝不执行 `podman system prune` 或触碰外部容器。
-
----
-
-## 三、Rootless Podman 技术选择与安全调用边界
-
-1. **无常驻特权守护进程**：Rootless Podman 采用无 root 守护进程架构，无需在宿主机运行具有全盘 root 权限的 `dockerd`，不暴露任何容器管理 Socket 给模型、星核或沙盒内部。
-2. **结构化 CLI 调用（`apps/server/src/podman-runtime.ts`）**：
-   - 仅从可信绝对路径（`/usr/bin/podman`、`/usr/local/bin/podman` 或显式校验非全局可写的可执行文件）通过 `spawn(..., { shell: false })` 启动，杜绝宿主机 Shell 注入。
-   - 所有可变参数后置 `--` 终止选项解析；沙盒 ID 强制匹配 `/^sbx-[a-z0-9](?:[a-z0-9-]{4,44}[a-z0-9])$/`，容器名称固定为 `stardust-sbx-<id>`，与展示名称完全解耦。
-   - **环境变量净室隔离**：调用 Podman 时仅注入最小必要环境（`PATH`、`HOME`、`XDG_RUNTIME_DIR`、`LANG`），**严禁继承** `process.env` 中的模型 API Key、QQ 机器人凭据、控制令牌等宿主机秘密。
-   - 即使 Runtime 不可用，也只会返回明确错误码（`SANDBOX_RUNTIME_UNAVAILABLE`），**绝不回退到宿主机命令执行**。
-
----
-
-## 四、基础 OCI 镜像组成与构建方式
-
-### 4.1 基础镜像组成（`containers/sandbox-base/Containerfile`）
-
-- **上游基础镜像**：官方 `docker.io/library/debian:trixie-slim`（Debian 13 slim）。
-- **保留的核心开发工具**：
-  - Shell 与基础工具：`bash`、`coreutils`、`findutils`、`grep`、`sed`、`gawk`、`procps`、`psmisc`、`tar`、`gzip`、`xz-utils`、`unzip`、`zip`
-  - 语言与包管理：`python3`、`python3-pip`、`python3-venv`、`nodejs`、`npm`、`apt`
-  - 版本控制与网络客户端（供未来按需授权时使用）：`git`、`openssh-client`、`curl`、`wget`、`ca-certificates`
-  - 轻量 Init：`/usr/bin/tini`（作为 PID 1 负责信号转发与孤儿僵尸进程回收）+ `/usr/local/bin/stardust-sandbox-hold`
-- **明确排除且在构建期断言禁止存在的组件**：
-  - 禁止 `systemd` / `systemctl`、`openssh-server` (`sshd`)、`cron`、`rsyslogd`、`dbus-daemon`、桌面环境；
-  - 默认不预装 `gcc`、`g++`、`clang`/`llvm`、`rustc`、`ffmpeg`、`chromium` 等重型工具链；
-  - 禁止预装 `podman`、`docker` 等嵌套容器工具。
-
-### 4.2 镜像构建方式
-
-在已配置好 Rootless Podman 的 Linux 非特权运行时账户下执行：
-
-```bash
-bash scripts/sandbox/build-base-image.sh
+```text
+Stardust Core (User=stardust, Delegate=no, CapBnd=CAP_NET_BIND_SERVICE)
+    │
+    │ 受控本地 Unix Domain Socket (/run/stardust-sandbox/worker.sock, 0660)
+    │ 常量时间共享密钥鉴权 (/etc/stardust-sandbox/ipc.token, 0640)
+    ▼
+Sandbox Runtime Worker (User=stardust-sandbox, 独立非特权账户)
+    │
+    │ 净室环境变量 + 结构化参数校验 (禁止宿主机 Shell 与任意 Podman argv)
+    ▼
+Rootless Podman (独立 graphroot + tmpfs runroot + UserNS + cgroup v2)
 ```
 
-默认生成本地受控镜像标签：`localhost/stardust-sandbox-base:debian13-s1`。
+### 1.2 受控通信协议与安全边界（`sandbox-worker-protocol.ts` / `sandbox-worker.ts` / `sandbox-worker-client.ts`）
+
+- **禁止公开网络与原始容器 Socket**：仅允许绝对路径本地 Unix Domain Socket，拒绝任何 `tcp://`、`http://` 或端口监听；不向 Core、模型或星核暴露 Podman API Socket。
+- **禁止任意命令穿透**：协议仅接受固定方法白名单（`probe`、`create`、`start`、`stop`、`freeze`、`resume`、`reconfigureMounts`、`destroy`、`inspect`、`list`、`execute`、`evaluatePackageBoundary`）。凡帧内携带 `podmanArgs`、`rawArgv`、`hostShell`、`hostCommand` 等越权字段均在解析层直接拒绝。
+- **常量时间连接鉴权**：连接建立后的首个帧必须为 `hello`，通过 `crypto.timingSafeEqual` 校验 `/etc/stardust-sandbox/ipc.token`（权限 `0640`，属主 `root:stardust-sandbox-ipc`）。
+- **零 Core 敏感数据读取**：Worker 运行在 `stardust-sandbox` 账户下，不读取且无权访问 `/opt/stardust/shared/.env`、`config.toml`、`env/` 及 `data/conversations.sqlite`；挂载源校验强制阻断任何指向 `forbiddenCoreRoot` 非 `storage/<dir>` 子目录的请求。
+- **有界帧长、超时与并发**：单帧请求上限 `512 KiB`、响应上限 `10 MiB`；Worker 内置全局最大并发请求数（默认 `16`）与最大并发 `execute` 数（默认 `4`），支持流式 `stdout`/`stderr` 分块回传、显式 `cancel` 帧取消及连接断开时自动中止在途执行。
+- **异常退出恢复、生命周期停机收敛与版本兼容**：
+  - Core 在 `shared/data/sandbox-installation.json` 中持久化唯一 `installationId`，每次 RPC 调用显式绑定该标识；Worker 进程异常崩溃（`SIGKILL`）并自动拉起后，可根据容器标签重新发现并接管当前 `installationId` 下挂载仍然有效的已有沙盒实例。
+  - **Core 停止 / 软件更新 / 回滚 / 备份 / 恢复期间的容器同步停机**：`stardust-sandbox-worker.service` 配置了 `PartOf=stardust.service`、`After=stardust.service` 与 `ExecStop=... --stop-active-containers`（Socket Activation 模式下同步额外部署 `stardust-sandbox-stop-guard.service`）。当管理员或 `manage.mjs` 执行 `systemctl stop stardust.service` 时，`systemd` 按反向顺序**先完整停止 Worker 并强制停止全部处于 `running` 或 `frozen` 的沙盒容器**（释放所有对 `/opt/stardust/shared/storage/*` 的内核 bind mount，保留容器自身持久文件系统），随后才停止 `stardust.service`，绝不会在更新或备份恢复期间遗留继续持有旧目录授权的后台容器。
+  - 每次握手交换 `coreSha` 与 `workerSha`；随 Stardust 软件更新重启后自动切换至新版本 `current/`，若检测到版本不一致则生成 `WORKER_VERSION_MISMATCH` 告警。
+- **`systemd` Socket Activation 评估结论与按需支持**：
+  - **可行性评估**：Node.js 原生支持监听 `systemd` 传递的 `LISTEN_FDS=1`（文件描述符 `fd: 3`）。通过 `stardust-sandbox-worker.socket` 预先以 `0660`（`stardust-sandbox:stardust-sandbox-ipc`）创建 `/run/stardust-sandbox/worker.sock`，配合 Worker 的 `--idle-exit-ms 300000` 参数，可在无沙盒任务时保持 **0 常驻内存占用**，且在 Worker 空闲退出期间丝毫不影响已启动或已冻结的 Rootless Podman 容器，架构极简无需额外守护组件。
+  - **部署模式**：`install-linux-runtime.sh` 默认提供低开销常驻模式（空闲内存约数十 MB，无冷启动延迟），同时支持 `--socket-activation` 一键切换为按需唤醒 + `300` 秒空闲自动退出模式。
 
 ---
 
-## 五、Linux 部署要求、`install.sh` 与 `systemd` 兼容性结论
+## 二、跨账户 Storage 只读权限模型（POSIX ACL）
 
-### 5.1 对现有 `install.sh` 与 `stardust.service` 的实证审查结论
+### 2.1 问题与约束
 
-经审查 `scripts/install.sh` 与 `scripts/lifecycle/manage.mjs`，现有正式部署环境具备以下硬性安全约束：
+`/opt/stardust/shared` 及 `shared/storage` 由 `stardust:stardust` 以 `0700` 持有。若直接改为 `0755` 或 `0777`，会导致系统任意账户可读或破坏 `scripts/lifecycle/manage.mjs` 对 `(mode & 0o022) === 0` 的安全备份检查；若仅使用 Linux 附加组（Supplementary Group），Rootless Podman 在 `--userns=keep-id:uid=1000,gid=1000` 下仅映射 `stardust-sandbox` 的主 UID/GID，未映射的附加组在容器内会退化为 `nobody` 导致读取被拒。
 
-1. `install.sh` 使用 `useradd --system --user-group --no-create-home --shell /usr/sbin/nologin stardust` 创建系统账户：
-   - 默认无 `$HOME` 目录，且系统账户（UID < 1000）默认**不会自动分配** `/etc/subuid` 与 `/etc/subgid` 映射段；
-   - 无 PAM 登录会话与 `/run/user/<uid>`（`XDG_RUNTIME_DIR`）。
-2. `stardust.service` 显式配置了 `CapabilityBoundingSet=CAP_NET_BIND_SERVICE`、`KillMode=control-group` 与 `Delegate=no`：
-   - **关键内核限制**：`CapabilityBoundingSet` 剥离了 `CAP_SETUID`（bit 7）与 `CAP_SETGID`（bit 6）。在 Linux 内核中，即使 `/usr/bin/newuidmap` 与 `/usr/bin/newgidmap` 带有 setuid-root 或文件 capability，受限于父进程的 `CapBnd` 掩码，从 `stardust.service` 直接派生的子进程调用 `newuidmap` **必定返回 `EPERM`**。
-   - 同时，`scripts/lifecycle/manage.mjs` 在停止服务前强制断言 `stardust.service` 的 `Delegate=no`，直接篡改 `stardust.service` 会导致软件更新与备份因 `SERVICE_CONFIGURATION_INVALID` 中止。
+### 2.2 命名用户最小 POSIX ACL 机制（`sandbox-acl.ts`）
 
-### 5.2 推荐的 Linux 运行时用户与隔离方案
+`StorageService` 通过 `SandboxStorageAccessController` 使用基于宿主机内核 `kuid` 直接生效的**命名用户 POSIX ACL**（`u:<stardust-sandbox-uid>:...`）：
 
-为同时保障 Core 最小权限、`stardust-lifecycle` 更新兼容性与 Sandbox 数据隔离，采用**独立低权限沙盒运行账户（`stardust-sandbox`）**方案：
+1. **零授权默认完全封闭**：当没有任何目录勾选“允许未来 Sandbox 只读挂载”时，移除 `shared/` 与 `shared/storage/` 上的 `stardust-sandbox` ACL 并恢复严格 `0700`，`stardust-sandbox` 连路径遍历权限都不具备。
+2. **存在授权目录时的最小穿透（Traverse-only）**：
+   - 对 `/opt/stardust/shared` 与 `/opt/stardust/shared/storage` 仅设置 `u:stardust-sandbox:--x`（仅允许按已知名称穿透子路径，**禁止 `readdir` 列目录**，且 ACL mask 更新后权限位为 `0710`，完全满足 `(0o710 & 0o022) === 0` 的 Lifecycle 校验）。
+   - `/opt/stardust/shared/.env`（`0600`）、`config.toml`（`0600`）、`env/`（`0700`）、`data/`（`0700`，含 `conversations.sqlite` 与 `upload-staging/`）以及**未授权的 Storage 子目录**（`0700`）均无任何 ACL 条目，`stardust-sandbox` 与容器访问时内核直接返回 `EACCES`。
+3. **已授权目录及后续文件变更动态同步**：
+   - 已授权目录递归设置目录 `u:stardust-sandbox:r-x`、常规文件 `u:stardust-sandbox:r--`（绝不授予写权限，结合容器只读 bind mount 构成宿主机 DAC + 容器挂载双重只读保护）。
+   - 在已授权目录内新建子目录、流式上传新文件、重命名或跨目录移动（`moveItem`）时，自动同步授予目标路径只读 ACL，并在文件移出已授权目录或撤销目录授权时立即剥离其 ACL。
+   - **备份恢复（Restore）后的 POSIX ACL 重建安全规则**：`manage.mjs` 在恢复备份时会将解包后的 `shared/` 重置为 `0700` / `0600`（清空所有旧 ACL）。Core 重启完成 `extensions.restore()` 后立即执行目录身份对账与 ACL 同步：
+     1. 已停用或未安装星核的历史授权**不会**被重新激活，不授予任何 ACL；
+     2. 已删除目录或备份中不存在的授权会被清理，不授予任何 ACL；
+     3. 自定义根目录因备份恢复导致底层 `dev` / `ino` / `birthtimeMs` 变化时，自动轮换 `directoryId` 并将原授权置为**挂起待确认状态**（`suspendedGrant`），在管理员于 WebUI 重新确认保存前**绝不无条件恢复其读取 ACL 或挂载**；
+     4. 仅当前已启用星核且有效确认的目录授权会按最小权限重建只读 ACL；
+     5. 恢复前遗留的任何旧容器因目录底层 `ino` 变化（或跨备份 `installationId` 变化）全部在停机与启动对账时被停止隔离，Worker 绝不会继续复用旧目录挂载。
+   - 若宿主机缺少 `setfacl` 或文件系统不支持 POSIX ACL，`verifySandboxMountSources` 采取 **Fail-Closed** 策略直接拒绝挂载（`SANDBOX_MOUNT_INVALID`）。
 
-| 层级 | 运行身份与 UID | 权限与目录边界 |
+---
+
+## 三、目录授权撤销即时收敛与管理员介入状态
+
+S1.1 修复了 S1 仅在下一次 `start` / `resume` / `execute` 时被动检查挂载指纹的不足：
+
+1. **主动事件通知**：当管理员通过 `StorageService.updateStarcorePermissions` 修改/撤销沙盒只读目录授权，或在扩展管理中停用/卸载星核时，Core 立即触发跨账户 ACL 剥离并调用 `sandboxRuntime.convergeRevokedMounts({ starcoreId, reason })`。
+2. **运行态与后台进程即时隔离**：运行时立即扫描该星核名下所有沙盒并核对最新挂载指纹。一旦发现某个处于 `running`（即使当前没有活跃 `execute` 请求、仅有后台守护/睡眠进程）或 `frozen` 状态的沙盒仍挂载着已撤销目录，立即中止其活跃执行并调用 `stop`（含对冻结态先解冻再停止或强制终止），将其隔离至 `stopped` 且标记 `reconfigurationRequired: true`。
+3. **收敛失败阻断与恢复**：若撤销授权时 Worker 离线或容器停止失败，Core 将该沙盒持久化记录至 `shared/data/sandbox-quarantine.json`（标记 `adminInterventionRequired: true`），后续任何 `start`、`resume`、`execute` 均直接以 `423 SANDBOX_ADMIN_INTERVENTION_REQUIRED` 拒绝执行，并在管理端面板醒目告警，直至 Worker 恢复并成功完成 `stop` 或 `reconfigureMounts`。
+
+---
+
+## 四、完整 Linux 根文件系统持久化与 `reconfigureMounts`
+
+### 4.1 容器可写层快照交换方案
+
+Podman 不支持直接修改已创建容器的 bind mount 列表。若直接删除旧容器并用原始基础镜像重建，虽然 `/home/agent` 与 `/output` 命名卷得以保留，但沙盒在 `/etc`、`/usr`、`/var`、`/opt` 中安装的 APT 系统包、全局工具及合法环境配置会全部丢失。
+
+S1.1 采用**事务性容器可写层快照提交 + 双阶段原子重命名切换**：
+
+1. **确保静止态**：若沙盒处于 `running` 或 `frozen` 状态，先安全停止容器。
+2. **仅提交容器自身可写层（`upperdir`）**：执行 `podman container commit` 生成带归属标签的本地快照镜像 `localhost/stardust-sbx-rootfs:<id>-<seq>`。Podman/Buildah 在 `commit` 时**自动排除所有外部 Volume（`/home/agent`、`/output`）与外部只读 Bind Mount（`/mnt/*`）**，且环境变量保持净室隔离，绝不会将 Storage 敏感资源或宿主机凭据打包进镜像。
+3. **先建后换，失败零损回滚**：
+   - 基于快照镜像与最新验证通过的挂载列表，先创建临时容器 `stardust-sbx-<id>-next-<token>`；若此步失败，直接清理临时产物，**原容器及其完整文件系统毫发无损**。
+   - 执行双阶段 `podman container rename`：先将原容器重命名为备份名 `-prev-<token>`，再将新容器重命名为正式名 `stardust-sbx-<id>`（若第二段重命名异常则立即自动重命名回原容器）。
+   - 切换成功后才删除 `-prev` 旧容器壳及上一代已被取代的受控快照镜像（`destroy` 销毁沙盒时亦同步清理其专属快照镜像）。
+
+### 4.2 保留与不保留状态说明
+
+| 状态类别 | `reconfigureMounts` 后是否保留 | 说明 |
 | :--- | :--- | :--- |
-| **Stardust Core** | `stardust`（系统服务账户） | 独占持有 `/opt/stardust/shared`（`.env`、`config.toml`、`env/`、`data/conversations.sqlite`）；保留 `CapabilityBoundingSet=CAP_NET_BIND_SERVICE` 与 `Delegate=no` 不变。 |
-| **Podman Runtime** | `stardust-sandbox`（独立非特权账户，如 UID `997` 或普通专用账户） | 拥有独立主目录 `/var/lib/stardust-sandbox`（位于 `/opt/stardust/shared` 之外）、独立的 `/etc/subuid` 与 `/etc/subgid`（如 `165536:65536`），运行在启用 `Delegate=cpu memory pids`（及 `loginctl enable-linger`）的独立 systemd 用户实例或专用受限服务单元中。 |
-| **沙盒内部默认进程** | 容器内 `agent`（`1000:1000`） | 通过 `--userns=keep-id:uid=1000,gid=1000` 映射为宿主机的 `stardust-sandbox` 非特权 UID/GID；容器内 `UID 0` 映射至从属 `subuid` 范围（如 `165536`），均无宿主机特权；默认附加 `--cap-drop=ALL` 与 `--security-opt=no-new-privileges`。 |
-
-> [!NOTE]
-> `PodmanRuntime.probe()` 会直接读取 `/proc/self/status` 的 `CapBnd` 位掩码、`/etc/subuid`、`/etc/subgid` 与 `/sys/fs/cgroup` 委派状态。若直接在未配置的 `stardust.service` 进程内探测，将准确报告 `CAPABILITY_BOUNDING_SET_RESTRICTED` 与 `SUBUID_SUBGID_MISSING`，绝不误报可用。
+| `/home/agent` 与 `/output` | **完整保留** | 独立命名持久卷直接重新挂载至新容器。 |
+| 已安装的 APT 系统包与全局语言工具（`/usr`、`/lib`、`/opt`） | **完整保留** | 保存在容器可写层快照镜像中。 |
+| `/etc` 中的合法环境配置与 `/var`、`/tmp` 持久文件 | **完整保留** | 保存在容器可写层快照镜像中（OCI 管理的 `/etc/hosts`、`/etc/resolv.conf`、`/etc/hostname` 由容器引擎按标准重新挂载）。 |
+| 正在运行的内存进程、打开的 Socket 与后台任务 | **不保留** | 挂载重配置前必须停止容器进程。 |
+| `/dev/shm` 共享内存与 `/proc`、`/sys` 内核态 | **不保留** | `/dev/shm` 为内存 `tmpfs`（`64 MiB`），容器重启后重新初始化。 |
 
 ---
 
-## 六、用户命名空间与 systemd cgroup v2 Delegation
+## 五、受控软件包安装策略边界（S1.1 接口与边界定义）
 
-宿主机须满足：
-1. Debian 13（Linux Kernel >= 6.1），启用统一 **cgroup v2**（`/sys/fs/cgroup/cgroup.controllers` 存在）。
-2. 安装 `podman`、`uidmap`（提供 `newuidmap` / `newgidmap`）、`slirp4netns` 或 `pasta`、`fuse-overlayfs`（内核原生支持 rootless overlayfs 时优先使用原生 `overlay`）。
-3. 为沙盒运行账户分配不少于 `65536` 个从属 ID，并开启 systemd 用户级 cgroup 控制器委派（`cpu`、`memory`、`pids`）：
+默认沙盒运行在 `1000:1000`（`agent`）、`--cap-drop=ALL`、`--security-opt=no-new-privileges` 与 `--network=none` 下。为避免赋予 Agent 无限制 `sudo` 或全局放开安全限制，`sandbox-runtime.ts`（`evaluateSandboxPackageBoundary`）明确建立四类软件安装边界：
+
+| 作用域 (`SandboxPackageScope`) | 执行身份与权限模型 | 当前默认策略与持久化范围 |
+| :--- | :--- | :--- |
+| **`sandbox_user_package`**（沙盒用户级依赖，如 `pip`/`venv`/`npm`） | 容器内普通用户 `1000:1000`（`--cap-drop=ALL`，零特权） | 允许离线/本地缓存或挂载包安装，写入 `/home/agent`（跨重启与重配置持久保留）；若需联网下载受下述网络策略约束。 |
+| **`sandbox_system_package`**（沙盒系统级软件，如 `apt`/`dpkg`） | **严禁在容器内开放 `sudo` 或 setuid 提权**；仅能由 Worker 从外部发起受控管理维护会话：以容器内 `UID 0`（映射至宿主机非特权从属 `subuid`）配合最小文件能力集 `CAP_CHOWN`、`CAP_DAC_OVERRIDE`、`CAP_FOWNER`、`CAP_FSETID`、`CAP_SETUID`、`CAP_SETGID` 执行白名单包名校验后的 `apt-get` / `dpkg`（仍禁 `CAP_SYS_ADMIN`、`CAP_NET_RAW` 等危险能力） | S1.1 完成安全参数校验与策略评估接口，默认阻断未授权调用（实际审批工作流留待 S3 接入）；安装结果随容器可写层保留。 |
+| **`package_download_network`**（软件包下载网络权限） | 受控出站网络策略 | 默认 `--network=none` 完全关闭，需显式网络授权策略放行后方可拉取远程软件源。 |
+| **`host_system_package`**（宿主机软件安装，如 `podman`/`uidmap`/`acl`） | **仅限宿主机人类管理员**通过 SSH 执行 `install-linux-runtime.sh` 或 `apt-get` | Core、Worker、星核与主 Agent 均物理隔离，永久禁止触发宿主机包管理。 |
+
+---
+
+## 六、磁盘保护与独立 Runtime 数据卷（区分物理预分配与稀疏文件）
+
+`PodmanRuntime.probe()` 通过比对 Podman `graphRoot` 与 Core `durableRuntimeRoot` 的文件系统设备号（`st_dev`）、解析 `/proc/self/mountinfo` 挂载源及核查 `/sys/block/loopN/loop/backing_file` 的实际分配块数（`st_blocks * 512` vs `st_size`），严格区分以下指标，**绝不将目录统计、未经验证的挂载点或稀疏回环文件伪装成宿主机磁盘保护**：
+
+1. **`runtimeTotalLimitBytes` 与底层承载分类（`volumeBackingType`）**：
+   - **独立块设备/LVM 分区（`dedicated_block_device`）** 或 **已完整物理预分配的回环卷（`preallocated_loopback`）**：`install-linux-runtime.sh --disk-limit-gb <N>` 在创建回环卷前会先校验宿主机剩余物理空间（至少保留 `2 GiB` 系统余量），使用 `fallocate`（或 `dd conv=fsync`）完整预分配物理磁盘块并校验 `st_blocks * 512 >= st_size`，同时以 `nodiscard` 挂载防止运行期打孔退化为稀疏文件。此时即使沙盒写满整个 Runtime 卷，也**不会新占用或耗尽 Core SQLite 数据库与 Storage 所在的宿主机分区空间**。
+   - **稀疏回环文件（`sparse_loopback`，未受保护）**：若管理员手工用 `truncate -s` 创建稀疏镜像并挂载在与 Core 相同的底层分区上，虽然标称存在卷大小上限，但在宿主机剩余物理空间小于卷上限时写满沙盒仍会导致宿主机分区 `ENOSPC` 并波及 Core 数据库。`probe()` 会自动识别 `st_blocks * 512 < st_size` 并发出 `SPARSE_LOOPBACK_NOT_PROTECTED` 告警，将保护等级判定为 `none`（状态保持 `degraded`）。
+   - **未验证挂载（`unverified_mount`）**：若无法读取挂载映射或核实回环底层文件的物理预分配块数，同样不宣称具备完整宿主机磁盘保护（保持 `degraded`）。
+2. **`perSandboxHardQuotaAvailable`（单沙盒磁盘硬配额）**：仅当底层使用启用 `pquota` 的 XFS + `overlay.size` 时为 `true`；标准 Debian 13 `ext4` 上如实报告 `false`。
+3. **`directoryUsageBytes`（目录占用统计）**：有界遍历统计的当前字节数，仅用于管理端观测。
+4. **`filesystemFreeBytes` / `filesystemAvailableBytes`（文件系统剩余空间）**：底层挂载点实时剩余空间。
+
+**准入约束**：当 `effectiveProtectionLevel === "none"`（共用分区、稀疏回环文件或底层预分配状态未验证，且无单沙盒硬配额）时，即使完成了实机自检，`probe()` 状态仍保持 `degraded`（`DISK_PROTECTION_INSUFFICIENT`），仅允许显式传入 `allowDegradedForAdminVerify: true` 的管理员技术验证运行。
+
+---
+
+## 七、执行取消与四层子进程回收机制
+
+针对进程通过 `setsid`/`nohup` 脱离终端、通过 `env -i` 或 `env={}` 主动清除 `__STARDUST_EXEC_ID` 环境变量、甚至同时调用 `close_fds=True` 关闭继承文件描述符的逃逸场景，`podman-runtime.ts` 实现了四层追踪与兜底收敛：
+
+1. **第 1 层（环境变量标记）**：每次执行注入唯一 `__STARDUST_EXEC_ID`，匹配 `/proc/<pid>/environ`。
+2. **第 2 层（匿名已删除文件描述符哨兵 FD 9）**：包装器在 `/dev/shm` 创建 `.stardust-exec-<execId>` 打开至 FD 9 后立即 `rm -f`；即使子进程调用 `env -i` 清空环境变量，只要未关闭全部高号 FD，仍可通过 `/proc/<pid>/fd` 符号链接精准识别并回收。
+3. **第 3 层（会话与进程组拓扑）**：记录包装器主进程 `PID`、`PGID`、`SID`，递归追踪其子进程与同进程组/会话成员。
+4. **第 4 层（执行前 `(pid:starttime)` 基线审计与整沙盒停机兜底）**：
+   - 执行启动前记录容器内现有进程的 `/proc/<pid>/stat` `(pid:starttime)` 快照（排除并发活跃的其他 `execId`）。
+   - 超时或取消回收后，再次扫描 `/proc`：**绝不因为环境变量未匹配到进程就盲目判定已收敛**！一旦发现任何既不在执行前基线中、又不属于其他活跃 `execId` 的残留进程（例如 Python `subprocess.Popen(..., start_new_session=True, env={}, close_fds=True)` 派生的脱钩无环境进程），回收脚本立即返回退出码 `42`。
+   - 运行时收到非零回收码后，立即执行 `podman container kill` + `stop` **停止整个沙盒容器**以保证 100% 进程收敛，并在返回结果中明确设置 `stoppedSandboxToConverge: true` 与受影响的并发任务列表 `interruptedConcurrentExecIds`。
+
+---
+
+## 八、Storage 上传暂存与跨挂载点（`EXDEV`）回归保障
+
+1. **双文件系统剩余空间核查**：当 `data/upload-staging/` 与 `storage/` 位于不同挂载点时，`uploadStream` 同时对两个挂载点执行 `statfs` 预留空间检查。
+2. **精确配额与同名覆盖**：流式写入过程实时强制校验单文件上限与全局 Storage 配额；覆盖同名文件时精确按 `新文件字节数 - 原文件字节数` 原子更新容量统计。
+3. **跨文件系统 `EXDEV` 安全两阶段提交**：若 `rename(stagingPath, targetPath)` 返回 `EXDEV`（`data/` 与 `storage/` 分属不同分区），绝不直接向 `targetPath` 流式覆盖（否则中途断电或磁盘写满会破坏原目标文件或向沙盒泄露半成品），而是先在目标分区受保护的隐藏暂存目录 `storage/.stardust-staging/`（权限 `0700`，已列入保留名且禁止任何挂载或直接访问）内完整写入并 `fsync` 落盘，再在 `storage/` 同一文件系统内执行原子 `rename` 替换 `targetPath` 并 `fsync` 父目录。写入失败时自动清理 `.stardust-staging` 临时文件，原目标文件保持完好。
+4. **崩溃恢复向后兼容**：启动恢复逻辑同时兼容旧版目录内临时文件、`data/upload-staging/` 临时文件及 `EXDEV` 阶段的 `.stardust-staging/` 临时文件清理，绝不误删已提交的正式用户文件。
+
+---
+
+## 九、管理员实际部署、自检、卸载与故障恢复手册
+
+> [!WARNING]
+> **当前开发环境验证状态声明**：本次 S1.1 代码在 Windows 开发环境中完成了全部 TypeScript 类型检查、构建、Worker Unix Socket 通信协议测试、POSIX ACL 控制逻辑测试、授权撤销收敛测试、可写层保留事务测试、四层回收兜底测试与 `EXDEV` 暂存回归测试；但**当前 Windows 环境无法运行真实 Linux 内核与 Rootless Podman，因此尚未通过真实 Linux 实机验收**。在管理员于目标 Linux 主机完成下述 A–H 实机自检前，Sandbox 仍默认不可用于 Agent 自动执行。
+
+### 9.1 可选 Runtime 与 Worker 部署步骤（Debian 13 x86_64，直接基于正式发布包）
+
+前提：宿主机已完成 Stardust Core 标准安装（`/opt/stardust`）并通过 WebUI 更新至包含 S1.1 的版本，内核启用 cgroup v2。正式发布包已在 `/opt/stardust/current/apps/server/dist/sandbox/` 内置全部沙盒部署脚本、基础镜像构建上下文（`Containerfile` 与 `stardust-sandbox-hold`）及本文档，**管理员无需额外克隆 Git 仓库**（若在源码仓库中调试，可将下方脚本前缀替换为 `scripts/sandbox/`）。切勿在特权 LXC 中部署，切勿关闭宿主机 AppArmor 或 seccomp。
+
+> **关于 Node.js 24 可执行文件位置**：`install.sh` 在系统已存在 Node 24 时使用系统路径（如 `/usr/bin/node`），否则安装在 `/usr/local/lib/stardust-node24/bin/node`。`install-linux-runtime.sh` 会自动从 `stardust.service`、`/usr/local/lib/stardust-node24/bin/node` 及系统路径解析匹配的 Node 24 二进制文件。
+
+```bash
+# 1. 以管理员身份直接执行发布包内的独立部署脚本（自动创建 stardust-sandbox 账户、subuid/subgid、
+#    物理预分配 20 GiB 独立 ext4 Runtime 数据卷、IPC 密钥、cgroup v2 委派与 stardust-sandbox-worker 服务）
+sudo bash /opt/stardust/current/apps/server/dist/sandbox/scripts/install-linux-runtime.sh install \
+  --stardust-root /opt/stardust \
+  --runtime-root /var/lib/stardust-sandbox \
+  --disk-limit-gb 20 \
+  --install-packages
+
+# （可选）若希望启用 systemd Socket Activation 空闲零内存占用模式，可附加 --socket-activation：
+# sudo bash /opt/stardust/current/apps/server/dist/sandbox/scripts/install-linux-runtime.sh install \
+#   --disk-limit-gb 20 --install-packages --socket-activation
+```
+
+### 9.2 Worker 服务管理与连接检测
+
+```bash
+# 查看账户、subuid、Node 24 路径、独立卷物理预分配状态、Unix Socket 权限与 Core/Worker 服务状态
+sudo bash /opt/stardust/current/apps/server/dist/sandbox/scripts/install-linux-runtime.sh status
+
+# 查看 Worker 运行日志
+sudo journalctl -u stardust-sandbox-worker.service -n 50 --no-pager
+
+# 核实 stardust.service 安全边界未被放宽（应输出 Delegate=no 与 CapabilityBoundingSet=cap_net_bind_service）
+systemctl show stardust.service -p User -p Delegate -p CapabilityBoundingSet -p EnvironmentFiles
+```
+
+随后可在 Stardust Web 管理端打开 **「存储」->「沙盒运行时状态」** 点击探测，确认「Runtime Worker 桥接」显示为 `已连接 (/run/stardust-sandbox/worker.sock) · 版本匹配`，「磁盘隔离与配额保护」显示为 `独立 Runtime 数据卷（已预分配物理空间）`。
+
+### 9.3 官方基础镜像构建命令
+
+```bash
+# 直接通过管理脚本切换至 stardust-sandbox 环境并基于内置 Containerfile 构建官方基础镜像：
+sudo bash /opt/stardust/current/apps/server/dist/sandbox/scripts/install-linux-runtime.sh build-image
+```
+
+### 9.4 Linux A–H 完整实机自检（经由受控 Worker 桥接）
+
+```bash
+# 在隔离临时目录中启动自检专用 Worker Unix Socket 并完整验证场景 A–H（绝不触碰真实用户数据）；
+# 附加 --install-report 可在 8/8 全部通过后自动以 0600 (stardust:stardust) 写入 Core 数据目录：
+sudo bash /opt/stardust/current/apps/server/dist/sandbox/scripts/install-linux-runtime.sh self-check \
+  --install-report
+```
+
+*(若需手工调用底层自检 CLI，可先解析 Node 24 路径 `NODE_BIN=/usr/local/lib/stardust-node24/bin/node; [ -x "$NODE_BIN" ] || NODE_BIN="$(command -v node)"`，再以 `runuser -u stardust-sandbox` 执行 `/opt/stardust/current/apps/server/dist/sandbox/scripts/verify-linux-runtime.mjs --confirm-linux-self-check --via-worker`。)*
+
+### 9.5 故障恢复与卸载说明
+
+1. **Worker 异常停止或版本不匹配恢复**：
    ```bash
-   # 由管理员在测试/部署机按需准备（Stardust 安装器不会擅自强制安装 Podman 或修改系统配置）
-   sudo apt-get install -y podman uidmap fuse-overlayfs
-   sudo useradd --create-home --home-dir /var/lib/stardust-sandbox --shell /usr/sbin/nologin stardust-sandbox
-   sudo usermod --add-subuids 165536-231071 --add-subgids 165536-231071 stardust-sandbox
-   sudo loginctl enable-linger stardust-sandbox
+   sudo systemctl restart stardust-sandbox-worker.service
    ```
-   若系统尚未向非 root 用户委派 `cpu` / `memory` / `pids`，需配置 `/etc/systemd/system/user@.service.d/delegate.conf`：
-   ```ini
-   [Service]
-   Delegate=cpu cpuset io memory pids
+   重启 Worker 不会清空现有沙盒持久数据，也不影响 Stardust Core 对话服务。
+2. **解除 `SANDBOX_ADMIN_INTERVENTION_REQUIRED` 隔离锁**：
+   当某沙盒在撤销 Storage 授权时因 Worker 离线未能完成停机收敛而被锁定时，先确认 `stardust-sandbox-worker.service` 已恢复运行，随后重新保存一次对应星核的沙盒目录授权（或对目标沙盒执行 `stop` / `reconfigureMounts`），系统在确认旧容器停止后将自动清除 `shared/data/sandbox-quarantine.json` 中的锁定记录。
+3. **卸载 Sandbox Runtime（不影响 Stardust Core 与用户 Storage 文件）**：
+   ```bash
+   # 先停止活跃沙盒容器，卸载 Worker 服务、Unix Socket 配置并剥离 Storage 跨账户 ACL（保留持久沙盒数据卷）
+   sudo bash /opt/stardust/current/apps/server/dist/sandbox/scripts/install-linux-runtime.sh uninstall
+
+   # 如需连同独立数据卷与 stardust-sandbox 账户一并彻底清理：
+   sudo bash /opt/stardust/current/apps/server/dist/sandbox/scripts/install-linux-runtime.sh uninstall --purge-data
    ```
-
----
-
-## 七、文件系统持久化、`/tmp` 语义与备份边界
-
-每个沙盒容器具备标准 Linux 目录树：
-- `/`（含 `/bin`、`/etc`、`/usr`、`/var`、`/opt`）：基于共享只读基础镜像层之上的**每沙盒独立可写 Overlay 层**；停止（`stop`）后再启动（`start`）不会重置该可写层（区别于每次执行使用 `--rm` 的临时容器）。
-- `/home/agent`：绑定沙盒专属持久卷 `stardust-sbx-<id>-home`（默认工作目录）。
-- `/output`：绑定沙盒专属持久卷 `stardust-sbx-<id>-output`（预留给 S3 受控导出产物）。
-- `/mnt`：镜像内为 `0555` 只读空目录，仅挂载经验证的 Storage 只读授权子目录。
-- **`/tmp` 持久性说明**：`/tmp` 位于沙盒容器自身的可写根层（不挂载为内存 `tmpfs`，避免大体积编译临时文件挤占 `512 MiB` 内存配额）；因此在 `freeze`/`resume` 与 `stop`/`start` 之间 `/tmp` 内容**保持存在**，仅在调用 `reconfigureMounts` 重建容器壳或 `destroy` 销毁沙盒时清空。
-
-**与整机备份的关系（重要边界）**：
-- `PodmanRuntime` **强制禁止**将 Podman `graphroot` 或 `runroot` 放置在 `STARDUST_STORAGE_ROOT`（`/opt/stardust/shared`）内部，避免数百 MB 镜像层、硬链接及 Overlay whiteout 特殊字符设备进入 `scripts/lifecycle/archive.py` 导致整机更新备份因 `UNSAFE_STORAGE` 或超出 `2 GiB` 上限而失败。
-- 因此，S1 阶段沙盒内部工作区**不纳入** Stardust 现有 `shared` 整机备份，也不随 Stardust 软件版本回滚而回滚；长期重要产物在未来 S3 中应导出至 `Storage`（`shared/storage/outputs/`）以纳入持久资源管理。
-
----
-
-## 八、`Freeze`（冻结）与 `Stop`（停止）的严格区别
-
-| 维度 | `freeze`（冻结） | `stop`（停止） |
-| :--- | :--- | :--- |
-| **底层机制** | `podman container pause`（内核 cgroup v2 `cgroup.freeze = 1`） | `podman container stop`（向容器进程发送 `SIGTERM` -> `SIGKILL`） |
-| **进程与内存状态** | 进程保留原 PID 与全部内存页，仅挂起内核 CPU 调度；`resume` 后从断点原样继续执行 | 容器内全部进程终止，进程内存态释放归零 |
-| **内存占用** | **不会释放常驻内存**（`inspect().memoryUsageBytes` 单独报告冻结态实际占用） | 内存占用降为 `0` |
-| **持久文件系统** | 完整保留 | 完整保留（下次 `start` 继续使用同一环境） |
-| **宿主机重启后** | **不承诺保留冻结进程内存态**（未引入 CRIU/VM 快照；宿主机重启后退化为 `stopped`） | 保持 `stopped`，持久文件仍在 |
-
----
-
-## 九、Storage 只读挂载、授权撤销与临时文件隔离
-
-1. **复用 `StorageService` 授权与前置安全扫描**：
-   - `PodmanRuntime` 调用 `StorageService.verifySandboxMountSources(starcoreId)`，仅将管理员明确勾选的根级目录逐一以 `type=bind,src=<realDir>,dst=/mnt/<dir>,ro=true,nosuid=true,nodev=true` 挂载，**绝不挂载整个 `storage/` 或 `STARDUST_STORAGE_ROOT`**。
-   - 若任一授权目录处于备份恢复后的挂起状态（`suspendedGrant`），或目录树内包含符号链接、多硬链接（`nlink > 1`）、FIFO/设备节点，挂载前即直接阻断（`SANDBOX_MOUNT_INVALID` / `SANDBOX_MOUNT_UNSAFE_CONTENT`）。
-2. **上传临时文件外置隔离（`data/upload-staging/`）**：
-   - `StorageService.uploadStream` 已将同卷在途上传临时文件（`.stardust-upload-<uuid>.tmp`）外置到受保护的 `data/upload-staging/` 目录，流式写完并校验通过后才原子 `rename` 进入 `storage/<dir>/`。因此沙盒即使只读挂载了 `/mnt/<dir>`，也无法窥探上传到一半的未发布临时文件；若目录内残留任何 `.stardust-upload-*` 异常文件，挂载前扫描同样拒绝挂载。
-3. **撤销授权后的动态阻断与安全重配**：
-   - Podman 不支持对运行中容器直接热卸载 bind mount。因此创建容器时会将挂载源集合与节点指纹写入受控标签 `io.stardust.mount_fingerprint`。
-   - 每次 `start`、`resume`、`execute` 前都会重新计算实时授权指纹：一旦管理员撤销了目录授权或目录底层 `dev`/`ino` 发生变化，`PodmanRuntime` **立即停止（含先解冻再停止）持有旧挂载的容器**，拒绝执行并返回 `SANDBOX_MOUNT_RECONFIG_REQUIRED`。
-   - 调用 `reconfigureMounts(id)` 可在保留 `/home/agent` 与 `/output` 持久卷的前提下重建新挂载容器壳。
-   - **客观限制说明**：撤销 Storage 目录读取权限只能阻止后续继续访问 `/mnt/<dir>`，**无法追回沙盒在撤销前已自行复制到 `/home/agent` 内部的数据**。
-
----
-
-## 十、网络隔离、资源硬限制与磁盘配额真实情况
-
-- **默认网络完全关闭（`--network=none`）**：沙盒拥有独立网络命名空间，仅存在回环网卡 `lo`（`127.0.0.1` / `::1`）。容器内可正常启动并测试本地 HTTP 服务（如 Node.js、Flask、Vite 监听 `127.0.0.1`），但内核层无外部网卡与路由，无法访问宿主机管理端口、局域网服务、互联网或云元数据地址 `169.254.169.254`，且不暴露任何宿主机端口。
-- **单沙盒默认资源硬限制**：
-  - CPU：`--cpus 1`（`1 vCPU`）
-  - 内存与 Swap：`--memory 536870912b --memory-swap 536870912b`（`512 MiB` 硬上限，禁用额外 Swap 膨胀）
-  - 最大进程数：`--pids-limit 128`（防御 fork 炸弹）
-  - 共享内存：`--shm-size 67108864b`（`64 MiB`）
-  - 若宿主机 cgroup v2 未能使 CPU、内存或 PIDs 硬限制全部生效，环境仅标记为 `degraded`，绝不标记为 `available`。
-- **磁盘硬配额真实支持情况（诚实声明）**：
-  - 在标准 Debian 13 `ext4` + Rootless `overlay` / `fuse-overlayfs` 文件系统上，Linux 内核与存储驱动**不支持**非特权用户为单个容器设置强制内核级磁盘硬配额（仅在宿主机使用启用 `pquota` 的 XFS 分区并专门配置 `overlay.size` 时才可能支持）。
-  - `PodmanRuntime` 明确将 `diskHardQuotaAvailable` 报告为 `false`（不将事后目录统计伪装成硬配额）。在后续引入强制磁盘配额/独立受限块设备卷之前，严禁向陌生或不可信用户开放无人值守代码执行。
-
----
-
-## 十一、PVE LXC 嵌套容器兼容性说明
-
-在 Proxmox VE（PVE）LXC 容器中运行 Rootless Podman 存在明显的宿主机虚拟化限制：
-- **非特权 LXC 容器**：外层 LXC 已做过一层 UID/GID 命名空间映射，嵌套创建内层 User Namespace、挂载内核级 `overlayfs`、`proc`/`sysfs` 以及委派 cgroup v2 子树常常因嵌套权限与 AppArmor 策略失败（`EPERM`）。
-- **安全原则**：**严禁为了跑通沙盒而将承载 Stardust 的 LXC 改为特权容器（Privileged LXC）或全局关闭宿主机 AppArmor / seccomp**。若部署在受限 LXC 内，`PodmanRuntime.probe()` 会如实报告 `unavailable` 或 `degraded`；建议需要启用 Sandbox 的生产节点采用独立 KVM 虚拟机（Debian 13 VM）或物理机部署。
-
----
-
-## 十二、命令执行、超时取消与子进程收敛
-
-- 每次 `execute(id, req)` 生成唯一 `__STARDUST_EXEC_ID` 注入沙盒执行进程环境。
-- 当触发 `timeoutMs` 超时或调用方 `AbortSignal` 取消时：
-  1. 先终止宿主机侧 `podman exec` 进程；
-  2. 立即在容器内部执行受控回收脚本，按 `/proc/[0-9]*/environ` 精确匹配 `__STARDUST_EXEC_ID`，对整个派生进程树发送 `SIGTERM` -> `SIGKILL` 并核实清零（`convergenceAction = "reaped_exec_tree"`）；
-  3. 若容器因进程表耗尽等极端原因无法执行单点回收，立即自动执行 `podman container kill` + `stop` 停止整个容器以强制收敛宿主机负载（`convergenceAction = "container_stopped"`）。
-
----
-
-## 十三、独立 Linux 自检步骤与 Windows 开发环境说明
-
-### 13.1 当前 Windows 开发环境限制
-
-在 Windows 开发机上：
-- 已完整编译并验证 TypeScript `SandboxRuntime` 接口、`PodmanRuntime` 参数构造与安全过滤、Storage 上传暂存区外置与挂载源校验、管理端 `/api/v1/sandbox/runtime` 只读状态接口及异常隔离。
-- `PodmanRuntime.probe()` 在 Windows 上真实返回 `status: "unavailable"`（`UNSUPPORTED_PLATFORM`），不会创建虚假可用状态。
-- 单元测试中的模拟执行器仅用于验证状态机与命令边界，**不等同于真实 Linux 内核与 Rootless Podman 实机验收**。
-
-### 13.2 管理员可执行的 Linux 实机自检命令
-
-在已安装 `podman`、`uidmap` 并启用 cgroup v2 用户委派的 Debian 13 非特权账户下，依次执行：
-
-```bash
-# 1. 编译前后端产物并运行基础单元测试
-npm ci
-npm run check
-npm run build
-npm test
-
-# 2. 构建官方 Debian 13 精简沙盒基础镜像
-bash scripts/sandbox/build-base-image.sh
-
-# 3. 在受委派的用户 systemd scope 中运行完整 A–H 实机自检（使用隔离临时目录，不触碰真实数据）
-systemd-run --user --scope -p Delegate=yes \
-  node --experimental-sqlite scripts/sandbox/verify-linux-runtime.mjs \
-  --confirm-linux-self-check \
-  --report-out /tmp/stardust-s1-verification-report.json
-```
-
----
-
-## 十四、已知风险与后续 S2 / S3 开发计划
-
-### 已知风险
-1. **共享内核边界**：Rootless Podman 仍与宿主机共享 Linux 内核，不等同于硬件虚拟化 VM，不能宣称绝对防御未知内核提权漏洞。
-2. **缺少 ext4 下的单沙盒磁盘硬配额**：在未配置 XFS `pquota` 或独立回环配额卷前，恶意或失控写入仍可能消耗沙盒运行分区的剩余磁盘空间。
-3. **跨 UID 服务通讯待接入**：正式托管部署中 `stardust` 服务账户与独立 `stardust-sandbox` 运行账户之间的最小受限 IPC 服务将在后续阶段随 Sandbox Manager 一并落地。
-
-### 后续演进计划
-- **S2（Sandbox Manager & Scheduler）**：持久化沙盒注册表、可配置最大并行运行槽位（默认 `1`）、持久 FIFO 等待队列、执行租约（避免长时编译/测试被误判空闲）、连续 `180` 秒空闲自动冻结、重启状态对账与冻结内存汇总。
-- **S3（Agent & Starcore Integration）**：星核受控 `SandboxHost`、主 Agent 沙盒 Tool 与审批策略、`/output` 到 `Storage` `outputs/` 的受控流式导出、Lifecycle 定时保留评估与 24 小时删除确认、完整沙盒管理 UI 及可选交互式终端。

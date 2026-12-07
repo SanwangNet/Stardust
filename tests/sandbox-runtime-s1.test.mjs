@@ -42,8 +42,10 @@ function createMockLinuxPodmanHarness(overrides = {}) {
   const calls = [];
   const containers = new Map();
   const volumes = new Map();
+  const images = new Map();
   let nextContainerSeq = 1;
   let reaperShouldFail = false;
+  let reaperExitCodeOverride = null;
   let pauseShouldFailInspect = false;
 
   const files = new Map([
@@ -82,9 +84,16 @@ function createMockLinuxPodmanHarness(overrides = {}) {
       writable: overrides.cgroupWritable ?? true,
     }),
     statfsBytes: async () => ({
+      totalBytes: 100 * 1024 ** 3,
       freeBytes: 80 * 1024 ** 3,
       availableBytes: 75 * 1024 ** 3,
     }),
+    statDeviceId: async (targetPath) => {
+      if (overrides.sharedFilesystem) return 2049;
+      const p = String(targetPath ?? "");
+      if (p.includes("stardust-sandbox") || p.includes("podman")) return 2050;
+      return 2049;
+    },
     computeDirectoryBytesBounded: async () => 4096,
   };
 
@@ -143,7 +152,22 @@ function createMockLinuxPodmanHarness(overrides = {}) {
     }
 
     if (sub[0] === "image" && sub[1] === "exists") {
+      const img = sub[sub.length - 1];
+      if (images.has(img)) return ok();
       return overrides.baseImageMissing ? fail("image not known", 1) : ok();
+    }
+
+    if (sub[0] === "image" && sub[1] === "inspect") {
+      const img = sub[sub.length - 1];
+      const rec = images.get(img);
+      if (!rec) return fail("image not known", 125);
+      return ok(JSON.stringify([rec]));
+    }
+
+    if (sub[0] === "image" && sub[1] === "rm") {
+      const img = sub[sub.length - 1];
+      images.delete(img);
+      return ok(`${img}\n`);
     }
 
     if (sub[0] === "volume" && sub[1] === "inspect") {
@@ -285,6 +309,42 @@ function createMockLinuxPodmanHarness(overrides = {}) {
       return ok(`${name}\n`);
     }
 
+    if (sub[0] === "container" && sub[1] === "commit") {
+      const sepIdx = sub.indexOf("--");
+      const srcName = sub[sepIdx + 1];
+      const targetImage = sub[sepIdx + 2];
+      const src = containers.get(srcName);
+      if (!src) return fail("no such container", 125);
+      const labels = {};
+      for (let i = 2; i < sepIdx; i++) {
+        if (sub[i] === "--change" && sub[i + 1]?.startsWith("LABEL ")) {
+          const rest = sub[++i].slice("LABEL ".length);
+          const eq = rest.indexOf("=");
+          labels[rest.slice(0, eq)] = rest.slice(eq + 1);
+        }
+      }
+      images.set(targetImage, {
+        Id: `sha256:${String(nextContainerSeq++).padStart(64, "a")}`,
+        RepoTags: [targetImage],
+        Labels: labels,
+        Config: { Labels: labels },
+      });
+      return ok(`${targetImage}\n`);
+    }
+
+    if (sub[0] === "container" && sub[1] === "rename") {
+      const sepIdx = sub.indexOf("--");
+      const fromName = sub[sepIdx + 1];
+      const toName = sub[sepIdx + 2];
+      const c = containers.get(fromName);
+      if (!c) return fail("no such container", 125);
+      if (containers.has(toName)) return fail("target name already in use", 125);
+      containers.delete(fromName);
+      c.Name = `/${toName}`;
+      containers.set(toName, c);
+      return ok(`${toName}\n`);
+    }
+
     if (sub[0] === "container" && sub[1] === "ls") {
       const filters = [];
       for (let i = 2; i < sub.length; i++) {
@@ -307,12 +367,19 @@ function createMockLinuxPodmanHarness(overrides = {}) {
 
     if (sub[0] === "container" && sub[1] === "exec") {
       const sepIdx = sub.indexOf("--");
-      const cmd = sub.slice(sepIdx + 1);
+      const rawCmd = sub.slice(sepIdx + 1);
       // Reaper call check
-      if (cmd[0] === "/bin/sh" && cmd[1] === "-c" && cmd[3] === "reap") {
+      if (rawCmd[0] === "/bin/sh" && rawCmd[1] === "-c" && rawCmd[3] === "reap") {
+        if (reaperExitCodeOverride !== null) return fail("unaccounted post-baseline process", reaperExitCodeOverride);
         return reaperShouldFail ? fail("fork failed: resource temporarily unavailable", 1) : ok();
       }
-      if (cmd[2]?.includes("SIMULATE_TIMEOUT")) {
+      // Unwrap S1.1 4-layer exec wrapper: ["/bin/sh", "-c", WRAPPER, "stardust-exec", execId, "--", ...commandArgv]
+      const cmd =
+        rawCmd[0] === "/bin/sh" && rawCmd[1] === "-c" && rawCmd[3] === "stardust-exec" && rawCmd[5] === "--"
+          ? rawCmd.slice(6)
+          : rawCmd;
+      const joinedCmd = cmd.join(" ");
+      if (joinedCmd.includes("SIMULATE_TIMEOUT")) {
         return {
           exitCode: null,
           signalName: "SIGTERM",
@@ -324,7 +391,7 @@ function createMockLinuxPodmanHarness(overrides = {}) {
           cancelled: false,
         };
       }
-      if (cmd[2]?.includes("SIMULATE_CANCEL")) {
+      if (joinedCmd.includes("SIMULATE_CANCEL")) {
         return {
           exitCode: null,
           signalName: "SIGTERM",
@@ -340,10 +407,10 @@ function createMockLinuxPodmanHarness(overrides = {}) {
         options.stdin !== undefined
           ? (typeof options.stdin === "string" ? options.stdin : Buffer.from(options.stdin).toString("utf8"))
           : "";
-      const outBuf = Buffer.from(`EXEC_OK:${cmd.join(" ")}|STDIN:${stdinStr}`, "utf8");
+      const outBuf = Buffer.from(`EXEC_OK:${joinedCmd}|STDIN:${stdinStr}`, "utf8");
       const truncated = outBuf.byteLength > options.maxOutputBytes;
       return {
-        exitCode: cmd[2]?.includes("EXIT_42") ? 42 : 0,
+        exitCode: joinedCmd.includes("EXIT_42") ? 42 : 0,
         signalName: null,
         stdout: truncated ? outBuf.subarray(0, options.maxOutputBytes) : outBuf,
         stderr: Buffer.from("STDERR_NOTE", "utf8"),
@@ -361,9 +428,11 @@ function createMockLinuxPodmanHarness(overrides = {}) {
     calls,
     containers,
     volumes,
+    images,
     hostInspector,
     runner,
     setReaperShouldFail: (val) => { reaperShouldFail = val; },
+    setReaperExitCodeOverride: (val) => { reaperExitCodeOverride = val; },
     setPauseShouldFailInspect: (val) => { pauseShouldFailInspect = val; },
   };
 }

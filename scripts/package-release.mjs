@@ -1,5 +1,5 @@
 import { copyFile, mkdir, readFile, writeFile, realpath } from 'node:fs/promises';
-import { basename, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { digest, packageName, shaPattern, version } from './lifecycle/files.mjs';
 
@@ -13,6 +13,20 @@ const meta=version({format:1,sha,sequence,version:pkg.version,dataFormat:pkg.sta
 await mkdir(output,{recursive:true});
 await mkdir(join(staging,'lifecycle'),{recursive:true});
 for(const name of ['manage.mjs','files.mjs','running-port.mjs','archive.py'])await copyFile(new URL('./lifecycle/'+name,import.meta.url),join(staging,'lifecycle',name));
+const sandboxBundle=[
+  ['./sandbox/install-linux-runtime.sh','scripts/install-linux-runtime.sh'],
+  ['./sandbox/build-base-image.sh','scripts/build-base-image.sh'],
+  ['./sandbox/verify-linux-runtime.mjs','scripts/verify-linux-runtime.mjs'],
+  ['../containers/sandbox-base/Containerfile','containers/sandbox-base/Containerfile'],
+  ['../containers/sandbox-base/stardust-sandbox-hold','containers/sandbox-base/stardust-sandbox-hold'],
+  ['../docs/sandbox-runtime-s1.md','docs/sandbox-runtime-s1.md'],
+];
+for(const [srcUrl,relDst] of sandboxBundle){
+  const dst=join(staging,'apps','server','dist','sandbox',relDst);
+  await mkdir(dirname(dst),{recursive:true});
+  const content=(await readFile(new URL(srcUrl,import.meta.url),'utf8')).replaceAll('\r\n','\n');
+  await writeFile(dst,content,'utf8');
+}
 await writeFile(join(staging,'version.json'),JSON.stringify(meta)+'\n');
 const archive=join(output,packageName);
 execFileSync('tar',['--format=ustar','--exclude=node_modules/.bin','-czf',archive,'-C',staging,'apps','node_modules','lifecycle','package.json','version.json'],{stdio:'inherit'});

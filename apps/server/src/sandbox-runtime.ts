@@ -18,6 +18,7 @@ export type RuntimeProbeMode = "unprobed" | "lightweight" | "verified";
 export type SandboxErrorCode =
   | "SANDBOX_RUNTIME_UNAVAILABLE"
   | "SANDBOX_CAPABILITY_DEGRADED"
+  | "SANDBOX_ADMIN_INTERVENTION_REQUIRED"
   | "SANDBOX_INVALID_ID"
   | "SANDBOX_INVALID_INPUT"
   | "SANDBOX_NOT_FOUND"
@@ -29,6 +30,7 @@ export type SandboxErrorCode =
   | "SANDBOX_MOUNT_INVALID"
   | "SANDBOX_MOUNT_UNSAFE_CONTENT"
   | "SANDBOX_MOUNT_RECONFIG_REQUIRED"
+  | "SANDBOX_PACKAGE_POLICY_BLOCKED"
   | "SANDBOX_EXEC_TIMEOUT"
   | "SANDBOX_EXEC_CANCELLED"
   | "SANDBOX_COMMAND_FAILED";
@@ -47,6 +49,9 @@ export class SandboxRuntimeError extends Error {
 
 export const DEFAULT_SANDBOX_BASE_IMAGE = "localhost/stardust-sandbox-base:debian13-s1";
 export const SANDBOX_CONTRACT_VERSION = "s1.v1";
+export const SANDBOX_WORKER_PROTOCOL_VERSION = "s1.1.v1";
+export const DEFAULT_SANDBOX_WORKER_SOCKET_PATH = "/run/stardust-sandbox/worker.sock";
+export const DEFAULT_SANDBOX_WORKER_TOKEN_PATH = "/etc/stardust-sandbox/ipc.token";
 
 // Default per-sandbox limits aligned with S1 / S2 baseline policy:
 // 1 vCPU, 512 MiB RAM (no swap), 128 PIDs, 64 MiB /dev/shm, network disabled.
@@ -91,11 +96,11 @@ export interface SandboxCreateRequest {
   displayName?: string;
   /** Owning Starcore ID for Storage mount resolution, or undefined for unmounted sandbox. */
   starcoreId?: string;
-  /** Optional explicit verified mounts (used by isolated Linux self-check without touching real Storage). */
+  /** Optional explicit verified mounts (used by Core->Worker bridge and isolated Linux self-check). */
   explicitVerifiedMounts?: readonly VerifiedReadonlyMount[];
   /** Optional resource limit overrides (bounded by host policy). */
   resources?: Partial<SandboxResourceLimits>;
-  /** Network mode; fixed to "none" in S1. */
+  /** Network mode; fixed to "none" in S1 / S1.1. */
   networkMode?: "none";
   /** Allow creation in degraded mode ONLY when explicitly flagged by an admin self-check tool. */
   allowDegradedForAdminVerify?: boolean;
@@ -110,6 +115,8 @@ export interface SandboxDiskUsage {
   runtimeDataRootBytes: number | null;
   filesystemFreeBytes: number | null;
   filesystemAvailableBytes: number | null;
+  runtimeTotalLimitBytes?: number | null;
+  dedicatedVolumeMounted?: boolean;
 }
 
 export interface SandboxMountStatus {
@@ -124,6 +131,8 @@ export interface SandboxMountStatus {
   reason?: string;
 }
 
+export type RootfsPreservationMode = "base_image" | "committed_rootfs_snapshot";
+
 export interface SandboxRuntimeInstance {
   id: string;
   containerName: string;
@@ -133,6 +142,7 @@ export interface SandboxRuntimeInstance {
   displayName: string | null;
   starcoreId: string | null;
   image: string;
+  rootfsPreservationMode?: RootfsPreservationMode;
   state: SandboxState;
   createdAt: string | null;
   startedAt: string | null;
@@ -140,6 +150,8 @@ export interface SandboxRuntimeInstance {
   networkMode: "none" | "unknown";
   resources: SandboxResourceLimits;
   mountStatus: SandboxMountStatus;
+  adminInterventionRequired?: boolean;
+  adminInterventionReason?: string | null;
 }
 
 export interface SandboxRuntimeState extends SandboxRuntimeInstance {
@@ -201,6 +213,10 @@ export interface SandboxExecuteResult {
   cancelled: boolean;
   processConverged: boolean;
   convergenceAction: ExecConvergenceAction;
+  /** True when the entire sandbox container had to be stopped to guarantee process convergence. */
+  stoppedSandboxToConverge?: boolean;
+  /** IDs of any other concurrent execute() calls in the same sandbox interrupted by stopping the container. */
+  interruptedConcurrentExecIds?: string[];
 }
 
 export interface RuntimeDiagnosticItem {
@@ -208,10 +224,105 @@ export interface RuntimeDiagnosticItem {
   message: string;
 }
 
+export type RuntimeExecutionMode = "worker_bridge" | "direct" | "unconfigured";
+
+export interface RuntimeWorkerBridgeStatus {
+  configured: boolean;
+  connected: boolean;
+  socketPath: string | null;
+  protocolVersion: string | null;
+  workerPid: number | null;
+  workerSha: string | null;
+  coreSha: string | null;
+  versionMatched: boolean | null;
+  socketActivation: boolean | null;
+}
+
+export type DiskProtectionLevel = "per_sandbox_hard_quota" | "dedicated_runtime_volume" | "none";
+
+export type VolumeBackingType =
+  | "dedicated_block_device"
+  | "preallocated_loopback"
+  | "sparse_loopback"
+  | "unverified_mount"
+  | "shared_filesystem";
+
+export interface RuntimeDiskProtectionInfo {
+  /** True when Podman graphroot resides on a separate mount point (st_dev) from Core SQLite & Storage. */
+  dedicatedVolumeMounted: boolean;
+  /** Physical backing classification of the volume (explicitly distinguishes sparse vs preallocated loopback!). */
+  volumeBackingType?: VolumeBackingType;
+  /** True ONLY when the dedicated volume is confirmed non-sparse / physically isolated from Core's filesystem. */
+  volumeProtectionVerified?: boolean;
+  /** Total capacity ceiling of the dedicated Sandbox Runtime filesystem (null if sharing Core filesystem or unverified). */
+  runtimeTotalLimitBytes: number | null;
+  /** True ONLY when underlying storage driver + filesystem enforces per-container hard quota (e.g. XFS pquota + overlay.size). */
+  perSandboxHardQuotaAvailable: boolean;
+  /** Observed directory byte usage of graphRoot (statistical observation only, never treated as a hard quota). */
+  directoryUsageBytes: number | null;
+  filesystemFreeBytes: number | null;
+  filesystemAvailableBytes: number | null;
+  effectiveProtectionLevel: DiskProtectionLevel;
+  detail: string;
+}
+
+/**
+ * Explicit separation of the four package installation scopes (Section 6):
+ * 1. sandbox_user_package: unprivileged pip/venv/npm in /home/agent (UID 1000:1000)
+ * 2. sandbox_system_package: controlled container-root APT/dpkg in sandbox writable layer (no ambient sudo)
+ * 3. package_download_network: network egress policy required to download remote packages (disabled by default)
+ * 4. host_system_package: host OS packages (podman/uidmap/acl), restricted strictly to human host administrator
+ */
+export type SandboxPackageScope =
+  | "sandbox_user_package"
+  | "sandbox_system_package"
+  | "package_download_network"
+  | "host_system_package";
+
+export interface SandboxPackageBoundaryRequest {
+  sandboxId?: string;
+  scope: SandboxPackageScope;
+  manager: "pip" | "npm" | "apt" | "dpkg_offline";
+  packages: readonly string[];
+  requiresNetworkDownload?: boolean;
+  offlineDebPaths?: readonly string[];
+}
+
+export interface SandboxPackageBoundaryEvaluation {
+  allowedInCurrentPolicy: boolean;
+  scope: SandboxPackageScope;
+  manager: "pip" | "npm" | "apt" | "dpkg_offline";
+  validatedPackages: string[];
+  executionIdentity: "sandbox_agent_1000" | "worker_controlled_container_root_minimal_caps" | "forbidden_host";
+  requiredContainerCapabilities: string[];
+  ambientSudoGranted: false;
+  networkAvailable: false;
+  persistsAcrossStopAndReconfigure: boolean;
+  blockingReasonCode: string | null;
+  summary: string;
+}
+
+export interface SandboxRevocationConvergenceItem {
+  sandboxId: string;
+  starcoreId: string | null;
+  previousState: SandboxState;
+  action: "already_stopped" | "stopped_isolated" | "failed_admin_required";
+  converged: boolean;
+  error?: string;
+}
+
+export interface SandboxRevocationConvergenceReport {
+  checkedCount: number;
+  isolatedCount: number;
+  failedCount: number;
+  items: SandboxRevocationConvergenceItem[];
+}
+
 export interface RuntimeCapabilities {
   status: RuntimeAvailabilityStatus;
   checkedAt: string | null;
   probeMode: RuntimeProbeMode;
+  executionMode: RuntimeExecutionMode;
   platform: NodeJS.Platform;
   arch: string;
   podmanInstalled: boolean;
@@ -235,6 +346,8 @@ export interface RuntimeCapabilities {
   networkIsolationAvailable: boolean | null;
   diskHardQuotaAvailable: boolean;
   diskHardQuotaDetail: string;
+  diskProtection: RuntimeDiskProtectionInfo;
+  workerBridge: RuntimeWorkerBridgeStatus;
   baseImageName: string;
   baseImagePresent: boolean | null;
   runtimeUser: {
@@ -293,7 +406,7 @@ export interface SandboxRuntime {
   /** Return last cached capabilities (status = "unknown" before first probe). */
   getCachedCapabilities(): RuntimeCapabilities;
 
-  /** Probe actual host, userns, cgroup v2, freezer, storage driver, and Podman state. */
+  /** Probe actual host, userns, cgroup v2, freezer, storage driver, disk isolation, and Worker/Podman state. */
   probe(options?: RuntimeProbeOptions): Promise<RuntimeCapabilities>;
 
   create(request: SandboxCreateRequest): Promise<SandboxRuntimeInstance>;
@@ -310,7 +423,11 @@ export interface SandboxRuntime {
 
   execute(id: string, request: SandboxExecuteRequest): Promise<SandboxExecuteResult>;
 
-  /** Safely recreate container mounts after Storage grant changes while preserving /home/agent and /output volumes. */
+  /**
+   * Safely update Storage read-only bind mounts while preserving /home/agent, /output,
+   * AND the container's rootfs writable layer (/etc configs, installed APT/system packages, /opt, /usr/local, /tmp).
+   * Never deletes the existing container before the replacement container is created and verified.
+   */
   reconfigureMounts(
     id: string,
     options?: {
@@ -320,6 +437,31 @@ export interface SandboxRuntime {
     },
   ): Promise<SandboxRuntimeInstance>;
 
+  /**
+   * Immediately isolate and stop any running or frozen sandboxes whose Storage directory grants
+   * have been revoked, modified, or invalidated. Marks sandboxes as requiring admin intervention if stop fails.
+   */
+  convergeRevokedMounts?(options?: {
+    starcoreId?: string;
+    reason?: string;
+    signal?: AbortSignal;
+  }): Promise<SandboxRevocationConvergenceReport>;
+
+  /**
+   * Evaluate controlled package installation boundaries without granting unrestricted sudo or host access.
+   */
+  evaluatePackageInstallBoundary?(request: SandboxPackageBoundaryRequest): SandboxPackageBoundaryEvaluation;
+
+  /**
+   * Stop all running or frozen Stardust-managed sandbox containers (preserving persistent filesystems)
+   * during Core/Worker shutdown, update, rollback, backup, or restore so zero background containers keep stale mounts.
+   */
+  stopAllActiveSandboxes?(options?: {
+    reason?: string;
+    onlyMismatchedInstallationId?: string;
+    signal?: AbortSignal;
+  }): Promise<{ stoppedCount: number; failedCount: number }>;
+
   list(options?: { signal?: AbortSignal }): Promise<SandboxRuntimeInstance[]>;
 
   destroy(id: string, options?: { signal?: AbortSignal }): Promise<void>;
@@ -327,6 +469,8 @@ export interface SandboxRuntime {
 
 const SANDBOX_ID_RE = /^sbx-[a-z0-9](?:[a-z0-9-]{4,44}[a-z0-9])$/;
 const POSIX_ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+const DEBIAN_PKG_NAME_RE = /^[a-z0-9][a-z0-9+.-]{0,127}$/;
+const USER_PKG_SPEC_RE = /^[A-Za-z0-9@_./=<>!~+-]{1,160}$/;
 const FORBIDDEN_SANDBOX_ENV_KEYS = new Set([
   "LD_PRELOAD",
   "LD_LIBRARY_PATH",
@@ -335,6 +479,15 @@ const FORBIDDEN_SANDBOX_ENV_KEYS = new Set([
   "PROMPT_COMMAND",
   "__STARDUST_EXEC_ID",
 ]);
+
+export const MINIMAL_CONTAINER_APT_CAPABILITIES = [
+  "CAP_CHOWN",
+  "CAP_DAC_OVERRIDE",
+  "CAP_FOWNER",
+  "CAP_FSETID",
+  "CAP_SETUID",
+  "CAP_SETGID",
+] as const;
 
 export function validateSandboxId(raw: unknown): string {
   if (typeof raw !== "string" || !SANDBOX_ID_RE.test(raw) || raw.includes("--")) {
@@ -383,6 +536,140 @@ export function validateSandboxEnvMap(raw: Readonly<Record<string, string>> | un
   return clean;
 }
 
+export function validatePackageNamesForManager(
+  manager: "pip" | "npm" | "apt" | "dpkg_offline",
+  packages: readonly unknown[],
+): string[] {
+  if (!Array.isArray(packages) || packages.length === 0 || packages.length > 64) {
+    throw new SandboxRuntimeError("SANDBOX_INVALID_INPUT", 400, "软件包列表必须包含 1 至 64 个有效包标识。");
+  }
+  const out: string[] = [];
+  for (const raw of packages) {
+    if (typeof raw !== "string" || !raw || raw.startsWith("-")) {
+      throw new SandboxRuntimeError("SANDBOX_INVALID_INPUT", 400, "软件包名称格式非法或包含选项注入前缀。");
+    }
+    if (manager === "apt" || manager === "dpkg_offline") {
+      if (!DEBIAN_PKG_NAME_RE.test(raw)) {
+        throw new SandboxRuntimeError("SANDBOX_INVALID_INPUT", 400, `非法的 Debian 系统软件包名：${raw}`);
+      }
+    } else if (!USER_PKG_SPEC_RE.test(raw) || raw.includes("..")) {
+      throw new SandboxRuntimeError("SANDBOX_INVALID_INPUT", 400, `非法的用户级语言依赖包标识：${raw}`);
+    }
+    out.push(raw);
+  }
+  return out;
+}
+
+export function evaluateSandboxPackageBoundary(
+  request: SandboxPackageBoundaryRequest,
+): SandboxPackageBoundaryEvaluation {
+  if (request.sandboxId !== undefined) {
+    validateSandboxId(request.sandboxId);
+  }
+
+  if (request.scope === "host_system_package") {
+    return {
+      allowedInCurrentPolicy: false,
+      scope: "host_system_package",
+      manager: request.manager,
+      validatedPackages: [],
+      executionIdentity: "forbidden_host",
+      requiredContainerCapabilities: [],
+      ambientSudoGranted: false,
+      networkAvailable: false,
+      persistsAcrossStopAndReconfigure: false,
+      blockingReasonCode: "HOST_PACKAGE_INSTALL_FORBIDDEN",
+      summary: "严禁通过 Core、Worker 或沙盒接口安装宿主机系统软件；宿主机依赖仅限管理员主动执行受审脚本。",
+    };
+  }
+
+  const validatedPackages = validatePackageNamesForManager(request.manager, request.packages);
+  const needsNet = request.requiresNetworkDownload !== false && request.manager !== "dpkg_offline";
+
+  if (request.scope === "package_download_network") {
+    return {
+      allowedInCurrentPolicy: false,
+      scope: "package_download_network",
+      manager: request.manager,
+      validatedPackages,
+      executionIdentity: "sandbox_agent_1000",
+      requiredContainerCapabilities: [],
+      ambientSudoGranted: false,
+      networkAvailable: false,
+      persistsAcrossStopAndReconfigure: true,
+      blockingReasonCode: "SANDBOX_NETWORK_DISABLED_BY_DEFAULT",
+      summary:
+        "S1 / S1.1 默认固定 --network=none，不开放直接联网下载软件包；未来需经独立的软件包下载网络授权或离线缓存源提供。",
+    };
+  }
+
+  if (request.scope === "sandbox_user_package") {
+    if (request.manager !== "pip" && request.manager !== "npm") {
+      throw new SandboxRuntimeError("SANDBOX_INVALID_INPUT", 400, "沙盒用户级依赖仅支持 pip / venv 或 npm。");
+    }
+    if (needsNet) {
+      return {
+        allowedInCurrentPolicy: false,
+        scope: "sandbox_user_package",
+        manager: request.manager,
+        validatedPackages,
+        executionIdentity: "sandbox_agent_1000",
+        requiredContainerCapabilities: [],
+        ambientSudoGranted: false,
+        networkAvailable: false,
+        persistsAcrossStopAndReconfigure: true,
+        blockingReasonCode: "SANDBOX_NETWORK_DISABLED_BY_DEFAULT",
+        summary:
+          "用户级依赖（pip/venv/npm）以非特权 agent(1000:1000) 写入 /home/agent，无需 sudo 或容器特权；但当前默认关闭外部网络，仅支持从只读挂载的离线 wheel/tarball 安装。",
+      };
+    }
+    return {
+      allowedInCurrentPolicy: true,
+      scope: "sandbox_user_package",
+      manager: request.manager,
+      validatedPackages,
+      executionIdentity: "sandbox_agent_1000",
+      requiredContainerCapabilities: [],
+      ambientSudoGranted: false,
+      networkAvailable: false,
+      persistsAcrossStopAndReconfigure: true,
+      blockingReasonCode: null,
+      summary:
+        "允许以非特权 agent(1000:1000) 从已授权的 /mnt/* 离线包目录安装用户级 Python/Node 依赖，持久保存于 /home/agent。",
+    };
+  }
+
+  // scope === "sandbox_system_package"
+  if (request.manager !== "apt" && request.manager !== "dpkg_offline") {
+    throw new SandboxRuntimeError("SANDBOX_INVALID_INPUT", 400, "沙盒系统级软件安装仅支持 apt 或 dpkg_offline。");
+  }
+  if (request.offlineDebPaths !== undefined) {
+    for (const p of request.offlineDebPaths) {
+      validateSandboxPosixCwd(p);
+      if (!p.endsWith(".deb")) {
+        throw new SandboxRuntimeError("SANDBOX_INVALID_INPUT", 400, `离线安装包路径必须以 .deb 结尾：${p}`);
+      }
+    }
+  }
+
+  return {
+    allowedInCurrentPolicy: false,
+    scope: "sandbox_system_package",
+    manager: request.manager,
+    validatedPackages,
+    executionIdentity: "worker_controlled_container_root_minimal_caps",
+    requiredContainerCapabilities: [...MINIMAL_CONTAINER_APT_CAPABILITIES],
+    ambientSudoGranted: false,
+    networkAvailable: false,
+    persistsAcrossStopAndReconfigure: true,
+    blockingReasonCode: needsNet
+      ? "APT_REQUIRES_APPROVAL_AND_PACKAGE_NETWORK_GATE"
+      : "SYSTEM_PACKAGE_APPROVAL_FLOW_RESERVED_S2_S3",
+    summary:
+      "沙盒系统级软件严禁通过无限制 sudo 执行；未来经审批后仅由 Runtime Worker 以受控容器内 UID 0（映射至宿主机非特权 subuid）配合最小用户命名空间文件能力集（CAP_CHOWN/DAC_OVERRIDE/FOWNER/FSETID/SETUID/SETGID）单次安装，且修改随容器可写层在挂载重配后完整保留。",
+  };
+}
+
 export function normalizeSandboxResourceLimits(partial?: Partial<SandboxResourceLimits>): SandboxResourceLimits {
   const cpus = partial?.cpus ?? DEFAULT_SANDBOX_CPUS;
   if (typeof cpus !== "number" || !Number.isFinite(cpus) || cpus < 0.1 || cpus > 16) {
@@ -428,11 +715,15 @@ export function normalizeSandboxResourceLimits(partial?: Partial<SandboxResource
   };
 }
 
-export function createInitialUnknownCapabilities(baseImageName = DEFAULT_SANDBOX_BASE_IMAGE): RuntimeCapabilities {
+export function createInitialUnknownCapabilities(
+  baseImageName = DEFAULT_SANDBOX_BASE_IMAGE,
+  executionMode: RuntimeExecutionMode = "direct",
+): RuntimeCapabilities {
   return {
     status: "unknown",
     checkedAt: null,
     probeMode: "unprobed",
+    executionMode,
     platform: process.platform,
     arch: process.arch,
     podmanInstalled: false,
@@ -456,6 +747,29 @@ export function createInitialUnknownCapabilities(baseImageName = DEFAULT_SANDBOX
     networkIsolationAvailable: null,
     diskHardQuotaAvailable: false,
     diskHardQuotaDetail: "尚未检测存储驱动与底层文件系统配额支持情况。",
+    diskProtection: {
+      dedicatedVolumeMounted: false,
+      volumeBackingType: "shared_filesystem",
+      volumeProtectionVerified: false,
+      runtimeTotalLimitBytes: null,
+      perSandboxHardQuotaAvailable: false,
+      directoryUsageBytes: null,
+      filesystemFreeBytes: null,
+      filesystemAvailableBytes: null,
+      effectiveProtectionLevel: "none",
+      detail: "尚未检测独立沙盒数据卷与底层磁盘配额状态。",
+    },
+    workerBridge: {
+      configured: executionMode === "worker_bridge",
+      connected: false,
+      socketPath: null,
+      protocolVersion: null,
+      workerPid: null,
+      workerSha: null,
+      coreSha: null,
+      versionMatched: null,
+      socketActivation: null,
+    },
     baseImageName,
     baseImagePresent: null,
     runtimeUser: {
@@ -474,7 +788,7 @@ export function createInitialUnknownCapabilities(baseImageName = DEFAULT_SANDBOX
       coreServiceDetected: false,
       capabilityBoundingSetRestricted: false,
       cgroupDelegated: false,
-      summary: "尚未执行能力探测；点击「检测运行时能力」以执行无副作用的宿主机环境检查。",
+      summary: "尚未执行能力探测；点击「检测运行时能力」以执行无副作用的宿主机与 Worker 桥接检查。",
     },
     warnings: [],
     failureReasons: [],
