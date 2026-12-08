@@ -1,3 +1,4 @@
+// @ts-check
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
@@ -6,7 +7,10 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-const root=await realpath(process.argv[2]);
+const rootArg=process.argv[2];
+assert.ok(rootArg,'USAGE: node scripts/smoke-release.mjs UNPACKED_ROOT');
+const root=await realpath(rootArg);
+/** @type {{ format: number; sha: string; sequence: number; version: string }} */
 const expected=JSON.parse(await readFile(join(root,'version.json'),'utf8'));
 assert.deepEqual((await readdir(root)).sort(),['apps','lifecycle','node_modules','package.json','version.json']);
 assert.deepEqual((await readdir(join(root,'lifecycle'))).sort(),['archive.py','files.mjs','manage.mjs','running-port.mjs']);
@@ -24,31 +28,35 @@ for(const required of [
 for(const name of ['node_modules/typescript','node_modules/vite','apps/server/src','apps/web/src','.env','data','shared'])await assert.rejects(access(join(root,name)),{code:'ENOENT'});
 const storage=await mkdtemp(join(tmpdir(),'stardust-release-smoke-'));
 const probe=createServer();probe.listen(0,'127.0.0.1');await once(probe,'listening');
-const port=probe.address().port;await new Promise(resolve=>probe.close(resolve));
+const probeAddr=probe.address();assert.ok(probeAddr&&typeof probeAddr==='object');
+const port=probeAddr.port;await new Promise(resolve=>probe.close(()=>resolve(undefined)));
 const child=spawn(process.execPath,['--experimental-sqlite',join(root,'apps/server/dist/main.js')],{
-  cwd:storage,env:{PATH:process.env.PATH,SystemRoot:process.env.SystemRoot,STARDUST_HOST:'127.0.0.1',STARDUST_PORT:String(port),STARDUST_STORAGE_ROOT:storage},stdio:['ignore','pipe','pipe'],
+  cwd:storage,env:{PATH:process.env.PATH,...(process.env.SystemRoot?{SystemRoot:process.env.SystemRoot}:{}),STARDUST_HOST:'127.0.0.1',STARDUST_PORT:String(port),STARDUST_STORAGE_ROOT:storage},stdio:['ignore','pipe','pipe'],
 });
 let errorLog='';
 child.stderr.on('data',chunk=>{errorLog=(errorLog+chunk).slice(-3000);});
 child.stdout.resume();
 try{
   const base=`http://127.0.0.1:${port}`;
+  /** @type {{ status?: string; runningSha?: string } | undefined} */
   let health;
   for(let i=0;i<100&&child.exitCode===null;i++){
-    try{health=await (await fetch(base+'/api/health',{signal:AbortSignal.timeout(700)})).json();break;}catch{await new Promise(resolve=>setTimeout(resolve,100));}
+    try{health=/** @type {{ status?: string; runningSha?: string }} */(await (await fetch(base+'/api/health',{signal:AbortSignal.timeout(700)})).json());break;}catch{await new Promise(resolve=>setTimeout(resolve,100));}
   }
   assert.equal(health?.runningSha,expected.sha,errorLog);
-  assert.equal(health.status,'ok');
+  assert.equal(health?.status,'ok');
   assert.match(await (await fetch(base)).text(),/Stardust/);
   assert.equal((await fetch(base+'/management-ui.js')).status,200);
   assert.equal((await fetch(base+'/sandbox-ui.js')).status,200);
   const setup=await fetch(base+'/api/v1/setup/complete',{method:'POST',headers:{Origin:base,'Content-Type':'application/json'},body:'{}'});
   assert.equal(setup.status,200,await setup.text());
-  assert.equal((await (await fetch(base+'/api/v1/setup/state')).json()).initialized,true);
-  const {token}=await (await fetch(base+'/api/v1/control-session')).json();
+  const setupState=/** @type {{ initialized?: boolean }} */(await (await fetch(base+'/api/v1/setup/state')).json());
+  assert.equal(setupState.initialized,true);
+  const {token}=/** @type {{ token: string }} */(await (await fetch(base+'/api/v1/control-session')).json());
   const sbxOverview=await fetch(base+'/api/v1/sandbox/overview',{headers:{'X-Stardust-Control-Token':token}});
   assert.equal(sbxOverview.status,200);
-  assert.equal((await sbxOverview.json()).agentExposureEnabled,false);
+  const overviewBody=/** @type {import('../apps/server/src/sandbox-api.js').SandboxOverviewResponse} */(await sbxOverview.json());
+  assert.equal(overviewBody.agentExposureEnabled,false);
   assert.ok((await readdir(storage)).includes('config.toml'));
   if(process.platform==='linux'&&process.getuid?.()!==0){
     const unixBase=(await access('/tmp').then(()=>'/tmp',()=>tmpdir()));
@@ -60,6 +68,7 @@ try{
       const workerViaCurrent=join(deploySim,'current','apps','server','dist','sandbox-worker.js');
       const clientViaCurrent=join(deploySim,'current','apps','server','dist','sandbox-worker-client.js');
 
+      /** @type {NodeJS.ProcessEnv} */
       const workerEnv={PATH:process.env.PATH,HOME:process.env.HOME,USER:process.env.USER,LOGNAME:process.env.LOGNAME,TMPDIR:process.env.TMPDIR};
       const missingTok=spawnSync(process.execPath,['--experimental-sqlite',workerViaCurrent,'--token-file',join(deploySim,'missing.tok')],{env:workerEnv,encoding:'utf8',timeout:15000});
       assert.equal(missingTok.status,1,'Packaged sandbox-worker.js via current symlink must fail non-zero on missing token');
@@ -87,6 +96,7 @@ try{
       ],{env:workerEnv,stdio:['ignore','pipe','pipe']});
       let workerOut='';
       let workerErr='';
+      /** @type {() => void} */
       let notifyReady=()=>{};
       workerProc.stdout.setEncoding('utf8');
       workerProc.stderr.setEncoding('utf8');
@@ -97,19 +107,27 @@ try{
         await new Promise((resolveReady,rejectReady)=>{
           const timer=setTimeout(()=>rejectReady(new Error(`Packaged worker startup timed out: ${workerErr}`)),10000);
           notifyReady=()=>{
-            if(workerOut.includes('[Stardust Sandbox Worker] 已启动')){clearTimeout(timer);resolveReady();return;}
+            if(workerOut.includes('[Stardust Sandbox Worker] 已启动')){clearTimeout(timer);resolveReady(undefined);return;}
             if(workerProc.exitCode!==null||workerProc.signalCode!==null){clearTimeout(timer);rejectReady(new Error(`Packaged worker exited prematurely (${workerProc.exitCode}): ${workerErr}`));}
           };
           notifyReady();
         });
         await access(sockPath);
         assert.equal(workerProc.exitCode,null,`Packaged sandbox-worker.js via current symlink must stay alive: ${workerErr}`);
+        /** @type {typeof import('../apps/server/src/sandbox-worker-client.js')} */
         const {WorkerSandboxRuntimeClient}=await import(pathToFileURL(clientViaCurrent).href);
         const wClient=new WorkerSandboxRuntimeClient({durableRuntimeRoot:storage,socketPath:sockPath,tokenFilePath:tokPath,coreSha:expected.sha});
         const wCaps=await wClient.probe({mode:'lightweight'});
         assert.equal(wCaps.workerBridge.connected,true);
         assert.equal(wCaps.workerBridge.workerPid,workerProc.pid);
         assert.equal(wCaps.workerBridge.workerSha,expected.sha);
+        const wPkgEval=wClient.evaluatePackageInstallBoundary({
+          scope:'sandbox_user_package',
+          manager:'pip',
+          packages:['numpy==2.1.0'],
+          requiresNetworkDownload:false,
+        });
+        assert.equal(wPkgEval.allowedInCurrentPolicy,true);
         assert.equal(Array.isArray(await wClient.list()),true);
         assert.equal(workerProc.exitCode,null,'Packaged sandbox-worker.js must remain alive after RPC roundtrips');
       }finally{

@@ -1,5 +1,7 @@
+// @ts-check
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import {
   chmodSync,
   cpSync,
@@ -18,13 +20,36 @@ import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 
+/**
+ * @typedef {typeof import("../apps/server/src/sandbox-worker.js")} SandboxWorkerModule
+ * @typedef {typeof import("../apps/server/src/sandbox-worker-client.js")} SandboxWorkerClientModule
+ * @typedef {import("../apps/server/src/podman-runtime.js").HostProbeInspector} HostProbeInspector
+ * @typedef {import("../apps/server/src/podman-runtime.js").PodmanCommandRunner} PodmanCommandRunner
+ * @typedef {import("../apps/server/src/sandbox-runtime.js").SandboxErrorCode} SandboxErrorCode
+ */
+
+/**
+ * @typedef {{
+ *   calls: string[][];
+ *   containers: Record<string, { running: boolean; paused: boolean; everStarted: boolean; labels: Record<string, string> }>;
+ *   volumes: Record<string, Record<string, string>>;
+ * }} FakePodmanState
+ */
+
 const TEST_RELEASE_SHA = "c0ffee1234567890abcdef1234567890abcdef12";
 
+/**
+ * @param {string} [prefix]
+ * @returns {string}
+ */
 function makeTempDir(prefix = "stardust-wcli-") {
   const base = process.platform === "linux" && existsSync("/tmp") ? "/tmp" : tmpdir();
   return realpathSync(mkdtempSync(join(base, prefix)));
 }
 
+/**
+ * @param {string} dir
+ */
 function safeRm(dir) {
   const allowedRoots = [realpathSync(tmpdir())];
   if (process.platform === "linux" && existsSync("/tmp")) {
@@ -39,11 +64,44 @@ function safeRm(dir) {
 }
 
 /**
+ * @param {string} modulePath
+ * @returns {Promise<SandboxWorkerModule>}
+ */
+async function importStagedWorkerModule(modulePath) {
+  return /** @type {SandboxWorkerModule} */ (await import(pathToFileURL(modulePath).href));
+}
+
+/**
+ * @param {string} modulePath
+ * @returns {Promise<SandboxWorkerClientModule>}
+ */
+async function importStagedWorkerClientModule(modulePath) {
+  return /** @type {SandboxWorkerClientModule} */ (await import(pathToFileURL(modulePath).href));
+}
+
+/**
+ * @param {unknown} err
+ * @param {SandboxErrorCode} expectedCode
+ * @param {number} [expectedStatus]
+ * @returns {boolean}
+ */
+function isSandboxErrorWithCode(err, expectedCode, expectedStatus) {
+  if (!err || typeof err !== "object") return false;
+  const candidate = /** @type {{ name?: unknown; code?: unknown; status?: unknown }} */ (err);
+  if (candidate.code !== expectedCode) return false;
+  if (expectedStatus !== undefined && candidate.status !== expectedStatus) return false;
+  return true;
+}
+
+/**
  * Constructs a real production-shaped release tree:
  *   <base>/releases/<sha>/apps/server/dist/...
  *   <base>/releases/<sha>/lifecycle/...
  *   <base>/releases/<sha>/version.json
  *   <base>/current -> releases/<sha> (relative directory symlink)
+ *
+ * @param {string} baseDir
+ * @param {string} [sha]
  */
 function stageReleaseLayoutWithCurrentSymlink(baseDir, sha = TEST_RELEASE_SHA) {
   const repoRoot = process.cwd();
@@ -109,6 +167,10 @@ function stageReleaseLayoutWithCurrentSymlink(baseDir, sha = TEST_RELEASE_SHA) {
   };
 }
 
+/**
+ * @param {string} workDir
+ * @param {string} runtimeRoot
+ */
 function createFakePodmanExecutable(workDir, runtimeRoot) {
   const binDir = join(workDir, "fake-bin");
   mkdirSync(binDir, { recursive: true, mode: 0o755 });
@@ -144,7 +206,7 @@ const ctl = JSON.parse(readFileSync(controlFile, "utf8"));
 state.calls.push(argv);
 
 let i = 0;
-while (i < argv.length && argv[i].startsWith("--")) {
+while (i < argv.length && argv[i].startsWith("--") && argv[i] !== "--version") {
   if (argv[i] === "--root" || argv[i] === "--runroot" || argv[i] === "--cgroup-manager") i += 2;
   else i += 1;
 }
@@ -217,6 +279,14 @@ if (sub[0] === "volume" && sub[1] === "create") {
     }
   }
   state.volumes[vName] = labels;
+  save();
+  console.log(vName);
+  process.exit(0);
+}
+
+if (sub[0] === "volume" && sub[1] === "rm") {
+  const vName = sub[sub.length - 1];
+  delete state.volumes[vName];
   save();
   console.log(vName);
   process.exit(0);
@@ -322,10 +392,40 @@ if (sub[0] === "container" && sub[1] === "inspect") {
 
 if (sub[0] === "container" && sub[1] === "start") {
   const cName = sub[sub.length - 1];
-  if (state.containers[cName]) {
-    state.containers[cName].running = true;
-    state.containers[cName].everStarted = true;
+  if (!state.containers[cName]) {
+    save();
+    console.error("Error: no such container " + cName);
+    process.exit(125);
   }
+  state.containers[cName].running = true;
+  state.containers[cName].paused = false;
+  state.containers[cName].everStarted = true;
+  save();
+  console.log(cName);
+  process.exit(0);
+}
+
+if (sub[0] === "container" && sub[1] === "pause") {
+  const cName = sub[sub.length - 1];
+  if (!state.containers[cName] || !state.containers[cName].running) {
+    save();
+    console.error("Error: container " + cName + " is not running");
+    process.exit(125);
+  }
+  state.containers[cName].paused = true;
+  save();
+  console.log(cName);
+  process.exit(0);
+}
+
+if (sub[0] === "container" && sub[1] === "unpause") {
+  const cName = sub[sub.length - 1];
+  if (!state.containers[cName]) {
+    save();
+    console.error("Error: no such container " + cName);
+    process.exit(125);
+  }
+  state.containers[cName].paused = false;
   save();
   console.log(cName);
   process.exit(0);
@@ -347,15 +447,22 @@ if (sub[0] === "container" && (sub[1] === "stop" || sub[1] === "kill")) {
   process.exit(0);
 }
 
-if (sub[0] === "container" && sub[1] === "unpause") {
+if (sub[0] === "container" && sub[1] === "rm") {
   const cName = sub[sub.length - 1];
-  if (state.containers[cName]) state.containers[cName].paused = false;
+  if (!state.containers[cName] && !sub.includes("-f")) {
+    save();
+    console.error("Error: no such container " + cName);
+    process.exit(125);
+  }
+  delete state.containers[cName];
   save();
+  console.log(cName);
   process.exit(0);
 }
 
 save();
-process.exit(0);
+console.error("Unhandled fake-podman subcommand: " + JSON.stringify(sub));
+process.exit(99);
 `,
     { mode: 0o640 },
   );
@@ -365,13 +472,119 @@ process.exit(0);
     { mode: 0o750 },
   );
   chmodSync(scriptPath, 0o750);
-  return { scriptPath, statePath, controlPath };
+  return { scriptPath, implPath, statePath, controlPath };
 }
 
+/**
+ * @param {string} workDir
+ */
+function makeCrossPlatformTestIpcEndpoint(workDir) {
+  if (process.platform === "win32") {
+    return {
+      socketPath: `\\\\.\\pipe\\stardust-wcli-${process.pid}-${randomUUID()}`,
+      allowWindowsNamedPipeForTest: true,
+    };
+  }
+  const ipcDir = join(workDir, "xplat-ipc");
+  mkdirSync(ipcDir, { recursive: true, mode: 0o750 });
+  return {
+    socketPath: join(ipcDir, "worker.sock"),
+    allowWindowsNamedPipeForTest: false,
+  };
+}
+
+/**
+ * @param {string} fakePodmanImplPath
+ * @param {string} runtimeRoot
+ * @returns {HostProbeInspector}
+ */
+function createSimulatedLinuxHostInspector(fakePodmanImplPath, runtimeRoot) {
+  return {
+    platform: "linux",
+    arch: "x64",
+    getUid: () => 1001,
+    getGid: () => 1001,
+    getUsername: () => "stardust-sandbox",
+    getHomeDir: () => join(runtimeRoot, "home"),
+    getXdgRuntimeDir: () => "/run/user/1001",
+    resolveBinary: async (candidates) => {
+      if (candidates.includes(fakePodmanImplPath)) return fakePodmanImplPath;
+      if (candidates.some((c) => c.endsWith("/newuidmap"))) return "/usr/bin/newuidmap";
+      if (candidates.some((c) => c.endsWith("/newgidmap"))) return "/usr/bin/newgidmap";
+      return null;
+    },
+    readTextIfExists: async (filePath) => {
+      const norm = filePath.replaceAll("\\", "/");
+      if (norm === "/proc/self/status") return "Name:\tnode\nCapBnd:\t000001ffffffffff\n";
+      if (norm === "/etc/subuid" || norm === "/etc/subgid") return "stardust-sandbox:100000:65536\n";
+      if (norm === "/sys/fs/cgroup/cgroup.controllers" || norm.endsWith("/cgroup.controllers")) {
+        return "cpu memory pids io\n";
+      }
+      if (norm === "/proc/self/cgroup") {
+        return "0::/user.slice/user-1001.slice/stardust-sandbox-worker.service\n";
+      }
+      if (norm.endsWith("/cgroup.freeze")) return "0\n";
+      if (norm === "/proc/sys/kernel/random/boot_id") {
+        return "11111111-2222-4333-8444-555555555555\n";
+      }
+      return null;
+    },
+    pathReadableWritable: async () => ({ exists: true, writable: true }),
+    statfsBytes: async () => ({
+      totalBytes: 20 * 1024 ** 3,
+      freeBytes: 15 * 1024 ** 3,
+      availableBytes: 15 * 1024 ** 3,
+    }),
+    statDeviceId: async (targetPath) => (resolve(targetPath).startsWith(resolve(runtimeRoot)) ? 202 : 101),
+    inspectVolumeBacking: async () => ({ backingType: "dedicated_block_device", verified: true }),
+    computeDirectoryBytesBounded: async () => 4096,
+  };
+}
+
+/**
+ * Spawns `fake-podman-impl.mjs` via `process.execPath` so the exact Mock Podman CLI parser,
+ * label filters, container states, JSON payloads, and exit codes execute identically on Windows and Linux.
+ *
+ * @returns {PodmanCommandRunner}
+ */
+function createRealProcessFakePodmanRunner() {
+  return async (executable, argv, options) => {
+    const res = spawnSync(process.execPath, [executable, ...argv], {
+      env: { ...options.env },
+      input: options.stdin,
+      timeout: options.timeoutMs,
+      maxBuffer: Math.max(options.maxOutputBytes * 4, 1024 * 1024),
+    });
+    const stdoutBuf = Buffer.isBuffer(res.stdout) ? res.stdout : Buffer.from(res.stdout ?? "");
+    const stderrBuf = Buffer.isBuffer(res.stderr) ? res.stderr : Buffer.from(res.stderr ?? "");
+    options.onStdoutChunk?.(stdoutBuf);
+    options.onStderrChunk?.(stderrBuf);
+    return {
+      exitCode: res.status,
+      signalName: res.signal,
+      stdout: stdoutBuf,
+      stderr: stderrBuf,
+      stdoutTruncated: false,
+      stderrTruncated: false,
+      timedOut: res.error?.name === "ETIMEDOUT",
+      cancelled: Boolean(options.signal?.aborted),
+      ...(res.error && "code" in res.error && typeof res.error.code === "string"
+        ? { spawnErrorCode: res.error.code }
+        : {}),
+    };
+  };
+}
+
+/**
+ * @param {string} command
+ * @param {readonly string[]} args
+ * @param {import("node:child_process").SpawnOptions} options
+ */
 function spawnTrackedProcess(command, args, options) {
   const child = spawn(command, args, options);
   let stdout = "";
   let stderr = "";
+  /** @type {Set<() => void>} */
   const dataWaiters = new Set();
 
   const notifyWaiters = () => {
@@ -395,6 +608,7 @@ function spawnTrackedProcess(command, args, options) {
     });
   }
 
+  /** @type {{ code: number | null; signal: NodeJS.Signals | null } | null} */
   let settledExit = null;
   const exitPromise = new Promise((resolveExit, rejectExit) => {
     child.once("error", rejectExit);
@@ -405,6 +619,11 @@ function spawnTrackedProcess(command, args, options) {
     });
   });
 
+  /**
+   * @param {string | RegExp} needle
+   * @param {number} [timeoutMs]
+   * @returns {Promise<string>}
+   */
   function waitForStdout(needle, timeoutMs = 10_000) {
     const matches = () => (typeof needle === "string" ? stdout.includes(needle) : needle.test(stdout));
     if (matches()) return Promise.resolve(stdout);
@@ -441,6 +660,10 @@ function spawnTrackedProcess(command, args, options) {
     });
   }
 
+  /**
+   * @param {number} [timeoutMs]
+   * @returns {Promise<{ code: number | null; signal: NodeJS.Signals | null }>}
+   */
   function waitForExit(timeoutMs = 10_000) {
     if (settledExit !== null) return Promise.resolve(settledExit);
     return new Promise((resolveWait, rejectWait) => {
@@ -454,7 +677,7 @@ function spawnTrackedProcess(command, args, options) {
       exitPromise.then(
         (res) => {
           clearTimeout(timer);
-          resolveWait(res);
+          resolveWait(/** @type {{ code: number | null; signal: NodeJS.Signals | null }} */ (res));
         },
         (err) => {
           clearTimeout(timer);
@@ -499,16 +722,20 @@ test("1. Symlinked release CLI entrypoint recognition (current -> releases/<sha>
   }
 
   // 1.2 Direct unit verification of `isExecutedAsMainModule` (both Node 24+ `import.meta.main` and `realpathSync` fallback)
-  const workerMod = await import(pathToFileURL(staged.workerViaCurrent).href);
+  const workerMod = await importStagedWorkerModule(staged.workerViaCurrent);
   const realUrl = pathToFileURL(staged.workerViaReal).href;
-  assert.equal(workerMod.isExecutedAsMainModule({ url: realUrl, main: true }, staged.workerViaCurrent, []), true);
-  assert.equal(workerMod.isExecutedAsMainModule({ url: realUrl, main: false }, staged.workerViaCurrent, []), false);
+  const makeMeta = (/** @type {boolean | undefined} */ mainVal) =>
+    /** @type {ImportMeta & { main?: unknown }} */ (
+      mainVal === undefined ? { url: realUrl } : { url: realUrl, main: mainVal }
+    );
+  assert.equal(workerMod.isExecutedAsMainModule(makeMeta(true), staged.workerViaCurrent, []), true);
+  assert.equal(workerMod.isExecutedAsMainModule(makeMeta(false), staged.workerViaCurrent, []), false);
   // Fallback path when `meta.main` is undefined: resolves symlink on both sides
-  assert.equal(workerMod.isExecutedAsMainModule({ url: realUrl }, staged.workerViaCurrent, []), true);
-  assert.equal(workerMod.isExecutedAsMainModule({ url: realUrl }, staged.workerViaReal, []), true);
-  assert.equal(workerMod.isExecutedAsMainModule({ url: realUrl }, staged.manageViaCurrent, []), false);
-  assert.equal(workerMod.isExecutedAsMainModule({ url: realUrl }, staged.workerViaCurrent, ["-e"]), false);
-  assert.equal(workerMod.isExecutedAsMainModule({ url: realUrl }, undefined, []), false);
+  assert.equal(workerMod.isExecutedAsMainModule(makeMeta(undefined), staged.workerViaCurrent, []), true);
+  assert.equal(workerMod.isExecutedAsMainModule(makeMeta(undefined), staged.workerViaReal, []), true);
+  assert.equal(workerMod.isExecutedAsMainModule(makeMeta(undefined), staged.manageViaCurrent, []), false);
+  assert.equal(workerMod.isExecutedAsMainModule(makeMeta(undefined), staged.workerViaCurrent, ["-e"]), false);
+  assert.equal(workerMod.isExecutedAsMainModule(makeMeta(undefined), undefined, []), false);
 
   // 1.3 Executing sandbox-worker.js via `current -> releases/<sha>` symlink MUST enter CLI and fail non-zero on invalid arg
   for (const targetBin of [staged.workerViaCurrent, staged.workerViaReal]) {
@@ -639,7 +866,238 @@ test("1. Symlinked release CLI entrypoint recognition (current -> releases/<sha>
   }
 });
 
-test("2. Real Linux non-root Worker CLI subprocess via current -> releases/<sha> symlink: missing token error, live Unix Socket RPC, Socket Activation FD 3, and --stop-active-containers convergence", async (t) => {
+test("2. Cross-platform Worker RPC, Runtime API, package boundary, and fake-podman lifecycle contract via current -> releases/<sha> symlink", async (t) => {
+  const baseDir = makeTempDir("stardust-xplat-rpc-");
+  t.after(() => safeRm(baseDir));
+
+  const staged = stageReleaseLayoutWithCurrentSymlink(baseDir, TEST_RELEASE_SHA);
+  const coreShared = join(baseDir, "shared");
+  const storageRoot = join(coreShared, "storage");
+  const runtimeRoot = join(baseDir, "runtime-root");
+  const runRoot = join(baseDir, "runroot");
+  mkdirSync(join(coreShared, "data"), { recursive: true, mode: 0o700 });
+  mkdirSync(storageRoot, { recursive: true, mode: 0o700 });
+  mkdirSync(runtimeRoot, { recursive: true, mode: 0o700 });
+  mkdirSync(runRoot, { recursive: true, mode: 0o700 });
+
+  const { implPath: fakePodmanImpl, statePath: podmanStatePath, controlPath: podmanControlPath } =
+    createFakePodmanExecutable(baseDir, runtimeRoot);
+
+  const tokenValue = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+  const tokenFile = join(baseDir, "ipc.token");
+  writeFileSync(tokenFile, `${tokenValue}\n`, { mode: 0o600 });
+  chmodSync(tokenFile, 0o600);
+
+  const ipc = makeCrossPlatformTestIpcEndpoint(baseDir);
+  const { SandboxWorkerServer } = await importStagedWorkerModule(staged.workerViaCurrent);
+  const { WorkerSandboxRuntimeClient } = await importStagedWorkerClientModule(staged.clientViaCurrent);
+
+  const worker = new SandboxWorkerServer({
+    socketPath: ipc.socketPath,
+    allowWindowsNamedPipeForTest: ipc.allowWindowsNamedPipeForTest,
+    authToken: tokenValue,
+    sandboxRuntimeRoot: runtimeRoot,
+    allowedMountParent: storageRoot,
+    forbiddenCoreRoot: coreShared,
+    workerSha: TEST_RELEASE_SHA,
+    podmanOptions: {
+      podmanBinary: fakePodmanImpl,
+      sandboxRunRoot: runRoot,
+      hostInspector: createSimulatedLinuxHostInspector(fakePodmanImpl, runtimeRoot),
+      runner: createRealProcessFakePodmanRunner(),
+    },
+  });
+  await worker.start();
+  t.after(async () => {
+    await worker.stop();
+  });
+
+  const client = new WorkerSandboxRuntimeClient({
+    durableRuntimeRoot: coreShared,
+    socketPath: ipc.socketPath,
+    allowWindowsNamedPipeForTest: ipc.allowWindowsNamedPipeForTest,
+    tokenFilePath: tokenFile,
+    coreSha: TEST_RELEASE_SHA,
+  });
+
+  // 2.1 Probe capabilities & Worker bridge metadata contract
+  const caps = await client.probe({ mode: "lightweight" });
+  assert.equal(caps.status, "degraded");
+  assert.equal(caps.probeMode, "lightweight");
+  assert.equal(caps.executionMode, "worker_bridge");
+  assert.equal(caps.podmanInstalled, true);
+  assert.equal(caps.podmanVersion, "5.4.2");
+  assert.equal(caps.baseImagePresent, true);
+  assert.deepEqual(caps.failureReasons, []);
+  assert.equal(caps.workerBridge.configured, true);
+  assert.equal(caps.workerBridge.connected, true);
+  assert.equal(caps.workerBridge.workerPid, process.pid);
+  assert.equal(caps.workerBridge.workerSha, TEST_RELEASE_SHA);
+  assert.equal(caps.workerBridge.coreSha, TEST_RELEASE_SHA);
+  assert.equal(caps.workerBridge.versionMatched, true);
+  assert.equal(caps.workerBridge.socketActivation, false);
+
+  assert.deepEqual(await client.list(), []);
+
+  // 2.2 Package installation boundary contract across all 4 scopes + invalid input guard
+  const offlineUserPkg = client.evaluatePackageInstallBoundary({
+    scope: "sandbox_user_package",
+    manager: "pip",
+    packages: ["numpy==2.1.0"],
+    requiresNetworkDownload: false,
+  });
+  assert.equal(offlineUserPkg.allowedInCurrentPolicy, true);
+  assert.equal(offlineUserPkg.scope, "sandbox_user_package");
+  assert.equal(offlineUserPkg.manager, "pip");
+  assert.deepEqual(offlineUserPkg.validatedPackages, ["numpy==2.1.0"]);
+  assert.equal(offlineUserPkg.executionIdentity, "sandbox_agent_1000");
+  assert.equal(offlineUserPkg.ambientSudoGranted, false);
+  assert.equal(offlineUserPkg.networkAvailable, false);
+  assert.equal(offlineUserPkg.persistsAcrossStopAndReconfigure, true);
+  assert.equal(offlineUserPkg.blockingReasonCode, null);
+
+  const onlineUserPkg = client.evaluatePackageInstallBoundary({
+    scope: "sandbox_user_package",
+    manager: "npm",
+    packages: ["typescript@5.8.3"],
+    requiresNetworkDownload: true,
+  });
+  assert.equal(onlineUserPkg.allowedInCurrentPolicy, false);
+  assert.equal(onlineUserPkg.blockingReasonCode, "SANDBOX_NETWORK_DISABLED_BY_DEFAULT");
+  assert.equal(onlineUserPkg.networkAvailable, false);
+
+  const netScopeEval = client.evaluatePackageInstallBoundary({
+    scope: "package_download_network",
+    manager: "pip",
+    packages: ["requests"],
+  });
+  assert.equal(netScopeEval.allowedInCurrentPolicy, false);
+  assert.equal(netScopeEval.blockingReasonCode, "SANDBOX_NETWORK_DISABLED_BY_DEFAULT");
+
+  const sysScopeEval = client.evaluatePackageInstallBoundary({
+    scope: "sandbox_system_package",
+    manager: "dpkg_offline",
+    packages: ["jq"],
+    requiresNetworkDownload: false,
+    offlineDebPaths: ["/mnt/pkgs/jq_1.7_amd64.deb"],
+  });
+  assert.equal(sysScopeEval.allowedInCurrentPolicy, false);
+  assert.equal(sysScopeEval.executionIdentity, "worker_controlled_container_root_minimal_caps");
+  assert.equal(sysScopeEval.ambientSudoGranted, false);
+  assert.equal(sysScopeEval.blockingReasonCode, "SYSTEM_PACKAGE_APPROVAL_FLOW_RESERVED_S2_S3");
+
+  const hostScopeEval = client.evaluatePackageInstallBoundary({
+    scope: "host_system_package",
+    manager: "apt",
+    packages: ["podman"],
+  });
+  assert.equal(hostScopeEval.allowedInCurrentPolicy, false);
+  assert.equal(hostScopeEval.executionIdentity, "forbidden_host");
+  assert.equal(hostScopeEval.blockingReasonCode, "HOST_PACKAGE_INSTALL_FORBIDDEN");
+
+  assert.throws(
+    () =>
+      client.evaluatePackageInstallBoundary({
+        scope: "sandbox_user_package",
+        manager: "pip",
+        packages: [],
+        requiresNetworkDownload: false,
+      }),
+    (err) => isSandboxErrorWithCode(err, "SANDBOX_INVALID_INPUT", 400),
+  );
+
+  // 2.3 Degraded guard, create, duplicate rejection, Podman labels, start, inspect, freeze, resume, stopAllActive & destroy
+  await assert.rejects(
+    () => client.create({ id: "sbx-cli-symlink-01" }),
+    (err) => isSandboxErrorWithCode(err, "SANDBOX_CAPABILITY_DEGRADED", 503),
+  );
+
+  const created = await client.create({
+    id: "sbx-cli-symlink-01",
+    displayName: "CLI Contract Box",
+    allowDegradedForAdminVerify: true,
+  });
+  assert.equal(created.id, "sbx-cli-symlink-01");
+  assert.equal(created.containerName, "stardust-sbx-sbx-cli-symlink-01");
+  assert.equal(created.contractVersion, "s1.v1");
+  assert.equal(created.displayName, "CLI Contract Box");
+  assert.equal(created.state, "created");
+  assert.equal(created.networkMode, "none");
+  assert.equal(created.mountStatus.reconfigurationRequired, false);
+
+  await assert.rejects(
+    () => client.create({ id: "sbx-cli-symlink-01", allowDegradedForAdminVerify: true }),
+    (err) => isSandboxErrorWithCode(err, "SANDBOX_ALREADY_EXISTS", 409),
+  );
+
+  const listed = await client.list();
+  assert.deepEqual(
+    listed.map((item) => ({ id: item.id, state: item.state })),
+    [{ id: "sbx-cli-symlink-01", state: "created" }],
+  );
+
+  await client.start("sbx-cli-symlink-01", { allowDegradedForAdminVerify: true });
+  const runningState = await client.inspect("sbx-cli-symlink-01");
+  assert.equal(runningState.state, "running");
+  assert.equal(runningState.running, true);
+  assert.equal(runningState.paused, false);
+  assert.equal(runningState.pid, 4242);
+
+  await client.freeze("sbx-cli-symlink-01");
+  const frozenState = await client.inspect("sbx-cli-symlink-01");
+  assert.equal(frozenState.state, "frozen");
+  assert.equal(frozenState.paused, true);
+  assert.equal(frozenState.running, false);
+
+  await client.resume("sbx-cli-symlink-01", { allowDegradedForAdminVerify: true });
+  const resumedState = await client.inspect("sbx-cli-symlink-01");
+  assert.equal(resumedState.state, "running");
+  assert.equal(resumedState.paused, false);
+  assert.equal(resumedState.running, true);
+
+  // Verify exact Podman container labels persisted in fake-podman state
+  const rawPodmanState = /** @type {FakePodmanState} */ (JSON.parse(readFileSync(podmanStatePath, "utf8")));
+  const storedEntry = rawPodmanState.containers["stardust-sbx-sbx-cli-symlink-01"];
+  assert.ok(storedEntry);
+  assert.equal(storedEntry.labels["io.stardust.managed"], "true");
+  assert.equal(storedEntry.labels["io.stardust.sandbox_id"], "sbx-cli-symlink-01");
+  assert.equal(storedEntry.labels["io.stardust.contract_version"], "s1.v1");
+
+  // Verify strict stopAllActiveSandboxes convergence & fail-closed behavior against fake-podman-impl.mjs
+  writeFileSync(podmanControlPath, JSON.stringify({ failLs: false, failStop: true }, null, 2));
+  const failStopRes = await worker.underlyingRuntime.stopAllActiveSandboxes({
+    reason: "cross-platform failStop check",
+    strictVerify: true,
+  });
+  assert.deepEqual(failStopRes, { stoppedCount: 0, failedCount: 1 });
+
+  writeFileSync(podmanControlPath, JSON.stringify({ failLs: false, failStop: false }, null, 2));
+  const okStopRes = await worker.underlyingRuntime.stopAllActiveSandboxes({
+    reason: "cross-platform convergence check",
+    strictVerify: true,
+  });
+  assert.deepEqual(okStopRes, { stoppedCount: 1, failedCount: 0 });
+  assert.equal((await client.inspect("sbx-cli-symlink-01")).state, "stopped");
+
+  writeFileSync(podmanControlPath, JSON.stringify({ failLs: true, failStop: false }, null, 2));
+  await assert.rejects(
+    () =>
+      worker.underlyingRuntime.stopAllActiveSandboxes({
+        reason: "cross-platform failLs check",
+        strictVerify: true,
+      }),
+    (err) => isSandboxErrorWithCode(err, "SANDBOX_COMMAND_FAILED", 503),
+  );
+  writeFileSync(podmanControlPath, JSON.stringify({ failLs: false, failStop: false }, null, 2));
+
+  await client.destroy("sbx-cli-symlink-01");
+  await assert.rejects(
+    () => client.inspect("sbx-cli-symlink-01"),
+    (err) => isSandboxErrorWithCode(err, "SANDBOX_NOT_FOUND", 404),
+  );
+});
+
+test("3. Real Linux non-root Worker CLI subprocess via current -> releases/<sha> symlink: missing token error, live Unix Socket RPC, Socket Activation FD 3, and --stop-active-containers convergence", async (t) => {
   if (process.platform !== "linux") {
     t.skip("Linux 真实 Unix Socket Worker CLI 子进程回归测试仅在 Linux 运行（Linux CI 强制 0 skip）");
     return;
@@ -669,6 +1127,7 @@ test("2. Real Linux non-root Worker CLI subprocess via current -> releases/<sha>
   writeFileSync(tokenFile, `${tokenValue}\n`, { mode: 0o600 });
   chmodSync(tokenFile, 0o600);
 
+  /** @type {NodeJS.ProcessEnv} */
   const baseWorkerEnv = {
     PATH: process.env.PATH,
     HOME: process.env.HOME,
@@ -678,7 +1137,7 @@ test("2. Real Linux non-root Worker CLI subprocess via current -> releases/<sha>
     STARDUST_PODMAN_BINARY: fakePodman,
   };
 
-  // 2.1 Missing token file via `current` symlink -> explicit error message & non-zero exit code
+  // 3.1 Missing token file via `current` symlink -> explicit error message & non-zero exit code
   const missingTokenRes = spawnSync(
     process.execPath,
     [
@@ -696,7 +1155,7 @@ test("2. Real Linux non-root Worker CLI subprocess via current -> releases/<sha>
   assert.equal(missingTokenRes.status, 1, "Missing token file must exit with code 1");
   assert.match(missingTokenRes.stderr, /缺少受控 IPC 令牌文件/);
 
-  // 2.2 World-readable token file (0644) & TCP socket path -> rejected with non-zero exit code
+  // 3.2 World-readable token file (0644) & TCP / invalid socket paths -> rejected with non-zero exit code
   const unsafeTokenFile = join(baseDir, "unsafe.token");
   writeFileSync(unsafeTokenFile, `${tokenValue}\n`, { mode: 0o644 });
   chmodSync(unsafeTokenFile, 0o644);
@@ -755,7 +1214,7 @@ test("2. Real Linux non-root Worker CLI subprocess via current -> releases/<sha>
     assert.match(invalidSockRes.stderr, /INVALID_UNIX_SOCKET_PATH/);
   }
 
-  // 2.3 Valid Resident Worker executed via `current -> releases/<sha>` symlink:
+  // 3.3 Valid Resident Worker executed via `current -> releases/<sha>` symlink:
   //     stays alive across multiple Unix Domain Socket RPC connections!
   const sockResident = join(ipcDir, "worker-resident.sock");
   const resident = spawnTrackedProcess(
@@ -785,7 +1244,7 @@ test("2. Real Linux non-root Worker CLI subprocess via current -> releases/<sha>
     assert.equal(lstatSync(sockResident).isSocket(), true);
     assert.equal(resident.child.exitCode, null, `Worker must stay alive under valid config: ${resident.getStderr()}`);
 
-    const { WorkerSandboxRuntimeClient } = await import(pathToFileURL(staged.clientViaCurrent).href);
+    const { WorkerSandboxRuntimeClient } = await importStagedWorkerClientModule(staged.clientViaCurrent);
     const client = new WorkerSandboxRuntimeClient({
       durableRuntimeRoot: coreShared,
       socketPath: sockResident,
@@ -807,9 +1266,14 @@ test("2. Real Linux non-root Worker CLI subprocess via current -> releases/<sha>
 
     const pkgEval = client.evaluatePackageInstallBoundary({
       scope: "sandbox_user_package",
-      packageSpec: "numpy==2.1.0",
+      manager: "pip",
+      packages: ["numpy==2.1.0"],
+      requiresNetworkDownload: false,
     });
-    assert.equal(pkgEval.allowed, true);
+    assert.equal(pkgEval.allowedInCurrentPolicy, true);
+    assert.equal(pkgEval.ambientSudoGranted, false);
+    assert.equal(pkgEval.networkAvailable, false);
+    assert.equal(pkgEval.blockingReasonCode, null);
 
     if (caps.failureReasons.length === 0) {
       const created = await client.create({
@@ -828,10 +1292,11 @@ test("2. Real Linux non-root Worker CLI subprocess via current -> releases/<sha>
       await client.start("sbx-cli-symlink-01", { allowDegradedForAdminVerify: true });
       const inspectedRunning = await client.inspect("sbx-cli-symlink-01");
       assert.equal(inspectedRunning.state, "running");
+      assert.equal(inspectedRunning.running, true);
     } else {
       // On minimal Linux runners lacking /etc/subuid or uidmap for the CI user, seed the active managed container
       // directly in fake-podman state using exact PodmanRuntime label keys so `--stop-active-containers` is tested unconditionally.
-      const st = JSON.parse(readFileSync(podmanStatePath, "utf8"));
+      const st = /** @type {FakePodmanState} */ (JSON.parse(readFileSync(podmanStatePath, "utf8")));
       st.containers["stardust-sbx-sbx-cli-symlink-01"] = {
         running: true,
         paused: false,
@@ -850,7 +1315,7 @@ test("2. Real Linux non-root Worker CLI subprocess via current -> releases/<sha>
     assert.equal(capsAfter.workerBridge.workerPid, resident.child.pid);
     assert.equal(resident.child.exitCode, null, "Resident Worker must remain alive across multiple sequential RPC calls");
 
-    const midState = JSON.parse(readFileSync(podmanStatePath, "utf8"));
+    const midState = /** @type {FakePodmanState} */ (JSON.parse(readFileSync(podmanStatePath, "utf8")));
     assert.equal(midState.containers["stardust-sbx-sbx-cli-symlink-01"]?.running, true);
   } finally {
     if (resident.child.exitCode === null && resident.child.signalCode === null) {
@@ -860,7 +1325,7 @@ test("2. Real Linux non-root Worker CLI subprocess via current -> releases/<sha>
     }
   }
 
-  // 2.4 `--stop-active-containers` executed via `current -> releases/<sha>` symlink MUST actually stop the running container!
+  // 3.4 `--stop-active-containers` executed via `current -> releases/<sha>` symlink MUST actually stop the running container!
   const stopOkRes = spawnSync(
     process.execPath,
     [
@@ -878,7 +1343,7 @@ test("2. Real Linux non-root Worker CLI subprocess via current -> releases/<sha>
   );
   assert.equal(stopOkRes.status, 0, `--stop-active-containers failed: ${stopOkRes.stderr}`);
   assert.match(stopOkRes.stdout, /已完成沙盒容器停机收敛核验（已停止=1，失败=0）/);
-  const afterStopState = JSON.parse(readFileSync(podmanStatePath, "utf8"));
+  const afterStopState = /** @type {FakePodmanState} */ (JSON.parse(readFileSync(podmanStatePath, "utf8")));
   assert.equal(
     afterStopState.containers["stardust-sbx-sbx-cli-symlink-01"]?.running,
     false,
@@ -888,8 +1353,10 @@ test("2. Real Linux non-root Worker CLI subprocess via current -> releases/<sha>
   // When Podman fails to stop an active container, fails to list containers, OR Podman binary is unavailable,
   // `--stop-active-containers` MUST fail closed (exit 1), NEVER reporting 0!
   {
-    const st = JSON.parse(readFileSync(podmanStatePath, "utf8"));
-    st.containers["stardust-sbx-sbx-cli-symlink-01"].running = true;
+    const st = /** @type {FakePodmanState} */ (JSON.parse(readFileSync(podmanStatePath, "utf8")));
+    const targetEntry = st.containers["stardust-sbx-sbx-cli-symlink-01"];
+    assert.ok(targetEntry);
+    targetEntry.running = true;
     writeFileSync(podmanStatePath, JSON.stringify(st, null, 2));
     writeFileSync(podmanControlPath, JSON.stringify({ failLs: false, failStop: true }, null, 2));
 
@@ -912,7 +1379,7 @@ test("2. Real Linux non-root Worker CLI subprocess via current -> releases/<sha>
     assert.match(stopFailContainerRes.stderr, /未完全收敛/);
 
     // Reset container to stopped and test `container ls` failure
-    st.containers["stardust-sbx-sbx-cli-symlink-01"].running = false;
+    targetEntry.running = false;
     writeFileSync(podmanStatePath, JSON.stringify(st, null, 2));
     writeFileSync(podmanControlPath, JSON.stringify({ failLs: true, failStop: false }, null, 2));
   }
@@ -960,7 +1427,7 @@ test("2. Real Linux non-root Worker CLI subprocess via current -> releases/<sha>
   );
   assert.equal(stopMissingPodmanRes.status, 1, "Must NEVER report stop success when podman binary is missing");
 
-  // 2.5 Direct realpath execution (`releases/<sha>/apps/server/dist/sandbox-worker.js`) ALSO starts and answers Unix Socket RPC
+  // 3.5 Direct realpath execution (`releases/<sha>/apps/server/dist/sandbox-worker.js`) ALSO starts and answers Unix Socket RPC
   const sockDirect = join(ipcDir, "worker-direct.sock");
   const direct = spawnTrackedProcess(
     process.execPath,
@@ -985,7 +1452,7 @@ test("2. Real Linux non-root Worker CLI subprocess via current -> releases/<sha>
   try {
     await direct.waitForStdout("[Stardust Sandbox Worker] 已启动", 10_000);
     assert.equal(existsSync(sockDirect) && lstatSync(sockDirect).isSocket(), true);
-    const { WorkerSandboxRuntimeClient } = await import(pathToFileURL(staged.clientViaCurrent).href);
+    const { WorkerSandboxRuntimeClient } = await importStagedWorkerClientModule(staged.clientViaCurrent);
     const directClient = new WorkerSandboxRuntimeClient({
       durableRuntimeRoot: coreShared,
       socketPath: sockDirect,
@@ -1005,7 +1472,7 @@ test("2. Real Linux non-root Worker CLI subprocess via current -> releases/<sha>
     }
   }
 
-  // 2.6 Real systemd-compatible Socket Activation (pre-bound AF_UNIX socket on FD 3 + LISTEN_PID + LISTEN_FDS=1)
+  // 3.6 Real systemd-compatible Socket Activation (pre-bound AF_UNIX socket on FD 3 + LISTEN_PID + LISTEN_FDS=1)
   //     executed via `current -> releases/<sha>` symlink with `--idle-exit-ms 450`!
   const sockActivatedPath = join(ipcDir, "worker-sa.sock");
   const pyActivator = [
@@ -1057,7 +1524,7 @@ test("2. Real Linux non-root Worker CLI subprocess via current -> releases/<sha>
     await sa.waitForStdout("FD3_LISTENING", 10_000);
     assert.equal(existsSync(sockActivatedPath) && lstatSync(sockActivatedPath).isSocket(), true);
 
-    const { WorkerSandboxRuntimeClient } = await import(pathToFileURL(staged.clientViaCurrent).href);
+    const { WorkerSandboxRuntimeClient } = await importStagedWorkerClientModule(staged.clientViaCurrent);
     const saClient = new WorkerSandboxRuntimeClient({
       durableRuntimeRoot: coreShared,
       socketPath: sockActivatedPath,
