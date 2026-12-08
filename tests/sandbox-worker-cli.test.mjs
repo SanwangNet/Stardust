@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { once } from "node:events";
 import {
   chmodSync,
   cpSync,
@@ -127,12 +126,12 @@ function createFakePodmanExecutable(workDir, runtimeRoot) {
   );
 
   // NOTE: PodmanRuntime.buildCleanPodmanEnv() deliberately strips arbitrary process.env variables,
-  // so stateFile, controlFile, and graphRoot MUST be embedded as literal constants in fake-podman.mjs!
-  const scriptPath = join(binDir, "fake-podman.mjs");
+  // so stateFile, controlFile, and graphRoot MUST be embedded as literal constants in fake-podman-impl.mjs!
+  const implPath = join(binDir, "fake-podman-impl.mjs");
+  const scriptPath = join(binDir, "fake-podman");
   writeFileSync(
-    scriptPath,
-    `#!${process.execPath}
-import { readFileSync, writeFileSync } from "node:fs";
+    implPath,
+    `import { readFileSync, writeFileSync } from "node:fs";
 
 const stateFile = ${JSON.stringify(statePath)};
 const controlFile = ${JSON.stringify(controlPath)};
@@ -223,17 +222,41 @@ if (sub[0] === "volume" && sub[1] === "create") {
   process.exit(0);
 }
 
+if (sub[0] === "container" && sub[1] === "exists") {
+  save();
+  const cName = sub[sub.length - 1];
+  process.exit(state.containers[cName] ? 0 : 1);
+}
+
 if (sub[0] === "container" && sub[1] === "ls") {
   save();
   if (ctl.failLs) {
     console.error("Error: database lock error");
     process.exit(125);
   }
-  const names = Object.keys(state.containers);
+  const requiredLabels = [];
+  for (let k = 0; k < sub.length; k++) {
+    if (sub[k] === "--filter" && sub[k + 1]?.startsWith("label=")) {
+      const expr = sub[k + 1].slice("label=".length);
+      const eq = expr.indexOf("=");
+      if (eq !== -1) requiredLabels.push([expr.slice(0, eq), expr.slice(eq + 1)]);
+      k++;
+    }
+  }
+  const names = Object.keys(state.containers).filter((n) => {
+    const lbls = state.containers[n]?.labels ?? {};
+    return requiredLabels.every(([lk, lv]) => lbls[lk] === lv);
+  });
   if (sub.includes("json")) {
     console.log(JSON.stringify(names.map((n) => ({
       Names: [n],
-      State: state.containers[n].running ? "running" : "exited",
+      State: state.containers[n].paused
+        ? "paused"
+        : state.containers[n].running
+          ? "running"
+          : state.containers[n].everStarted
+            ? "exited"
+            : "created",
       Labels: state.containers[n].labels,
     }))));
   } else {
@@ -253,7 +276,7 @@ if (sub[0] === "container" && sub[1] === "create") {
       k++;
     }
   }
-  state.containers[cName] = { running: false, paused: false, labels };
+  state.containers[cName] = { running: false, paused: false, everStarted: false, labels };
   save();
   console.log("cid-" + cName);
   process.exit(0);
@@ -267,12 +290,19 @@ if (sub[0] === "container" && sub[1] === "inspect") {
     console.error("Error: no such container " + cName);
     process.exit(125);
   }
+  const status = entry.paused
+    ? "paused"
+    : entry.running
+      ? "running"
+      : entry.everStarted
+        ? "exited"
+        : "created";
   console.log(JSON.stringify([{
     Id: "cid-" + cName,
     Name: cName,
     Created: new Date().toISOString(),
     State: {
-      Status: entry.paused ? "paused" : (entry.running ? "running" : "exited"),
+      Status: status,
       Running: Boolean(entry.running),
       Paused: Boolean(entry.paused),
       Pid: entry.running ? 4242 : 0,
@@ -292,7 +322,10 @@ if (sub[0] === "container" && sub[1] === "inspect") {
 
 if (sub[0] === "container" && sub[1] === "start") {
   const cName = sub[sub.length - 1];
-  if (state.containers[cName]) state.containers[cName].running = true;
+  if (state.containers[cName]) {
+    state.containers[cName].running = true;
+    state.containers[cName].everStarted = true;
+  }
   save();
   console.log(cName);
   process.exit(0);
@@ -324,10 +357,120 @@ if (sub[0] === "container" && sub[1] === "unpause") {
 save();
 process.exit(0);
 `,
+    { mode: 0o640 },
+  );
+  writeFileSync(
+    scriptPath,
+    `#!/bin/sh\nexec "${process.execPath}" "${implPath}" "$@"\n`,
     { mode: 0o750 },
   );
   chmodSync(scriptPath, 0o750);
   return { scriptPath, statePath, controlPath };
+}
+
+function spawnTrackedProcess(command, args, options) {
+  const child = spawn(command, args, options);
+  let stdout = "";
+  let stderr = "";
+  const dataWaiters = new Set();
+
+  const notifyWaiters = () => {
+    for (const check of [...dataWaiters]) {
+      check();
+    }
+  };
+
+  if (child.stdout) {
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => {
+      stdout += chunk;
+      notifyWaiters();
+    });
+  }
+  if (child.stderr) {
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk) => {
+      stderr += chunk;
+      notifyWaiters();
+    });
+  }
+
+  let settledExit = null;
+  const exitPromise = new Promise((resolveExit, rejectExit) => {
+    child.once("error", rejectExit);
+    child.once("exit", (code, signal) => {
+      settledExit = { code, signal };
+      notifyWaiters();
+      resolveExit(settledExit);
+    });
+  });
+
+  function waitForStdout(needle, timeoutMs = 10_000) {
+    const matches = () => (typeof needle === "string" ? stdout.includes(needle) : needle.test(stdout));
+    if (matches()) return Promise.resolve(stdout);
+    return new Promise((resolveWait, rejectWait) => {
+      const timer = setTimeout(() => {
+        dataWaiters.delete(check);
+        rejectWait(
+          new Error(
+            `Timed out after ${timeoutMs}ms waiting for stdout ${String(needle)} (stdout=${JSON.stringify(stdout)}, stderr=${JSON.stringify(stderr)})`,
+          ),
+        );
+      }, timeoutMs);
+
+      function check() {
+        if (matches()) {
+          clearTimeout(timer);
+          dataWaiters.delete(check);
+          resolveWait(stdout);
+          return;
+        }
+        if (settledExit !== null || child.exitCode !== null || child.signalCode !== null) {
+          clearTimeout(timer);
+          dataWaiters.delete(check);
+          rejectWait(
+            new Error(
+              `Process exited prematurely (code=${child.exitCode}, signal=${child.signalCode}) before stdout ${String(needle)} (stdout=${JSON.stringify(stdout)}, stderr=${JSON.stringify(stderr)})`,
+            ),
+          );
+        }
+      }
+
+      dataWaiters.add(check);
+      check();
+    });
+  }
+
+  function waitForExit(timeoutMs = 10_000) {
+    if (settledExit !== null) return Promise.resolve(settledExit);
+    return new Promise((resolveWait, rejectWait) => {
+      const timer = setTimeout(() => {
+        rejectWait(
+          new Error(
+            `Timed out after ${timeoutMs}ms waiting for process exit (pid=${child.pid}, stdout=${JSON.stringify(stdout)}, stderr=${JSON.stringify(stderr)})`,
+          ),
+        );
+      }, timeoutMs);
+      exitPromise.then(
+        (res) => {
+          clearTimeout(timer);
+          resolveWait(res);
+        },
+        (err) => {
+          clearTimeout(timer);
+          rejectWait(err);
+        },
+      );
+    });
+  }
+
+  return {
+    child,
+    getStdout: () => stdout,
+    getStderr: () => stderr,
+    waitForStdout,
+    waitForExit,
+  };
 }
 
 test("1. Symlinked release CLI entrypoint recognition (current -> releases/<sha>), module import side-effect isolation, and sibling lifecycle scripts", async (t) => {
@@ -415,6 +558,85 @@ test("1. Symlinked release CLI entrypoint recognition (current -> releases/<sha>
   });
   assert.notEqual(manageCli.status, 0, "manage.mjs invoked via symlink without root/operation must reject non-zero");
   assert.match(manageCli.stderr, /LOCAL_ROOT_REQUIRED/);
+
+  // 1.5 Listen endpoint error classification regression matrix (TCP addresses, ports, URLs vs invalid Unix Socket paths & Windows test pipe)
+  const endpointRtRoot = join(baseDir, "endpoint-rt");
+  mkdirSync(endpointRtRoot, { recursive: true, mode: 0o700 });
+  const dummyToken = "0123456789abcdef".repeat(4);
+
+  const tcpForbiddenEndpoints = [
+    "127.0.0.1:2375",
+    "0.0.0.0:9000",
+    "localhost:2375",
+    "[::1]:2375",
+    "::1",
+    ":2375",
+    "127.0.0.1",
+    "0.0.0.0",
+    "2375",
+    "8080",
+    "http://127.0.0.1:2375",
+    "https://example.com/worker.sock",
+    "tcp://0.0.0.0:2375",
+    "ws://localhost:8080/ipc",
+    "/tmp/host:2375",
+  ];
+  for (const badTcp of tcpForbiddenEndpoints) {
+    assert.throws(
+      () =>
+        new workerMod.SandboxWorkerServer({
+          socketPath: badTcp,
+          authToken: dummyToken,
+          sandboxRuntimeRoot: endpointRtRoot,
+        }),
+      { message: "TCP_LISTEN_FORBIDDEN" },
+      `Expected TCP_LISTEN_FORBIDDEN for endpoint ${JSON.stringify(badTcp)}`,
+    );
+  }
+
+  const invalidUnixSocketEndpoints = [
+    "",
+    "   ",
+    "worker.sock",
+    "./ipc/worker.sock",
+    "../worker.sock",
+    "/tmp/bad\x00.sock",
+    `/${"a".repeat(105)}.sock`,
+    "\\\\.\\pipe\\stardust-disallowed-by-default",
+  ];
+  for (const badUnixPath of invalidUnixSocketEndpoints) {
+    assert.throws(
+      () =>
+        new workerMod.SandboxWorkerServer({
+          socketPath: badUnixPath,
+          authToken: dummyToken,
+          sandboxRuntimeRoot: endpointRtRoot,
+        }),
+      { message: "INVALID_UNIX_SOCKET_PATH" },
+      `Expected INVALID_UNIX_SOCKET_PATH for endpoint ${JSON.stringify(badUnixPath)}`,
+    );
+  }
+
+  if (process.platform === "win32") {
+    const winPipeServer = new workerMod.SandboxWorkerServer({
+      socketPath: "\\\\.\\pipe\\stardust-endpoint-classify-test",
+      allowWindowsNamedPipeForTest: true,
+      authToken: dummyToken,
+      sandboxRuntimeRoot: endpointRtRoot,
+    });
+    assert.ok(winPipeServer);
+  } else {
+    assert.throws(
+      () =>
+        new workerMod.SandboxWorkerServer({
+          socketPath: "\\\\.\\pipe\\stardust-win-only-pipe",
+          allowWindowsNamedPipeForTest: true,
+          authToken: dummyToken,
+          sandboxRuntimeRoot: endpointRtRoot,
+        }),
+      { message: "INVALID_UNIX_SOCKET_PATH" },
+    );
+  }
 });
 
 test("2. Real Linux non-root Worker CLI subprocess via current -> releases/<sha> symlink: missing token error, live Unix Socket RPC, Socket Activation FD 3, and --stop-active-containers convergence", async (t) => {
@@ -448,7 +670,11 @@ test("2. Real Linux non-root Worker CLI subprocess via current -> releases/<sha>
   chmodSync(tokenFile, 0o600);
 
   const baseWorkerEnv = {
-    ...process.env,
+    PATH: process.env.PATH,
+    HOME: process.env.HOME,
+    USER: process.env.USER,
+    LOGNAME: process.env.LOGNAME,
+    TMPDIR: process.env.TMPDIR,
     STARDUST_PODMAN_BINARY: fakePodman,
   };
 
@@ -491,27 +717,48 @@ test("2. Real Linux non-root Worker CLI subprocess via current -> releases/<sha>
   assert.equal(unsafeTokRes.status, 1);
   assert.match(unsafeTokRes.stderr, /WORLD_READABLE_WORKER_TOKEN_FILE/);
 
-  const tcpSockRes = spawnSync(
-    process.execPath,
-    [
-      "--experimental-sqlite",
-      staged.workerViaCurrent,
-      "--socket",
-      "127.0.0.1:2375",
-      "--token-file",
-      tokenFile,
-      "--runtime-root",
-      runtimeRoot,
-    ],
-    { env: baseWorkerEnv, encoding: "utf8", timeout: 15_000 },
-  );
-  assert.equal(tcpSockRes.status, 1);
-  assert.match(tcpSockRes.stderr, /TCP_LISTEN_FORBIDDEN/);
+  for (const forbiddenTcpArg of ["127.0.0.1:2375", "2375", "http://127.0.0.1:2375"]) {
+    const tcpSockRes = spawnSync(
+      process.execPath,
+      [
+        "--experimental-sqlite",
+        staged.workerViaCurrent,
+        "--socket",
+        forbiddenTcpArg,
+        "--token-file",
+        tokenFile,
+        "--runtime-root",
+        runtimeRoot,
+      ],
+      { env: baseWorkerEnv, encoding: "utf8", timeout: 15_000 },
+    );
+    assert.equal(tcpSockRes.status, 1, `Expected exit 1 for --socket ${forbiddenTcpArg}`);
+    assert.match(tcpSockRes.stderr, /TCP_LISTEN_FORBIDDEN/);
+  }
+
+  for (const invalidPathArg of ["relative/worker.sock", `/${"a".repeat(105)}.sock`]) {
+    const invalidSockRes = spawnSync(
+      process.execPath,
+      [
+        "--experimental-sqlite",
+        staged.workerViaCurrent,
+        "--socket",
+        invalidPathArg,
+        "--token-file",
+        tokenFile,
+        "--runtime-root",
+        runtimeRoot,
+      ],
+      { env: baseWorkerEnv, encoding: "utf8", timeout: 15_000 },
+    );
+    assert.equal(invalidSockRes.status, 1, `Expected exit 1 for --socket ${invalidPathArg}`);
+    assert.match(invalidSockRes.stderr, /INVALID_UNIX_SOCKET_PATH/);
+  }
 
   // 2.3 Valid Resident Worker executed via `current -> releases/<sha>` symlink:
-  //     stays alive (does NOT exit after ~221ms) and serves real Unix Domain Socket RPCs!
+  //     stays alive across multiple Unix Domain Socket RPC connections!
   const sockResident = join(ipcDir, "worker-resident.sock");
-  const residentChild = spawn(
+  const resident = spawnTrackedProcess(
     process.execPath,
     [
       "--experimental-sqlite",
@@ -532,32 +779,11 @@ test("2. Real Linux non-root Worker CLI subprocess via current -> releases/<sha>
     { env: baseWorkerEnv, stdio: ["ignore", "pipe", "pipe"] },
   );
 
-  let residentStdout = "";
-  let residentStderr = "";
-  residentChild.stdout.setEncoding("utf8");
-  residentChild.stderr.setEncoding("utf8");
-  residentChild.stdout.on("data", (c) => {
-    residentStdout += c;
-  });
-  residentChild.stderr.on("data", (c) => {
-    residentStderr += c;
-  });
-
   try {
-    const deadline = Date.now() + 8_000;
-    while (Date.now() < deadline && !existsSync(sockResident)) {
-      if (residentChild.exitCode !== null) {
-        assert.fail(`Worker exited prematurely (code=${residentChild.exitCode}): ${residentStderr}`);
-      }
-      await new Promise((r) => setTimeout(r, 40));
-    }
-    assert.equal(existsSync(sockResident), true, `Unix socket not created: ${residentStderr}`);
+    await resident.waitForStdout("[Stardust Sandbox Worker] 已启动", 10_000);
+    assert.equal(existsSync(sockResident), true, `Unix socket not created: ${resident.getStderr()}`);
     assert.equal(lstatSync(sockResident).isSocket(), true);
-
-    // Wait 400ms (exceeding the 221ms real-machine silent-exit duration) and verify Worker is STILL alive
-    await new Promise((r) => setTimeout(r, 400));
-    assert.equal(residentChild.exitCode, null, `Worker must stay alive under valid config: ${residentStderr}`);
-    assert.match(residentStdout, /\[Stardust Sandbox Worker\] 已启动/);
+    assert.equal(resident.child.exitCode, null, `Worker must stay alive under valid config: ${resident.getStderr()}`);
 
     const { WorkerSandboxRuntimeClient } = await import(pathToFileURL(staged.clientViaCurrent).href);
     const client = new WorkerSandboxRuntimeClient({
@@ -569,13 +795,13 @@ test("2. Real Linux non-root Worker CLI subprocess via current -> releases/<sha>
 
     const caps = await client.probe({ mode: "lightweight" });
     assert.equal(caps.workerBridge.connected, true);
-    assert.equal(caps.workerBridge.workerPid, residentChild.pid);
+    assert.equal(caps.workerBridge.workerPid, resident.child.pid);
     assert.equal(caps.workerBridge.workerSha, TEST_RELEASE_SHA);
     assert.equal(caps.workerBridge.versionMatched, true);
     assert.equal(caps.workerBridge.socketActivation, false);
     assert.equal(caps.podmanInstalled, true, "Fake podman binary must be resolved by real Worker subprocess");
 
-    // Exercise additional structured RPC roundtrip (`list`) over the real Unix Domain Socket
+    // Exercise additional structured RPC roundtrips (`list`, second `probe`) over real Unix Domain Socket connections
     const listedBefore = await client.list();
     assert.deepEqual(listedBefore, []);
 
@@ -591,29 +817,46 @@ test("2. Real Linux non-root Worker CLI subprocess via current -> releases/<sha>
         allowDegradedForAdminVerify: true,
       });
       assert.equal(created.id, "sbx-cli-symlink-01");
+      assert.equal(created.state, "created");
+
+      const listedAfterCreate = await client.list();
+      assert.deepEqual(
+        listedAfterCreate.map((item) => item.id),
+        ["sbx-cli-symlink-01"],
+      );
+
       await client.start("sbx-cli-symlink-01", { allowDegradedForAdminVerify: true });
+      const inspectedRunning = await client.inspect("sbx-cli-symlink-01");
+      assert.equal(inspectedRunning.state, "running");
     } else {
-      // On minimal Linux runners lacking /etc/subuid for the CI user, seed the active managed container
-      // directly in fake-podman state so `--stop-active-containers` convergence is always tested unconditionally.
+      // On minimal Linux runners lacking /etc/subuid or uidmap for the CI user, seed the active managed container
+      // directly in fake-podman state using exact PodmanRuntime label keys so `--stop-active-containers` is tested unconditionally.
       const st = JSON.parse(readFileSync(podmanStatePath, "utf8"));
       st.containers["stardust-sbx-sbx-cli-symlink-01"] = {
         running: true,
         paused: false,
+        everStarted: true,
         labels: {
-          "io.stardust.sandbox.managed": "true",
-          "io.stardust.sandbox.id": "sbx-cli-symlink-01",
+          "io.stardust.managed": "true",
+          "io.stardust.sandbox_id": "sbx-cli-symlink-01",
+          "io.stardust.contract_version": "s1.v1",
         },
       };
       writeFileSync(podmanStatePath, JSON.stringify(st, null, 2));
     }
 
+    const capsAfter = await client.probe({ mode: "lightweight" });
+    assert.equal(capsAfter.workerBridge.connected, true);
+    assert.equal(capsAfter.workerBridge.workerPid, resident.child.pid);
+    assert.equal(resident.child.exitCode, null, "Resident Worker must remain alive across multiple sequential RPC calls");
+
     const midState = JSON.parse(readFileSync(podmanStatePath, "utf8"));
     assert.equal(midState.containers["stardust-sbx-sbx-cli-symlink-01"]?.running, true);
   } finally {
-    if (residentChild.exitCode === null) {
-      // Kill with SIGKILL so residentChild's own SIGTERM handler doesn't stop the container before we test `--stop-active-containers` CLI!
-      residentChild.kill("SIGKILL");
-      await once(residentChild, "exit");
+    if (resident.child.exitCode === null && resident.child.signalCode === null) {
+      // Kill with SIGKILL so resident's own SIGTERM handler doesn't stop the container before we test `--stop-active-containers` CLI!
+      resident.child.kill("SIGKILL");
+      await resident.waitForExit(10_000);
     }
   }
 
@@ -719,7 +962,7 @@ test("2. Real Linux non-root Worker CLI subprocess via current -> releases/<sha>
 
   // 2.5 Direct realpath execution (`releases/<sha>/apps/server/dist/sandbox-worker.js`) ALSO starts and answers Unix Socket RPC
   const sockDirect = join(ipcDir, "worker-direct.sock");
-  const directChild = spawn(
+  const direct = spawnTrackedProcess(
     process.execPath,
     [
       "--experimental-sqlite",
@@ -740,11 +983,8 @@ test("2. Real Linux non-root Worker CLI subprocess via current -> releases/<sha>
     { env: baseWorkerEnv, stdio: ["ignore", "pipe", "pipe"] },
   );
   try {
-    const deadline = Date.now() + 8_000;
-    while (Date.now() < deadline && !existsSync(sockDirect)) {
-      if (directChild.exitCode !== null) assert.fail("Direct realpath worker exited prematurely");
-      await new Promise((r) => setTimeout(r, 40));
-    }
+    await direct.waitForStdout("[Stardust Sandbox Worker] 已启动", 10_000);
+    assert.equal(existsSync(sockDirect) && lstatSync(sockDirect).isSocket(), true);
     const { WorkerSandboxRuntimeClient } = await import(pathToFileURL(staged.clientViaCurrent).href);
     const directClient = new WorkerSandboxRuntimeClient({
       durableRuntimeRoot: coreShared,
@@ -754,11 +994,14 @@ test("2. Real Linux non-root Worker CLI subprocess via current -> releases/<sha>
     });
     const directCaps = await directClient.probe({ mode: "lightweight" });
     assert.equal(directCaps.workerBridge.connected, true);
-    assert.equal(directCaps.workerBridge.workerPid, directChild.pid);
+    assert.equal(directCaps.workerBridge.workerPid, direct.child.pid);
+    assert.equal(directCaps.workerBridge.workerSha, TEST_RELEASE_SHA);
+    assert.equal(direct.child.exitCode, null);
   } finally {
-    if (directChild.exitCode === null) {
-      directChild.kill("SIGTERM");
-      await once(directChild, "exit");
+    if (direct.child.exitCode === null && direct.child.signalCode === null) {
+      direct.child.kill("SIGTERM");
+      const directExit = await direct.waitForExit(10_000);
+      assert.equal(directExit.code, 0);
     }
   }
 
@@ -773,6 +1016,7 @@ test("2. Real Linux non-root Worker CLI subprocess via current -> releases/<sha>
     "s.bind(sock_path)",
     "os.chmod(sock_path, 0o660)",
     "s.listen(16)",
+    "print('FD3_LISTENING', flush=True)",
     "os.dup2(s.fileno(), 3)",
     "if s.fileno() != 3: s.close()",
     "os.set_inheritable(3, True)",
@@ -781,7 +1025,7 @@ test("2. Real Linux non-root Worker CLI subprocess via current -> releases/<sha>
     "os.execv(node_argv[0], node_argv)",
   ].join("\n");
 
-  const saChild = spawn(
+  const sa = spawnTrackedProcess(
     "python3",
     [
       "-c",
@@ -808,21 +1052,10 @@ test("2. Real Linux non-root Worker CLI subprocess via current -> releases/<sha>
     { env: baseWorkerEnv, stdio: ["ignore", "pipe", "pipe"] },
   );
 
-  let saStderr = "";
-  saChild.stderr.setEncoding("utf8");
-  saChild.stderr.on("data", (c) => {
-    saStderr += c;
-  });
-
   try {
-    const deadline = Date.now() + 8_000;
-    while (Date.now() < deadline && !existsSync(sockActivatedPath)) {
-      if (saChild.exitCode !== null) {
-        assert.fail(`Socket-activated worker exited prematurely: ${saStderr}`);
-      }
-      await new Promise((r) => setTimeout(r, 40));
-    }
-    assert.equal(existsSync(sockActivatedPath), true);
+    // Wait until Python has completed bind() + chmod(0o660) + listen(16) before connecting!
+    await sa.waitForStdout("FD3_LISTENING", 10_000);
+    assert.equal(existsSync(sockActivatedPath) && lstatSync(sockActivatedPath).isSocket(), true);
 
     const { WorkerSandboxRuntimeClient } = await import(pathToFileURL(staged.clientViaCurrent).href);
     const saClient = new WorkerSandboxRuntimeClient({
@@ -833,22 +1066,23 @@ test("2. Real Linux non-root Worker CLI subprocess via current -> releases/<sha>
     });
     const saCaps = await saClient.probe({ mode: "lightweight" });
     assert.equal(saCaps.workerBridge.connected, true);
-    assert.equal(saCaps.workerBridge.workerPid, saChild.pid);
+    assert.equal(saCaps.workerBridge.workerPid, sa.child.pid);
     assert.equal(saCaps.workerBridge.socketActivation, true, "Worker must recognize LISTEN_FDS=1 Socket Activation");
     assert.equal(saCaps.workerBridge.workerSha, TEST_RELEASE_SHA);
+    await sa.waitForStdout("Socket=systemd-fd:3", 5_000);
 
     // Wait for `--idle-exit-ms 450` clean auto-exit (zero active containers) and confirm socket file is NOT unlinked!
-    const [idleCode] = await once(saChild, "exit");
-    assert.equal(idleCode, 0, `Idle exit must return status 0: ${saStderr}`);
+    const { code: idleCode } = await sa.waitForExit(10_000);
+    assert.equal(idleCode, 0, `Idle exit must return status 0: ${sa.getStderr()}`);
     assert.equal(
       existsSync(sockActivatedPath) && lstatSync(sockActivatedPath).isSocket(),
       true,
       "Socket-activated Worker must NOT unlink systemd's socket file on idle exit",
     );
   } finally {
-    if (saChild.exitCode === null) {
-      saChild.kill("SIGKILL");
-      await once(saChild, "exit");
+    if (sa.child.exitCode === null && sa.child.signalCode === null) {
+      sa.child.kill("SIGKILL");
+      await sa.waitForExit(5_000);
     }
   }
 });

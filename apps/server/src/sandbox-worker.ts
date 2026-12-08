@@ -234,7 +234,7 @@ export class SandboxWorkerServer {
     this.workerSha = options.workerSha ?? readReleaseShaMarker();
     this.onIdleExit = options.onIdleExit;
 
-    if (!this.socketActivation && this.socketPath) {
+    if (!this.socketActivation && this.socketPath !== null) {
       this.validateListenEndpoint(this.socketPath);
     }
 
@@ -287,11 +287,25 @@ export class SandboxWorkerServer {
     if (process.platform === "win32" && this.allowWindowsPipe && targetPath.startsWith("\\\\.\\pipe\\")) {
       return;
     }
-    if (!isAbsolute(targetPath) || targetPath.includes("\x00") || Buffer.byteLength(targetPath, "utf8") > 104) {
+    if (targetPath.startsWith("\\\\.\\pipe\\")) {
       throw new Error("INVALID_UNIX_SOCKET_PATH");
     }
-    if (/^\d+$/.test(targetPath) || /^https?:\/\//i.test(targetPath) || targetPath.includes(":")) {
+    const trimmed = targetPath.trim();
+    if (!trimmed || targetPath.includes("\x00")) {
+      throw new Error("INVALID_UNIX_SOCKET_PATH");
+    }
+    const isWindowsDrivePath = process.platform === "win32" && /^[a-zA-Z]:[\\/]/.test(targetPath);
+    const hasForbiddenColon = isWindowsDrivePath ? targetPath.slice(2).includes(":") : targetPath.includes(":");
+    if (
+      /^\d+$/.test(trimmed) ||
+      /^\d{1,3}(?:\.\d{1,3}){3}$/.test(trimmed) ||
+      /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed) ||
+      hasForbiddenColon
+    ) {
       throw new Error("TCP_LISTEN_FORBIDDEN");
+    }
+    if (!isAbsolute(targetPath) || Buffer.byteLength(targetPath, "utf8") > 104) {
+      throw new Error("INVALID_UNIX_SOCKET_PATH");
     }
   }
 

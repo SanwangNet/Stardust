@@ -60,7 +60,8 @@ try{
       const workerViaCurrent=join(deploySim,'current','apps','server','dist','sandbox-worker.js');
       const clientViaCurrent=join(deploySim,'current','apps','server','dist','sandbox-worker-client.js');
 
-      const missingTok=spawnSync(process.execPath,['--experimental-sqlite',workerViaCurrent,'--token-file',join(deploySim,'missing.tok')],{encoding:'utf8',timeout:15000});
+      const workerEnv={PATH:process.env.PATH,HOME:process.env.HOME,USER:process.env.USER,LOGNAME:process.env.LOGNAME,TMPDIR:process.env.TMPDIR};
+      const missingTok=spawnSync(process.execPath,['--experimental-sqlite',workerViaCurrent,'--token-file',join(deploySim,'missing.tok')],{env:workerEnv,encoding:'utf8',timeout:15000});
       assert.equal(missingTok.status,1,'Packaged sandbox-worker.js via current symlink must fail non-zero on missing token');
 
       const tokPath=join(deploySim,'ipc.token');
@@ -72,6 +73,10 @@ try{
       const rtDir=join(deploySim,'rt');
       await mkdir(rtDir,{recursive:true,mode:0o700});
 
+      const tcpForbidden=spawnSync(process.execPath,['--experimental-sqlite',workerViaCurrent,'--socket','127.0.0.1:2375','--token-file',tokPath,'--runtime-root',rtDir],{env:workerEnv,encoding:'utf8',timeout:15000});
+      assert.equal(tcpForbidden.status,1);
+      assert.match(tcpForbidden.stderr,/TCP_LISTEN_FORBIDDEN/);
+
       const workerProc=spawn(process.execPath,[
         '--experimental-sqlite',workerViaCurrent,
         '--socket',sockPath,
@@ -79,20 +84,36 @@ try{
         '--runtime-root',rtDir,
         '--allowed-mount-parent',join(storage,'storage'),
         '--forbidden-core-root',storage,
-      ],{stdio:['ignore','pipe','pipe']});
+      ],{env:workerEnv,stdio:['ignore','pipe','pipe']});
+      let workerOut='';
+      let workerErr='';
+      let notifyReady=()=>{};
+      workerProc.stdout.setEncoding('utf8');
+      workerProc.stderr.setEncoding('utf8');
+      workerProc.stdout.on('data',c=>{workerOut+=c;notifyReady();});
+      workerProc.stderr.on('data',c=>{workerErr+=c;notifyReady();});
+      const workerExit=once(workerProc,'exit').finally(()=>notifyReady());
       try{
-        for(let i=0;i<100&&workerProc.exitCode===null;i++){
-          try{await access(sockPath);break;}catch{await new Promise(r=>setTimeout(r,50));}
-        }
-        await new Promise(r=>setTimeout(r,350));
-        assert.equal(workerProc.exitCode,null,'Packaged sandbox-worker.js via current symlink must stay alive');
+        await new Promise((resolveReady,rejectReady)=>{
+          const timer=setTimeout(()=>rejectReady(new Error(`Packaged worker startup timed out: ${workerErr}`)),10000);
+          notifyReady=()=>{
+            if(workerOut.includes('[Stardust Sandbox Worker] 已启动')){clearTimeout(timer);resolveReady();return;}
+            if(workerProc.exitCode!==null||workerProc.signalCode!==null){clearTimeout(timer);rejectReady(new Error(`Packaged worker exited prematurely (${workerProc.exitCode}): ${workerErr}`));}
+          };
+          notifyReady();
+        });
+        await access(sockPath);
+        assert.equal(workerProc.exitCode,null,`Packaged sandbox-worker.js via current symlink must stay alive: ${workerErr}`);
         const {WorkerSandboxRuntimeClient}=await import(pathToFileURL(clientViaCurrent).href);
         const wClient=new WorkerSandboxRuntimeClient({durableRuntimeRoot:storage,socketPath:sockPath,tokenFilePath:tokPath,coreSha:expected.sha});
         const wCaps=await wClient.probe({mode:'lightweight'});
         assert.equal(wCaps.workerBridge.connected,true);
+        assert.equal(wCaps.workerBridge.workerPid,workerProc.pid);
         assert.equal(wCaps.workerBridge.workerSha,expected.sha);
+        assert.equal(Array.isArray(await wClient.list()),true);
+        assert.equal(workerProc.exitCode,null,'Packaged sandbox-worker.js must remain alive after RPC roundtrips');
       }finally{
-        if(workerProc.exitCode===null&&workerProc.signalCode===null){workerProc.kill('SIGTERM');await once(workerProc,'exit');}
+        if(workerProc.exitCode===null&&workerProc.signalCode===null){workerProc.kill('SIGTERM');await workerExit;}
       }
     }finally{
       await rm(deploySim,{recursive:true,force:true,maxRetries:8,retryDelay:100});

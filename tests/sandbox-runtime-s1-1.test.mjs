@@ -470,7 +470,7 @@ test("1. Worker Unix Socket bridge: auth token validation, raw podmanArgs/hostSh
         authToken: "a".repeat(64),
         sandboxRuntimeRoot: workerRtRoot,
       }),
-    /INVALID_UNIX_SOCKET_PATH|TCP_LISTEN_FORBIDDEN/,
+    { message: "TCP_LISTEN_FORBIDDEN" },
   );
 
   const ipc = makeTestIpcEndpoint(workDir);
