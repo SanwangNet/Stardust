@@ -4689,8 +4689,16 @@ dialog .inline-notice-content {
 }
 
 /* ==========================================================================
-   Sandbox S1.2 — Compact Capability Installation & Runtime Maintenance UI
+   Sandbox S1.2 — Stardust Card-Based Deployment & Runtime Management UI
    ========================================================================== */
+
+.sandbox-page .global-context-panel {
+  gap: 16px;
+  max-width: 1120px;
+}
+.sandbox-page #sandbox-feedback:empty {
+  display: none;
+}
 
 .sandbox-num {
   font-family: var(--sd-font-numeral);
@@ -4710,70 +4718,63 @@ dialog .inline-notice-content {
 .sandbox-stage-root {
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 16px;
+  min-width: 0;
 }
 
-.sandbox-section {
+.sandbox-top-cards {
+  gap: 16px;
+}
+
+.sandbox-card[hidden] {
+  display: none !important;
+}
+
+.sandbox-card-body {
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding: 14px 18px;
-}
-
-.sandbox-card-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 8px 12px;
-}
-.sandbox-card-head h2 {
-  margin: 0;
-  font-size: 15px;
-  font-weight: 640;
-  color: var(--sd-ink-primary);
-}
-.sandbox-running-head-copy {
-  display: grid;
-  gap: 3px;
+  gap: 14px;
+  padding: 15px 18px;
+  flex: 1;
   min-width: 0;
 }
-.sandbox-running-head-copy p {
-  margin: 0;
+
+.sandbox-card-foot {
+  padding: 9px 18px;
 }
 
-/* Environment Summary & 3-Column Core Specs */
-.sandbox-env-summary {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 2px 0 10px;
-  border-bottom: 1px solid var(--sd-border-subtle);
+.sandbox-foot-meta,
+.sandbox-head-caption {
+  font-size: 12px;
+  color: var(--sd-ink-muted);
 }
-.sandbox-env-summary-lead {
+
+/* Card 1: Environment Detection Verdict & 2x2 Compact Metric Tiles */
+.sandbox-verdict-box {
   display: flex;
   align-items: flex-start;
-  gap: 10px;
+  gap: 11px;
   min-width: 0;
 }
+
 .sandbox-status-icon {
-  width: 18px;
-  height: 18px;
-  margin-top: 2px;
+  width: 20px;
+  height: 20px;
+  margin-top: 1px;
   flex: none;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   border: 1px solid var(--sd-border-strong);
   font-family: var(--sd-font-numeral);
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 700;
   line-height: 1;
   color: var(--sd-ink-secondary);
 }
 .sandbox-status-icon[data-tone="ok"] {
   border-color: var(--sd-status-ok-line);
+  background: var(--sd-status-ok-bg);
   color: var(--sd-status-ok);
 }
 .sandbox-status-icon[data-tone="warn"] {
@@ -4787,83 +4788,83 @@ dialog .inline-notice-content {
   color: var(--sd-status-err);
 }
 
-.sandbox-env-summary-copy {
+.sandbox-verdict-copy {
   display: grid;
-  gap: 2px;
+  gap: 3px;
   min-width: 0;
 }
-.sandbox-env-headline {
-  font-size: 14px;
-  font-weight: 620;
-  line-height: 1.35;
+.sandbox-verdict-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.sandbox-verdict-title {
+  font-size: 16px;
+  font-weight: 660;
+  letter-spacing: -0.01em;
+  line-height: 1.3;
   color: var(--sd-ink-primary);
 }
-.sandbox-env-summary[data-tone="err"] .sandbox-env-headline {
+.sandbox-verdict-box[data-tone="err"] .sandbox-verdict-title {
   color: var(--sd-status-err);
 }
-.sandbox-env-subline {
+.sandbox-verdict-sub {
   margin: 0;
   font-size: 12.5px;
   line-height: 1.5;
-  color: var(--sd-ink-muted);
+  color: var(--sd-ink-secondary);
   overflow-wrap: anywhere;
 }
-.sandbox-env-subline[data-tone="warn"] {
+.sandbox-verdict-sub[data-tone="warn"] {
   color: var(--sd-status-warn);
 }
-.sandbox-env-subline[data-tone="err"] {
+.sandbox-verdict-sub[data-tone="err"] {
   color: var(--sd-status-err);
 }
 
-.sandbox-link-toggle {
-  flex: none;
-  padding: 2px 6px;
-  border: 0;
-  background: transparent;
-  color: var(--sd-ink-secondary);
-  font-size: 12.5px;
-  font-weight: 560;
-  cursor: pointer;
-  white-space: nowrap;
-}
-.sandbox-link-toggle:hover,
-.sandbox-link-toggle:focus-visible {
-  color: var(--sd-accent);
-}
-
-.sandbox-env-specs {
+.sandbox-metric-tiles {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 10px 24px;
-  margin: 0;
-  padding-top: 2px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin: auto 0 0;
 }
-.sandbox-env-spec {
+.sandbox-metric-tile {
   display: grid;
-  gap: 2px;
+  gap: 3px;
+  padding: 8px 11px;
+  border: 1px solid var(--sd-border-subtle);
+  background: color-mix(in srgb, var(--sd-surface-inset) 50%, var(--sd-surface-l2));
   min-width: 0;
 }
-.sandbox-env-spec dt {
-  font-size: 12px;
+.sandbox-metric-tile dt {
+  font-size: 11.5px;
   color: var(--sd-ink-muted);
+  line-height: 1.25;
 }
-.sandbox-env-spec dd {
+.sandbox-metric-tile dd {
   margin: 0;
   font-size: 14.5px;
-  font-weight: 630;
+  font-weight: 640;
+  line-height: 1.3;
   color: var(--sd-ink-primary);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
+.sandbox-link-toggle {
+  flex: none;
+  padding: 2px 0;
+  white-space: nowrap;
+}
+
 .sandbox-env-details-body {
   display: grid;
-  gap: 8px;
-  padding-top: 6px;
+  gap: 10px;
 }
-.sandbox-env-details-body[hidden] {
-  display: none !important;
+.sandbox-env-details-body .sd-kv-grid {
+  border-top: 0;
 }
 .sandbox-preflight-abnormal {
   display: grid;
@@ -4887,28 +4888,10 @@ dialog .inline-notice-content {
   font-size: 12px;
 }
 
-/* Runtime Storage Compact Summary */
-.sandbox-storage-summary {
+/* Card 2: Runtime Storage Focal Capacity & Grouped Metadata */
+.sandbox-storage-hero {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  align-items: start;
-  gap: 12px;
-}
-.sandbox-disk-glyph {
-  width: 22px;
-  height: 22px;
-  margin-top: 1px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  border: 1px solid var(--sd-border-strong);
-  color: var(--sd-ink-secondary);
-  font-size: 12px;
-  line-height: 1;
-}
-.sandbox-storage-main {
-  display: grid;
-  gap: 6px;
+  gap: 10px;
   min-width: 0;
 }
 .sandbox-storage-cap-row {
@@ -4919,25 +4902,33 @@ dialog .inline-notice-content {
   gap: 6px 12px;
 }
 .sandbox-storage-avail {
-  font-size: 15px;
-  font-weight: 640;
+  font-size: 24px;
+  font-weight: 670;
+  font-stretch: 116%;
+  letter-spacing: -0.025em;
+  line-height: 1.12;
   color: var(--sd-ink-primary);
 }
 .sandbox-storage-total {
-  font-size: 13px;
+  font-size: 12.5px;
+  font-weight: 500;
   color: var(--sd-ink-muted);
 }
-.sandbox-storage-path {
-  font-family: var(--sd-font-mono);
-  font-size: 12.5px;
-  color: var(--sd-ink-secondary);
-  overflow-wrap: anywhere;
+
+.sandbox-card-kv {
+  margin-top: auto;
 }
+.sandbox-card-kv .sd-kv-row:last-child {
+  border-bottom: 0;
+  padding-bottom: 0;
+}
+
 .sandbox-storage-note {
   margin: 0;
-  font-size: 12.5px;
+  font-size: 12px;
   line-height: 1.5;
-  color: var(--sd-ink-muted);
+  color: var(--sd-ink-secondary);
+  overflow-wrap: anywhere;
 }
 .sandbox-storage-note[data-tone="warn"] {
   color: var(--sd-status-warn);
@@ -4946,41 +4937,49 @@ dialog .inline-notice-content {
   color: var(--sd-status-err);
 }
 
-/* Runtime Settings Hairline Rows */
+/* Card 3: Runtime Settings Horizontal Summary Card */
 .sandbox-settings-list {
   display: grid;
-  border-top: 1px solid var(--sd-border-subtle);
+  padding: 2px 18px 4px;
 }
 .sandbox-setting-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
-  padding: 9px 0;
-  border-bottom: 1px solid color-mix(in srgb, var(--sd-border-subtle) 65%, transparent);
+  gap: 20px;
+  padding: 12px 0;
+  border-bottom: 1px solid color-mix(in srgb, var(--sd-border-subtle) 68%, transparent);
 }
 .sandbox-setting-row:last-child {
   border-bottom: 0;
-  padding-bottom: 2px;
 }
 .sandbox-setting-copy {
   display: grid;
-  gap: 2px;
+  gap: 3px;
   min-width: 0;
 }
 .sandbox-setting-title {
   font-size: 13.5px;
-  font-weight: 560;
+  font-weight: 610;
   color: var(--sd-ink-primary);
 }
 .sandbox-setting-desc {
   margin: 0;
   font-size: 12px;
+  line-height: 1.45;
   color: var(--sd-ink-muted);
 }
 .sandbox-setting-value {
-  font-size: 13.5px;
-  color: var(--sd-ink-secondary);
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  min-height: 30px;
+  padding: 3px 11px;
+  border: 1px solid var(--sd-border-subtle);
+  background: color-mix(in srgb, var(--sd-surface-inset) 52%, var(--sd-surface-l2));
+  font-size: 12.5px;
+  font-weight: 560;
+  color: var(--sd-ink-primary);
   white-space: nowrap;
 }
 .sandbox-select,
@@ -4994,8 +4993,11 @@ dialog .inline-notice-content {
   font-size: 13px;
 }
 .sandbox-select {
-  min-width: 126px;
+  min-width: 132px;
   cursor: pointer;
+}
+.sandbox-select:hover:not(:disabled) {
+  border-color: var(--sd-ink-secondary);
 }
 .sandbox-select:focus,
 .sandbox-input:focus {
@@ -5003,21 +5005,33 @@ dialog .inline-notice-content {
   outline: none;
 }
 
-/* Primary Install Action Bar */
-.sandbox-install-footer {
-  padding: 2px 0 4px;
+/* Primary Install Action Bar Card */
+.sandbox-action-card {
+  padding: 13px 18px;
+  border: 1px solid var(--sd-border-subtle);
+  border-left: 3px solid var(--sd-accent);
+  background: var(--sd-surface-l2);
+}
+.sandbox-action-card[data-state="pending"] {
+  border-left-color: var(--sd-status-warn);
+}
+.sandbox-action-card[data-state="blocked"] {
+  border-left-color: var(--sd-status-err);
 }
 .sandbox-install-action-row {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 10px 14px;
+  gap: 10px 16px;
+}
+.sandbox-install-btn {
+  min-width: 112px;
 }
 .sandbox-install-hint {
   margin: 0;
   font-size: 13px;
   line-height: 1.5;
-  color: var(--sd-ink-muted);
+  color: var(--sd-ink-secondary);
 }
 .sandbox-install-hint[data-tone="warn"] {
   color: var(--sd-status-warn);
@@ -5125,18 +5139,18 @@ dialog .inline-notice-content {
 .sandbox-stage-checklist {
   list-style: none;
   margin: 0;
-  padding: 8px 0;
+  padding: 10px 12px;
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 4px 20px;
-  border-top: 1px solid var(--sd-border-subtle);
-  border-bottom: 1px solid var(--sd-border-subtle);
+  gap: 6px 20px;
+  border: 1px solid var(--sd-border-subtle);
+  background: color-mix(in srgb, var(--sd-surface-inset) 42%, var(--sd-surface-l2));
 }
 .sandbox-stage-item {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 4px 0;
+  padding: 3px 0;
   font-size: 13px;
   min-width: 0;
 }
@@ -5181,17 +5195,19 @@ dialog .inline-notice-content {
 
 .sandbox-disclosure {
   border-top: 1px solid var(--sd-border-subtle);
-  padding-top: 8px;
+  padding-top: 10px;
   min-width: 0;
 }
-.sandbox-stage-root > .sandbox-disclosure {
-  padding: 10px 18px;
-  border: 1px solid var(--sd-border-subtle);
-  background: var(--sd-surface-l2);
+.sandbox-disclosure-card {
+  padding: 11px 18px;
+}
+.sandbox-disclosure-card > .sandbox-disclosure {
+  border-top: 0;
+  padding-top: 0;
 }
 .sandbox-disclosure > summary {
   font-size: 13px;
-  font-weight: 560;
+  font-weight: 580;
   color: var(--sd-ink-secondary);
   cursor: pointer;
   user-select: none;
@@ -5200,12 +5216,12 @@ dialog .inline-notice-content {
   color: var(--sd-ink-primary);
 }
 .sandbox-disclosure[open] > summary {
-  margin-bottom: 10px;
+  margin-bottom: 12px;
   color: var(--sd-ink-primary);
 }
 .sandbox-tech-body {
   display: grid;
-  gap: 12px;
+  gap: 14px;
 }
 
 /* Installed Diagnostics, Scenarios & Maintenance Separation */
@@ -5272,9 +5288,20 @@ dialog .inline-notice-content {
   overflow: auto;
 }
 
+@media (max-width: 960px) {
+  .sandbox-top-cards {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 @media (max-width: 680px) {
-  .sandbox-section {
-    padding: 12px 14px;
+  .sandbox-card .sd-runtime-head,
+  .sandbox-card-body,
+  .sandbox-card-foot,
+  .sandbox-settings-list,
+  .sandbox-action-card,
+  .sandbox-disclosure-card {
+    padding-inline: 14px;
   }
   .sandbox-stage-checklist,
   .sandbox-preflight-kv.is-two-col {
@@ -5298,7 +5325,10 @@ dialog .inline-notice-content {
 }
 
 @media (max-width: 440px) {
-  .sandbox-env-specs {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+  .sandbox-metric-tiles {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .sandbox-install-btn {
+    width: 100%;
   }
 }

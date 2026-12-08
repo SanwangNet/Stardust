@@ -1774,6 +1774,7 @@ test("11. Refactored Sandbox S1.2 UI: compact layout, expandable details, pendin
   assert.equal(mainJsText.includes("独立、持久化的 Linux 执行环境。"), true, "Page subtitle matches design");
   assert.equal(cssText.includes(":root[data-theme=\"dark\"]"), true, "Dark theme root variables present");
   assert.equal(cssText.includes(".sandbox-num"), true, "Hubot Sans numeral class defined");
+  assert.equal(cssText.includes("@media (max-width: 960px)"), true, "Two-column card grid stacks on narrow viewports");
   assert.equal(cssText.includes("@media (max-width: 680px)"), true, "Narrow viewport layout media query present");
   assert.equal(cssText.includes("@media (max-width: 440px)"), true, "Compact mobile spec grid media query present");
 
@@ -2138,23 +2139,37 @@ test("11. Refactored Sandbox S1.2 UI: compact layout, expandable details, pendin
 
   const stageRoot = byId.get("sandbox-stage-root");
 
-  // 11.1 Compact install layout: unnumbered headings, pending Podman not treated as admin error, 3-col specs, details collapsed
+  // 11.1 Card-based Stardust layout: 2 parallel top cards (Environment + Storage) + full-width Settings card + Action bar
+  const topGridEl = stageRoot.querySelector(".sandbox-top-cards");
+  assert.ok(topGridEl, "Top 2-column parallel card grid must exist");
+  const envCardEl = topGridEl.querySelector('[data-sandbox-section="environment"]');
+  const storageCardEl = topGridEl.querySelector('[data-sandbox-section="storage"]');
+  const settingsCardEl = stageRoot.querySelector('[data-sandbox-section="settings"]');
+  const actionCardEl = stageRoot.querySelector('[data-sandbox-section="install-action"]');
+  assert.ok(envCardEl?.classList.contains("sd-runtime-module"), "Environment section uses Stardust card container");
+  assert.ok(storageCardEl?.classList.contains("sd-runtime-module"), "Storage section uses Stardust card container");
+  assert.ok(settingsCardEl?.classList.contains("sd-runtime-module"), "Settings section uses Stardust card container");
+  assert.ok(actionCardEl?.classList.contains("sandbox-action-card"), "Install action bar uses grounded action card");
+
   const defaultVisible = visibleText(stageRoot);
   assert.doesNotMatch(defaultVisible, /1\.\s*环境检测|2\.\s*Runtime|3\.\s*Worker/, "Section numbering must be removed");
   assert.doesNotMatch(defaultVisible, /一键安装并验证 Sandbox Runtime/, "Old verbose install CTA must be removed");
+  assert.match(defaultVisible, /可以部署/);
   assert.match(defaultVisible, /基本环境满足部署要求/);
   assert.match(defaultVisible, /存在待安装的系统依赖/);
   assert.match(defaultVisible, /LXC/);
   assert.match(defaultVisible, /1 核/);
   assert.match(defaultVisible, /2\.0 GiB/);
+  assert.match(defaultVisible, /Debian 13\.6/);
   assert.match(defaultVisible, /7\.4 GiB 可用/);
-  assert.match(defaultVisible, /7\.8 GiB/);
+  assert.match(defaultVisible, /总容量 7\.8 GiB/);
   assert.match(defaultVisible, /\/var\/lib\/stardust-sandbox/);
+  assert.match(defaultVisible, /独立挂载点 · ext4/);
   assert.match(defaultVisible, /已检测到独立挂载点/);
   assert.match(defaultVisible, /Rootless Podman/);
   assert.match(defaultVisible, /Debian 13 Slim/);
   assert.match(defaultVisible, /安装沙盒/);
-  assert.match(defaultVisible, /安装系统依赖、构建镜像并执行自检。/);
+  assert.match(defaultVisible, /安装系统依赖、构建基础镜像并执行自检。/);
   assert.equal(defaultVisible.includes("已满足"), false, "Normal items must not spam 已满足 badges");
   assert.equal(byId.get("sandbox-status-strip").hidden, true, "Top status tag strip hidden in clean Uninstalled view");
 

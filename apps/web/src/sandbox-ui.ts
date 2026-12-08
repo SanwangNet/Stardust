@@ -726,20 +726,25 @@ function formatVirtualizationCompact(
   }
 }
 
+function formatOsCompact(
+  hs: SandboxOverviewData["preflight"]["hostSummary"],
+  platformSupported: boolean,
+): string {
+  if (!platformSupported) return hs.arch ? `${hs.osName} (${hs.arch})` : (hs.osName || "未知");
+  const raw = (hs.osName || "Linux").trim();
+  const debianMatch = /^Debian(?:\s+GNU\/Linux)?\s+([0-9]+(?:\.[0-9]+)?)/i.exec(raw);
+  if (debianMatch) return `Debian ${debianMatch[1]}`;
+  const ubuntuMatch = /^Ubuntu\s+([0-9]+\.[0-9]+)/i.exec(raw);
+  if (ubuntuMatch) return `Ubuntu ${ubuntuMatch[1]}`;
+  return raw.replace(/\s*\([^)]*\)\s*/g, " ").trim() || "Linux";
+}
+
 function createStatusIcon(tone: "ok" | "warn" | "err"): HTMLElement {
   const wrap = document.createElement("span");
   wrap.className = "sandbox-status-icon";
   wrap.dataset.tone = tone;
   wrap.setAttribute("aria-hidden", "true");
   wrap.textContent = tone === "ok" ? "✓" : "!";
-  return wrap;
-}
-
-function createDiskGlyph(): HTMLElement {
-  const wrap = document.createElement("span");
-  wrap.className = "sandbox-disk-glyph";
-  wrap.setAttribute("aria-hidden", "true");
-  wrap.textContent = "▤";
   return wrap;
 }
 
@@ -1336,13 +1341,17 @@ export function initializeSandboxUI(): { refresh: () => Promise<void> } | undefi
       }
     }
 
-    // Section 1: 环境检测
-    const envSec = document.createElement("section");
-    envSec.className = "context-section sandbox-section";
-    envSec.dataset.sandboxSection = "environment";
+    // Row 1: Two Parallel Stardust Cards (Left: 环境检测 | Right: 运行时存储)
+    const topCardsGrid = document.createElement("div");
+    topCardsGrid.className = "sd-runtime-grid sandbox-top-cards";
 
-    const envHead = document.createElement("div");
-    envHead.className = "sandbox-card-head";
+    // Card 1 (Left): 环境检测
+    const envCard = document.createElement("section");
+    envCard.className = "sd-runtime-module sandbox-card";
+    envCard.dataset.sandboxSection = "environment";
+
+    const envHead = document.createElement("header");
+    envHead.className = "sd-runtime-head";
     const envTitle = document.createElement("h2");
     envTitle.textContent = "环境检测";
 
@@ -1358,7 +1367,6 @@ export function initializeSandboxUI(): { refresh: () => Promise<void> } | undefi
       });
     });
     envHead.append(envTitle, probeBtn);
-    envSec.append(envHead);
 
     const envEval = summarizePreflightEnvironment({
       platformSupported: data.preflight.platformSupported,
@@ -1373,86 +1381,122 @@ export function initializeSandboxUI(): { refresh: () => Promise<void> } | undefi
       },
     });
 
-    const summaryBar = document.createElement("div");
-    summaryBar.className = "sandbox-env-summary";
-    summaryBar.dataset.tone = envEval.tone;
+    const envBody = document.createElement("div");
+    envBody.className = "sandbox-card-body";
 
-    const summaryLeft = document.createElement("div");
-    summaryLeft.className = "sandbox-env-summary-lead";
-    summaryLeft.append(createStatusIcon(envEval.tone));
+    const verdictBox = document.createElement("div");
+    verdictBox.className = "sandbox-verdict-box";
+    verdictBox.dataset.tone = envEval.tone;
+    verdictBox.append(createStatusIcon(envEval.tone));
 
-    const summaryCopy = document.createElement("div");
-    summaryCopy.className = "sandbox-env-summary-copy";
-    const headlineEl = document.createElement("strong");
-    headlineEl.className = "sandbox-env-headline";
-    headlineEl.textContent = envEval.headline;
-    const sublineEl = document.createElement("p");
-    sublineEl.className = "sandbox-env-subline";
+    const verdictCopy = document.createElement("div");
+    verdictCopy.className = "sandbox-verdict-copy";
+    const verdictHeadlineRow = document.createElement("div");
+    verdictHeadlineRow.className = "sandbox-verdict-title-row";
+    const verdictPrimary = document.createElement("strong");
+    verdictPrimary.className = "sandbox-verdict-title";
+    verdictPrimary.textContent = envEval.kind === "blocked" ? "存在阻止安装的问题" : "可以部署";
+    verdictHeadlineRow.append(verdictPrimary);
+
+    const verdictSub = document.createElement("p");
+    verdictSub.className = "sandbox-verdict-sub";
     if (envEval.adminIssue) {
-      sublineEl.dataset.tone = envEval.tone;
+      verdictSub.dataset.tone = envEval.tone;
     }
-    sublineEl.textContent = envEval.subline;
-    summaryCopy.append(headlineEl, sublineEl);
-    summaryLeft.append(summaryCopy);
+    verdictSub.textContent =
+      envEval.kind === "blocked"
+        ? envEval.subline
+        : `${envEval.headline}；${envEval.subline}。`;
+    verdictCopy.append(verdictHeadlineRow, verdictSub);
+    verdictBox.append(verdictCopy);
 
-    const detailToggleBtn = document.createElement("button");
-    detailToggleBtn.type = "button";
-    detailToggleBtn.className = "sandbox-link-toggle";
-    detailToggleBtn.dataset.sandboxToggle = "env-details";
-    detailToggleBtn.setAttribute("aria-expanded", String(envDetailsExpanded));
-    detailToggleBtn.textContent = envDetailsExpanded ? "详情 ∧" : "详情 ∨";
-
-    const detailsContainer = buildPreflightDetailsGrid(data);
-    detailsContainer.dataset.sandboxEnvDetails = "true";
-    detailsContainer.hidden = !envDetailsExpanded;
-
-    detailToggleBtn.addEventListener("click", () => {
-      envDetailsExpanded = !envDetailsExpanded;
-      detailsContainer.hidden = !envDetailsExpanded;
-      detailToggleBtn.setAttribute("aria-expanded", String(envDetailsExpanded));
-      detailToggleBtn.textContent = envDetailsExpanded ? "详情 ∧" : "详情 ∨";
-    });
-
-    summaryBar.append(summaryLeft, detailToggleBtn);
-    envSec.append(summaryBar);
-
-    // Compact 3-column hardware & virtualization strip
+    // Compact 4-tile hardware & system summary inside the Environment card
     const hs = data.preflight.hostSummary;
-    const specGrid = document.createElement("dl");
-    specGrid.className = "sandbox-env-specs";
+    const metricTiles = document.createElement("dl");
+    metricTiles.className = "sandbox-metric-tiles";
 
-    const addSpec = (label: string, valueText: string, numeric: boolean, titleAttr?: string) => {
-      const cell = document.createElement("div");
-      cell.className = "sandbox-env-spec";
+    const addMetricTile = (label: string, valueText: string, numeric: boolean, titleAttr?: string) => {
+      const tile = document.createElement("div");
+      tile.className = "sandbox-metric-tile";
       const dt = document.createElement("dt");
       dt.textContent = label;
       const dd = document.createElement("dd");
       if (numeric) dd.classList.add("sandbox-num");
       if (titleAttr) dd.title = titleAttr;
       dd.textContent = valueText;
-      cell.append(dt, dd);
-      specGrid.append(cell);
+      tile.append(dt, dd);
+      metricTiles.append(tile);
     };
 
-    addSpec(
+    addMetricTile(
       "虚拟化",
       formatVirtualizationCompact(hs, data.preflight.platformSupported),
       false,
       hs.virtualizationLabel,
     );
-    addSpec("CPU", `${hs.cpuCores} 核`, true);
-    addSpec("内存", formatCapacityCompact(hs.memoryTotalBytes), true);
+    addMetricTile("CPU", `${hs.cpuCores} 核`, true);
+    addMetricTile("内存", formatCapacityCompact(hs.memoryTotalBytes), true);
+    addMetricTile(
+      "系统环境",
+      formatOsCompact(hs, data.preflight.platformSupported),
+      false,
+      hs.kernelRelease ? `${hs.osName} · ${hs.arch} · Kernel ${hs.kernelRelease}` : hs.osName,
+    );
 
-    envSec.append(specGrid, detailsContainer);
-    bodyRootEl.append(envSec);
+    envBody.append(verdictBox, metricTiles);
 
-    // Section 2: 运行时存储
-    const storageSec = document.createElement("section");
-    storageSec.className = "context-section sandbox-section";
-    storageSec.dataset.sandboxSection = "storage";
+    const envFoot = document.createElement("footer");
+    envFoot.className = "sd-runtime-foot sandbox-card-foot";
+    const envFootMeta = document.createElement("span");
+    envFootMeta.className = "sandbox-foot-meta sandbox-num";
+    envFootMeta.textContent = `共 ${data.preflight.checks.length} 项环境检查`;
 
-    const stHead = document.createElement("div");
-    stHead.className = "sandbox-card-head";
+    const detailToggleBtn = document.createElement("button");
+    detailToggleBtn.type = "button";
+    detailToggleBtn.className = "context-text-btn sandbox-link-toggle";
+    detailToggleBtn.dataset.sandboxToggle = "env-details";
+    detailToggleBtn.setAttribute("aria-expanded", String(envDetailsExpanded));
+    detailToggleBtn.textContent = envDetailsExpanded ? "收起环境详情 ∧" : "展开环境详情 ∨";
+
+    // Full-width expandable preflight details card below the 2-card row
+    const detailsCard = document.createElement("section");
+    detailsCard.className = "sd-runtime-module sandbox-card sandbox-details-drawer";
+    detailsCard.dataset.sandboxEnvDetails = "true";
+    detailsCard.hidden = !envDetailsExpanded;
+
+    const detailsHead = document.createElement("header");
+    detailsHead.className = "sd-runtime-head";
+    const detailsTitle = document.createElement("h2");
+    detailsTitle.textContent = "环境检测明细";
+    const detailsCloseBtn = document.createElement("button");
+    detailsCloseBtn.type = "button";
+    detailsCloseBtn.className = "context-text-btn sandbox-link-toggle";
+    detailsCloseBtn.textContent = "收起 ∧";
+    detailsHead.append(detailsTitle, detailsCloseBtn);
+    const detailsBodyWrap = document.createElement("div");
+    detailsBodyWrap.className = "sandbox-card-body";
+    detailsBodyWrap.append(buildPreflightDetailsGrid(data));
+    detailsCard.append(detailsHead, detailsBodyWrap);
+
+    const syncDetailsOpen = (nextOpen: boolean) => {
+      envDetailsExpanded = nextOpen;
+      detailsCard.hidden = !envDetailsExpanded;
+      detailToggleBtn.setAttribute("aria-expanded", String(envDetailsExpanded));
+      detailToggleBtn.textContent = envDetailsExpanded ? "收起环境详情 ∧" : "展开环境详情 ∨";
+    };
+    detailToggleBtn.addEventListener("click", () => syncDetailsOpen(!envDetailsExpanded));
+    detailsCloseBtn.addEventListener("click", () => syncDetailsOpen(false));
+
+    envFoot.append(envFootMeta, detailToggleBtn);
+    envCard.append(envHead, envBody, envFoot);
+
+    // Card 2 (Right): 运行时存储
+    const storageCard = document.createElement("section");
+    storageCard.className = "sd-runtime-module sandbox-card";
+    storageCard.dataset.sandboxSection = "storage";
+
+    const stHead = document.createElement("header");
+    stHead.className = "sd-runtime-head";
     const stTitle = document.createElement("h2");
     stTitle.textContent = "运行时存储";
     const changeStorageBtn = document.createElement("button");
@@ -1462,7 +1506,6 @@ export function initializeSandboxUI(): { refresh: () => Promise<void> } | undefi
     changeStorageBtn.textContent = "更改";
     changeStorageBtn.addEventListener("click", () => openStorageConfigModal(data));
     stHead.append(stTitle, changeStorageBtn);
-    storageSec.append(stHead);
 
     const mt = data.preflight.mountTopology;
     const usingDedicatedMount = selectedStorageMode === "existing_mount" && mt.isDedicatedMountpoint;
@@ -1477,12 +1520,11 @@ export function initializeSandboxUI(): { refresh: () => Promise<void> } | undefi
         ? Math.min(100, Math.max(0, ((displayTotal - displayAvail) / displayTotal) * 100))
         : 0;
 
-    const stSummary = document.createElement("div");
-    stSummary.className = "sandbox-storage-summary";
-    stSummary.append(createDiskGlyph());
+    const stBody = document.createElement("div");
+    stBody.className = "sandbox-card-body";
 
-    const stMain = document.createElement("div");
-    stMain.className = "sandbox-storage-main";
+    const stHero = document.createElement("div");
+    stHero.className = "sandbox-storage-hero";
 
     const stCapRow = document.createElement("div");
     stCapRow.className = "sandbox-storage-cap-row";
@@ -1491,27 +1533,40 @@ export function initializeSandboxUI(): { refresh: () => Promise<void> } | undefi
     availEl.textContent = displayAvail !== null ? `${formatCapacityCompact(displayAvail)} 可用` : "容量待检测";
     const totalEl = document.createElement("span");
     totalEl.className = "sandbox-storage-total sandbox-num";
-    totalEl.textContent = displayTotal !== null ? formatCapacityCompact(displayTotal) : "";
+    totalEl.textContent = displayTotal !== null ? `总容量 ${formatCapacityCompact(displayTotal)}` : "";
     stCapRow.append(availEl, totalEl);
 
     const barEl = createThinBar(usedRatioPct, {
       tone: usedRatioPct >= 90 ? "err" : usedRatioPct >= 80 ? "warn" : "accent",
       extraClass: "is-medium",
     });
+    stHero.append(stCapRow, barEl);
 
-    const pathEl = document.createElement("div");
-    pathEl.className = "sandbox-storage-path";
-    pathEl.textContent = data.preflight.runtimeRoot;
+    const storageTypeText =
+      selectedStorageMode === "existing_mount"
+        ? `独立挂载点${mt.fsType ? ` · ${mt.fsType}` : ""}`
+        : selectedStorageMode === "loopback_image"
+          ? `独立磁盘镜像 · ${loopbackSizeGbInput} GiB`
+          : selectedStorageMode === "system_disk"
+            ? "系统磁盘 · 仅技术验证"
+            : "未选择";
 
-    stMain.append(stCapRow, barEl, pathEl);
-    stSummary.append(stMain);
-    storageSec.append(stSummary);
+    const stKv = createKvGrid(
+      [
+        { key: "路径", value: data.preflight.runtimeRoot, mono: true },
+        { key: "类型", value: storageTypeText },
+      ],
+      { extraClass: "is-compact sandbox-card-kv" },
+    );
+    stBody.append(stHero, stKv);
 
+    const stFoot = document.createElement("footer");
+    stFoot.className = "sd-runtime-foot sandbox-card-foot";
     const stNote = document.createElement("p");
     stNote.className = "sandbox-storage-note";
     if (selectedStorageMode === "existing_mount") {
       stNote.textContent = mt.thinOrSharedPoolCaveat
-        ? "已检测到独立挂载点（若外层宿主机使用 LVM-thin 或 ZFS 共享存储池，需在外层关注共享池余量）。"
+        ? "已检测到独立挂载点；若外层宿主机使用 LVM-thin 或 ZFS 共享存储池，仍需关注共享池余量。"
         : "已检测到独立挂载点。";
     } else if (selectedStorageMode === "loopback_image") {
       if (loopbackAllocConfirmed) {
@@ -1527,20 +1582,25 @@ export function initializeSandboxUI(): { refresh: () => Promise<void> } | undefi
       stNote.dataset.tone = "err";
       stNote.textContent = "当前环境无可用存储方案，请点击「更改」查看原因。";
     }
-    storageSec.append(stNote);
-    bodyRootEl.append(storageSec);
+    stFoot.append(stNote);
+    storageCard.append(stHead, stBody, stFoot);
 
-    // Section 3: 运行设置
-    const settingsSec = document.createElement("section");
-    settingsSec.className = "context-section sandbox-section";
-    settingsSec.dataset.sandboxSection = "settings";
+    topCardsGrid.append(envCard, storageCard);
+    bodyRootEl.append(topCardsGrid, detailsCard);
 
-    const setHead = document.createElement("div");
-    setHead.className = "sandbox-card-head";
+    // Row 2: Full-Width Horizontal Card — 运行设置
+    const settingsCard = document.createElement("section");
+    settingsCard.className = "sd-runtime-module sandbox-card";
+    settingsCard.dataset.sandboxSection = "settings";
+
+    const setHead = document.createElement("header");
+    setHead.className = "sd-runtime-head";
     const setTitle = document.createElement("h2");
     setTitle.textContent = "运行设置";
-    setHead.append(setTitle);
-    settingsSec.append(setHead);
+    const setCaption = document.createElement("span");
+    setCaption.className = "sandbox-head-caption";
+    setCaption.textContent = "运行与隔离配置";
+    setHead.append(setTitle, setCaption);
 
     const settingsList = document.createElement("div");
     settingsList.className = "sandbox-settings-list";
@@ -1590,32 +1650,44 @@ export function initializeSandboxUI(): { refresh: () => Promise<void> } | undefi
     // Row 2: 容器引擎
     const engineRow = document.createElement("div");
     engineRow.className = "sandbox-setting-row";
+    const engineCopy = document.createElement("div");
+    engineCopy.className = "sandbox-setting-copy";
     const engineTitle = document.createElement("span");
     engineTitle.className = "sandbox-setting-title";
     engineTitle.textContent = "容器引擎";
+    const engineDesc = document.createElement("p");
+    engineDesc.className = "sandbox-setting-desc";
+    engineDesc.textContent = "以独立低权限系统账户隔离运行，不扩大主服务权限边界。";
+    engineCopy.append(engineTitle, engineDesc);
     const engineVal = document.createElement("span");
     engineVal.className = "sandbox-setting-value";
     engineVal.textContent = "Rootless Podman";
-    engineRow.append(engineTitle, engineVal);
+    engineRow.append(engineCopy, engineVal);
 
     // Row 3: 基础环境
     const baseRow = document.createElement("div");
     baseRow.className = "sandbox-setting-row";
+    const baseCopy = document.createElement("div");
+    baseCopy.className = "sandbox-setting-copy";
     const baseTitle = document.createElement("span");
     baseTitle.className = "sandbox-setting-title";
     baseTitle.textContent = "基础环境";
+    const baseDesc = document.createElement("p");
+    baseDesc.className = "sandbox-setting-desc";
+    baseDesc.textContent = "预置独立持久化工作目录与基础命令行工具链。";
+    baseCopy.append(baseTitle, baseDesc);
     const baseVal = document.createElement("span");
     baseVal.className = "sandbox-setting-value";
     baseVal.textContent = "Debian 13 Slim";
-    baseRow.append(baseTitle, baseVal);
+    baseRow.append(baseCopy, baseVal);
 
     settingsList.append(workerRow, engineRow, baseRow);
-    settingsSec.append(settingsList);
-    bodyRootEl.append(settingsSec);
+    settingsCard.append(setHead, settingsList);
+    bodyRootEl.append(settingsCard);
 
-    // Section 4: 安装操作区域
+    // Row 3: Primary Action Bar Card
     const actionSec = document.createElement("section");
-    actionSec.className = "sandbox-install-footer";
+    actionSec.className = "sandbox-action-card";
     actionSec.dataset.sandboxSection = "install-action";
 
     const canSubmitMgmt =
@@ -1631,12 +1703,19 @@ export function initializeSandboxUI(): { refresh: () => Promise<void> } | undefi
       storageOptions: options,
     });
 
+    const installDisabled = !canSubmitMgmt || !formCheck.valid || submittingTask;
+    if (installDisabled) {
+      actionSec.dataset.state = !data.preflight.installAllowed ? "blocked" : "pending";
+    } else {
+      actionSec.dataset.state = "ready";
+    }
+
     const installBtn = document.createElement("button");
     installBtn.type = "button";
-    installBtn.className = "setup-primary";
+    installBtn.className = "setup-primary sandbox-install-btn";
     installBtn.dataset.sandboxAction = "install";
     installBtn.textContent = "安装沙盒";
-    installBtn.disabled = !canSubmitMgmt || !formCheck.valid || submittingTask;
+    installBtn.disabled = installDisabled;
 
     const actionHint = document.createElement("p");
     actionHint.className = "sandbox-install-hint";
@@ -1660,7 +1739,7 @@ export function initializeSandboxUI(): { refresh: () => Promise<void> } | undefi
           ? "请在「运行时存储 → 更改」中确认预分配镜像容量后再安装。"
           : (formCheck.error ?? "请先选择可用的运行时存储方案。");
     } else {
-      actionHint.textContent = "安装系统依赖、构建镜像并执行自检。";
+      actionHint.textContent = "安装系统依赖、构建基础镜像并执行自检。";
     }
 
     installBtn.addEventListener("click", () => {
@@ -1686,9 +1765,10 @@ export function initializeSandboxUI(): { refresh: () => Promise<void> } | undefi
     bodyRootEl.append(actionSec);
 
     if (latestJobLog && latestJobLog.bytes > 0) {
-      bodyRootEl.append(
-        renderJobLogDisclosure(latestJobLog, "查看上次管理任务日志", false, () => {}),
-      );
+      const logCard = document.createElement("div");
+      logCard.className = "sd-runtime-module sandbox-card sandbox-disclosure-card";
+      logCard.append(renderJobLogDisclosure(latestJobLog, "查看上次管理任务日志", false, () => {}));
+      bodyRootEl.append(logCard);
     }
   }
 
@@ -1719,30 +1799,32 @@ export function initializeSandboxUI(): { refresh: () => Promise<void> } | undefi
     );
     if (!job) return;
 
-    const sec = document.createElement("section");
-    sec.className = "context-section sandbox-section";
-    sec.dataset.sandboxSection = "running";
+    const card = document.createElement("section");
+    card.className = "sd-runtime-module sandbox-card";
+    card.dataset.sandboxSection = "running";
 
     const currentStageTitle = SANDBOX_STAGE_LABELS[job.phase] ?? (job.phase || "准备执行");
-    const head = document.createElement("div");
-    head.className = "sandbox-card-head";
-    const copy = document.createElement("div");
-    copy.className = "sandbox-running-head-copy";
+    const head = document.createElement("header");
+    head.className = "sd-runtime-head";
     const h2 = document.createElement("h2");
     h2.textContent = `${operationTitle(job.operation)} · ${currentStageTitle}`;
+    head.append(h2, createStatusTag("进行中", "active"));
+    card.append(head);
+
+    const body = document.createElement("div");
+    body.className = "sandbox-card-body";
+
     const p = document.createElement("p");
     p.className = "context-note";
     p.textContent = "由后台生命周期服务独立执行，离开页面或 Core 平滑重启不会中断进度。";
-    copy.append(h2, p);
-    head.append(copy, createStatusTag("进行中", "active"));
-    sec.append(head);
+    body.append(p);
 
     if (job.result === "failed" || job.reason) {
       const errBox = document.createElement("div");
       errBox.className = "sd-alert-banner";
       errBox.dataset.tone = "err";
       errBox.textContent = mapSandboxReasonText(job.reason, job.detail);
-      sec.append(errBox);
+      body.append(errBox);
     }
 
     // Deterministic compact stage list (zero fake percentage!)
@@ -1788,7 +1870,7 @@ export function initializeSandboxUI(): { refresh: () => Promise<void> } | undefi
       }
       stageList.append(li);
     }
-    sec.append(stageList);
+    body.append(stageList);
 
     // Detailed log folded by default, preserving user's open/closed toggle across polling refreshes
     const logDisclosure = renderJobLogDisclosure(
@@ -1799,8 +1881,9 @@ export function initializeSandboxUI(): { refresh: () => Promise<void> } | undefi
         runningLogExpanded = open;
       },
     );
-    sec.append(logDisclosure);
-    bodyRootEl.append(sec);
+    body.append(logDisclosure);
+    card.append(body);
+    bodyRootEl.append(card);
 
     const newLogEl = bodyRootEl.querySelector<HTMLElement>("[data-sandbox-log-output='true']");
     if (newLogEl && runningLogExpanded) {
@@ -1853,13 +1936,13 @@ export function initializeSandboxUI(): { refresh: () => Promise<void> } | undefi
       bodyRootEl.append(diagBox);
     }
 
-    // 1. Runtime Overall Status & Real Storage Capacity (2-column grid)
+    // 1. Runtime Overall Status & Real Storage Capacity (2-column Stardust card grid)
     const topGrid = document.createElement("div");
-    topGrid.className = "sd-runtime-grid";
+    topGrid.className = "sd-runtime-grid sandbox-top-cards";
 
-    // Left: Runtime Status
+    // Left Card: Runtime Status
     const rtMod = document.createElement("section");
-    rtMod.className = "sd-runtime-module";
+    rtMod.className = "sd-runtime-module sandbox-card";
     const rtHead = document.createElement("header");
     rtHead.className = "sd-runtime-head";
     const rtH2 = document.createElement("h2");
@@ -1868,6 +1951,24 @@ export function initializeSandboxUI(): { refresh: () => Promise<void> } | undefi
     const rtTone: StatusTagTone = rtReady ? "ok" : caps.status === "unavailable" ? "err" : "warn";
     const rtBadgeText = rtReady ? "已就绪" : caps.status === "unavailable" ? "不可用" : "受限 / 待自检";
     rtHead.append(rtH2, createStatusTag(rtBadgeText, rtTone));
+
+    const rtBody = document.createElement("div");
+    rtBody.className = "sandbox-card-body";
+
+    const rtHero = document.createElement("div");
+    rtHero.className = "sandbox-storage-hero";
+    const rtHeroRow = document.createElement("div");
+    rtHeroRow.className = "sandbox-storage-cap-row";
+    const rtPrimary = document.createElement("strong");
+    rtPrimary.className = "sandbox-storage-avail sandbox-num";
+    rtPrimary.textContent = caps.podmanInstalled
+      ? `Podman ${caps.podmanVersion ?? "已安装"}`
+      : "Podman 未就绪";
+    const rtSub = document.createElement("span");
+    rtSub.className = "sandbox-storage-total";
+    rtSub.textContent = caps.ociRuntime ? `Rootless · ${caps.ociRuntime}` : "Rootless OCI";
+    rtHeroRow.append(rtPrimary, rtSub);
+    rtHero.append(rtHeroRow);
 
     const runningCount = instances.filter((i) => i.state === "running").length;
     const frozenCount = instances.filter((i) => i.state === "frozen").length;
@@ -1886,12 +1987,6 @@ export function initializeSandboxUI(): { refresh: () => Promise<void> } | undefi
     const rtKv = createKvGrid(
       [
         {
-          key: "容器引擎",
-          value: caps.podmanInstalled
-            ? `Rootless Podman${caps.podmanVersion ? ` ${caps.podmanVersion}` : ""}`
-            : "Podman 未就绪",
-        },
-        {
           key: "Worker 状态",
           value: workerSummary,
           ...(!wb.connected && !dep.workerSocketPresent ? { tone: "err" as const } : wb.versionMatched === false ? { tone: "warn" as const } : {}),
@@ -1899,13 +1994,14 @@ export function initializeSandboxUI(): { refresh: () => Promise<void> } | undefi
         { key: "受管沙盒容器", value: instanceSummary },
         { key: "Agent 自动执行", value: "未开放" },
       ],
-      { extraClass: "is-compact" },
+      { extraClass: "is-compact sandbox-card-kv" },
     );
-    rtMod.append(rtHead, rtKv);
+    rtBody.append(rtHero, rtKv);
+    rtMod.append(rtHead, rtBody);
 
-    // Right: Runtime Storage Capacity & Usage
+    // Right Card: Runtime Storage Capacity & Usage
     const diskMod = document.createElement("section");
-    diskMod.className = "sd-runtime-module";
+    diskMod.className = "sd-runtime-module sandbox-card";
     const diskHead = document.createElement("header");
     diskHead.className = "sd-runtime-head";
     const diskH2 = document.createElement("h2");
@@ -1930,23 +2026,20 @@ export function initializeSandboxUI(): { refresh: () => Promise<void> } | undefi
         : createStatusTag("系统磁盘", "warn"),
     );
 
+    const diskBody = document.createElement("div");
+    diskBody.className = "sandbox-card-body";
+
     const diskHero = document.createElement("div");
-    diskHero.className = "sd-runtime-hero";
+    diskHero.className = "sandbox-storage-hero";
     const diskMetricRow = document.createElement("div");
-    diskMetricRow.className = "sd-runtime-metric-row";
-    const diskNumWrap = document.createElement("div");
-    diskNumWrap.className = "sd-runtime-number";
+    diskMetricRow.className = "sandbox-storage-cap-row";
     const diskPrimary = document.createElement("strong");
-    diskPrimary.className = "sd-runtime-primary-num sandbox-num";
+    diskPrimary.className = "sandbox-storage-avail sandbox-num";
     diskPrimary.textContent = availBytes !== null ? `${formatCapacityCompact(availBytes)} 可用` : "容量待检测";
-    diskNumWrap.append(diskPrimary);
-    if (totalBytes !== null) {
-      const denom = document.createElement("span");
-      denom.className = "sd-runtime-denom sandbox-num";
-      denom.textContent = ` / ${formatCapacityCompact(totalBytes)}`;
-      diskNumWrap.append(denom);
-    }
-    diskMetricRow.append(diskNumWrap);
+    const diskTotal = document.createElement("span");
+    diskTotal.className = "sandbox-storage-total sandbox-num";
+    diskTotal.textContent = totalBytes !== null ? `总容量 ${formatCapacityCompact(totalBytes)}` : "";
+    diskMetricRow.append(diskPrimary, diskTotal);
     diskHero.append(
       diskMetricRow,
       createThinBar(usedPct, {
@@ -1965,25 +2058,27 @@ export function initializeSandboxUI(): { refresh: () => Promise<void> } | undefi
         },
         { key: "存储方案", value: storageModeShortLabel(dep.configuredStorageMode) },
       ],
-      { extraClass: "is-compact" },
+      { extraClass: "is-compact sandbox-card-kv" },
     );
-    diskMod.append(diskHead, diskHero, diskKv);
+    diskBody.append(diskHero, diskKv);
+    diskMod.append(diskHead, diskBody);
 
     topGrid.append(rtMod, diskMod);
     bodyRootEl.append(topGrid);
 
-    // 2. Live Verification Result (compact summary + collapsible A–H rows)
-    const repSec = document.createElement("section");
-    repSec.className = "context-section sandbox-section";
-    const repHead = document.createElement("div");
-    repHead.className = "sandbox-card-head";
+    // 2. Live Verification Result Card (compact summary + collapsible A–H rows)
+    const repCard = document.createElement("section");
+    repCard.className = "sd-runtime-module sandbox-card";
+    const repHead = document.createElement("header");
+    repHead.className = "sd-runtime-head";
     const repTitle = document.createElement("h2");
     repTitle.textContent = "实机验证结果";
     repHead.append(
       repTitle,
       createStatusTag(verif.statusLabel, toneForVerificationStatus(verif.status)),
     );
-    repSec.append(repHead);
+    const repBody = document.createElement("div");
+    repBody.className = "sandbox-card-body";
 
     if (!verif.report) {
       const empty = document.createElement("p");
@@ -1992,14 +2087,14 @@ export function initializeSandboxUI(): { refresh: () => Promise<void> } | undefi
         verif.status === "stale"
           ? `历史验证报告已失效（${verif.staleReasons[0] ?? "配置已变更"}），请重新执行实机自检。`
           : "尚未执行实机容器自检，可在下方维护操作中运行自检。";
-      repSec.append(empty);
+      repBody.append(empty);
     } else {
       const rep = verif.report;
       const passedCount = rep.scenarios.filter((s) => s.passed).length;
       const summaryLine = document.createElement("p");
       summaryLine.className = "context-note";
       summaryLine.textContent = `${passedCount} / ${rep.scenarios.length} 项场景通过 · 验证于 ${formatDateTimeShort(rep.verifiedAt)}`;
-      repSec.append(summaryLine);
+      repBody.append(summaryLine);
 
       const scDetails = document.createElement("details");
       scDetails.className = "sandbox-disclosure";
@@ -2038,20 +2133,22 @@ export function initializeSandboxUI(): { refresh: () => Promise<void> } | undefi
         list.append(row);
       }
       scDetails.append(scSummary, list);
-      repSec.append(scDetails);
+      repBody.append(scDetails);
     }
-    bodyRootEl.append(repSec);
+    repCard.append(repHead, repBody);
+    bodyRootEl.append(repCard);
 
-    // 3. Maintenance Area (ordinary actions separated from danger uninstall)
-    const opSec = document.createElement("section");
-    opSec.className = "context-section sandbox-section";
-    const opHead = document.createElement("div");
-    opHead.className = "sandbox-card-head";
+    // 3. Maintenance Card (ordinary actions separated from danger uninstall)
+    const opCard = document.createElement("section");
+    opCard.className = "sd-runtime-module sandbox-card";
+    const opHead = document.createElement("header");
+    opHead.className = "sd-runtime-head";
     const opH2 = document.createElement("h2");
     opH2.textContent = "运行时维护操作";
     opHead.append(opH2);
-    opSec.append(opHead);
 
+    const opBody = document.createElement("div");
+    opBody.className = "sandbox-card-body";
     const maintRow = document.createElement("div");
     maintRow.className = "sandbox-maintenance-bar";
 
@@ -2114,10 +2211,13 @@ export function initializeSandboxUI(): { refresh: () => Promise<void> } | undefi
     dangerGroup.append(uninstallBtn);
 
     maintRow.append(normalGroup, dangerGroup);
-    opSec.append(maintRow);
-    bodyRootEl.append(opSec);
+    opBody.append(maintRow);
+    opCard.append(opHead, opBody);
+    bodyRootEl.append(opCard);
 
-    // 4. Folded Runtime Technical Details & Recent Task Log
+    // 4. Folded Runtime Technical Details & Recent Task Log Cards
+    const techCard = document.createElement("div");
+    techCard.className = "sd-runtime-module sandbox-card sandbox-disclosure-card";
     const techDetails = document.createElement("details");
     techDetails.className = "sandbox-disclosure";
     techDetails.open = installedTechExpanded;
@@ -2157,12 +2257,14 @@ export function initializeSandboxUI(): { refresh: () => Promise<void> } | undefi
       buildPreflightDetailsGrid(data),
     );
     techDetails.append(techSummary, techBody);
-    bodyRootEl.append(techDetails);
+    techCard.append(techDetails);
+    bodyRootEl.append(techCard);
 
     if (latestJobLog && latestJobLog.bytes > 0) {
-      bodyRootEl.append(
-        renderJobLogDisclosure(latestJobLog, "最近一次任务日志", false, () => {}),
-      );
+      const logCard = document.createElement("div");
+      logCard.className = "sd-runtime-module sandbox-card sandbox-disclosure-card";
+      logCard.append(renderJobLogDisclosure(latestJobLog, "最近一次任务日志", false, () => {}));
+      bodyRootEl.append(logCard);
     }
   }
 
