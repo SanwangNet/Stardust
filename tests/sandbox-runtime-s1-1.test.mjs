@@ -24,6 +24,7 @@ import { ConversationService } from "../apps/server/dist/conversation.js";
 import { ExtensionManager } from "../apps/server/dist/extension-manager.js";
 import { webChatExtension } from "../apps/server/dist/extensions/web-chat.js";
 import { LogService } from "../apps/server/dist/logger.js";
+import { createManagement } from "../apps/server/dist/management.js";
 import { PodmanRuntime } from "../apps/server/dist/podman-runtime.js";
 import { SandboxStorageAccessController } from "../apps/server/dist/sandbox-acl.js";
 import {
@@ -1651,4 +1652,271 @@ test("11. Disk protection distinguishes sparse loopback & unverified mounts from
   assert.equal(preallocCaps.diskProtection.volumeProtectionVerified, true);
   assert.equal(preallocCaps.diskProtection.effectiveProtectionLevel, "dedicated_runtime_volume");
   assert.equal(preallocCaps.status, "available");
+});
+
+test("12. Post-BUILD_IMAGE failure & Socket Activation recovery: overview auto-reprobes Worker instead of sticking on WORKER_BRIDGE_UNAVAILABLE and preserves --network=none", async (t) => {
+  const workDir = makeTempDir("stardust-s11-postbuild-");
+  const stardustRoot = join(workDir, "stardust");
+  const coreShared = join(stardustRoot, "shared");
+  const mgmtRoot = join(stardustRoot, "management");
+  const workerRtRoot = join(workDir, "worker-rt");
+  mkdirSync(join(coreShared, "data"), { recursive: true, mode: 0o700 });
+  mkdirSync(join(mgmtRoot, "inbox"), { recursive: true, mode: 0o770 });
+  mkdirSync(workerRtRoot, { recursive: true, mode: 0o700 });
+
+  const token = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+  const tokenFile = join(workDir, "ipc.token");
+  writeFileSync(tokenFile, `${token}\n`, { mode: 0o600 });
+
+  const ipc = makeTestIpcEndpoint(workDir);
+  let baseImageBuilt = false;
+  const harness = createMockPodmanHarness({ sharedFilesystem: false, totalBytes: 16 * 1024 ** 3 });
+  const origRunner = harness.runner;
+  harness.runner = async (exe, argv, opts) => {
+    if (!baseImageBuilt && argv.includes("image") && (argv.includes("exists") || argv.includes("inspect"))) {
+      return {
+        exitCode: 1,
+        signalName: null,
+        stdout: Buffer.alloc(0),
+        stderr: Buffer.from("Error: image not known\n"),
+        stdoutTruncated: false,
+        stderrTruncated: false,
+        timedOut: false,
+        cancelled: false,
+      };
+    }
+    return origRunner(exe, argv, opts);
+  };
+
+  const client = new WorkerSandboxRuntimeClient({
+    durableRuntimeRoot: coreShared,
+    socketPath: ipc.socketPath,
+    tokenFilePath: tokenFile,
+    coreSha: "3333333333333333333333333333333333333333",
+    allowWindowsNamedPipeForTest: ipc.allowWindowsNamedPipeForTest,
+  });
+
+  // Simulate transient probe while socket was not yet bound (caches WORKER_BRIDGE_UNAVAILABLE)
+  const transientCaps = await client.probe();
+  assert.equal(transientCaps.status, "unavailable");
+  assert.ok(transientCaps.failureReasons.some((r) => r.code === "WORKER_BRIDGE_UNAVAILABLE"));
+
+  // Now START stage finishes bringing Worker online, while BUILD_IMAGE fails at STEP 4/9 (missing pasta)
+  let worker = new SandboxWorkerServer({
+    socketPath: ipc.socketPath,
+    authToken: token,
+    sandboxRuntimeRoot: workerRtRoot,
+    allowedMountParent: join(coreShared, "storage"),
+    forbiddenCoreRoot: coreShared,
+    workerSha: "3333333333333333333333333333333333333333",
+    allowWindowsNamedPipeForTest: ipc.allowWindowsNamedPipeForTest,
+    podmanOptions: {
+      runner: harness.runner,
+      hostInspector: harness.hostInspector,
+    },
+  });
+  await worker.start();
+
+  const finishedAt1 = new Date().toISOString();
+  const failedJob = {
+    id: "11111111-2222-4333-8444-555555555555",
+    operation: "sandbox-install",
+    phase: "BUILD_IMAGE",
+    completedPhases: ["PREFLIGHT", "CONFIG", "PACKAGES", "ACCOUNT", "SUBID", "STORAGE", "WORKER", "START"],
+    failedPhase: "BUILD_IMAGE",
+    detail: 'STEP 4/9: setup network: could not find pasta, the network namespace can\'t be configured: exec: "pasta": executable file not found in $PATH',
+    result: "failed",
+    reason: "BASE_IMAGE_BUILD_FAILED",
+    targetSha: "3".repeat(40),
+    startedAt: finishedAt1,
+    finishedAt: finishedAt1,
+  };
+  writeFileSync(
+    join(mgmtRoot, "status.json"),
+    JSON.stringify({
+      format: 1,
+      sandboxProtocol: 1,
+      job: failedJob,
+      lastDeployment: null,
+      lastSandboxJob: failedJob,
+      versions: [],
+      backups: [],
+      latest: null,
+    }),
+    { mode: 0o640 },
+  );
+
+  const mockPreflightHost = {
+    platform: "linux",
+    arch: "x64",
+    kernelRelease: "6.12.12-amd64",
+    cpuCount: 1,
+    totalMemoryBytes: 2 * 1024 ** 3,
+    freeMemoryBytes: 1600 * 1024 ** 2,
+    getProcessUid: () => 998,
+    readText: async (p) => {
+      if (p === "/etc/os-release") return 'ID=debian\nVERSION_ID="13"\nPRETTY_NAME="Debian GNU/Linux 13 (trixie)"\n';
+      if (p === "/proc/1/comm") return "systemd\n";
+      if (p === "/sys/fs/cgroup/cgroup.controllers") return "cpu memory pids io\n";
+      if (p === "/proc/self/uid_map" || p === "/proc/self/gid_map") return "0 100000 65536\n100000 200000 65536\n";
+      if (p === "/etc/subuid" || p === "/etc/subgid") return "stardust-sandbox:100000:65536\n";
+      if (p === "/etc/passwd") return "root:x:0:0:root:/root:/bin/bash\nstardust:x:998:998::/opt/stardust:/usr/sbin/nologin\nstardust-sandbox:x:997:997::/var/lib/stardust-sandbox/home:/usr/sbin/nologin\n";
+      if (p === "/etc/group") return "stardust-sandbox-ipc:x:996:stardust,stardust-sandbox\n";
+      if (p === "/proc/self/mountinfo") return "45 28 253:2 / /var/lib/stardust-sandbox rw,relatime - ext4 /dev/vdb1 rw\n";
+      return null;
+    },
+    statPath: async (p) => {
+      if (
+        p === "/etc/systemd/system/stardust-sandbox-worker.service" ||
+        p === "/etc/systemd/system/stardust-sandbox-worker.socket" ||
+        p === "/etc/systemd/system/stardust.service.d/sandbox.conf"
+      ) {
+        return { exists: true, isFile: true, isDirectory: false, isSocket: false, isCharacterDevice: false, isSymbolicLink: false, mode: 0o644, uid: 0, gid: 0, size: 128, nlink: 1, dev: 1 };
+      }
+      if (p === ipc.socketPath) {
+        return { exists: true, isFile: false, isDirectory: false, isSocket: true, isCharacterDevice: false, isSymbolicLink: false, mode: 0o660, uid: 997, gid: 996, size: 0, nlink: 1, dev: 2 };
+      }
+      if (p === "/var/lib/stardust-sandbox") {
+        return { exists: true, isFile: false, isDirectory: true, isSocket: false, isCharacterDevice: false, isSymbolicLink: false, mode: 0o700, uid: 997, gid: 997, size: 4096, nlink: 2, dev: 49 };
+      }
+      if (p === "/" || p === "/run/systemd/system" || p === coreShared) {
+        return { exists: true, isFile: false, isDirectory: true, isSocket: false, isCharacterDevice: false, isSymbolicLink: false, mode: 0o755, uid: 0, gid: 0, size: 4096, nlink: 2, blocks: 8, dev: 1 };
+      }
+      return { exists: false, isFile: false, isDirectory: false, isSocket: false, isCharacterDevice: false, isSymbolicLink: false, mode: 0o600, uid: 0, gid: 0, size: 0, nlink: 1, blocks: null, dev: null };
+    },
+    statFs: async () => ({ totalBytes: 16 * 1024 ** 3, freeBytes: 14 * 1024 ** 3, availableBytes: 14 * 1024 ** 3 }),
+    resolveExecutable: async (paths) => paths[0] ?? null,
+  };
+
+  const logs = new LogService(100, () => {});
+  const setup = new SetupService(createConfigStore(coreShared));
+  await setup.completeInitialization({ service: { description: "S1.2 Post-Build" }, web: { title: "Stardust" } });
+  const extensions = new ExtensionManager(coreShared, { chat: async () => "ok" }, [webChatExtension], logs);
+  const conversations = new ConversationService(
+    { chat: async () => "ok", chatContext: async () => "ok" },
+    join(coreShared, "data", "conversations.sqlite"),
+  );
+  let lifecycleRef = null;
+  const server = createStardustServer({
+    setupService: setup,
+    extensionManager: extensions,
+    conversationService: conversations,
+    logService: logs,
+    sandboxRuntime: client,
+    sandboxPreflightHost: mockPreflightHost,
+    management: createManagement(
+      true,
+      stardustRoot,
+      typeof process.getuid === "function" ? process.getuid() : 0,
+      { managerCode: null },
+    ),
+    onLifecycleReady: (coord) => {
+      lifecycleRef = coord;
+    },
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+
+  t.after(async () => {
+    await worker.stop().catch(() => {});
+    if (server.listening) {
+      server.closeAllConnections();
+      await new Promise((r) => server.close(r));
+    }
+    if (lifecycleRef) await lifecycleRef.stop();
+    await extensions.shutdown();
+    try { conversations.close(); } catch {}
+    safeRm(workDir);
+  });
+
+  const port = server.address().port;
+  const origin = `http://127.0.0.1:${port}`;
+  const { token: ctlToken } = await (await fetch(`${origin}/api/v1/control-session`)).json();
+
+  // Overview MUST automatically re-probe after failed BUILD_IMAGE job and report Worker CONNECTED (no WORKER_BRIDGE_UNAVAILABLE!)
+  const ovRes1 = await fetch(`${origin}/api/v1/sandbox/overview`, {
+    headers: { "X-Stardust-Control-Token": ctlToken },
+  });
+  assert.equal(ovRes1.status, 200);
+  const ov1 = await ovRes1.json();
+  assert.equal(ov1.installed, true);
+  assert.equal(ov1.runtime.capabilities.workerBridge.connected, true);
+  assert.equal(
+    ov1.runtime.capabilities.failureReasons.some((r) => r.code === "WORKER_BRIDGE_UNAVAILABLE"),
+    false,
+    "Worker must NOT show WORKER_BRIDGE_UNAVAILABLE when Worker socket is healthy after BUILD_IMAGE failure",
+  );
+  assert.ok(
+    ov1.runtime.capabilities.failureReasons.some((r) => r.code === "BASE_IMAGE_MISSING"),
+    "Should accurately report BASE_IMAGE_MISSING instead of WORKER_BRIDGE_UNAVAILABLE",
+  );
+  assert.equal(ov1.management.lastSandboxJob?.reason, "BASE_IMAGE_BUILD_FAILED");
+  assert.match(ov1.management.lastSandboxJob?.detail ?? "", /pasta/);
+
+  // Simulate repair + build-image succeeding and Worker cycling through idle-exit & re-activation
+  await worker.stop();
+  baseImageBuilt = true;
+  const ipc2 = makeTestIpcEndpoint(workDir);
+  worker = new SandboxWorkerServer({
+    socketPath: ipc.socketPath,
+    authToken: token,
+    sandboxRuntimeRoot: workerRtRoot,
+    allowedMountParent: join(coreShared, "storage"),
+    forbiddenCoreRoot: coreShared,
+    workerSha: "3333333333333333333333333333333333333333",
+    allowWindowsNamedPipeForTest: ipc.allowWindowsNamedPipeForTest,
+    podmanOptions: {
+      runner: harness.runner,
+      hostInspector: harness.hostInspector,
+    },
+  });
+  void ipc2;
+  await worker.start();
+
+  const finishedAt2 = new Date(Date.now() + 10).toISOString();
+  const buildOkJob = {
+    id: "22222222-2222-4333-8444-555555555555",
+    operation: "sandbox-build-image",
+    phase: "BUILD_IMAGE",
+    completedPhases: ["PREFLIGHT", "BUILD_IMAGE"],
+    failedPhase: null,
+    detail: null,
+    result: "success",
+    reason: null,
+    targetSha: "3".repeat(40),
+    startedAt: finishedAt2,
+    finishedAt: finishedAt2,
+  };
+  writeFileSync(
+    join(mgmtRoot, "status.json"),
+    JSON.stringify({
+      format: 1,
+      sandboxProtocol: 1,
+      job: buildOkJob,
+      lastDeployment: null,
+      lastSandboxJob: buildOkJob,
+      versions: [],
+      backups: [],
+      latest: null,
+    }),
+    { mode: 0o640 },
+  );
+
+  const ovRes2 = await fetch(`${origin}/api/v1/sandbox/overview`, {
+    headers: { "X-Stardust-Control-Token": ctlToken },
+  });
+  assert.equal(ovRes2.status, 200);
+  const ov2 = await ovRes2.json();
+  assert.equal(ov2.runtime.capabilities.workerBridge.connected, true);
+  assert.equal(ov2.runtime.capabilities.baseImagePresent, true);
+  assert.equal(ov2.runtime.capabilities.failureReasons.length, 0);
+
+  // Verify container creation through Worker still strictly enforces `--network none` (never `--network host`)
+  await client.create({ id: "sbx-no-net-check", allowDegradedForAdminVerify: true });
+  const createCall = harness.calls.find((c) => c.argv.includes("container") && c.argv.includes("create"));
+  assert.ok(createCall, "Expected podman container create call");
+  const netFlagIdx = createCall.argv.indexOf("--network");
+  assert.notEqual(netFlagIdx, -1, "Expected --network flag on container create");
+  assert.equal(createCall.argv[netFlagIdx + 1], "none", "Agent sandbox containers must strictly retain --network none");
+  assert.equal(createCall.argv.some((arg) => arg === "host" || arg === "--network=host"), false, "Must NEVER pass host network");
 });

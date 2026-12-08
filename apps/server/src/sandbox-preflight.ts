@@ -1038,7 +1038,7 @@ export async function runSandboxDeploymentPreflight(
     { name: "newgidmap", packageName: "uidmap", paths: ["/usr/bin/newgidmap", "/bin/newgidmap"] },
     { name: "setfacl", packageName: "acl", paths: ["/usr/bin/setfacl", "/bin/setfacl"] },
     { name: "fuse-overlayfs", packageName: "fuse-overlayfs", paths: ["/usr/bin/fuse-overlayfs", "/usr/local/bin/fuse-overlayfs"] },
-    { name: "pasta / slirp4netns", packageName: "passt / slirp4netns", paths: ["/usr/bin/pasta", "/usr/bin/slirp4netns"] },
+    { name: "pasta", packageName: "passt", paths: ["/usr/bin/pasta", "/bin/pasta", "/usr/local/bin/pasta"] },
   ] as const;
 
   const [aptGetBin, ...depBins] = await Promise.all([
@@ -1590,7 +1590,7 @@ export async function runSandboxDeploymentPreflight(
       ),
       value:
         missingDeps.length === 0
-          ? "已全部安装 (podman, uidmap, acl, fuse-overlayfs, netns)"
+          ? "已全部安装 (podman, uidmap, acl, fuse-overlayfs, passt)"
           : `待安装：${missingDeps.map((d) => d.name).join(", ")}${aptGetBin ? "（安装流程将自动通过 apt 补齐）" : ""}`,
       detail:
         missingDeps.length > 0 && !aptGetBin

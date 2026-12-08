@@ -9,6 +9,62 @@ import { archiveLimit, atomicJson, atomicText, capture, digest, digestPattern, i
 import { runningEndpoints } from './running-port.mjs';
 
 export const SANDBOX_MANAGEMENT_PROTOCOL=1;
+export const MAX_SANDBOX_ERROR_DETAIL_CHARS=240;
+
+export function summarizeSandboxBuildFailure(rawLog,extraSecrets=[],maxChars=MAX_SANDBOX_ERROR_DETAIL_CHARS){
+  const sanitized=sanitizeSandboxLogText(rawLog,extraSecrets);
+  const lines=sanitized.split('\n').map(l=>l.trim()).filter(Boolean);
+  let lastStep='';
+  const cleaned=[];
+  for(const raw of lines){
+    if(/^@@STARDUST_(?:STAGE|ERROR):/.test(raw)||/^\[错误\s+[A-Z0-9_]+\]/.test(raw))continue;
+    const stepMatch=/^(STEP\s+\d+\/\d+)\s*:/i.exec(raw);
+    if(stepMatch){
+      lastStep=stepMatch[1].toUpperCase();
+      continue;
+    }
+    if(/^(?:Trying to pull|Getting image source|Copying blob|Copying config|Writing manifest|Storing signatures|-->\s*[0-9a-f]{6,}|\[Stardust Sandbox(?:\s+Runtime)?\]\s*正在)/i.test(raw))continue;
+    if(/^:?\s*exit status\s+\d+\s*$/i.test(raw))continue;
+    const stripped=raw
+      .replace(/^error running container:\s*(?:from\s+\S+\s+)?creating container for\s+\[[^\]]*\]\s*:\s*/i,'')
+      .replace(/\s+/g,' ')
+      .trim();
+    if(stripped)cleaned.push(stripped);
+  }
+  const genericStepWrapperRe=/^Error:\s*building at STEP\b.*:\s*while running runtime:\s*exit status\s+\d+\s*$/i;
+  const highSignalRe=/(?:setup network:|network namespace can't be configured|exec:\s*"|executable file not found|not found in \$PATH|no space left on device|disk quota exceeded|permission denied|operation not permitted|read-only file system|subuid|subgid|newuidmap|newgidmap|fuse-overlayfs|^E:\s|^Err:\d+\s|Temporary failure|Failed to fetch|dial tcp|i\/o timeout|TLS handshake timeout|connection refused|connection reset|unauthorized|authentication required|manifest unknown|too many requests|^错误[:：]|^Error:\s)/i;
+  const specific=[];
+  for(let i=0;i<cleaned.length;i++){
+    const line=cleaned[i];
+    if(genericStepWrapperRe.test(line))continue;
+    if(highSignalRe.test(line)){
+      specific.push(line);
+      let cur=line;
+      let j=i+1;
+      while(j<cleaned.length&&specific.length<6&&/[,:：]$/.test(cur)&&!genericStepWrapperRe.test(cleaned[j])){
+        specific.push(cleaned[j]);
+        cur=cleaned[j];
+        i=j;
+        j++;
+      }
+    }
+  }
+  const chosen=[];
+  const pool=specific.length>0?specific.slice(-4):cleaned.filter(l=>!genericStepWrapperRe.test(l)).slice(-2);
+  const fallbackPool=pool.length>0?pool:cleaned.slice(-1).map(l=>l.replace(/^Error:\s*building at STEP\s+"[^"]{48,}"/i,'Error: building image step'));
+  for(const item of fallbackPool){
+    if(!chosen.includes(item))chosen.push(item);
+  }
+  if(chosen.length===0)return null;
+  let summary=chosen.join(' ').replace(/\s+/g,' ').trim();
+  if(lastStep&&!summary.toUpperCase().includes(lastStep)){
+    summary=`${lastStep}: ${summary}`;
+  }
+  if(summary.length>maxChars){
+    summary=summary.slice(0,Math.max(16,maxChars-1)).trimEnd()+'…';
+  }
+  return summary||null;
+}
 export const MAX_SANDBOX_LOG_BYTES=64*1024;
 export const FIXED_SANDBOX_RUNTIME_ROOT='/var/lib/stardust-sandbox';
 export const LIFECYCLE_OPERATIONS=['check','update','backup','restore','rollback','upload','delete'];
@@ -149,7 +205,7 @@ export function buildSandboxCommandArgv(scriptPath,root,request){
   if(request.operation==='sandbox-uninstall')return [...base,'uninstall',...rootArgs];
   if(request.operation==='sandbox-repair'){
     const modeArgs=typeof request.socketActivation==='boolean'?[request.socketActivation?'--socket-activation':'--resident-worker']:[];
-    return [...base,'repair',...rootArgs,...modeArgs];
+    return [...base,'repair',...rootArgs,'--install-packages',...modeArgs];
   }
   if(request.operation==='sandbox-install'){
     const storageArgs=['--storage-mode',request.storageMode,...(request.storageMode==='loopback_image'?['--disk-limit-gb',String(request.loopbackSizeGb)]:[])];
@@ -384,9 +440,9 @@ export async function lifecycle({root=systemRoot,config,remote=releases(config.t
         const rawErrMsg=errMatch[2]??'';
         stageChain=stageChain.then(async()=>{
           explicitErrorCode=errCode;
-          const cleanDetail=sanitizeSandboxLogText(rawErrMsg,knownSecrets).trim();
-          explicitErrorDetail=cleanDetail?cleanDetail.slice(0,400):null;
-          logBuffer+=`[错误 ${explicitErrorCode}] ${cleanDetail||'操作未通过校验'}\n`;
+          const cleanDetail=sanitizeSandboxLogText(rawErrMsg,knownSecrets).replace(/\s+/g,' ').trim();
+          explicitErrorDetail=cleanDetail?(cleanDetail.length>MAX_SANDBOX_ERROR_DETAIL_CHARS?cleanDetail.slice(0,MAX_SANDBOX_ERROR_DETAIL_CHARS-1).trimEnd()+'…':cleanDetail):null;
+          logBuffer+=`[错误 ${explicitErrorCode}] ${explicitErrorDetail||'操作未通过校验'}\n`;
           const trimmed=trimUtf8LogTail(logBuffer,MAX_SANDBOX_LOG_BYTES);
           logBuffer=trimmed.content;
           logTruncated=logTruncated||trimmed.truncated;
@@ -415,6 +471,9 @@ export async function lifecycle({root=systemRoot,config,remote=releases(config.t
 
     if(execRes.exitCode!==0){
       status.job.failedPhase=status.job.phase;
+      if((explicitErrorCode==='BASE_IMAGE_BUILD_FAILED'||status.job.phase==='BUILD_IMAGE')&&(!explicitErrorDetail||/^以 stardust-sandbox 构建官方基础镜像失败/.test(explicitErrorDetail))){
+        explicitErrorDetail=summarizeSandboxBuildFailure(logBuffer,knownSecrets)||explicitErrorDetail;
+      }
       status.job.detail=explicitErrorDetail;
       throw Error(explicitErrorCode??'SANDBOX_OPERATION_FAILED');
     }

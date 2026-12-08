@@ -43,6 +43,7 @@ token_file=$etc_dir/ipc.token
 deployment_meta_file=$etc_dir/deployment.json
 socket_dir=/run/stardust-sandbox
 socket_path=$socket_dir/worker.sock
+tmpfiles_conf=/etc/tmpfiles.d/stardust-sandbox.conf
 systemd_dir=/etc/systemd/system
 worker_service=stardust-sandbox-worker.service
 worker_socket=stardust-sandbox-worker.socket
@@ -76,7 +77,7 @@ usage() {
 用法：
   sudo bash install-linux-runtime.sh preflight   [--stardust-root <dir>] [--runtime-root <dir>]
   sudo bash install-linux-runtime.sh install     [选项]
-  sudo bash install-linux-runtime.sh repair      [--stardust-root <dir>] [--runtime-root <dir>] [--socket-activation|--resident-worker]
+  sudo bash install-linux-runtime.sh repair      [--stardust-root <dir>] [--runtime-root <dir>] [--install-packages] [--socket-activation|--resident-worker]
   sudo bash install-linux-runtime.sh status      [--stardust-root <dir>] [--runtime-root <dir>]
   sudo bash install-linux-runtime.sh build-image [--stardust-root <dir>] [--runtime-root <dir>]
   sudo bash install-linux-runtime.sh self-check  [--stardust-root <dir>] [--runtime-root <dir>] [--install-report]
@@ -87,7 +88,7 @@ install 选项：
   --runtime-root <dir>      独立 Sandbox Runtime 数据根目录（默认：/var/lib/stardust-sandbox）
   --storage-mode <mode>     存储模式：existing_mount | loopback_image | system_disk
   --disk-limit-gb <N>       物理预分配（fallocate + nodiscard，非稀疏文件）N GiB 独立 ext4 卷并挂载至 --runtime-root
-  --install-packages        自动通过 apt-get 安装缺失的 podman / uidmap / acl / fuse-overlayfs 等依赖
+  --install-packages        自动通过 apt-get 安装缺失的 podman / uidmap / acl / fuse-overlayfs / passt 等依赖
   --socket-activation       启用 systemd Socket Activation 按需拉起与空闲自动退出（300 秒）
   --resident-worker         启用常驻 stardust-sandbox-worker.service 模式
   --build-base-image        在安装完成后以 stardust-sandbox 账户构建官方基础镜像
@@ -495,7 +496,171 @@ show_status() {
     "$(systemctl is-active stardust.service 2>/dev/null || printf 'inactive')" \
     "$(systemctl show stardust.service --property=Delegate --value 2>/dev/null || printf 'n/a')" \
     "$(systemctl show stardust.service --property=CapabilityBoundingSet --value 2>/dev/null || printf 'n/a')"
+  printf 'Socket 父目录:        %s (%s)\n' "$socket_dir" "$( [[ -d $socket_dir ]] && stat -c '%a %U:%G' "$socket_dir" || printf '不存在' )"
   printf 'Unix Socket 路径:     %s (%s)\n' "$socket_path" "$( [[ -S $socket_path ]] && stat -c '%a %U:%G' "$socket_path" || printf '不存在' )"
+}
+
+check_pasta_usable() {
+  local cand
+  for cand in /usr/bin/pasta /bin/pasta /usr/local/bin/pasta "$(command -v pasta 2>/dev/null || :)"; do
+    if [[ -n $cand && -x $cand ]] && "$cand" --version >/dev/null 2>&1; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+ensure_required_packages() {
+  emit_stage PACKAGES
+  info '检查宿主机软件包与安全工具（含 Podman 5.x Rootless 所需的 passt / pasta）…'
+  local missing_pkgs=() unique_pkgs=()
+  command -v podman >/dev/null || missing_pkgs+=(podman)
+  command -v newuidmap >/dev/null || missing_pkgs+=(uidmap)
+  command -v newgidmap >/dev/null || missing_pkgs+=(uidmap)
+  command -v setfacl >/dev/null || missing_pkgs+=(acl)
+  command -v getfacl >/dev/null || missing_pkgs+=(acl)
+  command -v loginctl >/dev/null || missing_pkgs+=(systemd)
+  command -v fuse-overlayfs >/dev/null || missing_pkgs+=(fuse-overlayfs)
+  check_pasta_usable || missing_pkgs+=(passt)
+  if [[ $storage_mode == loopback_image ]]; then
+    command -v mkfs.ext4 >/dev/null || missing_pkgs+=(e2fsprogs)
+    command -v blkid >/dev/null || missing_pkgs+=(util-linux)
+  fi
+
+  if ((${#missing_pkgs[@]})); then
+    if $install_packages; then
+      command -v apt-get >/dev/null || fail_code APT_UNAVAILABLE '未找到 apt-get，请手动安装 podman、uidmap、acl、fuse-overlayfs、passt、dbus-user-session。'
+      mapfile -t unique_pkgs < <(printf '%s\n' "${missing_pkgs[@]}" dbus-user-session | sort -u)
+      info "正在通过 apt-get 安装缺失的系统依赖包：${unique_pkgs[*]}"
+      DEBIAN_FRONTEND=noninteractive apt-get update || fail_code APT_INSTALL_FAILED 'apt-get update 失败，请检查软件源与网络。'
+      DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${unique_pkgs[@]}" || fail_code APT_INSTALL_FAILED 'apt-get install 失败，请检查上方 apt 错误诊断。'
+    else
+      fail_code PACKAGES_MISSING "缺少必要系统依赖（对应软件包：${missing_pkgs[*]}）。可在 WebUI 执行「修复 Runtime」或附加 --install-packages 自动补齐。"
+    fi
+  fi
+
+  if ! check_pasta_usable; then
+    fail_code PASTA_UNAVAILABLE '未检测到可用的 pasta 可执行文件（由 passt 软件包提供），Rootless Podman 5.x 无法配置构建期网络命名空间。'
+  fi
+}
+
+extract_build_failure_detail() {
+  local log_file=$1
+  local tok_file=${2:-}
+  [[ -f $log_file && ! -L $log_file ]] || return 1
+  python3 - "$log_file" "$tok_file" <<'PYBUILDERR'
+import os, re, sys
+
+log_path = sys.argv[1]
+tok_path = sys.argv[2] if len(sys.argv) > 2 else ""
+
+try:
+    text = open(log_path, "r", encoding="utf-8", errors="replace").read()
+except OSError:
+    sys.exit(1)
+
+secrets = []
+if tok_path and os.path.isfile(tok_path) and not os.path.islink(tok_path):
+    try:
+        tok = open(tok_path, "r", encoding="utf-8", errors="ignore").read().strip()
+        if len(tok) >= 12:
+            secrets.append(tok)
+    except OSError:
+        pass
+
+text = text.replace("\r\n", "\n").replace("\r", "\n")
+text = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", text)
+text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", text)
+for sec in secrets:
+    text = text.replace(sec, "[REDACTED_SECRET]")
+
+text = re.sub(r"\bsk-[A-Za-z0-9_-]{12,}\b", "[REDACTED_API_KEY]", text)
+text = re.sub(r"\b(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,})\b", "[REDACTED_API_KEY]", text)
+text = re.sub(r"\bBearer\s+[A-Za-z0-9._~+/=-]{8,}", "Bearer [REDACTED_TOKEN]", text, flags=re.I)
+text = re.sub(r"\b(https?://)([^/\s:@]+):([^/\s@]+)@", r"\1[REDACTED_USER]:[REDACTED_CREDENTIAL]@", text, flags=re.I)
+text = re.sub(
+    r'("(?:authToken|ipcToken|apiKey|api_key|secret|password|token|accessToken|refreshToken)"\s*:\s*)"[^"]*"',
+    r'\1"[REDACTED]"',
+    text,
+    flags=re.I,
+)
+text = re.sub(
+    r"\b([A-Za-z0-9_]*(?:TOKEN|API_KEY|APIKEY|SECRET|PASSWORD|PASSWD|CREDENTIAL|PRIVATE_KEY|AUTH)[A-Za-z0-9_]*)\s*([=:])\s*([^\s\"'`]+|\"[^\"]*\"|'[^']*')",
+    r"\1\2[REDACTED]",
+    text,
+    flags=re.I,
+)
+text = re.sub(r"(?<!sha256:)(?<!releases/)\b[a-fA-F0-9]{64}\b", "[REDACTED_IPC_TOKEN]", text)
+
+last_step = ""
+cleaned = []
+noise_re = re.compile(
+    r"^(?:Trying to pull|Getting image source|Copying blob|Copying config|Writing manifest|Storing signatures|-->\s*[0-9a-f]{6,}|\[Stardust Sandbox(?:\s+Runtime)?\]\s*正在)",
+    re.I,
+)
+for raw in text.split("\n"):
+    line = raw.strip()
+    if not line or line.startswith("@@STARDUST_"):
+        continue
+    m_step = re.match(r"^(STEP\s+\d+/\d+)\s*:", line, re.I)
+    if m_step:
+        last_step = m_step.group(1).upper()
+        continue
+    if noise_re.match(line) or re.match(r"^:?\s*exit status\s+\d+\s*$", line, re.I):
+        continue
+    line = re.sub(
+        r"^error running container:\s*(?:from\s+\S+\s+)?creating container for\s+\[[^\]]*\]\s*:\s*",
+        "",
+        line,
+        flags=re.I,
+    )
+    line = re.sub(r"\s+", " ", line).strip()
+    if line:
+        cleaned.append(line)
+
+generic_re = re.compile(r"^Error:\s*building at STEP\b.*:\s*while running runtime:\s*exit status\s+\d+\s*$", re.I)
+high_re = re.compile(
+    r"(?:setup network:|network namespace can't be configured|exec:\s*\"|executable file not found|not found in \$PATH|no space left on device|disk quota exceeded|permission denied|operation not permitted|read-only file system|subuid|subgid|newuidmap|newgidmap|fuse-overlayfs|^E:\s|^Err:\d+\s|Temporary failure|Failed to fetch|dial tcp|i/o timeout|TLS handshake timeout|connection refused|connection reset|unauthorized|authentication required|manifest unknown|too many requests|^错误[:：]|^Error:\s)",
+    re.I,
+)
+
+specific = []
+idx = 0
+while idx < len(cleaned):
+    ln = cleaned[idx]
+    if not generic_re.match(ln) and high_re.search(ln):
+        specific.append(ln)
+        cur = ln
+        nxt = idx + 1
+        while nxt < len(cleaned) and len(specific) < 6 and cur.endswith((",", ":", "：")) and not generic_re.match(cleaned[nxt]):
+            specific.append(cleaned[nxt])
+            cur = cleaned[nxt]
+            idx = nxt
+            nxt += 1
+    idx += 1
+
+pool = specific[-4:] if specific else [x for x in cleaned if not generic_re.match(x)][-2:]
+if not pool and cleaned:
+    pool = [re.sub(r'^Error:\s*building at STEP\s+"[^"]{48,}"', "Error: building image step", cleaned[-1], flags=re.I)]
+
+chosen = []
+for item in pool:
+    if item not in chosen:
+        chosen.append(item)
+
+if not chosen:
+    sys.exit(1)
+
+summary = re.sub(r"\s+", " ", " ".join(chosen)).strip()
+if last_step and last_step not in summary.upper():
+    summary = f"{last_step}: {summary}"
+
+max_chars = 240
+if len(summary) > max_chars:
+    summary = summary[: max_chars - 1].rstrip() + "…"
+
+print(summary)
+PYBUILDERR
 }
 
 check_host_baseline() {
@@ -574,7 +739,7 @@ stop_and_verify_zero_active_containers() {
 
 run_build_base_image() {
   getent passwd "$sandbox_user" >/dev/null || fail_code RUNTIME_NOT_INSTALLED "未找到运行账户 $sandbox_user，请先完成 Runtime 安装。"
-  local sb_uid xdg_runtime_dir podman_runroot build_script
+  local sb_uid xdg_runtime_dir podman_runroot build_script build_log build_rc=0 build_detail=""
   sb_uid=$(id -u "$sandbox_user")
   [[ $sb_uid != 0 ]] || fail_code ROOT_EXECUTION_FORBIDDEN '禁止以 root 构建沙盒基础镜像。'
   xdg_runtime_dir="/run/user/$sb_uid"
@@ -583,7 +748,11 @@ run_build_base_image() {
   [[ -n $build_script ]] || fail_code SCRIPT_MISSING '未找到 build-base-image.sh（请检查发布包 apps/server/dist/sandbox/scripts/）。'
   emit_stage BUILD_IMAGE
   info "正在以非特权 $sandbox_user (UID=$sb_uid) 账户构建官方基础镜像…"
-  if ! runuser -u "$sandbox_user" -- env \
+  build_log=$(mktemp /tmp/stardust-s1-build-log-XXXXXXXX.txt)
+  chmod 0600 "$build_log"
+  set +e
+  runuser -u "$sandbox_user" -- env \
+    PATH="/usr/local/bin:/usr/bin:/bin" \
     HOME="$runtime_root/home" \
     XDG_RUNTIME_DIR="$xdg_runtime_dir" \
     DBUS_SESSION_BUS_ADDRESS="unix:path=$xdg_runtime_dir/bus" \
@@ -592,9 +761,18 @@ run_build_base_image() {
     TMPDIR="$runtime_root/tmp" \
     STARDUST_SANDBOX_RUNTIME_ROOT="$runtime_root" \
     STARDUST_SANDBOX_RUNROOT="$podman_runroot" \
-    bash "$build_script"; then
-    fail_code BASE_IMAGE_BUILD_FAILED '以 stardust-sandbox 构建官方基础镜像失败，请检查网络连接、镜像源或磁盘余量。'
+    bash "$build_script" 2>&1 | tee "$build_log"
+  build_rc=${PIPESTATUS[0]}
+  set -e
+  if ((build_rc != 0)); then
+    build_detail=$(extract_build_failure_detail "$build_log" "$token_file" || :)
+    rm -f -- "$build_log"
+    if [[ -n $build_detail ]]; then
+      fail_code BASE_IMAGE_BUILD_FAILED "$build_detail"
+    fi
+    fail_code BASE_IMAGE_BUILD_FAILED "以 $sandbox_user 构建官方基础镜像未完成（退出码 ${build_rc}），请展开详细执行日志排查。"
   fi
+  rm -f -- "$build_log"
 }
 
 enrich_and_install_verification_report() {
@@ -739,7 +917,7 @@ if [[ $action == uninstall ]]; then
   systemctl disable --now "$stop_guard_service" >/dev/null 2>&1 || true
   systemctl disable --now "$worker_socket" >/dev/null 2>&1 || true
   systemctl disable --now "$worker_service" >/dev/null 2>&1 || true
-  rm -f -- "$systemd_dir/$stop_guard_service" "$systemd_dir/$worker_socket" "$systemd_dir/$worker_service" "$core_dropin_file"
+  rm -f -- "$systemd_dir/$stop_guard_service" "$systemd_dir/$worker_socket" "$systemd_dir/$worker_service" "$core_dropin_file" "$tmpfiles_conf"
   rm -rf -- "$socket_dir" "$etc_dir"
 
   if getent passwd "$sandbox_user" >/dev/null; then
@@ -869,37 +1047,9 @@ if [[ $action == install ]]; then
     fi
     info '警告：当前选用系统磁盘模式（无独立磁盘耗尽保护），仅限管理员技术验证，不会开放 Agent 自动执行。'
   fi
-
-  emit_stage PACKAGES
-  info '检查宿主机软件包与安全工具…'
-  missing_pkgs=()
-  command -v podman >/dev/null || missing_pkgs+=(podman)
-  command -v newuidmap >/dev/null || missing_pkgs+=(uidmap)
-  command -v newgidmap >/dev/null || missing_pkgs+=(uidmap)
-  command -v setfacl >/dev/null || missing_pkgs+=(acl)
-  command -v getfacl >/dev/null || missing_pkgs+=(acl)
-  command -v loginctl >/dev/null || missing_pkgs+=(systemd)
-  command -v fuse-overlayfs >/dev/null || missing_pkgs+=(fuse-overlayfs)
-  if ! command -v pasta >/dev/null && ! command -v slirp4netns >/dev/null; then
-    missing_pkgs+=(slirp4netns)
-  fi
-  if [[ $storage_mode == loopback_image ]]; then
-    command -v mkfs.ext4 >/dev/null || missing_pkgs+=(e2fsprogs)
-    command -v blkid >/dev/null || missing_pkgs+=(util-linux)
-  fi
-
-  if ((${#missing_pkgs[@]})); then
-    if $install_packages; then
-      command -v apt-get >/dev/null || fail_code APT_UNAVAILABLE '未找到 apt-get，请手动安装 podman、uidmap、acl、fuse-overlayfs、dbus-user-session。'
-      mapfile -t unique_pkgs < <(printf '%s\n' "${missing_pkgs[@]}" dbus-user-session | sort -u)
-      info "正在通过 apt-get 安装缺失的系统依赖包：${unique_pkgs[*]}"
-      DEBIAN_FRONTEND=noninteractive apt-get update || fail_code APT_INSTALL_FAILED 'apt-get update 失败，请检查软件源与网络。'
-      DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${unique_pkgs[@]}" || fail_code APT_INSTALL_FAILED 'apt-get install 失败，请检查上方 apt 错误诊断。'
-    else
-      fail_code PACKAGES_MISSING "缺少必要工具（对应软件包：${missing_pkgs[*]}）。可附加 --install-packages 自动安装。"
-    fi
-  fi
 fi
+
+ensure_required_packages
 
 emit_stage ACCOUNT
 info '配置独立低权限 Runtime 账户与受控 IPC 用户组…'
@@ -918,6 +1068,9 @@ usermod -aG "$ipc_group" "$core_user"
 sb_uid=$(id -u "$sandbox_user")
 sb_gid=$(id -g "$sandbox_user")
 [[ $sb_uid != 0 && $sb_uid != "$(id -u "$core_user")" ]] || fail_code INVALID_RUNTIME_USER 'stardust-sandbox 必须是与 stardust 不同的非 root 独立账户。'
+if ! runuser -u "$sandbox_user" -- env PATH=/usr/local/bin:/usr/bin:/bin pasta --version >/dev/null 2>&1; then
+  fail_code PASTA_UNAVAILABLE "非特权运行账户 $sandbox_user 无法执行 pasta（请检查 passt 软件包及二进制权限）。"
+fi
 
 emit_stage SUBID
 info '校验并配置落在当前命名空间有效映射内的 subordinate UID/GID…'
@@ -1073,19 +1226,38 @@ if command -v mountpoint >/dev/null && mountpoint -q "$runtime_root"; then
   requires_mount_line="RequiresMountsFor=$runtime_root"
 fi
 
+install_bin=$(command -v install 2>/dev/null || printf '/usr/bin/install')
+
+# Ensure /run/stardust-sandbox is owned by stardust-sandbox:stardust-sandbox-ipc (2750) across boots,
+# socket activation restarts, and worker idle-exits — NEVER 0750 root:root (which blocks Core `stardust` with EACCES)
+# and NEVER tied to a service RuntimeDirectory without preservation (which would unlink worker.sock on idle exit).
+install -d -o root -g root -m 0755 /etc/tmpfiles.d
+cat > "$tmpfiles_conf" <<EOF
+d $socket_dir 2750 $sandbox_user $ipc_group -
+EOF
+chmod 0644 "$tmpfiles_conf"
+if command -v systemd-tmpfiles >/dev/null; then
+  systemd-tmpfiles --create "$tmpfiles_conf" >/dev/null 2>&1 || true
+fi
+"$install_bin" -d -o "$sandbox_user" -g "$ipc_group" -m 2750 "$socket_dir"
+chown "$sandbox_user:$ipc_group" "$socket_dir"
+chmod 2750 "$socket_dir"
+
 idle_arg=""
+worker_after_core=""
 if [[ $socket_activation == true ]]; then
   idle_arg=" --idle-exit-ms 300000"
   cat > "$systemd_dir/$worker_socket" <<EOF
 [Unit]
 Description=Stardust Sandbox Runtime Worker Unix Socket
 PartOf=stardust.service
-After=stardust.service
+Before=stardust.service
 ConditionPathExists=$stardust_root/current/apps/server/dist/sandbox-worker.js
 
 [Socket]
+ExecStartPre=$install_bin -d -o $sandbox_user -g $ipc_group -m 2750 $socket_dir
 ListenStream=$socket_path
-DirectoryMode=0750
+DirectoryMode=2750
 SocketMode=0660
 SocketUser=$sandbox_user
 SocketGroup=$ipc_group
@@ -1107,11 +1279,16 @@ $requires_mount_line
 Type=oneshot
 RemainAfterExit=yes
 User=$sandbox_user
-Group=$ipc_group
+Group=$sandbox_user
+SupplementaryGroups=$ipc_group
 WorkingDirectory=$stardust_root/current
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
 Environment=HOME=$runtime_root/home
 Environment=XDG_RUNTIME_DIR=$xdg_runtime_dir
 Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=$xdg_runtime_dir/bus
+Environment=XDG_DATA_HOME=$runtime_root/xdg-data
+Environment=XDG_CONFIG_HOME=$runtime_root/xdg-config
+Environment=TMPDIR=$runtime_root/tmp
 Environment=STARDUST_SANDBOX_RUNTIME_ROOT=$runtime_root
 Environment=STARDUST_SANDBOX_RUNROOT=$podman_runroot
 Environment=STARDUST_SANDBOX_FORBIDDEN_CORE_ROOT=$stardust_root/shared
@@ -1125,6 +1302,7 @@ TimeoutStopSec=30s
 WantedBy=multi-user.target
 EOF
 else
+  worker_after_core=" stardust.service"
   systemctl disable --now "$stop_guard_service" >/dev/null 2>&1 || true
   systemctl disable --now "$worker_socket" >/dev/null 2>&1 || true
   rm -f -- "$systemd_dir/$stop_guard_service" "$systemd_dir/$worker_socket"
@@ -1133,7 +1311,7 @@ fi
 cat > "$systemd_dir/$worker_service" <<EOF
 [Unit]
 Description=Stardust Sandbox Runtime Worker (Rootless Podman Bridge)
-After=network.target user@${sb_uid}.service stardust.service
+After=network.target user@${sb_uid}.service${worker_after_core}
 Wants=user@${sb_uid}.service
 PartOf=stardust.service
 ConditionPathExists=$stardust_root/current/apps/server/dist/sandbox-worker.js
@@ -1142,15 +1320,18 @@ $requires_mount_line
 [Service]
 Type=simple
 User=$sandbox_user
-Group=$ipc_group
+Group=$sandbox_user
 SupplementaryGroups=$ipc_group
 WorkingDirectory=$stardust_root/current
-RuntimeDirectory=stardust-sandbox
-RuntimeDirectoryMode=0750
 UMask=0007
+ExecStartPre=+$install_bin -d -o $sandbox_user -g $ipc_group -m 2750 $socket_dir
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
 Environment=HOME=$runtime_root/home
 Environment=XDG_RUNTIME_DIR=$xdg_runtime_dir
 Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=$xdg_runtime_dir/bus
+Environment=XDG_DATA_HOME=$runtime_root/xdg-data
+Environment=XDG_CONFIG_HOME=$runtime_root/xdg-config
+Environment=TMPDIR=$runtime_root/tmp
 Environment=STARDUST_SANDBOX_SOCKET=$socket_path
 Environment=STARDUST_SANDBOX_TOKEN_FILE=$token_file
 Environment=STARDUST_SANDBOX_RUNTIME_ROOT=$runtime_root
@@ -1215,16 +1396,34 @@ else
 fi
 
 if systemctl is-active --quiet stardust.service; then
+  ipc_gid=$(getent group "$ipc_group" | cut -d: -f3)
   core_pid=$(systemctl show stardust.service --property=MainPID --value 2>/dev/null || printf '0')
   core_has_env=false
+  core_has_ipc_gid=false
   if [[ $core_pid =~ ^[0-9]+$ ]] && ((core_pid > 1)) && [[ -r /proc/$core_pid/environ ]]; then
     if tr '\0' '\n' < "/proc/$core_pid/environ" | grep -Fxq "STARDUST_SANDBOX_SOCKET=$socket_path"; then
       core_has_env=true
     fi
+    if [[ -n $ipc_gid && -r /proc/$core_pid/status ]]; then
+      if awk '/^Groups:/ { for (i = 2; i <= NF; i++) if ($i == "'"$ipc_gid"'") found = 1 } END { exit(found ? 0 : 1) }' "/proc/$core_pid/status"; then
+        core_has_ipc_gid=true
+      fi
+    fi
   fi
-  if [[ $dropin_changed == true || $core_has_env == false || $action == repair ]]; then
+  if [[ $dropin_changed == true || $core_has_env == false || $core_has_ipc_gid == false || $action == repair ]]; then
     info '正在平滑重启 stardust.service 以加载 Worker Socket 组权限并同步目录 ACL…'
     systemctl restart stardust.service || fail_code CORE_RESTART_FAILED '重启 stardust.service 失败。'
+  fi
+fi
+
+# Ensure socket unit / service is active after Core restart and socket directory retains IPC group traversal
+if [[ $socket_activation == true ]]; then
+  if ! systemctl is-active --quiet "$worker_socket"; then
+    systemctl start "$worker_socket" || fail_code WORKER_START_FAILED '重启后恢复 stardust-sandbox-worker.socket 失败。'
+  fi
+else
+  if ! systemctl is-active --quiet "$worker_service"; then
+    systemctl start "$worker_service" || fail_code WORKER_START_FAILED '重启后恢复 stardust-sandbox-worker.service 失败。'
   fi
 fi
 
@@ -1236,6 +1435,37 @@ for _ in {1..20}; do
   sleep 0.5
 done
 [[ -S $socket_path ]] || fail_code WORKER_SOCKET_MISSING "Worker Unix Socket ($socket_path) 未能在预期时间内就绪。"
+chown "$sandbox_user:$ipc_group" "$socket_dir"
+chmod 2750 "$socket_dir"
+
+# End-to-end verification as Core service user (`stardust`): proves SupplementaryGroups / `/etc/group`,
+# `/run/stardust-sandbox` traversal, `ipc.token` read access, systemd Socket Activation FD passing, and Worker RPC health!
+info "正在以 Core 账户 ($core_user) 校验受控 Worker Unix Socket 实际握手与探测状态…"
+bridge_check_err=""
+if ! bridge_check_err=$(runuser -u "$core_user" -- env \
+  STARDUST_STORAGE_ROOT="$stardust_root/shared" \
+  STARDUST_SANDBOX_SOCKET="$socket_path" \
+  STARDUST_SANDBOX_TOKEN_FILE="$token_file" \
+  "$node_bin" --experimental-sqlite --input-type=module -e '
+    import { pathToFileURL } from "node:url";
+    const mod = await import(pathToFileURL(process.argv[1]).href);
+    const client = new mod.WorkerSandboxRuntimeClient({
+      durableRuntimeRoot: process.argv[2],
+      socketPath: process.argv[3],
+      tokenFilePath: process.argv[4],
+    });
+    const caps = await client.probe({ mode: "lightweight" });
+    if (!caps.workerBridge.connected) {
+      const msg = caps.failureReasons[0]?.message || "Worker Unix Socket 握手失败";
+      console.error(msg);
+      process.exit(1);
+    }
+    console.log(`workerPid=${caps.workerBridge.workerPid} socketActivation=${caps.workerBridge.socketActivation}`);
+  ' "$stardust_root/current/apps/server/dist/sandbox-worker-client.js" "$stardust_root/shared" "$socket_path" "$token_file" 2>&1); then
+  bridge_check_clean=$(printf '%s' "$bridge_check_err" | tr '\r\n' '  ' | sed -E 's/[[:space:]]+/ /g' | cut -c1-220)
+  fail_code WORKER_BRIDGE_CHECK_FAILED "Core ($core_user) 无法通过 $socket_path 连接 Sandbox Worker：${bridge_check_clean:-请检查服务日志}"
+fi
+info "Worker 通信桥接验证通过（$bridge_check_err）。"
 
 if $build_base_image; then
   run_build_base_image

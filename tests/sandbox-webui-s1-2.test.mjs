@@ -49,8 +49,10 @@ import { initManagement } from "../apps/web/dist/management-ui.js";
 import {
   computeStageChecklist,
   initializeSandboxUI,
+  mapSandboxReasonText,
   SANDBOX_INSTALL_STAGES,
   selectRecommendedStorageMode,
+  stagesForSandboxOperation,
   summarizePreflightEnvironment,
   validateInstallFormInput,
 } from "../apps/web/dist/sandbox-ui.js";
@@ -58,8 +60,10 @@ import {
   buildSandboxCommandArgv,
   FIXED_SANDBOX_RUNTIME_ROOT as MANAGER_FIXED_RUNTIME_ROOT,
   lifecycle,
+  MAX_SANDBOX_ERROR_DETAIL_CHARS,
   MAX_SANDBOX_LOG_BYTES,
   sanitizeSandboxLogText,
+  summarizeSandboxBuildFailure,
   trimUtf8LogTail,
   validateRequest,
   verifyTrustedSandboxReleaseAssets,
@@ -2336,5 +2340,162 @@ test("11. Refactored Sandbox S1.2 UI: compact layout, expandable details, pendin
   assert.equal(confirmDialog.open, true);
   assert.ok(confirmDialog.querySelector("[data-sandbox-confirm-uninstall]"));
   closeBtn.click();
+});
+
+test("12. Real-machine S1.2 deployment regressions: passt (pasta) dependency & repair healing, sanitized BASE_IMAGE_BUILD_FAILED root-cause diagnostic, and Socket Activation directory/ordering contract", async (t) => {
+  // 12.1 Preflight MUST flag missing `pasta` (package `passt`) even when `/usr/bin/slirp4netns` IS present!
+  const hostOnlySlirp = createMockPreflightHost({
+    executables: [
+      "/usr/bin/apt-get",
+      "/usr/bin/podman",
+      "/usr/bin/newuidmap",
+      "/usr/bin/newgidmap",
+      "/usr/bin/setfacl",
+      "/usr/bin/fuse-overlayfs",
+      "/usr/bin/slirp4netns",
+    ],
+  });
+  const preflightMissingPasta = await runSandboxDeploymentPreflight({
+    host: hostOnlySlirp,
+    stardustSharedRoot: "/opt/stardust/shared",
+    verificationReportPath: "/opt/stardust/shared/data/sandbox-verification-report.json",
+    installationId: null,
+    runtimeCapabilities: null,
+    managementSupport: { enabled: true, sandboxProtocolSupported: true, protocolVersion: 1, reason: null },
+  });
+  const pastaDep = preflightMissingPasta.dependencies.items.find((d) => d.name === "pasta");
+  assert.ok(pastaDep, "Preflight dependency items must explicitly check `pasta`");
+  assert.equal(pastaDep.packageName, "passt");
+  assert.equal(pastaDep.present, false, "Having slirp4netns alone must NOT satisfy Podman 5.x pasta requirement");
+  const depCheckItem = preflightMissingPasta.checks.find((c) => c.id === "host_dependencies");
+  assert.equal(depCheckItem?.status, "unsatisfied");
+  assert.match(depCheckItem?.value ?? "", /pasta/);
+
+  // 12.2 `sandbox-repair` argv MUST include `--install-packages` and `PACKAGES` stage so partially installed runtimes heal missing `passt`
+  const repairArgv = buildSandboxCommandArgv(
+    "/opt/stardust/releases/x/install-linux-runtime.sh",
+    "/opt/stardust",
+    validateRequest({ id: TEST_UUID, operation: "sandbox-repair", socketActivation: true }),
+  );
+  assert.deepEqual(repairArgv, [
+    "/opt/stardust/releases/x/install-linux-runtime.sh",
+    "repair",
+    "--stardust-root",
+    "/opt/stardust",
+    "--runtime-root",
+    "/var/lib/stardust-sandbox",
+    "--install-packages",
+    "--socket-activation",
+  ]);
+  assert.ok(
+    stagesForSandboxOperation("sandbox-repair").some((s) => s.id === "PACKAGES"),
+    "sandbox-repair stage checklist must include PACKAGES verification/healing stage",
+  );
+
+  // 12.3 Deployment & build scripts enforce `passt` / `pasta --version`, forbid `--network=host`, and configure Socket Activation directory ownership & ordering
+  const installSh = readFileSync(join(process.cwd(), "scripts", "sandbox", "install-linux-runtime.sh"), "utf8");
+  const buildImageSh = readFileSync(join(process.cwd(), "scripts", "sandbox", "build-base-image.sh"), "utf8");
+
+  assert.match(installSh, /check_pasta_usable\s*\|\|\s*missing_pkgs\+=\(passt\)/);
+  assert.match(installSh, /\nensure_required_packages\n/, "ensure_required_packages must run unconditionally for both install and repair");
+  assert.match(buildImageSh, /--version >/);
+  assert.doesNotMatch(buildImageSh, /--network(?:=|\s+)host/, "build-base-image.sh must NEVER use --network=host");
+  assert.doesNotMatch(installSh, /--network(?:=|\s+)host/, "install-linux-runtime.sh must NEVER use --network=host");
+
+  // Socket Activation lifecycle checks in install-linux-runtime.sh:
+  assert.match(installSh, /d \$socket_dir 2750 \$sandbox_user \$ipc_group -/, "tmpfiles.d must preserve 2750 stardust-sandbox:stardust-sandbox-ipc on /run/stardust-sandbox");
+  assert.match(
+    installSh,
+    /cat > "\$systemd_dir\/\$worker_socket" <<EOF[\s\S]*?Before=stardust\.service[\s\S]*?ExecStartPre=\$install_bin -d -o \$sandbox_user -g \$ipc_group -m 2750 \$socket_dir[\s\S]*?DirectoryMode=2750[\s\S]*?EOF/,
+    "worker.socket must start Before=stardust.service and ensure 2750 IPC directory ownership",
+  );
+  assert.doesNotMatch(
+    installSh,
+    /RuntimeDirectory=stardust-sandbox\b/,
+    "worker.service must not attach an unpreserved RuntimeDirectory=stardust-sandbox that deletes worker.sock on idle exit",
+  );
+  assert.match(
+    installSh,
+    /WorkerSandboxRuntimeClient/,
+    "START stage must verify end-to-end Worker socket handshake as the unprivileged Core service user",
+  );
+
+  // 12.4 `BASE_IMAGE_BUILD_FAILED` extracts actual root-cause error (e.g. missing pasta at STEP 4/9), redacts secrets, bounds length, and preserves full job log
+  const rawPastaBuildOutput = [
+    "[Stardust Sandbox] 正在使用 Rootless Podman 构建基础镜像：localhost/stardust-sandbox-base:debian13-s1",
+    "STEP 1/9: FROM docker.io/library/debian:trixie-slim",
+    "Trying to pull docker.io/library/debian:trixie-slim...",
+    "Writing manifest to image destination",
+    "STEP 4/9: RUN set -eux; apt-get update; apt-get install -y python3 curl git",
+    'error running container: from /usr/bin/crun creating container for [/bin/sh -c set -eux; apt-get update]: setup network: could not find pasta,',
+    "the network namespace can't be configured:",
+    'exec: "pasta": executable file not found in $PATH',
+    ": exit status 1",
+    'Error: building at STEP "RUN set -eux; apt-get update; apt-get install -y python3 curl git": while running runtime: exit status 1',
+  ].join("\n");
+
+  const extractedPastaSummary = summarizeSandboxBuildFailure(rawPastaBuildOutput);
+  assert.ok(extractedPastaSummary);
+  assert.match(extractedPastaSummary, /STEP 4\/9:/);
+  assert.match(extractedPastaSummary, /setup network: could not find pasta/);
+  assert.match(extractedPastaSummary, /exec: "pasta": executable file not found in \$PATH/);
+  assert.ok(extractedPastaSummary.length <= MAX_SANDBOX_ERROR_DETAIL_CHARS);
+
+  // Secret redaction & strict length bound on noisy registry/credential failure
+  const secretLeakLog = [
+    "STEP 1/9: FROM https://admin:SuperSecretPass99@registry.example.com/debian:trixie",
+    `Error: pinging registry with Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.secretPayload and key sk-projSecretKeyValue1234567890 and token ${"f".repeat(64)}: ${"x".repeat(400)}`,
+  ].join("\n");
+  const redactedSummary = summarizeSandboxBuildFailure(secretLeakLog, ["CustomIpcSecretValue987654"]);
+  assert.ok(redactedSummary);
+  assert.ok(redactedSummary.length <= MAX_SANDBOX_ERROR_DETAIL_CHARS);
+  assert.equal(redactedSummary.includes("SuperSecretPass99"), false);
+  assert.equal(redactedSummary.includes("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"), false);
+  assert.equal(redactedSummary.includes("sk-projSecretKeyValue1234567890"), false);
+  assert.equal(redactedSummary.includes("f".repeat(64)), false);
+
+  // Full lifecycle manager integration: keeps stable code BASE_IMAGE_BUILD_FAILED, surfaces sanitized detail, retains full log
+  const root = makeTempDir("stardust-s12-pasta-diag-");
+  t.after(() => safeRm(root));
+  for (const sub of ["releases", "backups", "shared", "management", "management/private", "management/inbox"]) {
+    mkdirSync(join(root, sub), { recursive: true, mode: 0o755 });
+  }
+  await seedTrustedReleaseFixtures(root, TEST_SHA_A);
+
+  const mgr = await lifecycle({
+    root,
+    owner: CURRENT_OWNER,
+    config: { uid: CURRENT_OWNER, gid: CURRENT_GID, enabled: true, retainVersions: 3, retainAutomaticBackups: 3 },
+    managerCode: null,
+    sandboxExec: async (_argv, { onLine }) => {
+      onLine("@@STARDUST_STAGE:PREFLIGHT@@");
+      onLine("@@STARDUST_STAGE:START@@");
+      onLine("Worker 通信桥接验证通过");
+      onLine("@@STARDUST_STAGE:BUILD_IMAGE@@");
+      for (const ln of rawPastaBuildOutput.split("\n")) onLine(ln);
+      onLine(`@@STARDUST_ERROR:BASE_IMAGE_BUILD_FAILED@@ ${summarizeSandboxBuildFailure(rawPastaBuildOutput)}`);
+      return { exitCode: 1 };
+    },
+  });
+
+  const failedInstall = await mgr.run({
+    id: TEST_UUID,
+    operation: "sandbox-install",
+    storageMode: "existing_mount",
+    socketActivation: true,
+  });
+  assert.equal(failedInstall.result, "failed");
+  assert.equal(failedInstall.reason, "BASE_IMAGE_BUILD_FAILED");
+  assert.equal(failedInstall.failedPhase, "BUILD_IMAGE");
+  assert.match(failedInstall.detail ?? "", /setup network: could not find pasta/);
+  assert.match(failedInstall.detail ?? "", /exec: "pasta": executable file not found in \$PATH/);
+  assert.doesNotMatch(failedInstall.detail ?? "", /请检查网络连接、镜像源或磁盘余量/);
+
+  const uiErrorText = mapSandboxReasonText(failedInstall.reason, failedInstall.detail);
+  assert.match(uiErrorText, /^构建沙盒基础镜像失败。.*STEP 4\/9:.*pasta/);
+
+  const savedFullLog = readFileSync(join(root, "management", "sandbox-job.log"), "utf8");
+  assert.match(savedFullLog, /Trying to pull docker\.io\/library\/debian:trixie-slim/);
+  assert.match(savedFullLog, /exec: "pasta": executable file not found in \$PATH/);
 });
 

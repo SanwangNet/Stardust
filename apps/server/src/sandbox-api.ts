@@ -198,6 +198,8 @@ async function readManagementStateSafe(
   }
 }
 
+const probedJobKeyByRuntime = new WeakMap<object, string>();
+
 async function buildOverviewPayload(
   ctx: SandboxApiContext,
   forceProbe: boolean,
@@ -239,11 +241,34 @@ async function buildOverviewPayload(
     },
   });
 
+  const cachedCheckedMs = cachedCaps.checkedAt ? Date.parse(cachedCaps.checkedAt) : Number.NaN;
+  const lastJob = mgmt.lastSandboxJob;
+  const lastJobFinishedMs = lastJob?.finishedAt ? Date.parse(lastJob.finishedAt) : Number.NaN;
+  const completedJobKey =
+    lastJob && lastJob.result !== "running" && lastJob.finishedAt
+      ? `${lastJob.id}:${lastJob.result}:${lastJob.finishedAt}`
+      : null;
+  const jobChangedSinceProbe = Boolean(
+    completedJobKey && probedJobKeyByRuntime.get(ctx.sandboxRuntime) !== completedJobKey,
+  );
+  const staleAfterJob =
+    jobChangedSinceProbe ||
+    (Number.isFinite(lastJobFinishedMs) &&
+      (!Number.isFinite(cachedCheckedMs) || lastJobFinishedMs > cachedCheckedMs));
+  const retryUnavailableDue =
+    cachedCaps.status === "unavailable" &&
+    (!Number.isFinite(cachedCheckedMs) || Date.now() - cachedCheckedMs >= 3_000);
+
   const shouldProbe =
     forceProbe ||
-    (initialPreflight.deployment.installed && cachedCaps.probeMode === "unprobed" && !mgmt.busy);
+    (initialPreflight.deployment.installed &&
+      !mgmt.busy &&
+      (cachedCaps.probeMode === "unprobed" || staleAfterJob || retryUnavailableDue));
 
   const runtime = await buildStatusPayload(ctx.sandboxRuntime, shouldProbe, signal);
+  if (shouldProbe && completedJobKey) {
+    probedJobKeyByRuntime.set(ctx.sandboxRuntime, completedJobKey);
+  }
   cachedCaps = runtime.capabilities;
 
   const preflight = shouldProbe

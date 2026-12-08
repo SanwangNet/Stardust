@@ -47,6 +47,18 @@ if [[ -z "$PODMAN_BIN" ]]; then
   exit 1
 fi
 
+PASTA_BIN=""
+for candidate in /usr/bin/pasta /bin/pasta /usr/local/bin/pasta "$(command -v pasta 2>/dev/null || true)"; do
+  if [[ -n "$candidate" && -x "$candidate" ]] && "$candidate" --version >/dev/null 2>&1; then
+    PASTA_BIN="$candidate"
+    break
+  fi
+done
+if [[ -z "$PASTA_BIN" ]]; then
+  echo "错误：未找到可用的 pasta 可执行文件（Podman 5.x Rootless 默认网络后端，由 Debian passt 软件包提供）；请执行「修复 Runtime」或安装 passt 软件包，严禁共享宿主机网络命名空间。" >&2
+  exit 1
+fi
+
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 if [[ -d "${SCRIPT_DIR}/../containers/sandbox-base" ]]; then
   CONTEXT_DIR="$(cd -- "${SCRIPT_DIR}/../containers/sandbox-base" && pwd -P)"

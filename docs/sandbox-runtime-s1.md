@@ -45,8 +45,11 @@ Rootless Podman (独立 graphroot + tmpfs runroot + UserNS + cgroup v2)
   - **Core 停止 / 软件更新 / 回滚 / 备份 / 恢复期间的容器同步停机**：`stardust-sandbox-worker.service` 配置了 `PartOf=stardust.service`、`After=stardust.service` 与 `ExecStop=... --stop-active-containers`（Socket Activation 模式下同步额外部署 `stardust-sandbox-stop-guard.service`）。当管理员或 `manage.mjs` 执行 `systemctl stop stardust.service` 时，`systemd` 按反向顺序**先完整停止 Worker 并强制停止全部处于 `running` 或 `frozen` 的沙盒容器**（释放所有对 `/opt/stardust/shared/storage/*` 的内核 bind mount，保留容器自身持久文件系统），随后才停止 `stardust.service`，绝不会在更新或备份恢复期间遗留继续持有旧目录授权的后台容器。
   - 每次握手交换 `coreSha` 与 `workerSha`；随 Stardust 软件更新重启后自动切换至新版本 `current/`，若检测到版本不一致则生成 `WORKER_VERSION_MISMATCH` 告警。
 - **`systemd` Socket Activation 评估结论与按需支持**：
-  - **可行性评估**：Node.js 原生支持监听 `systemd` 传递的 `LISTEN_FDS=1`（文件描述符 `fd: 3`）。通过 `stardust-sandbox-worker.socket` 预先以 `0660`（`stardust-sandbox:stardust-sandbox-ipc`）创建 `/run/stardust-sandbox/worker.sock`，配合 Worker 的 `--idle-exit-ms 300000` 参数，可在无沙盒任务时保持 **0 常驻内存占用**，且在 Worker 空闲退出期间丝毫不影响已启动或已冻结的 Rootless Podman 容器，架构极简无需额外守护组件。
-  - **部署模式**：`install-linux-runtime.sh` 默认提供低开销常驻模式（空闲内存约数十 MB，无冷启动延迟），同时支持 `--socket-activation` 一键切换为按需唤醒 + `300` 秒空闲自动退出模式。
+  - **可行性评估**：Node.js 原生支持监听 `systemd` 传递的 `LISTEN_FDS=1`（文件描述符 `fd: 3`）。通过 `/etc/tmpfiles.d/stardust-sandbox.conf` 与 `ExecStartPre` 确保父目录 `/run/stardust-sandbox` 始终为 `2750`（`stardust-sandbox:stardust-sandbox-ipc`，避免默认 `0750 root:root` 阻断 `stardust` 遍历或在 Worker 空闲退出时被未保留的 `RuntimeDirectory=` 误删），再由配置了 `Before=stardust.service` 的 `stardust-sandbox-worker.socket` 预先以 `0660`（`stardust-sandbox:stardust-sandbox-ipc`）创建 `/run/stardust-sandbox/worker.sock`，配合 Worker 的 `--idle-exit-ms 300000` 参数，可在无沙盒任务时保持 **0 常驻内存占用**，且在 Core 平滑重启或基础镜像构建失败后套接字仍稳定可连。
+  - **部署模式**：`install-linux-runtime.sh` 同时支持 Socket Activation（WebUI 默认推荐，按需唤醒 + `300` 秒空闲自动退出）与 `--resident-worker` 常驻模式。
+- **Rootless 镜像构建期网络后端依赖（`passt` / `pasta`）与运行期无网隔离**：
+  - Debian 13 上的 Podman 5.x 默认使用 `pasta`（由 `passt` 软件包提供）作为 Rootless 网络后端，在**管理员构建官方基础镜像（`podman build`）**阶段配置构建容器网络命名空间。预检（`sandbox-preflight.ts`）、安装（`install`）、修复（`repair`）与镜像构建脚本（`build-base-image.sh`）均显式检查 `passt` 及 `pasta` 可执行文件的实际可用性，使部分安装成功的环境可直接通过「修复 Runtime」自动补齐缺失依赖。
+  - **绝不放宽运行期容器网络隔离**：基础镜像构建严禁使用 `--network=host`，所有普通沙盒实例仍强制执行 `--network=none` 完全断网隔离。
 
 ---
 

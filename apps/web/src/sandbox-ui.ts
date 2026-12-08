@@ -76,6 +76,7 @@ export function stagesForSandboxOperation(operation: string): readonly SandboxSt
     case "sandbox-repair":
       return [
         { id: "PREFLIGHT", label: "环境检查与容器收敛" },
+        { id: "PACKAGES", label: "校验与补齐系统依赖" },
         { id: "ACCOUNT", label: "校验运行账户与通信组" },
         { id: "SUBID", label: "校验从属 UID/GID 映射" },
         { id: "STORAGE", label: "恢复存储目录权限" },
@@ -237,11 +238,14 @@ const REASON_MESSAGES: Readonly<Record<string, string>> = {
   SPARSE_LOOPBACK_DETECTED: "检测到稀疏回环文件或底层未实际预分配物理块，已拒绝启用。",
   APT_INSTALL_FAILED: "通过 apt-get 安装系统依赖包失败，请展开日志查看输出。",
   APT_UNAVAILABLE: "宿主机未找到 apt-get，需管理员手动安装依赖。",
+  PACKAGES_MISSING: "宿主机缺少必要的沙盒运行时系统依赖包。",
+  PASTA_UNAVAILABLE: "未检测到可用的 pasta 可执行文件（Podman 5.x Rootless 网络后端，需安装 passt 软件包）。",
   BASE_IMAGE_BUILD_FAILED: "构建沙盒基础镜像失败。",
   SELF_CHECK_FAILED: "Linux A–H 实机自检未全部通过，请展开报告或日志排查。",
   SANDBOX_CONTAINERS_ACTIVE: "存在未能安全停止的活跃或冻结沙盒容器，已中止操作以保护数据。",
   WORKER_START_FAILED: "启动沙盒 Worker 服务失败。",
   WORKER_SOCKET_MISSING: "沙盒 Worker 通信套接字未能在预期时间内就绪。",
+  WORKER_BRIDGE_CHECK_FAILED: "Core 服务账户与沙盒 Worker 之间的受控 Unix Socket 握手校验未通过。",
   CORE_RESTART_FAILED: "平滑重启 Core 服务以加载沙盒连接配置时失败。",
   UNSAFE_SANDBOX_SCRIPT: "发布目录中的部署脚本所有权、写权限或符号链接安全检查未通过。",
   SANDBOX_MANAGER_UNSUPPORTED: "当前运行中的特权生命周期管理服务不支持沙盒管理协议，请先更新软件或刷新管理器。",

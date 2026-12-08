@@ -404,7 +404,15 @@ export class WorkerSandboxRuntimeClient implements SandboxRuntime {
     let st;
     try {
       st = await lstat(this.socketPath);
-    } catch {
+    } catch (err) {
+      const errno = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (errno === "EACCES" || errno === "EPERM") {
+        throw new SandboxRuntimeError(
+          "SANDBOX_RUNTIME_UNAVAILABLE",
+          503,
+          `无法访问 Sandbox Runtime Worker 套接字路径（${this.socketPath}：${errno} 权限不足），请检查套接字父目录权限与通信组配置，或在管理端执行「修复 Runtime」。`,
+        );
+      }
       throw new SandboxRuntimeError(
         "SANDBOX_RUNTIME_UNAVAILABLE",
         503,
@@ -554,12 +562,13 @@ export class WorkerSandboxRuntimeClient implements SandboxRuntime {
         }
       });
 
-      socket.once("error", () => {
+      socket.once("error", (err: NodeJS.ErrnoException) => {
+        const errnoNote = typeof err?.code === "string" && /^[A-Z0-9_]{1,24}$/.test(err.code) ? `（${err.code}）` : "";
         finish(
           new SandboxRuntimeError(
             "SANDBOX_RUNTIME_UNAVAILABLE",
             503,
-            "连接 Sandbox Runtime Worker 失败（服务未启动或套接字权限不足）。",
+            `连接 Sandbox Runtime Worker 失败${errnoNote}（服务未启动或套接字权限不足）。`,
           ),
         );
       });
