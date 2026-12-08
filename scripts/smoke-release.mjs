@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { access, mkdtemp, readFile, readdir, realpath, rm } from 'node:fs/promises';
+import { access, chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 const root=await realpath(process.argv[2]);
 const expected=JSON.parse(await readFile(join(root,'version.json'),'utf8'));
 assert.deepEqual((await readdir(root)).sort(),['apps','lifecycle','node_modules','package.json','version.json']);
@@ -49,6 +50,54 @@ try{
   assert.equal(sbxOverview.status,200);
   assert.equal((await sbxOverview.json()).agentExposureEnabled,false);
   assert.ok((await readdir(storage)).includes('config.toml'));
+  if(process.platform==='linux'&&process.getuid?.()!==0){
+    const unixBase=(await access('/tmp').then(()=>'/tmp',()=>tmpdir()));
+    const deploySim=await mkdtemp(join(unixBase,'sd-rel-sym-'));
+    try{
+      await mkdir(join(deploySim,'releases'),{recursive:true,mode:0o755});
+      await symlink(root,join(deploySim,'releases',expected.sha),'dir');
+      await symlink('releases/'+expected.sha,join(deploySim,'current'),'dir');
+      const workerViaCurrent=join(deploySim,'current','apps','server','dist','sandbox-worker.js');
+      const clientViaCurrent=join(deploySim,'current','apps','server','dist','sandbox-worker-client.js');
+
+      const missingTok=spawnSync(process.execPath,['--experimental-sqlite',workerViaCurrent,'--token-file',join(deploySim,'missing.tok')],{encoding:'utf8',timeout:15000});
+      assert.equal(missingTok.status,1,'Packaged sandbox-worker.js via current symlink must fail non-zero on missing token');
+
+      const tokPath=join(deploySim,'ipc.token');
+      await writeFile(tokPath,'0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n',{mode:0o600});
+      await chmod(tokPath,0o600);
+      const sockDir=join(deploySim,'ipc');
+      await mkdir(sockDir,{recursive:true,mode:0o750});
+      const sockPath=join(sockDir,'worker.sock');
+      const rtDir=join(deploySim,'rt');
+      await mkdir(rtDir,{recursive:true,mode:0o700});
+
+      const workerProc=spawn(process.execPath,[
+        '--experimental-sqlite',workerViaCurrent,
+        '--socket',sockPath,
+        '--token-file',tokPath,
+        '--runtime-root',rtDir,
+        '--allowed-mount-parent',join(storage,'storage'),
+        '--forbidden-core-root',storage,
+      ],{stdio:['ignore','pipe','pipe']});
+      try{
+        for(let i=0;i<100&&workerProc.exitCode===null;i++){
+          try{await access(sockPath);break;}catch{await new Promise(r=>setTimeout(r,50));}
+        }
+        await new Promise(r=>setTimeout(r,350));
+        assert.equal(workerProc.exitCode,null,'Packaged sandbox-worker.js via current symlink must stay alive');
+        const {WorkerSandboxRuntimeClient}=await import(pathToFileURL(clientViaCurrent).href);
+        const wClient=new WorkerSandboxRuntimeClient({durableRuntimeRoot:storage,socketPath:sockPath,tokenFilePath:tokPath,coreSha:expected.sha});
+        const wCaps=await wClient.probe({mode:'lightweight'});
+        assert.equal(wCaps.workerBridge.connected,true);
+        assert.equal(wCaps.workerBridge.workerSha,expected.sha);
+      }finally{
+        if(workerProc.exitCode===null&&workerProc.signalCode===null){workerProc.kill('SIGTERM');await once(workerProc,'exit');}
+      }
+    }finally{
+      await rm(deploySim,{recursive:true,force:true,maxRetries:8,retryDelay:100});
+    }
+  }
   console.log('Standalone Stardust package started, served WebUI, and initialized isolated storage.');
 }finally{
   if(child.exitCode===null&&child.signalCode===null){child.kill();await once(child,'exit');}

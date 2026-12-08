@@ -500,6 +500,225 @@ show_status() {
   printf 'Unix Socket 路径:     %s (%s)\n' "$socket_path" "$( [[ -S $socket_path ]] && stat -c '%a %U:%G' "$socket_path" || printf '不存在' )"
 }
 
+# Fixed-unit-only systemd & journal diagnostic collector (NEVER accepts dynamic unit names or arbitrary commands,
+# NEVER reads Core files/env, redacts tokens/credentials, and enforces strict line/byte caps).
+summarize_sandbox_worker_unit_state() {
+  python3 - "$token_file" <<'PYUNITBRIEF' 2>/dev/null || :
+import subprocess, sys
+
+FIXED_SERVICE = "stardust-sandbox-worker.service"
+FIXED_SOCKET = "stardust-sandbox-worker.socket"
+
+def show_props(unit, keys):
+    try:
+        res = subprocess.run(
+            ["systemctl", "show", unit, f"--property={','.join(keys)}"],
+            capture_output=True,
+            text=True,
+            timeout=4,
+            check=False,
+        )
+        out = {}
+        for ln in (res.stdout or "").splitlines():
+            if "=" in ln:
+                k, v = ln.split("=", 1)
+                out[k.strip()] = v.strip()
+        return out
+    except Exception:
+        return {}
+
+svc = show_props(FIXED_SERVICE, ["ActiveState", "SubState", "Result", "ExecMainCode", "ExecMainStatus"])
+sock = show_props(FIXED_SOCKET, ["ActiveState", "SubState", "Result"])
+parts = []
+if svc:
+    parts.append(
+        f"worker.service={svc.get('ActiveState','?')}/{svc.get('SubState','?')} "
+        f"Result={svc.get('Result','?')} ExecMainCode={svc.get('ExecMainCode','?')} ExecMainStatus={svc.get('ExecMainStatus','?')}"
+    )
+if sock:
+    parts.append(
+        f"worker.socket={sock.get('ActiveState','?')}/{sock.get('SubState','?')} Result={sock.get('Result','?')}"
+    )
+if parts:
+    print("[" + "; ".join(parts) + "]")
+PYUNITBRIEF
+}
+
+dump_sandbox_worker_systemd_diagnostics() {
+  python3 - "$token_file" "$socket_dir" "$socket_path" <<'PYWORKERDIAG' >&2 || true
+import os, re, stat, subprocess, sys
+try:
+    import pwd, grp
+except ImportError:
+    pwd = None
+    grp = None
+
+tok_path = sys.argv[1] if len(sys.argv) > 1 else ""
+sock_dir = sys.argv[2] if len(sys.argv) > 2 else "/run/stardust-sandbox"
+sock_file = sys.argv[3] if len(sys.argv) > 3 else "/run/stardust-sandbox/worker.sock"
+
+# Hardcoded fixed Sandbox systemd units ONLY — zero external input accepted
+FIXED_SERVICE = "stardust-sandbox-worker.service"
+FIXED_SOCKET = "stardust-sandbox-worker.socket"
+FIXED_GUARD = "stardust-sandbox-stop-guard.service"
+
+secrets = []
+if tok_path and os.path.isfile(tok_path) and not os.path.islink(tok_path):
+    try:
+        tok = open(tok_path, "r", encoding="utf-8", errors="ignore").read().strip()
+        if len(tok) >= 12:
+            secrets.append(tok)
+    except OSError:
+        pass
+
+def redact(raw: str) -> str:
+    t = (raw or "").replace("\r\n", "\n").replace("\r", "\n")
+    t = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", t)
+    t = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", t)
+    for sec in secrets:
+        t = t.replace(sec, "[REDACTED_SECRET]")
+    t = re.sub(r"\bsk-[A-Za-z0-9_-]{12,}\b", "[REDACTED_API_KEY]", t)
+    t = re.sub(r"\b(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,})\b", "[REDACTED_API_KEY]", t)
+    t = re.sub(r"\b(?:Bearer|Basic|QQBot)\s+[A-Za-z0-9._~+/=-]{8,}", "[REDACTED_AUTH]", t, flags=re.I)
+    t = re.sub(r"\b(https?://)([^/\s:@]+):([^/\s@]+)@", r"\1[REDACTED_USER]:[REDACTED_CREDENTIAL]@", t, flags=re.I)
+    t = re.sub(
+        r'("(?:authToken|ipcToken|apiKey|api_key|secret|password|token|accessToken|refreshToken)"\s*:\s*)"[^"]*"',
+        r'\1"[REDACTED]"',
+        t,
+        flags=re.I,
+    )
+    t = re.sub(
+        r"\b([A-Za-z0-9_]*(?:TOKEN|API_KEY|APIKEY|SECRET|PASSWORD|PASSWD|CREDENTIAL|PRIVATE_KEY|AUTH)[A-Za-z0-9_]*)\s*([=:])\s*([^\s\"'`]+|\"[^\"]*\"|'[^']*')",
+        r"\1\2[REDACTED]",
+        t,
+        flags=re.I,
+    )
+    t = re.sub(r"(?<!sha256:)(?<!releases/)\b[a-fA-F0-9]{64}\b", "[REDACTED_IPC_TOKEN]", t)
+    return t
+
+def query_unit(unit: str) -> dict:
+    props = "ActiveState,SubState,Result,ExecMainCode,ExecMainStatus,NRestarts"
+    try:
+        res = subprocess.run(
+            ["systemctl", "show", unit, f"--property={props}"],
+            capture_output=True,
+            text=True,
+            timeout=4,
+            check=False,
+        )
+        data = {}
+        for ln in (res.stdout or "").splitlines():
+            if "=" in ln:
+                k, v = ln.split("=", 1)
+                data[k.strip()] = redact(v.strip())
+        return data
+    except Exception as exc:
+        return {"ActiveState": f"query-error({redact(str(exc))[:60]})"}
+
+def stat_summary(p: str) -> str:
+    try:
+        st = os.lstat(p)
+        mode_oct = oct(stat.S_IMODE(st.st_mode))[2:].zfill(4)
+        kind = "sock" if stat.S_ISSOCK(st.st_mode) else ("dir" if stat.S_ISDIR(st.st_mode) else ("lnk" if stat.S_ISLNK(st.st_mode) else "other"))
+        try:
+            u = pwd.getpwuid(st.st_uid).pw_name if pwd else str(st.st_uid)
+        except KeyError:
+            u = str(st.st_uid)
+        try:
+            g = grp.getgrgid(st.st_gid).gr_name if grp else str(st.st_gid)
+        except KeyError:
+            g = str(st.st_gid)
+        return f"{kind} {mode_oct} {u}:{g}"
+    except FileNotFoundError:
+        return "不存在"
+    except OSError as exc:
+        return f"stat失败({exc.errno})"
+
+svc = query_unit(FIXED_SERVICE)
+sock = query_unit(FIXED_SOCKET)
+guard = query_unit(FIXED_GUARD)
+
+lines = [
+    "--- [Stardust Sandbox Worker 受控 systemd 诊断摘要] ---",
+    f"Worker service 状态 ({FIXED_SERVICE}): ActiveState={svc.get('ActiveState','n/a')} SubState={svc.get('SubState','n/a')} Result={svc.get('Result','n/a')} ExecMainCode={svc.get('ExecMainCode','n/a')} ExecMainStatus={svc.get('ExecMainStatus','n/a')} NRestarts={svc.get('NRestarts','n/a')}",
+    f"Worker socket 状态 ({FIXED_SOCKET}): ActiveState={sock.get('ActiveState','n/a')} SubState={sock.get('SubState','n/a')} Result={sock.get('Result','n/a')}",
+    f"Stop guard 状态 ({FIXED_GUARD}): ActiveState={guard.get('ActiveState','n/a')} Result={guard.get('Result','n/a')}",
+    f"IPC 路径元数据: {sock_dir}=[{stat_summary(sock_dir)}], {sock_file}=[{stat_summary(sock_file)}]",
+]
+
+try:
+    jres = subprocess.run(
+        [
+            "journalctl",
+            "-u",
+            FIXED_SERVICE,
+            "-u",
+            FIXED_SOCKET,
+            "--no-pager",
+            "-n",
+            "25",
+            "-o",
+            "short-iso",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
+    jlines = [redact(x.strip()) for x in (jres.stdout or "").splitlines() if x.strip()]
+    if jlines:
+        lines.append("最近 Sandbox Worker / Socket systemd journal 日志（最多 25 行，已脱敏）：")
+        for jl in jlines[-25:]:
+            lines.append("  " + (jl[:280] + "…" if len(jl) > 280 else jl))
+    else:
+        lines.append("最近 Sandbox Worker / Socket systemd journal 日志：无记录或当前环境未启用持久化 journal。")
+except Exception as exc:
+    lines.append(f"最近 Sandbox Worker / Socket systemd journal 日志：无法读取（{redact(str(exc))[:80]}）。")
+
+lines.append("--- [诊断摘要结束] ---")
+output = "\n".join(lines[:36])
+if len(output.encode("utf-8")) > 6144:
+    output = output.encode("utf-8")[:6000].decode("utf-8", errors="ignore") + "\n...[诊断输出已按安全上限截断]..."
+print(output)
+PYWORKERDIAG
+}
+
+reset_failed_sandbox_units_safely() {
+  # Confirm any previous worker process is cleanly stopped before resetting failed / start-limit-hit state.
+  # Never disables systemd StartLimitIntervalSec / StartLimitBurst, and never runs global `systemctl reset-failed`.
+  local active_st main_pid
+  active_st=$(systemctl show "$worker_service" --property=ActiveState --value 2>/dev/null || printf 'inactive')
+  if [[ $active_st == active || $active_st == activating || $active_st == reloading ]]; then
+    systemctl stop "$worker_service" >/dev/null 2>&1 || true
+  fi
+  for _ in {1..10}; do
+    main_pid=$(systemctl show "$worker_service" --property=MainPID --value 2>/dev/null || printf '0')
+    active_st=$(systemctl show "$worker_service" --property=ActiveState --value 2>/dev/null || printf 'inactive')
+    if [[ ($main_pid == 0 || -z $main_pid) && ($active_st == inactive || $active_st == failed) ]]; then
+      break
+    fi
+    sleep 0.3
+  done
+  main_pid=$(systemctl show "$worker_service" --property=MainPID --value 2>/dev/null || printf '0')
+  active_st=$(systemctl show "$worker_service" --property=ActiveState --value 2>/dev/null || printf 'inactive')
+  if [[ $main_pid != 0 && -n $main_pid ]] || [[ $active_st == active || $active_st == activating || $active_st == deactivating ]]; then
+    dump_sandbox_worker_systemd_diagnostics
+    fail_code WORKER_START_FAILED "旧的 $worker_service 实例尚未完全停止（ActiveState=$active_st, MainPID=$main_pid），已中止恢复操作。"
+  fi
+
+  if [[ $socket_activation != true ]]; then
+    systemctl stop "$worker_socket" "$stop_guard_service" >/dev/null 2>&1 || true
+  fi
+
+  local fixed_unit
+  for fixed_unit in "$worker_service" "$worker_socket" "$stop_guard_service"; do
+    if systemctl is-failed --quiet "$fixed_unit" 2>/dev/null; then
+      info "检测到固定沙盒单元 $fixed_unit 处于 failed / start-limit-hit 状态（旧进程已确认停止），正在执行受控 reset-failed…"
+      systemctl reset-failed "$fixed_unit" >/dev/null 2>&1 || true
+    fi
+  done
+}
+
 check_pasta_usable() {
   local cand
   for cand in /usr/bin/pasta /bin/pasta /usr/local/bin/pasta "$(command -v pasta 2>/dev/null || :)"; do
@@ -1385,14 +1604,21 @@ systemctl daemon-reload
 loginctl enable-linger "$sandbox_user"
 systemctl start "user@${sb_uid}.service" || info "提示：user@${sb_uid}.service 启动受限，Worker 将自动评估 cgroup 状态。"
 
+reset_failed_sandbox_units_safely
+
 if [[ $socket_activation == true ]]; then
-  if systemctl is-active --quiet "$worker_service"; then
-    systemctl stop "$worker_service" >/dev/null 2>&1 || true
-  fi
   systemctl disable "$worker_service" >/dev/null 2>&1 || true
-  systemctl enable --now "$worker_socket" "$stop_guard_service" || fail_code WORKER_START_FAILED '启动 stardust-sandbox-worker.socket 失败。'
+  if ! systemctl enable --now "$worker_socket" "$stop_guard_service"; then
+    unit_brief=$(summarize_sandbox_worker_unit_state)
+    dump_sandbox_worker_systemd_diagnostics
+    fail_code WORKER_START_FAILED "启动 stardust-sandbox-worker.socket 失败。${unit_brief:+ $unit_brief}"
+  fi
 else
-  systemctl enable --now "$worker_service" || fail_code WORKER_START_FAILED '启动 stardust-sandbox-worker.service 失败。'
+  if ! systemctl enable --now "$worker_service"; then
+    unit_brief=$(summarize_sandbox_worker_unit_state)
+    dump_sandbox_worker_systemd_diagnostics
+    fail_code WORKER_START_FAILED "启动 stardust-sandbox-worker.service 失败。${unit_brief:+ $unit_brief}"
+  fi
 fi
 
 if systemctl is-active --quiet stardust.service; then
@@ -1419,11 +1645,28 @@ fi
 # Ensure socket unit / service is active after Core restart and socket directory retains IPC group traversal
 if [[ $socket_activation == true ]]; then
   if ! systemctl is-active --quiet "$worker_socket"; then
-    systemctl start "$worker_socket" || fail_code WORKER_START_FAILED '重启后恢复 stardust-sandbox-worker.socket 失败。'
+    if systemctl is-failed --quiet "$worker_service" 2>/dev/null && [[ $(systemctl show "$worker_service" --property=MainPID --value 2>/dev/null || printf '0') == 0 ]]; then
+      systemctl reset-failed "$worker_service" >/dev/null 2>&1 || true
+    fi
+    if systemctl is-failed --quiet "$worker_socket" 2>/dev/null; then
+      systemctl reset-failed "$worker_socket" >/dev/null 2>&1 || true
+    fi
+    if ! systemctl start "$worker_socket"; then
+      unit_brief=$(summarize_sandbox_worker_unit_state)
+      dump_sandbox_worker_systemd_diagnostics
+      fail_code WORKER_START_FAILED "重启后恢复 stardust-sandbox-worker.socket 失败。${unit_brief:+ $unit_brief}"
+    fi
   fi
 else
   if ! systemctl is-active --quiet "$worker_service"; then
-    systemctl start "$worker_service" || fail_code WORKER_START_FAILED '重启后恢复 stardust-sandbox-worker.service 失败。'
+    if systemctl is-failed --quiet "$worker_service" 2>/dev/null && [[ $(systemctl show "$worker_service" --property=MainPID --value 2>/dev/null || printf '0') == 0 ]]; then
+      systemctl reset-failed "$worker_service" >/dev/null 2>&1 || true
+    fi
+    if ! systemctl start "$worker_service"; then
+      unit_brief=$(summarize_sandbox_worker_unit_state)
+      dump_sandbox_worker_systemd_diagnostics
+      fail_code WORKER_START_FAILED "重启后恢复 stardust-sandbox-worker.service 失败。${unit_brief:+ $unit_brief}"
+    fi
   fi
 fi
 
@@ -1434,7 +1677,11 @@ for _ in {1..20}; do
   fi
   sleep 0.5
 done
-[[ -S $socket_path ]] || fail_code WORKER_SOCKET_MISSING "Worker Unix Socket ($socket_path) 未能在预期时间内就绪。"
+if [[ ! -S $socket_path ]]; then
+  unit_brief=$(summarize_sandbox_worker_unit_state)
+  dump_sandbox_worker_systemd_diagnostics
+  fail_code WORKER_SOCKET_MISSING "Worker Unix Socket ($socket_path) 未能在预期时间内就绪。${unit_brief:+ $unit_brief}"
+fi
 chown "$sandbox_user:$ipc_group" "$socket_dir"
 chmod 2750 "$socket_dir"
 
@@ -1462,8 +1709,10 @@ if ! bridge_check_err=$(runuser -u "$core_user" -- env \
     }
     console.log(`workerPid=${caps.workerBridge.workerPid} socketActivation=${caps.workerBridge.socketActivation}`);
   ' "$stardust_root/current/apps/server/dist/sandbox-worker-client.js" "$stardust_root/shared" "$socket_path" "$token_file" 2>&1); then
-  bridge_check_clean=$(printf '%s' "$bridge_check_err" | tr '\r\n' '  ' | sed -E 's/[[:space:]]+/ /g' | cut -c1-220)
-  fail_code WORKER_BRIDGE_CHECK_FAILED "Core ($core_user) 无法通过 $socket_path 连接 Sandbox Worker：${bridge_check_clean:-请检查服务日志}"
+  unit_brief=$(summarize_sandbox_worker_unit_state)
+  dump_sandbox_worker_systemd_diagnostics
+  bridge_check_clean=$(printf '%s' "$bridge_check_err" | tr '\r\n' '  ' | sed -E 's/[[:space:]]+/ /g' | cut -c1-160)
+  fail_code WORKER_BRIDGE_CHECK_FAILED "Core ($core_user) 无法通过 $socket_path 连接 Sandbox Worker：${bridge_check_clean:-请检查服务日志}${unit_brief:+ $unit_brief}"
 fi
 info "Worker 通信桥接验证通过（$bridge_check_err）。"
 

@@ -2893,13 +2893,22 @@ export class PodmanRuntime implements SandboxRuntime {
    * (e.g., after backup restore), while preserving every sandbox's persistent rootfs & volumes.
    */
   async stopAllActiveSandboxes(
-    options: { reason?: string; onlyMismatchedInstallationId?: string; signal?: AbortSignal } = {},
+    options: { reason?: string; onlyMismatchedInstallationId?: string; strictVerify?: boolean; signal?: AbortSignal } = {},
   ): Promise<{ stoppedCount: number; failedCount: number }> {
     const caps =
       this.cachedCapabilities.probeMode === "unprobed"
         ? await this.probe({ signal: options.signal })
         : this.cachedCapabilities;
     if (!caps.podmanInstalled || this.host.platform !== "linux") {
+      if (options.strictVerify) {
+        throw new SandboxRuntimeError(
+          "SANDBOX_RUNTIME_UNAVAILABLE",
+          503,
+          this.host.platform !== "linux"
+            ? `当前平台（${this.host.platform}）不支持 Linux 沙盒容器停机收敛。`
+            : "未检测到可用的 Podman 可执行文件，无法核实并停止活跃沙盒容器。",
+        );
+      }
       return { stoppedCount: 0, failedCount: 0 };
     }
 
@@ -2916,6 +2925,13 @@ export class PodmanRuntime implements SandboxRuntime {
       { timeoutMs: 12_000, ...(options.signal ? { signal: options.signal } : {}) },
     );
     if (psRes.exitCode !== 0) {
+      if (options.strictVerify) {
+        throw new SandboxRuntimeError(
+          "SANDBOX_COMMAND_FAILED",
+          503,
+          `无法枚举受管沙盒容器列表（exit=${psRes.exitCode ?? "null"}），拒绝报告停机收敛成功。`,
+        );
+      }
       return { stoppedCount: 0, failedCount: 0 };
     }
 
@@ -2934,7 +2950,13 @@ export class PodmanRuntime implements SandboxRuntime {
           timeoutMs: 8_000,
           ...(options.signal ? { signal: options.signal } : {}),
         });
-        if (inspectRes.exitCode !== 0) continue;
+        if (inspectRes.exitCode !== 0) {
+          const inspectErr = inspectRes.stderr.toString("utf8");
+          if (!/no such (?:container|object)/i.test(inspectErr)) {
+            failedCount++;
+          }
+          continue;
+        }
         const arr = JSON.parse(inspectRes.stdout.toString("utf8")) as Record<string, unknown>[];
         const raw = arr[0];
         if (!raw) continue;

@@ -45,6 +45,8 @@ jobs:
           grep -qx '# skipped 0' "$RUNNER_TEMP/sandbox-s1-1-test.tap"
           node --experimental-sqlite --test --test-reporter=tap tests/sandbox-webui-s1-2.test.mjs | tee "$RUNNER_TEMP/sandbox-s1-2-test.tap"
           grep -qx '# skipped 0' "$RUNNER_TEMP/sandbox-s1-2-test.tap"
+          node --experimental-sqlite --test --test-reporter=tap tests/sandbox-worker-cli.test.mjs | tee "$RUNNER_TEMP/sandbox-worker-cli-test.tap"
+          grep -qx '# skipped 0' "$RUNNER_TEMP/sandbox-worker-cli-test.tap"
       - name: Package production files
         run: |
           stage="$RUNNER_TEMP/stardust-package"

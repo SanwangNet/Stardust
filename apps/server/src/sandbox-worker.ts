@@ -1,5 +1,5 @@
 import { createServer, type Server, type Socket } from "node:net";
-import { constants as fsConstants, existsSync } from "node:fs";
+import { constants as fsConstants, existsSync, realpathSync } from "node:fs";
 import { chmod, lstat, mkdir, readFile, readdir, realpath, unlink } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -796,14 +796,40 @@ async function readSecureTokenFile(tokenPath: string): Promise<string> {
   return token;
 }
 
-// Standalone CLI Entrypoint when run directly as `node --experimental-sqlite apps/server/dist/sandbox-worker.js`
-const isMainModule = (() => {
+// Standalone CLI Entrypoint when run directly (including via `/opt/stardust/current -> releases/<sha>` symlink).
+// Prioritizes Node.js 24+ `import.meta.main`, falling back to `realpathSync` canonical comparison on both sides.
+export function isExecutedAsMainModule(
+  meta: ImportMeta & { main?: unknown },
+  argv1: string | undefined = process.argv[1],
+  execArgv: readonly string[] = process.execArgv,
+): boolean {
+  if (typeof meta.main === "boolean") {
+    return meta.main;
+  }
+  if (!argv1) {
+    return false;
+  }
+  if (
+    execArgv.some(
+      (arg) =>
+        arg === "-e" ||
+        arg === "--eval" ||
+        arg.startsWith("--eval=") ||
+        arg === "-p" ||
+        arg === "--print" ||
+        arg.startsWith("--print="),
+    )
+  ) {
+    return false;
+  }
   try {
-    return Boolean(process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url)));
+    return realpathSync(resolve(argv1)) === realpathSync(fileURLToPath(meta.url));
   } catch {
     return false;
   }
-})();
+}
+
+const isMainModule = isExecutedAsMainModule(import.meta);
 
 if (isMainModule) {
   void (async () => {
@@ -850,13 +876,19 @@ if (isMainModule) {
         ...(baseImage ? { baseImage } : {}),
         workerDelegatedAuthMode: true,
       });
-      const stopRes = await cleanupRt.stopAllActiveSandboxes({ reason: "systemd ExecStop 容器停机收敛。" });
+      const stopRes = await cleanupRt.stopAllActiveSandboxes({
+        reason: "systemd ExecStop 容器停机收敛。",
+        strictVerify: true,
+      });
       if (stopRes.failedCount > 0) {
         console.error(
           `[Stardust Sandbox Worker] 停止活跃沙盒容器未完全收敛（已停止=${stopRes.stoppedCount}，失败=${stopRes.failedCount}）。`,
         );
         process.exit(1);
       }
+      console.log(
+        `[Stardust Sandbox Worker] 已完成沙盒容器停机收敛核验（已停止=${stopRes.stoppedCount}，失败=0）。`,
+      );
       process.exit(0);
     }
     if (!existsSync(tokenFile)) {

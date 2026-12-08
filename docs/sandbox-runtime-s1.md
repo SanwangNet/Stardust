@@ -229,11 +229,8 @@ sudo bash /opt/stardust/current/apps/server/dist/sandbox/scripts/install-linux-r
 
 ### 9.5 故障恢复与卸载说明
 
-1. **Worker 异常停止或版本不匹配恢复**：
-   ```bash
-   sudo systemctl restart stardust-sandbox-worker.service
-   ```
-   重启 Worker 不会清空现有沙盒持久数据，也不影响 Stardust Core 对话服务。
+1. **Worker 异常停止、`start-limit-hit` 限流或版本不匹配恢复**：
+   管理员可直接在 WebUI 点击 **「修复 Runtime」**（或在宿主机执行 `sudo bash /opt/stardust/current/apps/server/dist/sandbox/scripts/install-linux-runtime.sh repair --install-packages`）。修复流程会在确认旧 Worker 实例已安全停止后，仅对固定的 Sandbox 单元（`stardust-sandbox-worker.service`、`stardust-sandbox-worker.socket`、`stardust-sandbox-stop-guard.service`）执行受控 `systemctl reset-failed`（不关闭 `systemd` 启动频率保护），重新启用套接字并执行端到端握手校验；若握手失败，会自动将上述固定单元的 `ActiveState`、`Result`、`ExecMainCode`、`ExecMainStatus` 及最近 25 条脱敏 `journal` 摘要追加至有界任务日志。重启或修复 Worker 不会清空现有沙盒持久数据，也不影响 Stardust Core 对话服务。
 2. **解除 `SANDBOX_ADMIN_INTERVENTION_REQUIRED` 隔离锁**：
    当某沙盒在撤销 Storage 授权时因 Worker 离线未能完成停机收敛而被锁定时，先确认 `stardust-sandbox-worker.service` 已恢复运行，随后重新保存一次对应星核的沙盒目录授权（或对目标沙盒执行 `stop` / `reconfigureMounts`），系统在确认旧容器停止后将自动清除 `shared/data/sandbox-quarantine.json` 中的锁定记录。
 3. **卸载 Sandbox Runtime（不影响 Stardust Core 与用户 Storage 文件）**：

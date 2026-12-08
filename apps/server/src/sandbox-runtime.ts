@@ -508,6 +508,7 @@ export interface SandboxRuntime {
   stopAllActiveSandboxes?(options?: {
     reason?: string;
     onlyMismatchedInstallationId?: string;
+    strictVerify?: boolean;
     signal?: AbortSignal;
   }): Promise<{ stoppedCount: number; failedCount: number }>;
 

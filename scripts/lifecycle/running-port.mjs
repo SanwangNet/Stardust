@@ -1,7 +1,8 @@
 import { execFile } from 'node:child_process';
+import { realpathSync } from 'node:fs';
 import { readdir, readFile, readlink } from 'node:fs/promises';
 import { promisify } from 'node:util';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
 
 // Inspect the systemd main process's listening sockets, not the next-start config.
@@ -46,7 +47,11 @@ export async function endpointsForProcess(pid) {
   return [...endpoints.values()];
 }
 
-if(process.argv[1] && import.meta.url===pathToFileURL(resolve(process.argv[1])).href){
+const isRunningPortMain=typeof import.meta.main==='boolean'
+  ?import.meta.main
+  :Boolean(process.argv[1]&&!process.execArgv.some(a=>a==='-e'||a==='--eval'||a.startsWith('--eval=')||a==='-p'||a==='--print'||a.startsWith('--print='))&&(()=>{try{return realpathSync(resolve(process.argv[1]))===realpathSync(fileURLToPath(import.meta.url));}catch{return false;}})());
+
+if(isRunningPortMain){
   const pid=Number(process.argv[3]);
   if(process.argv.length!==4||process.argv[2]!=='--pid'||!Number.isSafeInteger(pid)||pid<1)process.exitCode=2;
   else try{console.log(JSON.stringify(await endpointsForProcess(pid)));}catch{console.error('PROCESS_ENDPOINT_UNAVAILABLE');process.exitCode=1;}

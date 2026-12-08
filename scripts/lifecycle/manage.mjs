@@ -1,8 +1,9 @@
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { realpathSync } from 'node:fs';
 import { chmod, chown, lstat, mkdir, mkdtemp, open, readdir, readlink, realpath, rename, rm, rmdir, symlink, unlink } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { networkInterfaces } from 'node:os';
 import { promisify } from 'node:util';
 import { archiveLimit, atomicJson, atomicText, capture, digest, digestPattern, idPattern, missing, openFile, packageName, readJson, releases, shaPattern, syncDirectory, version } from './files.mjs';
@@ -741,7 +742,11 @@ export async function lifecycle({root=systemRoot,config,remote=releases(config.t
   return {run,consume,inventory,current,interrupted};
 }
 
-if(process.argv[1]&&fileURLToPath(import.meta.url)===process.argv[1]){
+const isManageMainModule=typeof import.meta.main==='boolean'
+  ?import.meta.main
+  :Boolean(process.argv[1]&&!process.execArgv.some(a=>a==='-e'||a==='--eval'||a.startsWith('--eval=')||a==='-p'||a==='--print'||a.startsWith('--print='))&&(()=>{try{return realpathSync(resolve(process.argv[1]))===realpathSync(fileURLToPath(import.meta.url));}catch{return false;}})());
+
+if(isManageMainModule){
   if(process.platform!=='linux'||process.getuid()!==0||process.argv.length!==3)throw Error('LOCAL_ROOT_REQUIRED');
   const config=await readJson(join(systemRoot,'management','config.json'),4096,0);
   {

@@ -2499,3 +2499,177 @@ test("12. Real-machine S1.2 deployment regressions: passt (pasta) dependency & r
   assert.match(savedFullLog, /exec: "pasta": executable file not found in \$PATH/);
 });
 
+test("13. start-limit-hit controlled reset-failed recovery & bounded sanitized systemd/journal Worker handshake diagnostics", async (t) => {
+  const workDir = makeTempDir("stardust-s12-diag-");
+  t.after(() => safeRm(workDir));
+
+  const installSh = readFileSync(join(process.cwd(), "scripts", "sandbox", "install-linux-runtime.sh"), "utf8");
+
+  // 13.1 Verify reset_failed_sandbox_units_safely:
+  // - Confirms MainPID==0 / stopped before resetting failed state
+  // - Resets ONLY fixed Sandbox units ($worker_service, $worker_socket, $stop_guard_service), never bare `systemctl reset-failed`
+  // - Never disables systemd StartLimitIntervalSec / StartLimitBurst
+  assert.doesNotMatch(installSh, /StartLimitIntervalSec\s*=\s*0|StartLimitBurst\s*=\s*0/i, "Must NEVER disable systemd start-rate limiting");
+  assert.doesNotMatch(installSh, /systemctl\s+reset-failed\s*(?:$|[;&|>\n])/m, "Must NEVER run global unfiltered `systemctl reset-failed`");
+  assert.match(installSh, /reset_failed_sandbox_units_safely\(\)\s*\{[\s\S]*?--property=MainPID[\s\S]*?for fixed_unit in "\$worker_service" "\$worker_socket" "\$stop_guard_service"; do[\s\S]*?systemctl reset-failed "\$fixed_unit"/);
+
+  // 13.2 Execute real embedded PYWORKERDIAG & PYUNITBRIEF against mocked systemctl / journalctl with start-limit-hit & leaked secrets
+  const pyDiagMatch = /<<'PYWORKERDIAG'[^\n]*\n([\s\S]*?)\nPYWORKERDIAG/.exec(installSh);
+  const pyBriefMatch = /<<'PYUNITBRIEF'[^\n]*\n([\s\S]*?)\nPYUNITBRIEF/.exec(installSh);
+  assert.ok(pyDiagMatch && pyBriefMatch, "Expected PYWORKERDIAG and PYUNITBRIEF blocks in install-linux-runtime.sh");
+
+  const pyCandidates = process.platform === "win32" ? ["python", "python3"] : ["python3", "python"];
+  let pyBin = null;
+  for (const cand of pyCandidates) {
+    const r = spawnSync(cand, ["-I", "-c", "print('ok')"], { encoding: "utf8" });
+    if (r.status === 0 && r.stdout.trim() === "ok") {
+      pyBin = cand;
+      break;
+    }
+  }
+
+  let renderedDiagText = "";
+  let renderedBriefText = "";
+  const rawIpcSecret = "deadbeefcafebabe00112233445566778899aabbccddeeff0011223344556677";
+
+  if (pyBin) {
+    const fakeBinDir = join(workDir, "fake-sysbin");
+    mkdirSync(fakeBinDir, { recursive: true, mode: 0o755 });
+    const queriedArgsFile = join(workDir, "queried-args.log");
+    writeFileSync(queriedArgsFile, "", "utf8");
+
+    const tokFile = join(workDir, "ipc.token");
+    writeFileSync(tokFile, `${rawIpcSecret}\n`, { mode: 0o600 });
+
+    const sysctlPy = join(fakeBinDir, "mock_systemctl.py");
+    writeFileSync(
+      sysctlPy,
+      [
+        "import os, sys",
+        `open(${JSON.stringify(queriedArgsFile)}, "a", encoding="utf-8").write("systemctl " + " ".join(sys.argv[1:]) + "\\n")`,
+        "unit = sys.argv[2] if len(sys.argv) > 2 else ''",
+        "if unit == 'stardust-sandbox-worker.service':",
+        "    print('ActiveState=failed\\nSubState=failed\\nResult=start-limit-hit\\nExecMainCode=1\\nExecMainStatus=0\\nNRestarts=5')",
+        "elif unit == 'stardust-sandbox-worker.socket':",
+        "    print('ActiveState=failed\\nSubState=failed\\nResult=service-start-limit-hit')",
+        "elif unit == 'stardust-sandbox-stop-guard.service':",
+        "    print('ActiveState=active\\nResult=success')",
+        "else:",
+        "    sys.exit(1)",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const jctlPy = join(fakeBinDir, "mock_journalctl.py");
+    writeFileSync(
+      jctlPy,
+      [
+        "import sys",
+        `open(${JSON.stringify(queriedArgsFile)}, "a", encoding="utf-8").write("journalctl " + " ".join(sys.argv[1:]) + "\\n")`,
+        `print("2026-12-08T13:45:01+0800 host systemd[1]: stardust-sandbox-worker.service: Start request repeated too quickly.")`,
+        `print("2026-12-08T13:45:01+0800 host worker[912]: leaked=${rawIpcSecret} OPENAI_API_KEY=sk-SuperSecretApiKey987654321 Bearer TopSecretBearerToken12345 https://u: SecretPass@example.com".replace("u: ", "u:"))`,
+        `print("2026-12-08T13:45:01+0800 host systemd[1]: stardust-sandbox-worker.socket: Failed with result 'service-start-limit-hit'.")`,
+      ].join("\n"),
+      "utf8",
+    );
+
+    if (process.platform === "win32") {
+      writeFileSync(join(fakeBinDir, "systemctl.cmd"), `@echo off\r\n"${pyBin}" "${sysctlPy}" %*\r\n`, "utf8");
+      writeFileSync(join(fakeBinDir, "journalctl.cmd"), `@echo off\r\n"${pyBin}" "${jctlPy}" %*\r\n`, "utf8");
+    } else {
+      writeFileSync(join(fakeBinDir, "systemctl"), `#!/bin/sh\nexec "${pyBin}" "${sysctlPy}" "$@"\n`, { mode: 0o755 });
+      writeFileSync(join(fakeBinDir, "journalctl"), `#!/bin/sh\nexec "${pyBin}" "${jctlPy}" "$@"\n`, { mode: 0o755 });
+    }
+
+    const diagPyPath = join(workDir, "run_diag.py");
+    const briefPyPath = join(workDir, "run_brief.py");
+    writeFileSync(diagPyPath, pyDiagMatch[1], "utf8");
+    writeFileSync(briefPyPath, pyBriefMatch[1], "utf8");
+
+    const envWithMockBins = {
+      ...process.env,
+      PATH: `${fakeBinDir}${process.platform === "win32" ? ";" : ":"}${process.env.PATH ?? ""}`,
+    };
+
+    const diagRes = spawnSync(
+      pyBin,
+      ["-I", diagPyPath, tokFile, join(workDir, "sockdir"), join(workDir, "sockdir", "worker.sock")],
+      { env: envWithMockBins, encoding: "utf8", timeout: 10_000 },
+    );
+    assert.equal(diagRes.status, 0, diagRes.stderr);
+    renderedDiagText = diagRes.stdout;
+
+    const briefRes = spawnSync(pyBin, ["-I", briefPyPath, tokFile], {
+      env: envWithMockBins,
+      encoding: "utf8",
+      timeout: 10_000,
+    });
+    assert.equal(briefRes.status, 0, briefRes.stderr);
+    renderedBriefText = briefRes.stdout.trim();
+
+    // Verify all required systemd fields are captured
+    assert.match(renderedDiagText, /Worker service 状态 \(stardust-sandbox-worker\.service\): ActiveState=failed SubState=failed Result=start-limit-hit ExecMainCode=1 ExecMainStatus=0/);
+    assert.match(renderedDiagText, /Worker socket 状态 \(stardust-sandbox-worker\.socket\): ActiveState=failed SubState=failed Result=service-start-limit-hit/);
+    assert.match(renderedDiagText, /Start request repeated too quickly/);
+    assert.match(renderedBriefText, /Result=start-limit-hit ExecMainCode=1 ExecMainStatus=0/);
+    assert.match(renderedBriefText, /Result=service-start-limit-hit/);
+
+    // Verify ZERO secrets survived
+    assert.equal(renderedDiagText.includes(rawIpcSecret), false, "IPC token must be redacted from journal output");
+    assert.equal(renderedDiagText.includes("sk-SuperSecretApiKey987654321"), false, "API key must be redacted");
+    assert.equal(renderedDiagText.includes("TopSecretBearerToken12345"), false, "Bearer token must be redacted");
+    assert.equal(renderedDiagText.includes("SecretPass"), false, "URL password must be redacted");
+
+    // Verify ONLY hardcoded Sandbox units were queried
+    const queriedLog = readFileSync(queriedArgsFile, "utf8").trim().split(/\r?\n/);
+    for (const qLine of queriedLog) {
+      assert.match(
+        qLine,
+        /^(?:systemctl show (?:stardust-sandbox-worker\.service|stardust-sandbox-worker\.socket|stardust-sandbox-stop-guard\.service) |journalctl -u stardust-sandbox-worker\.service -u stardust-sandbox-worker\.socket )/,
+        `Unexpected command queried: ${qLine}`,
+      );
+    }
+  }
+
+  // 13.3 Verify lifecycle manager appends bounded sanitized Worker diagnostics into WebUI job log when handshake fails
+  const root = makeTempDir("stardust-s12-handshake-log-");
+  t.after(() => safeRm(root));
+  for (const sub of ["releases", "backups", "shared", "management", "management/private", "management/inbox"]) {
+    mkdirSync(join(root, sub), { recursive: true, mode: 0o755 });
+  }
+  await seedTrustedReleaseFixtures(root, TEST_SHA_A);
+
+  const mgr = await lifecycle({
+    root,
+    owner: CURRENT_OWNER,
+    config: { uid: CURRENT_OWNER, gid: CURRENT_GID, enabled: true, retainVersions: 3, retainAutomaticBackups: 3 },
+    managerCode: null,
+    sandboxExec: async (_argv, { onLine }) => {
+      onLine("@@STARDUST_STAGE:PREFLIGHT@@");
+      onLine("@@STARDUST_STAGE:START@@");
+      for (const ln of (renderedDiagText || "Worker service 状态: ActiveState=failed Result=start-limit-hit ExecMainCode=1 ExecMainStatus=0").split("\n")) {
+        if (ln) onLine(ln);
+      }
+      onLine(
+        `@@STARDUST_ERROR:WORKER_BRIDGE_CHECK_FAILED@@ Core (stardust) 无法通过 /run/stardust-sandbox/worker.sock 连接 Sandbox Worker：ECONNRESET ${renderedBriefText || "[worker.service=failed/failed Result=start-limit-hit ExecMainCode=1 ExecMainStatus=0]"}`,
+      );
+      return { exitCode: 1 };
+    },
+  });
+
+  const failedRepair = await mgr.run({
+    id: TEST_UUID,
+    operation: "sandbox-repair",
+    socketActivation: true,
+  });
+  assert.equal(failedRepair.result, "failed");
+  assert.equal(failedRepair.reason, "WORKER_BRIDGE_CHECK_FAILED");
+  assert.match(failedRepair.detail ?? "", /Result=start-limit-hit/);
+
+  const jobLogText = readFileSync(join(root, "management", "sandbox-job.log"), "utf8");
+  assert.match(jobLogText, /Result=start-limit-hit/);
+  assert.match(jobLogText, /ExecMainCode=1/);
+  assert.match(jobLogText, /ExecMainStatus=0/);
+  assert.equal(jobLogText.includes(rawIpcSecret), false);
+});
+
