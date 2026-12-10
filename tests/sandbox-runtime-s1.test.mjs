@@ -368,7 +368,7 @@ function createMockLinuxPodmanHarness(overrides = {}) {
 
     if (sub[0] === "container" && sub[1] === "exec") {
       const sepIdx = sub.indexOf("--");
-      const rawCmd = sub.slice(sepIdx + 1);
+      const rawCmd = sub.slice(sepIdx + 2);
       // Reaper call check
       if (rawCmd[0] === "/bin/sh" && rawCmd[1] === "-c" && rawCmd[3] === "reap") {
         if (reaperExitCodeOverride !== null) return fail("unaccounted post-baseline process", reaperExitCodeOverride);

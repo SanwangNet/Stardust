@@ -47,7 +47,7 @@ jobs:
           grep -qx '# skipped 0' "$RUNNER_TEMP/sandbox-s1-2-test.tap"
           node --experimental-sqlite --test --test-reporter=tap tests/sandbox-worker-cli.test.mjs | tee "$RUNNER_TEMP/sandbox-worker-cli-test.tap"
           grep -qx '# skipped 0' "$RUNNER_TEMP/sandbox-worker-cli-test.tap"
-      - name: Build and verify official Sandbox OCI base image with Rootless Podman
+      - name: Build official Sandbox OCI base image and run full A-H live self-check (Rootless Podman)
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends podman uidmap passt slirp4netns fuse-overlayfs acl dbus-user-session
@@ -61,10 +61,10 @@ jobs:
           printf '[Service]\nDelegate=cpu cpuset io memory pids\n' | sudo tee "/etc/systemd/system/user@$(id -u).service.d/stardust-ci-delegate.conf" >/dev/null
           sudo systemctl daemon-reload
           sudo loginctl enable-linger "$(id -un)"
-          sudo systemctl start "user@$(id -u).service"
+          sudo systemctl restart "user@$(id -u).service"
           XDG_RUNTIME_DIR="/run/user/$(id -u)" \
           DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u)/bus" \
-          node scripts/verify-base-image-oci.mjs
+          node --experimental-sqlite scripts/verify-base-image-oci.mjs
       - name: Package production files
         run: |
           stage="$RUNNER_TEMP/stardust-package"

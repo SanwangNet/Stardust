@@ -38,6 +38,8 @@ export interface SandboxWorkerServerOptions {
   authToken: string;
   /** Isolated Worker runtime directory (e.g. /var/lib/stardust-sandbox), NEVER inside STARDUST_STORAGE_ROOT. */
   sandboxRuntimeRoot: string;
+  /** Optional override for Worker's local state directory (used by isolated self-check so production worker-state is never touched). */
+  workerStateDir?: string;
   /** Optional allowed parent directory for read-only Storage mounts (e.g. /opt/stardust/shared/storage). */
   allowedMountParent?: string;
   /** Core durable root path ONLY for verifying graphroot/mount non-overlap (Worker NEVER reads files inside it!). */
@@ -193,6 +195,7 @@ export class SandboxWorkerServer {
   private readonly socketPath: string | null;
   private readonly authToken: string;
   private readonly sandboxRuntimeRoot: string;
+  private readonly workerStateDir: string;
   private readonly allowedMountParent: string | null;
   private readonly forbiddenCoreRoot: string;
   private readonly maxConcurrentRequests: number;
@@ -218,6 +221,11 @@ export class SandboxWorkerServer {
     }
     this.authToken = options.authToken;
     this.sandboxRuntimeRoot = resolve(options.sandboxRuntimeRoot);
+    this.workerStateDir = options.workerStateDir
+      ? resolve(options.workerStateDir)
+      : options.podmanOptions?.dataRoot
+        ? resolve(options.podmanOptions.dataRoot)
+        : join(this.sandboxRuntimeRoot, "worker-state");
     this.allowedMountParent = options.allowedMountParent ? resolve(options.allowedMountParent) : null;
     this.forbiddenCoreRoot = options.forbiddenCoreRoot
       ? resolve(options.forbiddenCoreRoot)
@@ -238,12 +246,12 @@ export class SandboxWorkerServer {
       this.validateListenEndpoint(this.socketPath);
     }
 
-    // Worker's PodmanRuntime stores its own worker-local metadata inside sandboxRuntimeRoot/worker-state,
+    // Worker's PodmanRuntime stores its own worker-local metadata inside workerStateDir (default sandboxRuntimeRoot/worker-state),
     // NEVER touching STARDUST_STORAGE_ROOT or Core's SQLite/config/.env!
     this.runtime = new PodmanRuntime({
       ...(options.podmanOptions ?? {}),
       durableRuntimeRoot: this.forbiddenCoreRoot,
-      dataRoot: join(this.sandboxRuntimeRoot, "worker-state"),
+      dataRoot: this.workerStateDir,
       sandboxRuntimeRoot: this.sandboxRuntimeRoot,
       workerDelegatedAuthMode: true,
       logs: this.logs,
@@ -311,7 +319,7 @@ export class SandboxWorkerServer {
 
   async start(): Promise<void> {
     if (this.server) return;
-    await mkdir(join(this.sandboxRuntimeRoot, "worker-state"), { recursive: true, mode: 0o700 });
+    await mkdir(this.workerStateDir, { recursive: true, mode: 0o700 });
 
     const srv = createServer({ allowHalfOpen: false }, (socket) => this.handleConnection(socket));
     this.server = srv;

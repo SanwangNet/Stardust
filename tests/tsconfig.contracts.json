@@ -16,6 +16,7 @@
   "include": [
     "sandbox-worker-cli.test.mjs",
     "../scripts/smoke-release.mjs",
-    "../scripts/verify-base-image-oci.mjs"
+    "../scripts/verify-base-image-oci.mjs",
+    "../scripts/sandbox/verify-linux-runtime.mjs"
   ]
 }

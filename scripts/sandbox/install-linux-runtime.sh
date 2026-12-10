@@ -1045,10 +1045,10 @@ enrich_and_install_verification_report() {
   subuid_rng=$(evaluate_or_apply_subid /etc/subuid /proc/self/uid_map check "$sb_uid" 2>/dev/null || :)
   subgid_rng=$(evaluate_or_apply_subid /etc/subgid /proc/self/gid_map check "$(id -g "$sandbox_user")" 2>/dev/null || :)
 
-  python3 - "$tmp_report" "$stardust_root/shared/data/sandbox-installation.json" "$deployment_meta_file" "$runtime_root" "$sb_uid" "$subuid_rng" "$subgid_rng" <<'PYREPORT'
+  python3 - "$tmp_report" "$stardust_root/shared/data/sandbox-installation.json" "$deployment_meta_file" "$runtime_root" "$sb_uid" "$subuid_rng" "$subgid_rng" "$stardust_root/shared" <<'PYREPORT'
 import json, os, sys
 
-report_path, install_meta_path, deploy_meta_path, rt_root, uid_s, subu, subg = sys.argv[1:8]
+report_path, install_meta_path, deploy_meta_path, rt_root, uid_s, subu, subg, shared_dir = sys.argv[1:9]
 with open(report_path, "r", encoding="utf-8") as fh:
     rep = json.load(fh)
 
@@ -1070,7 +1070,23 @@ rt_dev = None
 if os.path.isdir(rt_root) and not os.path.islink(rt_root):
     rt_dev = os.lstat(rt_root).st_dev
 
+shared_dev = None
+if os.path.isdir(shared_dir) and not os.path.islink(shared_dir):
+    shared_dev = os.lstat(shared_dir).st_dev
+
 caps = rep.get("capabilities") or {}
+disk_prot = caps.get("diskProtection") if isinstance(caps.get("diskProtection"), dict) else None
+if disk_prot is not None and rt_dev is not None and shared_dev is not None:
+    real_dedicated = rt_dev != shared_dev
+    disk_prot["dedicatedVolumeMounted"] = real_dedicated
+    if not real_dedicated:
+        disk_prot["volumeBackingType"] = "shared_filesystem"
+        disk_prot["volumeProtectionVerified"] = False
+        disk_prot["runtimeTotalLimitBytes"] = None
+        if not caps.get("diskHardQuotaAvailable"):
+            disk_prot["effectiveProtectionLevel"] = "none"
+            caps["status"] = "degraded"
+
 rep["environmentIdentity"] = {
     "installationId": install_id if isinstance(install_id, str) else None,
     "baseImageId": rep.get("baseImageId") or caps.get("baseImageId") or None,
@@ -1120,6 +1136,7 @@ run_live_self_check() {
     TMPDIR="$runtime_root/tmp" \
     STARDUST_SANDBOX_RUNTIME_ROOT="$runtime_root" \
     STARDUST_SANDBOX_RUNROOT="$podman_runroot" \
+    STARDUST_SANDBOX_FORBIDDEN_CORE_ROOT="$stardust_root/shared" \
     "$node_bin" --experimental-sqlite "$verify_script" \
     --confirm-linux-self-check \
     --via-worker \
@@ -1645,6 +1662,19 @@ info '启动并检测 Runtime Worker 与 Core 受控通信桥接…'
 systemctl daemon-reload
 loginctl enable-linger "$sandbox_user"
 systemctl start "user@${sb_uid}.service" || info "提示：user@${sb_uid}.service 启动受限，Worker 将自动评估 cgroup 状态。"
+user_cg_ctrls="/sys/fs/cgroup/user.slice/user-${sb_uid}.slice/user@${sb_uid}.service/cgroup.controllers"
+if [[ -r $user_cg_ctrls ]] && ! grep -qw cpu "$user_cg_ctrls"; then
+  active_sbx=$(runuser -u "$sandbox_user" -- env \
+    HOME="$runtime_root/home" \
+    XDG_RUNTIME_DIR="$xdg_runtime_dir" \
+    XDG_DATA_HOME="$runtime_root/xdg-data" \
+    XDG_CONFIG_HOME="$runtime_root/xdg-config" \
+    TMPDIR="$runtime_root/tmp" \
+    podman --events-backend=file --syslog=false --root "$runtime_root/graphroot" --runroot "$podman_runroot" ps -q 2>/dev/null || :)
+  if [[ -z ${active_sbx//[[:space:]]/} ]]; then
+    systemctl restart "user@${sb_uid}.service" >/dev/null 2>&1 || true
+  fi
+fi
 
 reset_failed_sandbox_units_safely
 

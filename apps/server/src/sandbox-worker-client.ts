@@ -68,13 +68,17 @@ export interface WorkerSandboxRuntimeClientOptions {
   dataRoot?: string;
   socketPath?: string;
   tokenFilePath?: string;
-  /** Alias for tokenFilePath for CLI self-check compatibility. */
-  authTokenPath?: string;
   /** Optional explicit token for isolated unit tests. */
   explicitAuthToken?: string;
   baseImage?: string;
   coreSha?: string;
   allowWindowsNamedPipeForTest?: boolean;
+  /**
+   * When true (used ONLY by isolated live self-check sharing an existing Podman graphroot),
+   * convergeRevokedMounts() converges only sandboxes belonging to this client's installationId
+   * and does NOT stop running/frozen sandboxes belonging to other installationIds (e.g. production Core).
+   */
+  skipDisplacedInstallationSweep?: boolean;
   storageService?: Pick<StorageService, "verifySandboxMountSources" | "resolveSandboxMountPlan"> & {
     registerSandboxGrantChangeListener?: StorageService["registerSandboxGrantChangeListener"];
   };
@@ -176,6 +180,7 @@ export class WorkerSandboxRuntimeClient implements SandboxRuntime {
   private readonly baseImage: string;
   private readonly coreSha: string;
   private readonly allowWindowsPipe: boolean;
+  private readonly skipDisplacedInstallationSweep: boolean;
   private readonly storageService:
     | (Pick<StorageService, "verifySandboxMountSources" | "resolveSandboxMountPlan"> & {
         registerSandboxGrantChangeListener?: StorageService["registerSandboxGrantChangeListener"];
@@ -202,7 +207,6 @@ export class WorkerSandboxRuntimeClient implements SandboxRuntime {
       DEFAULT_SANDBOX_WORKER_SOCKET_PATH;
     this.tokenFilePath =
       options.tokenFilePath ??
-      options.authTokenPath ??
       process.env.STARDUST_SANDBOX_TOKEN_FILE?.trim() ??
       DEFAULT_SANDBOX_WORKER_TOKEN_PATH;
     this.explicitAuthToken = options.explicitAuthToken ?? null;
@@ -212,6 +216,7 @@ export class WorkerSandboxRuntimeClient implements SandboxRuntime {
       DEFAULT_SANDBOX_BASE_IMAGE;
     this.coreSha = options.coreSha ?? readReleaseShaMarker();
     this.allowWindowsPipe = Boolean(options.allowWindowsNamedPipeForTest);
+    this.skipDisplacedInstallationSweep = Boolean(options.skipDisplacedInstallationSweep);
     this.storageService = options.storageService;
     this.logs = options.logs ?? logger;
 
@@ -1085,15 +1090,17 @@ export class WorkerSandboxRuntimeClient implements SandboxRuntime {
     }
 
     // Also stop any running/frozen containers from a displaced installationId (e.g. after backup restore!)
-    const currentInstallationId = await this.ensureInstallationId();
-    await this.rpcCall(
-      "stopAllActive",
-      {
-        reason: options.reason ?? "收敛非当前实例归属的运行容器",
-        onlyMismatchedInstallationId: currentInstallationId,
-      },
-      { timeoutMs: 25_000, ...(options.signal ? { signal: options.signal } : {}) },
-    ).catch(() => {});
+    if (!this.skipDisplacedInstallationSweep) {
+      const currentInstallationId = await this.ensureInstallationId();
+      await this.rpcCall(
+        "stopAllActive",
+        {
+          reason: options.reason ?? "收敛非当前实例归属的运行容器",
+          onlyMismatchedInstallationId: currentInstallationId,
+        },
+        { timeoutMs: 25_000, ...(options.signal ? { signal: options.signal } : {}) },
+      ).catch(() => {});
+    }
 
     let isolatedCount = 0;
     let failedCount = 0;

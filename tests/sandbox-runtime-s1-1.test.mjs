@@ -360,9 +360,9 @@ function createMockPodmanHarness(overrides = {}) {
     }
     if (sub[0] === "container" && sub[1] === "exec") {
       const sepIdx = sub.indexOf("--");
-      const cName = sub[sepIdx - 1];
+      const cName = sub[sepIdx + 1];
       const cObj = containers.get(cName);
-      const rawCmd = sub.slice(sepIdx + 1);
+      const rawCmd = sub.slice(sepIdx + 2);
       if (rawCmd[0] === "/bin/sh" && rawCmd[1] === "-c" && rawCmd[3] === "reap") {
         return reaperExitCode === 0 ? ok() : fail("unconverged post-baseline survivor", reaperExitCode);
       }

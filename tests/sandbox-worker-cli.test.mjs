@@ -9,6 +9,7 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -17,12 +18,17 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { Readable } from "node:stream";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 
 /**
+ * @typedef {typeof import("../apps/server/src/podman-runtime.js")} PodmanRuntimeModule
  * @typedef {typeof import("../apps/server/src/sandbox-worker.js")} SandboxWorkerModule
  * @typedef {typeof import("../apps/server/src/sandbox-worker-client.js")} SandboxWorkerClientModule
+ * @typedef {typeof import("../apps/server/src/storage-service.js")} StorageServiceModule
+ * @typedef {typeof import("../apps/server/src/logger.js")} LoggerModule
+ * @typedef {typeof import("../scripts/sandbox/verify-linux-runtime.mjs")} VerifyLinuxRuntimeModule
  * @typedef {import("../apps/server/src/podman-runtime.js").HostProbeInspector} HostProbeInspector
  * @typedef {import("../apps/server/src/podman-runtime.js").PodmanCommandRunner} PodmanCommandRunner
  * @typedef {import("../apps/server/src/sandbox-runtime.js").SandboxErrorCode} SandboxErrorCode
@@ -112,6 +118,11 @@ function stageReleaseLayoutWithCurrentSymlink(baseDir, sha = TEST_RELEASE_SHA) {
   cpSync(join(repoRoot, "apps", "server", "dist"), join(releaseDir, "apps", "server", "dist"), {
     recursive: true,
   });
+  mkdirSync(join(releaseDir, "apps", "server", "dist", "sandbox", "scripts"), { recursive: true, mode: 0o755 });
+  cpSync(
+    join(repoRoot, "scripts", "sandbox", "verify-linux-runtime.mjs"),
+    join(releaseDir, "apps", "server", "dist", "sandbox", "scripts", "verify-linux-runtime.mjs"),
+  );
   cpSync(join(repoRoot, "scripts", "lifecycle"), join(releaseDir, "lifecycle"), {
     recursive: true,
   });
@@ -162,6 +173,10 @@ function stageReleaseLayoutWithCurrentSymlink(baseDir, sha = TEST_RELEASE_SHA) {
     workerViaCurrent,
     workerViaReal,
     clientViaCurrent: join(currentLink, "apps", "server", "dist", "sandbox-worker-client.js"),
+    podmanViaCurrent: join(currentLink, "apps", "server", "dist", "podman-runtime.js"),
+    storageViaCurrent: join(currentLink, "apps", "server", "dist", "storage-service.js"),
+    loggerViaCurrent: join(currentLink, "apps", "server", "dist", "logger.js"),
+    verifyViaCurrent: join(currentLink, "apps", "server", "dist", "sandbox", "scripts", "verify-linux-runtime.mjs"),
     manageViaCurrent: join(currentLink, "lifecycle", "manage.mjs"),
     runningPortViaCurrent: join(currentLink, "lifecycle", "running-port.mjs"),
   };
@@ -1551,5 +1566,297 @@ test("3. Real Linux non-root Worker CLI subprocess via current -> releases/<sha>
       sa.child.kill("SIGKILL");
       await sa.waitForExit(5_000);
     }
+  }
+});
+
+test("4. Self-check directory isolation under TMPDIR=$runtime_root/tmp, Worker state isolation, Scenario H tokenFilePath rediscovery, and production container protection", async (t) => {
+  const baseDir = makeTempDir("stardust-selfcheck-iso-");
+  t.after(() => safeRm(baseDir));
+
+  const staged = stageReleaseLayoutWithCurrentSymlink(baseDir);
+
+  // 4.1 Importing verify-linux-runtime.mjs via `current` symlink has zero CLI side effects, while CLI invocation enters CLI
+  const verifyImportRes = spawnSync(
+    process.execPath,
+    [
+      "--experimental-sqlite",
+      "--input-type=module",
+      "-e",
+      'const m = await import(process.argv[1]); console.log(typeof m.allocateIsolatedSelfCheckWorkRoot);',
+      pathToFileURL(staged.verifyViaCurrent).href,
+    ],
+    { encoding: "utf8", timeout: 15_000 },
+  );
+  assert.equal(verifyImportRes.status, 0, `Importing verify-linux-runtime.mjs failed: ${verifyImportRes.stderr}`);
+  assert.equal(verifyImportRes.stdout.trim(), "function");
+
+  const verifyBadArgRes = spawnSync(
+    process.execPath,
+    ["--experimental-sqlite", staged.verifyViaCurrent, "--unknown-flag-test"],
+    { encoding: "utf8", timeout: 15_000 },
+  );
+  assert.equal(verifyBadArgRes.status, 2, "Direct CLI invocation via symlink must enter CLI and return exit code 2");
+
+  const verifyMod = /** @type {VerifyLinuxRuntimeModule} */ (
+    await import(pathToFileURL(staged.verifyViaCurrent).href)
+  );
+  const { PodmanRuntime } = /** @type {PodmanRuntimeModule} */ (
+    await import(pathToFileURL(staged.podmanViaCurrent).href)
+  );
+  const { SandboxWorkerServer } = await importStagedWorkerModule(staged.workerViaCurrent);
+  const { WorkerSandboxRuntimeClient } = await importStagedWorkerClientModule(staged.clientViaCurrent);
+  const { StorageService } = /** @type {StorageServiceModule} */ (
+    await import(pathToFileURL(staged.storageViaCurrent).href)
+  );
+  const { LogService } = /** @type {LoggerModule} */ (await import(pathToFileURL(staged.loggerViaCurrent).href));
+
+  // 4.2 Reproduce real-server directory layout:
+  //     runtimeRoot = <base>/var-lib-stardust-sandbox (with TMPDIR = <runtimeRoot>/tmp)
+  //     coreShared  = <base>/opt-stardust/shared
+  //     appRoot     = <base>/opt-stardust/current
+  //     safeTmp     = <base>/host-tmp
+  const runtimeRoot = join(baseDir, "var-lib-stardust-sandbox");
+  const runtimeTmp = join(runtimeRoot, "tmp");
+  const runRoot = join(baseDir, "run-user-podman");
+  const coreShared = join(baseDir, "opt-stardust", "shared");
+  const coreTmp = join(coreShared, "tmp");
+  const appRoot = staged.currentLink;
+  const safeTmp = join(baseDir, "host-tmp");
+  for (const d of [runtimeRoot, runtimeTmp, runRoot, coreShared, coreTmp, safeTmp]) {
+    mkdirSync(d, { recursive: true, mode: 0o700 });
+  }
+
+  // Symlink candidate inside safeTmp pointing back into runtimeRoot/tmp MUST also be rejected after realpathSync!
+  const escapeLinkCandidate = join(baseDir, "escape-tmp-link");
+  let symlinkCreated = false;
+  try {
+    symlinkSync(runtimeTmp, escapeLinkCandidate, "dir");
+    symlinkCreated = true;
+  } catch {
+    // Windows without Developer Mode symlink privilege skips only the extra symlink alias candidate
+  }
+
+  // When all candidate base dirs overlap protected roots, allocation MUST fail closed!
+  assert.throws(
+    () =>
+      verifyMod.allocateIsolatedSelfCheckWorkRoot({
+        runtimeRoot,
+        runRoot,
+        appRoot,
+        extraProtectedRoots: [coreShared],
+        candidateBaseDirs: [
+          runtimeTmp,
+          coreTmp,
+          ...(symlinkCreated ? [escapeLinkCandidate] : []),
+        ],
+      }),
+    /SELFCHECK_NO_ISOLATED_TMPDIR/,
+  );
+
+  // When TMPDIR ($runtime_root/tmp) is listed first, allocator MUST reject it and pick safeTmp outside all protected roots!
+  const allocatedWorkRoot = verifyMod.allocateIsolatedSelfCheckWorkRoot({
+    runtimeRoot,
+    runRoot,
+    appRoot,
+    extraProtectedRoots: [coreShared],
+    candidateBaseDirs: [
+      runtimeTmp,
+      coreTmp,
+      ...(symlinkCreated ? [escapeLinkCandidate] : []),
+      safeTmp,
+    ],
+  });
+  t.after(() => safeRm(allocatedWorkRoot));
+
+  assert.equal(verifyMod.isInsideOrSamePath(safeTmp, allocatedWorkRoot), true);
+  assert.equal(verifyMod.arePathsNonOverlapping(allocatedWorkRoot, runtimeRoot), true);
+  assert.equal(verifyMod.arePathsNonOverlapping(allocatedWorkRoot, coreShared), true);
+  assert.equal(verifyMod.arePathsNonOverlapping(allocatedWorkRoot, appRoot), true);
+  if (process.platform !== "win32") {
+    assert.equal(lstatSync(allocatedWorkRoot).mode & 0o777, 0o700);
+  }
+
+  // 4.3 Confirm PodmanRuntime.assertIsolatedSandboxRoot was NOT weakened:
+  //     placing durableRuntimeRoot inside runtimeRoot/tmp STILL fails probe() with INVALID_SANDBOX_RUNTIME_ROOT!
+  const fakePodman = createFakePodmanExecutable(baseDir, runtimeRoot);
+  const hostInspector = createSimulatedLinuxHostInspector(fakePodman.implPath, runtimeRoot);
+  const runner = createRealProcessFakePodmanRunner();
+  const logs = new LogService(200, () => {});
+
+  const badRuntime = new PodmanRuntime({
+    durableRuntimeRoot: join(runtimeTmp, "bad-mock-shared"),
+    sandboxRuntimeRoot: runtimeRoot,
+    sandboxRunRoot: runRoot,
+    podmanBinary: fakePodman.implPath,
+    hostInspector,
+    runner,
+    logs,
+  });
+  const badCaps = await badRuntime.probe({ mode: "lightweight" });
+  assert.equal(badCaps.status, "unavailable");
+  assert.equal(
+    badCaps.failureReasons.some((r) => r.code === "INVALID_SANDBOX_RUNTIME_ROOT"),
+    true,
+    "PodmanRuntime.assertIsolatedSandboxRoot must remain strictly enforced",
+  );
+
+  // 4.4 Confirm isolated workRoot + isolated workerStateDir + skipDisplacedInstallationSweep + Scenario H tokenFilePath:
+  //     1) probe() succeeds without INVALID_SANDBOX_RUNTIME_ROOT
+  //     2) production `<runtimeRoot>/worker-state` is untouched
+  //     3) active running & frozen production sandboxes (belonging to prodInstallId) are NOT stopped during Scenario D grant revocation!
+  //     4) Scenario H Worker restart + fresh WorkerSandboxRuntimeClient({ tokenFilePath }) rediscovers self-check sandbox!
+  const prodWorkerStateDir = join(runtimeRoot, "worker-state");
+  mkdirSync(prodWorkerStateDir, { recursive: true, mode: 0o700 });
+  const prodWorkerSentinel = join(prodWorkerStateDir, "prod-sentinel.json");
+  writeFileSync(prodWorkerSentinel, '{"prod":true}\n', { mode: 0o600 });
+
+  const prodInstallId = "99999999-8888-4777-8666-555555555555";
+  /** @type {FakePodmanState} */
+  const seededState = {
+    calls: [],
+    volumes: {},
+    containers: {
+      "stardust-sbx-sbx-prod-running": {
+        running: true,
+        paused: false,
+        everStarted: true,
+        labels: {
+          "io.stardust.managed": "true",
+          "io.stardust.installation_id": prodInstallId,
+          "io.stardust.sandbox_id": "sbx-prod-running",
+          "io.stardust.contract_version": "s1.v1",
+        },
+      },
+      "stardust-sbx-sbx-prod-frozen": {
+        running: true,
+        paused: true,
+        everStarted: true,
+        labels: {
+          "io.stardust.managed": "true",
+          "io.stardust.installation_id": prodInstallId,
+          "io.stardust.sandbox_id": "sbx-prod-frozen",
+          "io.stardust.contract_version": "s1.v1",
+        },
+      },
+    },
+  };
+  writeFileSync(fakePodman.statePath, JSON.stringify(seededState, null, 2), { mode: 0o600 });
+
+  const mockDurableRoot = join(allocatedWorkRoot, "mock-shared");
+  const mockWorkerStateDir = join(allocatedWorkRoot, "mock-worker-state");
+  mkdirSync(mockDurableRoot, { recursive: true, mode: 0o700 });
+  mkdirSync(mockWorkerStateDir, { recursive: true, mode: 0o700 });
+
+  const ipc = makeCrossPlatformTestIpcEndpoint(allocatedWorkRoot);
+  const ipcTokenPath = join(allocatedWorkRoot, "ipc.token");
+  const ipcToken = "abcdef0123456789".repeat(4);
+  writeFileSync(ipcTokenPath, `${ipcToken}\n`, { mode: 0o600 });
+
+  const mockStorage = new StorageService({
+    durableRuntimeRoot: mockDurableRoot,
+    sandboxAcl: { sandboxRuntimeUid: null },
+    logs,
+    isStarcoreActive: () => true,
+    listStarcores: () => [{ id: "selfcheck-star", name: "自检星核", installed: true, enabled: true, declaredStorage: [] }],
+  });
+  await mockStorage.initialize();
+  await mockStorage.createDirectory("allowed-pack");
+  await mockStorage.uploadStream("allowed-pack", "readme.txt", Readable.from([Buffer.from("RO_OK")]));
+  await mockStorage.updateStarcorePermissions("selfcheck-star", { sandboxDirectories: ["allowed-pack"] });
+
+  const startTestWorker = async () => {
+    const srv = new SandboxWorkerServer({
+      socketPath: ipc.socketPath,
+      allowWindowsNamedPipeForTest: ipc.allowWindowsNamedPipeForTest,
+      authToken: ipcToken,
+      sandboxRuntimeRoot: runtimeRoot,
+      workerStateDir: mockWorkerStateDir,
+      allowedMountParent: join(mockDurableRoot, "storage"),
+      forbiddenCoreRoot: mockDurableRoot,
+      podmanOptions: {
+        sandboxRunRoot: runRoot,
+        podmanBinary: fakePodman.implPath,
+        hostInspector,
+        runner,
+      },
+      logs,
+    });
+    await srv.start();
+    return srv;
+  };
+
+  let workerSrv = await startTestWorker();
+  try {
+    const client1 = new WorkerSandboxRuntimeClient({
+      durableRuntimeRoot: mockDurableRoot,
+      socketPath: ipc.socketPath,
+      allowWindowsNamedPipeForTest: ipc.allowWindowsNamedPipeForTest,
+      tokenFilePath: ipcTokenPath,
+      skipDisplacedInstallationSweep: true,
+      storageService: mockStorage,
+      logs,
+    });
+
+    const caps = await client1.probe({ mode: "lightweight" });
+    assert.notEqual(caps.status, "unavailable", `Isolated self-check probe must not fail: ${JSON.stringify(caps.failureReasons)}`);
+    assert.equal(caps.workerBridge.connected, true);
+
+    const chkId = "sbx-chk-romount-0001";
+    await client1.create({
+      id: chkId,
+      displayName: "SelfCheck Persist",
+      starcoreId: "selfcheck-star",
+      allowDegradedForAdminVerify: true,
+    });
+    await client1.start(chkId, { allowDegradedForAdminVerify: true });
+
+    // Revoking selfcheck-star's directory grant MUST immediately stop chkId while leaving BOTH production sandboxes running/frozen!
+    await mockStorage.updateStarcorePermissions("selfcheck-star", { sandboxDirectories: [] });
+    const postRevoke = await client1.inspect(chkId);
+    assert.equal(postRevoke.state, "stopped");
+
+    /** @type {FakePodmanState} */
+    const afterRevokePodman = JSON.parse(readFileSync(fakePodman.statePath, "utf8"));
+    assert.equal(afterRevokePodman.containers["stardust-sbx-sbx-prod-running"]?.running, true);
+    assert.equal(afterRevokePodman.containers["stardust-sbx-sbx-prod-running"]?.paused, false);
+    assert.equal(afterRevokePodman.containers["stardust-sbx-sbx-prod-frozen"]?.running, true);
+    assert.equal(afterRevokePodman.containers["stardust-sbx-sbx-prod-frozen"]?.paused, true);
+
+    // Production worker-state directory must remain 100% untouched!
+    assert.deepEqual(readdirSync(prodWorkerStateDir), ["prod-sentinel.json"]);
+    assert.equal(readFileSync(prodWorkerSentinel, "utf8"), '{"prod":true}\n');
+
+    // Scenario H contract: restart Worker and create a fresh WorkerSandboxRuntimeClient with `tokenFilePath`
+    const rediscoverId = "sbx-chk-rediscover-0002";
+    await client1.create({
+      id: rediscoverId,
+      displayName: "Restart Persist",
+      allowDegradedForAdminVerify: true,
+    });
+    await client1.start(rediscoverId, { allowDegradedForAdminVerify: true });
+
+    await workerSrv.stop({ stopManagedContainers: false });
+    workerSrv = await startTestWorker();
+
+    const client2 = new WorkerSandboxRuntimeClient({
+      durableRuntimeRoot: mockDurableRoot,
+      socketPath: ipc.socketPath,
+      allowWindowsNamedPipeForTest: ipc.allowWindowsNamedPipeForTest,
+      tokenFilePath: ipcTokenPath,
+      skipDisplacedInstallationSweep: true,
+      storageService: mockStorage,
+      logs,
+    });
+    await client2.probe({ mode: "lightweight" });
+    const discovered = await client2.list();
+    const found = discovered.find((item) => item.id === rediscoverId);
+    assert.ok(found, "Restarted WorkerSandboxRuntimeClient must rediscover running self-check sandbox");
+    assert.equal(found.displayName, "Restart Persist");
+    assert.equal(found.state, "running");
+
+    await client2.destroy(chkId);
+    await client2.destroy(rediscoverId);
+  } finally {
+    await workerSrv.stop({ stopManagedContainers: false });
   }
 });

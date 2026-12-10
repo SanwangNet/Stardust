@@ -87,7 +87,7 @@ export const IN_CONTAINER_EXEC_WRAPPER_SCRIPT = [
   'base_file="/dev/shm/.stardust-base-$exec_id"',
   'leader_file="/dev/shm/.stardust-leader-$exec_id"',
   'sent_file="/dev/shm/.stardust-exec-$exec_id"',
-  'awk \'{print $1":"$22}\' /proc/[0-9]*/stat > "$base_file" 2>/dev/null || : > "$base_file"',
+  'for _sd in /proc/[0-9]*; do [ -r "$_sd/stat" ] || continue; _p="${_sd#/proc/}"; _t="$(sed \'s/^.*)//\' "$_sd/stat" 2>/dev/null || true)"; [ -n "$_t" ] && printf "%s:%s\\n" "$_p" "$(printf "%s" "$_t" | awk \'{print $20}\')"; done > "$base_file" 2>/dev/null || : > "$base_file"',
   'printf "%s\\n" "$$" > "$leader_file" 2>/dev/null || true',
   'exec 9>"$sent_file"',
   'rm -f "$sent_file" 2>/dev/null || true',
@@ -198,8 +198,9 @@ export const IN_CONTAINER_REAPER_SCRIPT = [
   '  [ "$st_ch" = "Z" ] && continue',
   '  st_ppid="$(printf "%s" "$st_tail" | awk \'{print $2}\')"',
   '  [ -n "$hold_pid" ] && [ "$st_ppid" = "$hold_pid" ] && continue',
-  '  pair="$(awk \'{print $1":"$22}\' "/proc/$p/stat" 2>/dev/null || true)"',
-  '  [ -z "$pair" ] && continue',
+  '  st_start="$(printf "%s" "$st_tail" | awk \'{print $20}\')"',
+  '  [ -z "$st_start" ] && continue',
+  '  pair="$p:$st_start"',
   '  if grep -Fqx "$pair" "$base_file" 2>/dev/null; then',
   '    continue',
   '  fi',
@@ -1177,9 +1178,17 @@ export class PodmanRuntime implements SandboxRuntime {
           ? join("/sys/fs/cgroup", selfRel.replace(/^\/+/, ""))
           : "/sys/fs/cgroup";
       const parentCgDir = selfCgDir === "/sys/fs/cgroup" ? "/sys/fs/cgroup" : dirname(selfCgDir);
+      const userServiceCgDir =
+        typeof uid === "number" && uid > 0
+          ? `/sys/fs/cgroup/user.slice/user-${uid}.slice/user@${uid}.service`
+          : null;
+      const nonEmptyOrNull = (s: string | null): string | null => (s && s.trim() ? s : null);
       const effectiveControllersText =
-        (await this.host.readTextIfExists(join(selfCgDir, "cgroup.controllers"))) ??
-        (await this.host.readTextIfExists(join(parentCgDir, "cgroup.controllers"))) ??
+        nonEmptyOrNull(await this.host.readTextIfExists(join(selfCgDir, "cgroup.controllers"))) ??
+        (userServiceCgDir
+          ? nonEmptyOrNull(await this.host.readTextIfExists(join(userServiceCgDir, "cgroup.controllers")))
+          : null) ??
+        nonEmptyOrNull(await this.host.readTextIfExists(join(parentCgDir, "cgroup.controllers"))) ??
         rootControllersText;
       const controllers = effectiveControllersText
         .trim()
@@ -1198,7 +1207,8 @@ export class PodmanRuntime implements SandboxRuntime {
       // cgroup v2 built-in cgroup.freeze is present on non-root cgroups in Linux >= 5.2
       const freezeFileCheck =
         selfCgDir !== "/sys/fs/cgroup"
-          ? await this.host.readTextIfExists(join(selfCgDir, "cgroup.freeze"))
+          ? ((await this.host.readTextIfExists(join(selfCgDir, "cgroup.freeze"))) ??
+            (userServiceCgDir ? await this.host.readTextIfExists(join(userServiceCgDir, "cgroup.freeze")) : null))
           : "0";
       caps.freezeResumeAvailable = freezeFileCheck !== null && cgroupDelegated;
 
@@ -2021,15 +2031,15 @@ export class PodmanRuntime implements SandboxRuntime {
       "--shm-size",
       `${params.resources.shmBytes}b`,
       "--mount",
-      `type=volume,src=${homeVol},dst=/home/agent,nosuid=true,nodev=true`,
+      `type=volume,src=${homeVol},dst=/home/agent`,
       "--mount",
-      `type=volume,src=${outVol},dst=/output,nosuid=true,nodev=true`,
+      `type=volume,src=${outVol},dst=/output`,
     ];
 
     for (const m of params.mounts) {
       createArgs.push(
         "--mount",
-        `type=bind,src=${m.sourceRealPath},dst=${m.mountPath},ro=true,nosuid=true,nodev=true`,
+        `type=bind,src=${m.sourceRealPath},dst=${m.mountPath},ro=true`,
       );
     }
 
@@ -2525,7 +2535,8 @@ export class PodmanRuntime implements SandboxRuntime {
     }
 
     // Wrap execution with 4-layer tracking (unlinked FD 9 sentinel + pre-exec baseline + __STARDUST_EXEC_ID + PGID/SID)
-    execArgs.push(cName, "--", "/bin/sh", "-c", IN_CONTAINER_EXEC_WRAPPER_SCRIPT, "stardust-exec", execId, "--", ...commandArgv);
+    // Note: `--` MUST precede `cName` because Podman `container exec` uses `SetInterspersed(false)`.
+    execArgs.push("--", cName, "/bin/sh", "-c", IN_CONTAINER_EXEC_WRAPPER_SCRIPT, "stardust-exec", execId, "--", ...commandArgv);
 
     const startedMs = Date.now();
     const startedAt = new Date(startedMs).toISOString();
@@ -2566,8 +2577,8 @@ export class PodmanRuntime implements SandboxRuntime {
           "exec",
           "--user",
           "1000:1000",
-          cName,
           "--",
+          cName,
           "/bin/sh",
           "-c",
           IN_CONTAINER_REAPER_SCRIPT,

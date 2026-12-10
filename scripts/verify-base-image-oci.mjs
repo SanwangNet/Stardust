@@ -1,6 +1,6 @@
 // @ts-check
 /**
- * Real Non-Root Rootless Podman OCI Base Image Build & Runtime Contract Verification.
+ * Real Non-Root Rootless Podman OCI Base Image Build & Full A–H Live Runtime Self-Check Verification.
  *
  * Executed in Linux CI (and runnable by Linux admins as an unprivileged user) WITHOUT Mock Podman
  * and WITHOUT continue-on-error. Builds `containers/sandbox-base/Containerfile` via
@@ -12,27 +12,51 @@
  *   5. Python 3, pip, venv, Node.js, npm, and Git are functional inside `/home/agent`.
  *   6. `/home/agent` (0755 1000:1000), `/output` (0755 1000:1000), `/mnt` (0555 0:0 read-only), and `/tmp` (1777) permissions match spec.
  *   7. Forbidden init systems, daemons, heavy compilers, media suites, and nested container runtimes are absent across bin & sbin.
+ *   8. Full `scripts/sandbox/verify-linux-runtime.mjs --confirm-linux-self-check --via-worker` live A–H execution
+ *      under production environment constraints (`TMPDIR="$runtime_root/tmp"`, `STARDUST_STORAGE_ROOT`, etc.),
+ *      verifying all 8 scenarios A–H pass in the output report, zero test containers/volumes/tempdirs leak,
+ *      and pre-existing external / running / frozen containers, Worker state, and Core data remain untouched.
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { appendFileSync, existsSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
+/**
+ * @typedef {import("../apps/server/src/sandbox-runtime.js").SandboxVerificationReport} SandboxVerificationReport
+ */
+
 if (process.platform !== "linux") {
-  console.error(`[Stardust OCI Verify] 当前平台为 ${process.platform}，真实 Rootless Podman OCI 构建验收仅支持在 Linux 环境中执行。`);
+  console.error(
+    `[Stardust OCI Verify] 当前平台为 ${process.platform}，真实 Rootless Podman OCI 构建与 A–H 自检验收仅支持在 Linux 环境中执行。`,
+  );
   process.exit(1);
 }
 
 if (typeof process.getuid === "function" && process.getuid() === 0) {
-  console.error("[Stardust OCI Verify] 严禁以 root (UID 0) 执行验收；必须使用非特权账户验证真实 Rootless Podman 构建与运行。");
+  console.error(
+    "[Stardust OCI Verify] 严禁以 root (UID 0) 执行验收；必须使用非特权账户验证真实 Rootless Podman 构建与运行。",
+  );
   process.exit(1);
 }
 
 const repoRoot = process.cwd();
 const buildScriptPath = resolve(repoRoot, "scripts", "sandbox", "build-base-image.sh");
+const verifyScriptPath = resolve(repoRoot, "scripts", "sandbox", "verify-linux-runtime.mjs");
 const containerfilePath = resolve(repoRoot, "containers", "sandbox-base", "Containerfile");
 assert.equal(existsSync(buildScriptPath), true, `Missing build script: ${buildScriptPath}`);
+assert.equal(existsSync(verifyScriptPath), true, `Missing live self-check script: ${verifyScriptPath}`);
 assert.equal(existsSync(containerfilePath), true, `Missing Containerfile: ${containerfilePath}`);
 
 const detectedPodmanBin = ["/usr/bin/podman", "/usr/local/bin/podman"].find((p) => existsSync(p));
@@ -41,10 +65,16 @@ const podmanBin = detectedPodmanBin;
 
 const baseTmp = existsSync("/tmp") ? "/tmp" : tmpdir();
 const runtimeRoot = realpathSync(mkdtempSync(join(baseTmp, "stardust-oci-verify-")));
+const simCoreRoot = realpathSync(mkdtempSync(join(baseTmp, "stardust-oci-simcore-")));
 const runRoot = join(runtimeRoot, "runroot");
 const graphRoot = join(runtimeRoot, "graphroot");
 const imageTag = `localhost/stardust-sandbox-base:ci-verify-${process.pid}`;
 const containerName = `stardust-oci-verify-${process.pid}`;
+const preExternalContainer = `ci-preexisting-external-${process.pid}`;
+const preProdRunningContainer = "stardust-sbx-sbx-prod-active01";
+const preProdFrozenContainer = "stardust-sbx-sbx-prod-frozen01";
+
+mkdirSync(join(runtimeRoot, "tmp"), { recursive: true, mode: 0o700 });
 
 const podmanGlobalArgs = [
   "--events-backend=file",
@@ -89,9 +119,22 @@ function runPodman(args, opts = {}) {
   return res;
 }
 
+/**
+ * @param {string} dirPath
+ * @returns {Set<string>}
+ */
+function listSelfCheckTempEntries(dirPath) {
+  if (!existsSync(dirPath)) return new Set();
+  try {
+    return new Set(readdirSync(dirPath).filter((name) => name.startsWith("stardust-s1-selfcheck-")));
+  } catch {
+    return new Set();
+  }
+}
+
 try {
   // 1. Confirm real Rootless Podman (not rootful, not mocked)
-  console.log(`[Stardust OCI Verify] 1/5 校验非特权 Rootless Podman 环境 (UID=${process.getuid?.()})…`);
+  console.log(`[Stardust OCI Verify] 1/6 校验非特权 Rootless Podman 环境 (UID=${process.getuid?.()})…`);
   const infoRes = runPodman(["info", "--format", "json"]);
   const infoJson = /** @type {{ host?: { security?: { rootless?: boolean }; ociRuntime?: { name?: string } }; version?: { Version?: string } }} */ (
     JSON.parse(infoRes.stdout)
@@ -102,7 +145,7 @@ try {
   );
 
   // 2. Build real Containerfile via official build-base-image.sh
-  console.log(`[Stardust OCI Verify] 2/5 构建真实 OCI 基础镜像 (${imageTag})…`);
+  console.log(`[Stardust OCI Verify] 2/6 构建真实 OCI 基础镜像 (${imageTag})…`);
   const buildStart = Date.now();
   const buildRes = spawnSync("bash", [buildScriptPath, "--tag", imageTag], {
     env: podmanEnv,
@@ -138,7 +181,10 @@ try {
   const sizeBytes = Number(img.Size ?? img.VirtualSize ?? 0);
   const sizeMiB = (sizeBytes / (1024 * 1024)).toFixed(2);
   assert.ok(sizeBytes > 40 * 1024 * 1024, `Unexpectedly tiny image size: ${sizeBytes} bytes`);
-  assert.ok(sizeBytes < 1024 * 1024 * 1024, `Base image exceeded 1 GiB minimal budget: ${sizeBytes} bytes (${sizeMiB} MiB)`);
+  assert.ok(
+    sizeBytes < 1024 * 1024 * 1024,
+    `Base image exceeded 1 GiB minimal budget: ${sizeBytes} bytes (${sizeMiB} MiB)`,
+  );
 
   assert.equal(img.Config?.User, "1000:1000", "Image default USER must be 1000:1000");
   assert.equal(img.Config?.WorkingDir, "/home/agent", "Image default WORKDIR must be /home/agent");
@@ -160,7 +206,7 @@ try {
   );
 
   // 4. Verify one-shot `--network=none` execution with image default user (no `--user` flag override)
-  console.log("[Stardust OCI Verify] 3/5 验证默认用户 (1000:1000) 与 --network=none 执行能力…");
+  console.log("[Stardust OCI Verify] 3/6 验证默认用户 (1000:1000) 与 --network=none 执行能力…");
   const oneShotEcho = runPodman([
     "run",
     "--rm",
@@ -193,7 +239,7 @@ try {
   );
 
   // 5. Start persistent sandbox container with default ENTRYPOINT (Tini + stardust-sandbox-hold) and `--network=none`
-  console.log("[Stardust OCI Verify] 4/5 验证持久化沙盒容器 Tini + 保活进程、工具链、目录权限与禁用程序检查…");
+  console.log("[Stardust OCI Verify] 4/6 验证持久化沙盒容器 Tini + 保活进程、工具链、目录权限与禁用程序检查…");
   runPodman([
     "run",
     "-d",
@@ -277,7 +323,7 @@ try {
   assert.match(verifyExec.stdout, /ALL_IN_SANDBOX_CHECKS_OK/);
 
   // 5c. Clean SIGTERM handling via Tini -> stardust-sandbox-hold
-  console.log("[Stardust OCI Verify] 5/5 验证 Tini 信号转发与容器平滑停止…");
+  console.log("[Stardust OCI Verify] 5/6 验证 Tini 信号转发与容器平滑停止…");
   runPodman(["stop", "-t", "5", "--", containerName]);
   const postStopInspect = runPodman(["container", "inspect", "--format", "json", "--", containerName]);
   const postStopObj = /** @type {Array<{ State?: { Running?: boolean; ExitCode?: number } }>} */ (
@@ -285,18 +331,242 @@ try {
   )[0];
   assert.equal(postStopObj?.State?.Running, false, "Container must stop cleanly");
   assert.equal(postStopObj?.State?.ExitCode, 0, "Tini + stardust-sandbox-hold must exit 0 on SIGTERM");
+  runPodman(["rm", "-f", "--", containerName]);
+
+  // 6. Full real Rootless Podman A–H live self-check via Worker Unix Socket reproducing production TMPDIR="$runtime_root/tmp"
+  console.log(
+    `[Stardust OCI Verify] 6/6 执行完整 verify-linux-runtime.mjs (A–H) 实机自检（复现 TMPDIR=${join(runtimeRoot, "tmp")}）…`,
+  );
+
+  const simCoreShared = join(simCoreRoot, "shared");
+  const simCoreDataDir = join(simCoreShared, "data");
+  const simCoreStorageDir = join(simCoreShared, "storage", "important");
+  const prodWorkerStateDir = join(runtimeRoot, "worker-state");
+  mkdirSync(simCoreDataDir, { recursive: true, mode: 0o700 });
+  mkdirSync(simCoreStorageDir, { recursive: true, mode: 0o700 });
+  mkdirSync(prodWorkerStateDir, { recursive: true, mode: 0o700 });
+
+  const coreSentinelPath = join(simCoreDataDir, "core-sentinel.json");
+  const storageSentinelPath = join(simCoreStorageDir, "user-note.txt");
+  const workerSentinelPath = join(prodWorkerStateDir, "prod-worker-sentinel.json");
+  const coreSentinelContent = '{"sentinel":"core-sqlite-untouched-v1"}\n';
+  const storageSentinelContent = "REAL_USER_STORAGE_UNTOUCHED\n";
+  const workerSentinelContent = '{"sentinel":"prod-worker-state-untouched"}\n';
+  writeFileSync(coreSentinelPath, coreSentinelContent, { mode: 0o600 });
+  writeFileSync(storageSentinelPath, storageSentinelContent, { mode: 0o600 });
+  writeFileSync(workerSentinelPath, workerSentinelContent, { mode: 0o600 });
+
+  const prodInstallId = "11111111-1111-4111-8111-111111111111";
+  // Pre-existing external container + active running production sandbox + frozen production sandbox
+  runPodman([
+    "run",
+    "-d",
+    "--name",
+    preExternalContainer,
+    "--network",
+    "none",
+    "--cap-drop",
+    "ALL",
+    "--security-opt",
+    "no-new-privileges",
+    imageTag,
+  ]);
+  runPodman([
+    "run",
+    "-d",
+    "--name",
+    preProdRunningContainer,
+    "--network",
+    "none",
+    "--cap-drop",
+    "ALL",
+    "--security-opt",
+    "no-new-privileges",
+    "--label",
+    "io.stardust.managed=true",
+    "--label",
+    `io.stardust.installation_id=${prodInstallId}`,
+    "--label",
+    "io.stardust.sandbox_id=sbx-prod-active01",
+    "--label",
+    "io.stardust.contract_version=s1.v1",
+    imageTag,
+  ]);
+  runPodman([
+    "run",
+    "-d",
+    "--name",
+    preProdFrozenContainer,
+    "--network",
+    "none",
+    "--cap-drop",
+    "ALL",
+    "--security-opt",
+    "no-new-privileges",
+    "--label",
+    "io.stardust.managed=true",
+    "--label",
+    `io.stardust.installation_id=${prodInstallId}`,
+    "--label",
+    "io.stardust.sandbox_id=sbx-prod-frozen01",
+    "--label",
+    "io.stardust.contract_version=s1.v1",
+    imageTag,
+  ]);
+  runPodman(["container", "pause", "--", preProdFrozenContainer]);
+
+  const preTmpEntries = listSelfCheckTempEntries(baseTmp);
+  const preVarTmpEntries = listSelfCheckTempEntries("/var/tmp");
+  const preRtTmpEntries = listSelfCheckTempEntries(join(runtimeRoot, "tmp"));
+
+  const reportPath = join(simCoreRoot, "selfcheck-report.json");
+  const selfCheckStart = Date.now();
+  const selfCheckRes = spawnSync(
+    process.execPath,
+    [
+      "--experimental-sqlite",
+      verifyScriptPath,
+      "--confirm-linux-self-check",
+      "--via-worker",
+      "--runtime-root",
+      runtimeRoot,
+      "--runroot",
+      runRoot,
+      "--base-image",
+      imageTag,
+      "--report-out",
+      reportPath,
+    ],
+    {
+      env: {
+        ...podmanEnv,
+        TMPDIR: join(runtimeRoot, "tmp"),
+        STARDUST_SANDBOX_RUNTIME_ROOT: runtimeRoot,
+        STARDUST_SANDBOX_RUNROOT: runRoot,
+        STARDUST_SANDBOX_FORBIDDEN_CORE_ROOT: simCoreShared,
+        STARDUST_STORAGE_ROOT: simCoreShared,
+      },
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout: 10 * 60_000,
+      maxBuffer: 32 * 1024 * 1024,
+    },
+  );
+  if (selfCheckRes.stdout) process.stdout.write(selfCheckRes.stdout);
+  if (selfCheckRes.stderr) process.stderr.write(selfCheckRes.stderr);
+  assert.equal(
+    selfCheckRes.status,
+    0,
+    `verify-linux-runtime.mjs A–H live self-check failed (exit=${selfCheckRes.status}):\n${selfCheckRes.stderr || selfCheckRes.stdout}`,
+  );
+  const selfCheckDurationSec = ((Date.now() - selfCheckStart) / 1000).toFixed(1);
+
+  // 6a. Validate structured verification report contains exact A–H scenarios, all passed, overallPassed === true
+  assert.equal(existsSync(reportPath), true, "verify-linux-runtime.mjs must write --report-out JSON file");
+  const reportJson = /** @type {SandboxVerificationReport} */ (JSON.parse(readFileSync(reportPath, "utf8")));
+  assert.equal(reportJson.format, 1);
+  assert.equal(reportJson.baseImage, imageTag);
+  assert.equal(reportJson.overallPassed, true, "Report overallPassed must be true");
+  assert.ok(Array.isArray(reportJson.scenarios), "Report scenarios must be an array");
+  assert.deepEqual(
+    reportJson.scenarios.map((s) => s.id),
+    ["A", "B", "C", "D", "E", "F", "G", "H"],
+    "Report scenarios must contain exact complete A–H list",
+  );
+  for (const sc of reportJson.scenarios) {
+    assert.equal(sc.passed, true, `Scenario ${sc.id} (${sc.name}) did not pass: ${sc.error ?? sc.summary}`);
+  }
+
+  // 6b. Confirm zero leftover test containers, volumes, snapshot images, or self-check temp directories
+  const postPs = runPodman(["container", "ls", "--all", "--format", "{{.Names}}"]);
+  const remainingContainers = postPs.stdout
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .sort();
+  assert.deepEqual(
+    remainingContainers,
+    [preExternalContainer, preProdFrozenContainer, preProdRunningContainer].sort(),
+    `Self-check leaked test containers or deleted pre-existing containers: ${JSON.stringify(remainingContainers)}`,
+  );
+
+  const postVolumes = runPodman(["volume", "ls", "--format", "{{.Name}}"])
+    .stdout.split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  assert.equal(
+    postVolumes.some((v) => v.includes("sbx-chk-")),
+    false,
+    `Self-check leaked test volumes: ${JSON.stringify(postVolumes)}`,
+  );
+
+  const postImages = runPodman(["image", "ls", "--format", "{{.Repository}}:{{.Tag}}"])
+    .stdout.split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  assert.equal(
+    postImages.some((im) => im.includes("sbx-chk-")),
+    false,
+    `Self-check leaked committed rootfs snapshot images: ${JSON.stringify(postImages)}`,
+  );
+  assert.equal(
+    postImages.includes(imageTag),
+    true,
+    `Official base image ${imageTag} must remain intact after self-check`,
+  );
+
+  for (const [dirLabel, dirPath, beforeSet] of /** @type {const} */ ([
+    [baseTmp, baseTmp, preTmpEntries],
+    ["/var/tmp", "/var/tmp", preVarTmpEntries],
+    ["runtimeRoot/tmp", join(runtimeRoot, "tmp"), preRtTmpEntries],
+  ])) {
+    const afterSet = listSelfCheckTempEntries(dirPath);
+    const leaked = [...afterSet].filter((name) => !beforeSet.has(name));
+    assert.deepEqual(leaked, [], `Self-check leaked temporary workdir in ${dirLabel}: ${JSON.stringify(leaked)}`);
+  }
+
+  // 6c. Confirm pre-existing external, running production, and frozen production containers kept their exact states!
+  for (const [cName, expectedRunning, expectedPaused] of /** @type {const} */ ([
+    [preExternalContainer, true, false],
+    [preProdRunningContainer, true, false],
+    [preProdFrozenContainer, true, true],
+  ])) {
+    const stInspect = runPodman(["container", "inspect", "--format", "json", "--", cName]);
+    const stObj = /** @type {Array<{ State?: { Running?: boolean; Paused?: boolean } }>} */ (
+      JSON.parse(stInspect.stdout)
+    )[0];
+    assert.equal(
+      stObj?.State?.Running,
+      expectedRunning,
+      `Pre-existing container ${cName} Running state changed during self-check`,
+    );
+    assert.equal(
+      stObj?.State?.Paused,
+      expectedPaused,
+      `Pre-existing container ${cName} Paused state changed during self-check`,
+    );
+  }
+
+  // 6d. Confirm simulated Core data, Storage, and production Worker state were not modified
+  assert.equal(readFileSync(coreSentinelPath, "utf8"), coreSentinelContent);
+  assert.deepEqual(readdirSync(simCoreDataDir), ["core-sentinel.json"]);
+  assert.equal(readFileSync(storageSentinelPath, "utf8"), storageSentinelContent);
+  assert.deepEqual(readdirSync(simCoreStorageDir), ["user-note.txt"]);
+  assert.equal(readFileSync(workerSentinelPath, "utf8"), workerSentinelContent);
+  assert.deepEqual(readdirSync(prodWorkerStateDir), ["prod-worker-sentinel.json"]);
 
   if (process.env.GITHUB_STEP_SUMMARY) {
     appendFileSync(
       process.env.GITHUB_STEP_SUMMARY,
       [
-        "### Stardust Sandbox S1 Official OCI Base Image Verification",
+        "### Stardust Sandbox S1 Official OCI Base Image & Live A–H Self-Check Verification",
         `- **Podman Version**: \`${infoJson.version?.Version ?? "unknown"}\` (Rootless, UID \`${process.getuid?.()}\`)`,
         `- **ImageDigest**: \`${img.Id}\``,
         `- **Actual Image Size**: \`${sizeBytes.toLocaleString("en-US")} bytes\` (**${sizeMiB} MiB**)`,
         "- **Default User / Workdir**: `1000:1000` (`agent:agent`) / `/home/agent`",
         "- **Verified Toolchains**: Bash, Python 3, pip, venv, Node.js, npm, Git, Tini + `stardust-sandbox-hold`",
         "- **Network Isolation**: `--network=none` verified (`echo hello` passed, external egress blocked)",
+        `- **Live A–H Self-Check (\`TMPDIR=$runtime_root/tmp\`)**: **8/8 scenarios passed** (\`${selfCheckDurationSec}s\`), zero leaked containers/volumes/tempdirs, running & frozen production containers untouched`,
         "",
       ].join("\n"),
       "utf8",
@@ -304,11 +574,15 @@ try {
   }
 
   console.log(
-    `[Stardust OCI Verify] 全部真实 Rootless Podman OCI 基础镜像验收通过（大小：${sizeBytes} bytes / ${sizeMiB} MiB）。`,
+    `[Stardust OCI Verify] 全部真实 Rootless Podman OCI 基础镜像与 A–H 实机自检验收通过（镜像大小：${sizeBytes} bytes / ${sizeMiB} MiB，A–H 耗时：${selfCheckDurationSec}s）。`,
   );
 } finally {
-  runPodman(["rm", "-f", "--", containerName], { allowFailure: true });
+  runPodman(["container", "unpause", "--", preProdFrozenContainer], { allowFailure: true });
+  for (const cName of [containerName, preExternalContainer, preProdRunningContainer, preProdFrozenContainer]) {
+    runPodman(["rm", "-f", "--", cName], { allowFailure: true });
+  }
   runPodman(["rmi", "-f", "--", imageTag], { allowFailure: true });
   runPodman(["unshare", "rm", "-rf", "--", runtimeRoot], { allowFailure: true });
   rmSync(runtimeRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  rmSync(simCoreRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 }
