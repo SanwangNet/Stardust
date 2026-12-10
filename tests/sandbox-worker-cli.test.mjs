@@ -2487,3 +2487,621 @@ test("5. Reaper Tini PID 1 vs hold process identification, post-kill container s
     }
   }
 });
+
+test("6. Physical container stop convergence decoupled from business error state: graceful stop, SIGKILL 137, non-empty State.Error, fake kill ok, frozen container, inspect failures/contradictions, and concurrent duplicate stop", async (t) => {
+  const baseDir = makeTempDir("stardust-stop-conv-");
+  t.after(() => safeRm(baseDir));
+
+  const staged = stageReleaseLayoutWithCurrentSymlink(baseDir);
+  const { PodmanRuntime, evaluateRawContainerPhysicallyStopped } = /** @type {PodmanRuntimeModule} */ (
+    await import(pathToFileURL(staged.podmanViaCurrent).href)
+  );
+  const { LogService } = /** @type {LoggerModule} */ (await import(pathToFileURL(staged.loggerViaCurrent).href));
+
+  const runtimeRoot = join(baseDir, "rt-root");
+  const runRoot = join(baseDir, "run-root");
+  const coreShared = join(baseDir, "core-shared");
+  for (const d of [runtimeRoot, runRoot, coreShared]) {
+    mkdirSync(d, { recursive: true, mode: 0o700 });
+  }
+  const fakePodman = createFakePodmanExecutable(baseDir, runtimeRoot);
+  const hostInspector = createSimulatedLinuxHostInspector(fakePodman.implPath, runtimeRoot);
+
+  const sandboxId = "sbx-conv-matrix-01";
+  const containerName = `stardust-sbx-${sandboxId}`;
+
+  /**
+   * Controllable container state machine modeling real Podman (`libpod`) raw `container inspect` behavior.
+   * @type {{
+   *   id: string;
+   *   labels: Record<string, string>;
+   *   status: string;
+   *   running: boolean;
+   *   paused: boolean;
+   *   restarting: boolean;
+   *   pid: number;
+   *   exitCode: number;
+   *   error: string;
+   * }}
+   */
+  const sim = {
+    id: `cid-${containerName}`,
+    labels: {},
+    status: "created",
+    running: false,
+    paused: false,
+    restarting: false,
+    pid: 0,
+    exitCode: 0,
+    error: "",
+  };
+
+  /**
+   * @type {{
+   *   mode:
+   *     | "graceful_stop_0"
+   *     | "force_kill_137"
+   *     | "kill_then_stop_already_stopped_error"
+   *     | "error_but_still_running"
+   *     | "error_unknown_status"
+   *     | "fake_kill_and_stop_ok_still_running"
+   *     | "stays_frozen_paused"
+   *     | "post_stop_inspect_fails"
+   *     | "contradiction_exited_but_pid_alive"
+   *     | "contradiction_container_id_changed"
+   *     | "strict_libpod_concurrent";
+   *   inspectCallAfterStopCount: number;
+   *   killCallsOnStoppedContainer: number;
+   *   killDelayMs: number;
+   * }}
+   */
+  const behavior = {
+    mode: "graceful_stop_0",
+    inspectCallAfterStopCount: 0,
+    killCallsOnStoppedContainer: 0,
+    killDelayMs: 0,
+  };
+
+  /** @param {string} out */
+  const okRes = (out = "") => ({
+    exitCode: 0,
+    signalName: null,
+    stdout: Buffer.from(out, "utf8"),
+    stderr: Buffer.alloc(0),
+    stdoutTruncated: false,
+    stderrTruncated: false,
+    timedOut: false,
+    cancelled: false,
+  });
+
+  /**
+   * @param {string} errMsg
+   * @param {number} [code]
+   */
+  const errRes = (errMsg, code = 125) => ({
+    exitCode: code,
+    signalName: null,
+    stdout: Buffer.alloc(0),
+    stderr: Buffer.from(errMsg, "utf8"),
+    stdoutTruncated: false,
+    stderrTruncated: false,
+    timedOut: false,
+    cancelled: false,
+  });
+
+  const resetRunningContainer = () => {
+    sim.id = `cid-${containerName}`;
+    sim.status = "running";
+    sim.running = true;
+    sim.paused = false;
+    sim.restarting = false;
+    sim.pid = 4242;
+    sim.exitCode = 0;
+    sim.error = "";
+    behavior.inspectCallAfterStopCount = 0;
+    behavior.killCallsOnStoppedContainer = 0;
+    behavior.killDelayMs = 0;
+  };
+
+  /** @type {PodmanCommandRunner} */
+  const matrixRunner = async (_bin, argv, options) => {
+    const subIdx = argv.findIndex((a) => a === "info" || a === "image" || a === "volume" || a === "container");
+    const sub = subIdx >= 0 ? argv.slice(subIdx) : argv;
+
+    if (sub[0] === "container" && sub[1] === "create") {
+      const labels = /** @type {Record<string, string>} */ ({});
+      for (let i = 0; i < sub.length; i++) {
+        const kv = sub[i + 1];
+        if (sub[i] === "--label" && kv) {
+          i++;
+          const eq = kv.indexOf("=");
+          if (eq !== -1) labels[kv.slice(0, eq)] = kv.slice(eq + 1);
+        }
+      }
+      sim.labels = labels;
+      sim.status = "created";
+      sim.running = false;
+      sim.paused = false;
+      sim.pid = 0;
+      sim.exitCode = 0;
+      sim.error = "";
+      return okRes(`${sim.id}\n`);
+    }
+
+    if (sub[0] === "container" && sub[1] === "start") {
+      resetRunningContainer();
+      return okRes(`${containerName}\n`);
+    }
+
+    if (sub[0] === "container" && sub[1] === "inspect") {
+      if (behavior.mode === "post_stop_inspect_fails" && behavior.inspectCallAfterStopCount > 0) {
+        return errRes("Error: database transient read failure");
+      }
+      return okRes(
+        JSON.stringify([
+          {
+            Id: sim.id,
+            Name: `/${containerName}`,
+            Created: "2026-12-10T00:00:00.000Z",
+            State: {
+              Status: sim.status,
+              Running: sim.running,
+              Paused: sim.paused,
+              Restarting: sim.restarting,
+              Pid: sim.pid,
+              ExitCode: sim.exitCode,
+              Error: sim.error,
+              OOMKilled: false,
+              StartedAt: "2026-12-10T00:00:01.000Z",
+              FinishedAt: sim.running || sim.paused ? "0001-01-01T00:00:00Z" : "2026-12-10T00:00:05.000Z",
+            },
+            Config: {
+              Image: "localhost/stardust-sandbox-base:debian13-s1",
+              Labels: sim.labels,
+            },
+            HostConfig: {
+              NetworkMode: "none",
+            },
+          },
+        ]),
+      );
+    }
+
+    if (sub[0] === "container" && sub[1] === "exec") {
+      const sepIdx = sub.indexOf("--");
+      const rawCmd = sub.slice(sepIdx + 2);
+      if (rawCmd[0] === "/bin/sh" && rawCmd[1] === "-c" && rawCmd[3] === "reap") {
+        if (!sim.running) {
+          return errRes("Error: can only create exec sessions on running containers: container state improper");
+        }
+        return errRes("unaccounted stealth orphan", 42);
+      }
+      // Simulate long-running user command honoring AbortSignal or timeoutMs
+      return await new Promise((resolveRun) => {
+        if (options?.signal?.aborted) {
+          resolveRun({
+            exitCode: null,
+            signalName: "SIGTERM",
+            stdout: Buffer.alloc(0),
+            stderr: Buffer.alloc(0),
+            stdoutTruncated: false,
+            stderrTruncated: false,
+            timedOut: false,
+            cancelled: true,
+          });
+          return;
+        }
+        const waitMs = Math.min(options?.timeoutMs ?? 200, 5_000);
+        const timer = setTimeout(() => {
+          options?.signal?.removeEventListener("abort", onAbort);
+          resolveRun({
+            exitCode: null,
+            signalName: "SIGTERM",
+            stdout: Buffer.alloc(0),
+            stderr: Buffer.alloc(0),
+            stdoutTruncated: false,
+            stderrTruncated: false,
+            timedOut: true,
+            cancelled: false,
+          });
+        }, waitMs);
+        const onAbort = () => {
+          clearTimeout(timer);
+          resolveRun({
+            exitCode: null,
+            signalName: "SIGTERM",
+            stdout: Buffer.alloc(0),
+            stderr: Buffer.alloc(0),
+            stdoutTruncated: false,
+            stderrTruncated: false,
+            timedOut: false,
+            cancelled: true,
+          });
+        };
+        options?.signal?.addEventListener("abort", onAbort, { once: true });
+      });
+    }
+
+    if (sub[0] === "container" && sub[1] === "unpause") {
+      if (behavior.mode === "stays_frozen_paused") {
+        return errRes("Error: freezer cgroup busy");
+      }
+      sim.paused = false;
+      sim.running = true;
+      sim.status = "running";
+      return okRes(`${containerName}\n`);
+    }
+
+    if (sub[0] === "container" && sub[1] === "kill") {
+      if (behavior.killDelayMs > 0) {
+        await new Promise((r) => setTimeout(r, behavior.killDelayMs));
+      }
+      if (behavior.mode === "graceful_stop_0") {
+        // Force fallback to `container stop -t 1`
+        return errRes("Error: kill deferred to graceful stop");
+      }
+      if (behavior.mode === "force_kill_137") {
+        sim.status = "exited";
+        sim.running = false;
+        sim.paused = false;
+        sim.pid = 0;
+        sim.exitCode = 137;
+        sim.error = "";
+        return okRes(`${containerName}\n`);
+      }
+      if (behavior.mode === "kill_then_stop_already_stopped_error") {
+        // After kill, container is briefly in transitional `stopping` state so `stop -t 1` also runs
+        sim.status = "stopping";
+        sim.running = false;
+        sim.paused = false;
+        sim.pid = 0;
+        sim.exitCode = 137;
+        return okRes(`${containerName}\n`);
+      }
+      if (behavior.mode === "error_but_still_running") {
+        sim.status = "running";
+        sim.running = true;
+        sim.paused = false;
+        sim.pid = 4242;
+        sim.error = "oci kill error while container still alive";
+        return errRes("Error: kill failed");
+      }
+      if (behavior.mode === "error_unknown_status") {
+        sim.status = "unknown";
+        sim.running = false;
+        sim.paused = false;
+        sim.pid = 0;
+        sim.error = "container state corrupted";
+        return okRes(`${containerName}\n`);
+      }
+      if (behavior.mode === "fake_kill_and_stop_ok_still_running") {
+        return okRes(`${containerName}\n`);
+      }
+      if (behavior.mode === "stays_frozen_paused") {
+        sim.status = "paused";
+        sim.running = false;
+        sim.paused = true;
+        sim.pid = 4242;
+        return okRes(`${containerName}\n`);
+      }
+      if (behavior.mode === "post_stop_inspect_fails") {
+        behavior.inspectCallAfterStopCount = 1;
+        return okRes(`${containerName}\n`);
+      }
+      if (behavior.mode === "contradiction_exited_but_pid_alive") {
+        sim.status = "exited";
+        sim.running = false;
+        sim.paused = false;
+        sim.pid = 4242;
+        sim.exitCode = 137;
+        return okRes(`${containerName}\n`);
+      }
+      if (behavior.mode === "contradiction_container_id_changed") {
+        sim.id = "cid-unexpected-foreign-replacement";
+        sim.status = "exited";
+        sim.running = false;
+        sim.paused = false;
+        sim.pid = 0;
+        sim.exitCode = 137;
+        return okRes(`${containerName}\n`);
+      }
+      if (behavior.mode === "strict_libpod_concurrent") {
+        if (!sim.running && !sim.paused) {
+          behavior.killCallsOnStoppedContainer++;
+          sim.error = "container is stopped";
+          return errRes("Error: can only kill running containers: container state improper");
+        }
+        sim.status = "exited";
+        sim.running = false;
+        sim.paused = false;
+        sim.pid = 0;
+        sim.exitCode = 137;
+        return okRes(`${containerName}\n`);
+      }
+    }
+
+    if (sub[0] === "container" && sub[1] === "stop") {
+      if (behavior.mode === "graceful_stop_0") {
+        sim.status = "exited";
+        sim.running = false;
+        sim.paused = false;
+        sim.pid = 0;
+        sim.exitCode = 0;
+        sim.error = "";
+        return okRes(`${containerName}\n`);
+      }
+      if (behavior.mode === "kill_then_stop_already_stopped_error") {
+        // Exact F.7 CI artifact state: exited + ExitCode 137 + State.Error = "container is stopped", while `stop` exits 125!
+        sim.status = "exited";
+        sim.running = false;
+        sim.paused = false;
+        sim.pid = 0;
+        sim.exitCode = 137;
+        sim.error = "container is stopped";
+        return errRes("Error: container is already stopped", 125);
+      }
+      if (
+        behavior.mode === "error_but_still_running" ||
+        behavior.mode === "error_unknown_status" ||
+        behavior.mode === "fake_kill_and_stop_ok_still_running" ||
+        behavior.mode === "stays_frozen_paused" ||
+        behavior.mode === "contradiction_exited_but_pid_alive" ||
+        behavior.mode === "contradiction_container_id_changed"
+      ) {
+        return okRes(`${containerName}\n`);
+      }
+      if (behavior.mode === "post_stop_inspect_fails") {
+        behavior.inspectCallAfterStopCount = 1;
+        return okRes(`${containerName}\n`);
+      }
+      if (behavior.mode === "strict_libpod_concurrent") {
+        if (!sim.running && !sim.paused) {
+          return okRes(`${containerName}\n`);
+        }
+        sim.status = "exited";
+        sim.running = false;
+        sim.paused = false;
+        sim.pid = 0;
+        sim.exitCode = 0;
+        return okRes(`${containerName}\n`);
+      }
+    }
+
+    return await createRealProcessFakePodmanRunner()(fakePodman.implPath, argv, options);
+  };
+
+  const rt = new PodmanRuntime({
+    durableRuntimeRoot: coreShared,
+    sandboxRuntimeRoot: runtimeRoot,
+    sandboxRunRoot: runRoot,
+    podmanBinary: fakePodman.implPath,
+    hostInspector,
+    runner: matrixRunner,
+    logs: new LogService(200, () => {}),
+  });
+  await rt.probe({ mode: "lightweight" });
+  await rt.create({ id: sandboxId, allowDegradedForAdminVerify: true });
+  const installId = await rt.ensureInstallationId();
+
+  // 6.1 Graceful stop (ExitCode 0, State.Error empty)
+  await rt.start(sandboxId, { allowDegradedForAdminVerify: true });
+  behavior.mode = "graceful_stop_0";
+  const gracefulRes = await rt.execute(sandboxId, {
+    argv: ["sleep", "10"],
+    timeoutMs: 120,
+    allowDegradedForAdminVerify: true,
+  });
+  assert.equal(gracefulRes.processConverged, true);
+  assert.equal(gracefulRes.convergenceAction, "container_stopped");
+  assert.equal(gracefulRes.stoppedSandboxToConverge, true);
+  const gracefulInspect = await rt.inspect(sandboxId);
+  assert.equal(gracefulInspect.state, "stopped");
+  assert.equal(gracefulInspect.exitCode, 0);
+  assert.equal(gracefulInspect.errorDiagnostic, null);
+
+  // 6.2 Forceful SIGKILL stop (ExitCode 137 preserved)
+  await rt.start(sandboxId, { allowDegradedForAdminVerify: true });
+  behavior.mode = "force_kill_137";
+  const sigkillRes = await rt.execute(sandboxId, {
+    argv: ["sleep", "10"],
+    timeoutMs: 120,
+    allowDegradedForAdminVerify: true,
+  });
+  assert.equal(sigkillRes.processConverged, true);
+  assert.equal(sigkillRes.convergenceAction, "container_stopped");
+  const sigkillInspect = await rt.inspect(sandboxId);
+  assert.equal(sigkillInspect.state, "stopped");
+  assert.equal(sigkillInspect.running, false);
+  assert.equal(sigkillInspect.paused, false);
+  assert.equal(sigkillInspect.pid, null);
+  assert.equal(sigkillInspect.exitCode, 137);
+
+  // 6.3 Exact F.7 CI regression: physically stopped (`Status=exited, Running=false, Paused=false, Pid=0`)
+  //     with `ExitCode=137` and non-empty `State.Error="container is stopped"` after `kill` -> `stop` idempotent race.
+  //     MUST converge (`container_stopped`) while `inspect()` preserves business `state="error"`, `exitCode=137`, and `errorDiagnostic`!
+  await rt.start(sandboxId, { allowDegradedForAdminVerify: true });
+  behavior.mode = "kill_then_stop_already_stopped_error";
+  const stoppedWithErrRes = await rt.execute(sandboxId, {
+    argv: ["sleep", "10"],
+    timeoutMs: 120,
+    allowDegradedForAdminVerify: true,
+  });
+  assert.equal(stoppedWithErrRes.processConverged, true);
+  assert.equal(stoppedWithErrRes.convergenceAction, "container_stopped");
+  assert.equal(stoppedWithErrRes.stoppedSandboxToConverge, true);
+  const stoppedWithErrInspect = await rt.inspect(sandboxId);
+  assert.equal(stoppedWithErrInspect.state, "error", "Business state mapping must still reflect non-empty State.Error");
+  assert.equal(stoppedWithErrInspect.running, false);
+  assert.equal(stoppedWithErrInspect.paused, false);
+  assert.equal(stoppedWithErrInspect.pid, null);
+  assert.equal(stoppedWithErrInspect.exitCode, 137);
+  assert.equal(stoppedWithErrInspect.errorDiagnostic, "container is stopped");
+  // Idempotent `rt.stop()` on an already physically stopped container with business `state="error"` must also succeed cleanly!
+  await rt.stop(sandboxId);
+
+  // 6.4 Must NOT treat all `error` states as stopped! (`State.Error` non-empty while still running OR `Status="unknown"`)
+  await rt.start(sandboxId, { allowDegradedForAdminVerify: true });
+  behavior.mode = "error_but_still_running";
+  const errRunningRes = await rt.execute(sandboxId, {
+    argv: ["sleep", "10"],
+    timeoutMs: 120,
+    allowDegradedForAdminVerify: true,
+  });
+  assert.equal(errRunningRes.processConverged, false);
+  assert.equal(errRunningRes.convergenceAction, "unverified");
+
+  await rt.start(sandboxId, { allowDegradedForAdminVerify: true });
+  behavior.mode = "error_unknown_status";
+  const errUnknownRes = await rt.execute(sandboxId, {
+    argv: ["sleep", "10"],
+    timeoutMs: 120,
+    allowDegradedForAdminVerify: true,
+  });
+  assert.equal((await rt.inspect(sandboxId)).state, "error");
+  assert.equal(errUnknownRes.processConverged, false, "Unknown raw Status mapped to business error must stay unverified");
+  assert.equal(errUnknownRes.convergenceAction, "unverified");
+
+  // 6.5 `kill` and `stop` return exitCode 0, but container is actually still running
+  await rt.start(sandboxId, { allowDegradedForAdminVerify: true });
+  behavior.mode = "fake_kill_and_stop_ok_still_running";
+  const fakeOkRes = await rt.execute(sandboxId, {
+    argv: ["sleep", "10"],
+    timeoutMs: 120,
+    allowDegradedForAdminVerify: true,
+  });
+  assert.equal(fakeOkRes.processConverged, false);
+  assert.equal(fakeOkRes.convergenceAction, "unverified");
+
+  // 6.6 Frozen container (`Status="paused", Running=false, Paused=true, Pid=4242`) -> MUST stay unverified!
+  await rt.start(sandboxId, { allowDegradedForAdminVerify: true });
+  behavior.mode = "stays_frozen_paused";
+  const frozenUnverifiedRes = await rt.execute(sandboxId, {
+    argv: ["sleep", "10"],
+    timeoutMs: 120,
+    allowDegradedForAdminVerify: true,
+  });
+  assert.equal(frozenUnverifiedRes.processConverged, false);
+  assert.equal(frozenUnverifiedRes.convergenceAction, "unverified");
+
+  // 6.7 `inspect` failure or contradictory raw states (`Pid > 0`, `Running=true` on `exited`, `Paused=true` on `exited`, `Restarting=true`, ID/ownership mismatch)
+  resetRunningContainer();
+  behavior.mode = "post_stop_inspect_fails";
+  const inspectFailRes = await rt.execute(sandboxId, {
+    argv: ["sleep", "10"],
+    timeoutMs: 120,
+    allowDegradedForAdminVerify: true,
+  });
+  assert.equal(inspectFailRes.processConverged, false);
+  assert.equal(inspectFailRes.convergenceAction, "unverified");
+
+  resetRunningContainer();
+  behavior.mode = "contradiction_exited_but_pid_alive";
+  const pidAliveRes = await rt.execute(sandboxId, {
+    argv: ["sleep", "10"],
+    timeoutMs: 120,
+    allowDegradedForAdminVerify: true,
+  });
+  assert.equal(pidAliveRes.processConverged, false);
+  assert.equal(pidAliveRes.convergenceAction, "unverified");
+
+  resetRunningContainer();
+  behavior.mode = "contradiction_container_id_changed";
+  const idChangedRes = await rt.execute(sandboxId, {
+    argv: ["sleep", "10"],
+    timeoutMs: 120,
+    allowDegradedForAdminVerify: true,
+  });
+  assert.equal(idChangedRes.processConverged, false);
+  assert.equal(idChangedRes.convergenceAction, "unverified");
+
+  const baseRaw = {
+    Id: `cid-${containerName}`,
+    Config: { Labels: sim.labels },
+    State: { Status: "exited", Running: false, Paused: false, Restarting: false, Pid: 0, ExitCode: 137, Error: "" },
+  };
+  assert.equal(
+    evaluateRawContainerPhysicallyStopped(baseRaw, {
+      sandboxId,
+      installationId: installId,
+      expectedContainerId: `cid-${containerName}`,
+    }).physicallyStopped,
+    true,
+  );
+  for (const badRaw of [
+    { ...baseRaw, Config: { Labels: { ...sim.labels, "io.stardust.installation_id": "00000000-0000-4000-8000-000000000000" } } },
+    { ...baseRaw, State: { ...baseRaw.State, Running: true } },
+    { ...baseRaw, State: { ...baseRaw.State, Paused: true } },
+    { ...baseRaw, State: { ...baseRaw.State, Restarting: true } },
+    { ...baseRaw, State: { ...baseRaw.State, Pid: 1 } },
+    { ...baseRaw, State: { ...baseRaw.State, Status: "stopping" } },
+    { ...baseRaw, State: { ...baseRaw.State, Status: "unknown" } },
+  ]) {
+    assert.equal(
+      evaluateRawContainerPhysicallyStopped(badRaw, {
+        sandboxId,
+        installationId: installId,
+        expectedContainerId: `cid-${containerName}`,
+      }).physicallyStopped,
+      false,
+      `Contradictory or unowned raw state must be rejected: ${JSON.stringify(badRaw.State)}`,
+    );
+  }
+
+  // 6.8 Concurrent cancellation & duplicate stop on the same sandbox:
+  //     (a) Stealth timeout interrupting a concurrent long-running exec
+  //     (b) Simultaneous dual user cancellations on the same sandbox
+  resetRunningContainer();
+  behavior.mode = "strict_libpod_concurrent";
+  behavior.killDelayMs = 35;
+
+  const peerExecPromise = rt.execute(sandboxId, {
+    argv: ["sleep", "30"],
+    timeoutMs: 5_000,
+    allowDegradedForAdminVerify: true,
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  const triggerExecRes = await rt.execute(sandboxId, {
+    argv: ["sleep", "10"],
+    timeoutMs: 110,
+    allowDegradedForAdminVerify: true,
+  });
+  const peerExecRes = await peerExecPromise;
+
+  assert.equal(triggerExecRes.timedOut, true);
+  assert.equal(triggerExecRes.processConverged, true);
+  assert.equal(triggerExecRes.convergenceAction, "container_stopped");
+  assert.deepEqual(triggerExecRes.interruptedConcurrentExecIds, [peerExecRes.execId]);
+  assert.equal(peerExecRes.cancelled, true);
+  assert.equal(peerExecRes.processConverged, true);
+  assert.equal(peerExecRes.convergenceAction, "container_stopped");
+  assert.equal(behavior.killCallsOnStoppedContainer, 0, "Coalesced concurrent stop must not fire redundant kill on stopped container");
+
+  await rt.start(sandboxId, { allowDegradedForAdminVerify: true });
+  behavior.mode = "strict_libpod_concurrent";
+  behavior.killDelayMs = 35;
+  const abort1 = new AbortController();
+  const abort2 = new AbortController();
+  const dual1Promise = rt.execute(sandboxId, {
+    argv: ["sleep", "30"],
+    timeoutMs: 5_000,
+    signal: abort1.signal,
+    allowDegradedForAdminVerify: true,
+  });
+  const dual2Promise = rt.execute(sandboxId, {
+    argv: ["sleep", "30"],
+    timeoutMs: 5_000,
+    signal: abort2.signal,
+    allowDegradedForAdminVerify: true,
+  });
+  await new Promise((r) => setTimeout(r, 25));
+  abort1.abort();
+  abort2.abort();
+  const [dual1Res, dual2Res] = await Promise.all([dual1Promise, dual2Promise]);
+  assert.equal(dual1Res.cancelled, true);
+  assert.equal(dual1Res.processConverged, true);
+  assert.equal(dual1Res.convergenceAction, "container_stopped");
+  assert.equal(dual2Res.cancelled, true);
+  assert.equal(dual2Res.processConverged, true);
+  assert.equal(dual2Res.convergenceAction, "container_stopped");
+  assert.equal(behavior.killCallsOnStoppedContainer, 0);
+});

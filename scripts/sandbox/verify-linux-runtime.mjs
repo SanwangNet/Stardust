@@ -692,7 +692,7 @@ async function runLiveSelfCheckCli() {
     process.exit(1);
   }
 
-  const { PodmanRuntime } = /** @type {PodmanRuntimeModule} */ (
+  const { PodmanRuntime, evaluateRawContainerPhysicallyStopped } = /** @type {PodmanRuntimeModule} */ (
     await import(pathToFileURL(join(serverDistDir, "podman-runtime.js")).href)
   );
   const { SandboxWorkerServer } = /** @type {SandboxWorkerModule} */ (
@@ -2123,6 +2123,7 @@ async function runLiveSelfCheckCli() {
       // F.7 Detached session (`setsid`) + wiped environment (`env={}`) + closed FDs (`close_fds=True`) orphan adopted by PID 1,
       //     PLUS concurrent execution impact verification (`interruptedConcurrentExecIds` + verified container stop)!
       ctx.step("F.7-stealth-setsid-convergence-and-concurrent-impact");
+      const preStealthState = await runtime.inspect(id);
       const stealthMarker = `stardust-f-stealth-${randomUUID().slice(0, 8)}`;
       const stealthPidFile = "/home/agent/f_stealth.pid";
 
@@ -2197,11 +2198,38 @@ async function runLiveSelfCheckCli() {
           stealthRes.interruptedConcurrentExecIds.includes(concurrentRes.execId),
         `停止沙盒收敛时必须如实报告受影响的并发执行 ID（expected ${concurrentRes.execId}, got ${JSON.stringify(stealthRes.interruptedConcurrentExecIds)}）`,
       );
+      assert.equal(concurrentRes.processConverged, true, "被并发中断的同沙盒执行任务同样必须完成停机收敛核验");
 
-      // Verify actual container state is genuinely stopped after fallback container-stop convergence
+      // Verify actual physical container stop decoupled from business `error` state (preserving exitCode 137 & errorDiagnostic if present)
       const stoppedAfterStealth = await runtime.inspect(id);
-      assert.equal(stoppedAfterStealth.state, "stopped", "停机收敛后沙盒真实状态必须为 stopped");
-      assert.equal(stoppedAfterStealth.running, false);
+      assert.equal(stoppedAfterStealth.running, false, "停机收敛后沙盒 running 必须为 false");
+      assert.equal(stoppedAfterStealth.paused, false, "停机收敛后沙盒 paused 必须为 false");
+      assert.equal(stoppedAfterStealth.pid, null, "停机收敛后沙盒不得残留活跃容器主进程 PID");
+      assert.equal(stoppedAfterStealth.adminInterventionRequired, false);
+      assert.ok(
+        stoppedAfterStealth.state === "stopped" ||
+          (stoppedAfterStealth.state === "error" && Boolean(stoppedAfterStealth.errorDiagnostic)),
+        `停机收敛后沙盒业务状态异常: state=${stoppedAfterStealth.state} diag=${String(stoppedAfterStealth.errorDiagnostic)}`,
+      );
+      const podmanBinForF7 = initialCaps.podmanBinary;
+      assert.ok(podmanBinForF7, "缺少可用的 Podman 可执行文件路径");
+      const rawPostStealthInspect = spawnSync(
+        podmanBinForF7,
+        [...buildPodmanCliPrefix(), "container", "inspect", "--format", "json", "--", `stardust-sbx-${id}`],
+        { encoding: "utf8", env: buildPodmanCliEnv() },
+      );
+      assert.equal(rawPostStealthInspect.status, 0, `停机收敛后原始 podman inspect 失败: ${rawPostStealthInspect.stderr}`);
+      const rawPostStealthArr = /** @type {Record<string, unknown>[]} */ (JSON.parse(rawPostStealthInspect.stdout));
+      const rawPhysicalEval = evaluateRawContainerPhysicallyStopped(rawPostStealthArr[0], {
+        sandboxId: id,
+        installationId: preStealthState.installationId,
+        expectedContainerId: preStealthState.containerId,
+      });
+      assert.equal(
+        rawPhysicalEval.physicallyStopped,
+        true,
+        `停机收敛后原始容器物理状态校验未通过: ${JSON.stringify(rawPhysicalEval)}`,
+      );
 
       // Restart sandbox and verify by exact (pid, starttime) & argv marker that zero stealth processes remain
       await runtime.start(id, { allowDegradedForAdminVerify: true });

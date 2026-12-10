@@ -785,6 +785,173 @@ function decodeLabelJson<T>(encoded: string | undefined): T | null {
   }
 }
 
+export interface RawPhysicalStopEvaluation {
+  physicallyStopped: boolean;
+  reason: string;
+  containerId: string | null;
+  rawStatus: string | null;
+  exitCode: number | null;
+  rawError: string | null;
+}
+
+const PHYSICALLY_STOPPED_RAW_STATUSES = new Set(["exited", "stopped", "created", "configured"]);
+
+/**
+ * Evaluates whether a raw Podman `container inspect` payload proves that the exact owned container
+ * has zero running or paused processes (`Status` in exited/stopped/created/configured,
+ * `Running === false`, `Paused === false`, `Restarting !== true`, `Pid <= 0`),
+ * strictly decoupled from business `SandboxState` mapping (`error` vs `stopped`).
+ */
+export function evaluateRawContainerPhysicallyStopped(
+  raw: Record<string, unknown> | null | undefined,
+  expectations: {
+    sandboxId: string;
+    installationId: string;
+    expectedContainerId?: string | null;
+  },
+): RawPhysicalStopEvaluation {
+  if (!raw || typeof raw !== "object") {
+    return {
+      physicallyStopped: false,
+      reason: "MISSING_INSPECT_PAYLOAD",
+      containerId: null,
+      rawStatus: null,
+      exitCode: null,
+      rawError: null,
+    };
+  }
+
+  const config = (raw.Config as { Labels?: Record<string, string> } | undefined) ?? {};
+  const labels = config.Labels ?? {};
+  if (
+    labels[LABEL_MANAGED] !== "true" ||
+    labels[LABEL_INSTALLATION_ID] !== expectations.installationId ||
+    labels[LABEL_SANDBOX_ID] !== expectations.sandboxId ||
+    labels[LABEL_CONTRACT_VERSION] !== SANDBOX_CONTRACT_VERSION
+  ) {
+    return {
+      physicallyStopped: false,
+      reason: "OWNERSHIP_MISMATCH",
+      containerId: null,
+      rawStatus: null,
+      exitCode: null,
+      rawError: null,
+    };
+  }
+
+  const rawId = typeof raw.Id === "string" && raw.Id.trim().length > 0 ? raw.Id.trim() : null;
+  if (!rawId) {
+    return {
+      physicallyStopped: false,
+      reason: "MISSING_CONTAINER_ID",
+      containerId: null,
+      rawStatus: null,
+      exitCode: null,
+      rawError: null,
+    };
+  }
+  if (expectations.expectedContainerId && rawId !== expectations.expectedContainerId) {
+    return {
+      physicallyStopped: false,
+      reason: "CONTAINER_ID_MISMATCH",
+      containerId: rawId,
+      rawStatus: null,
+      exitCode: null,
+      rawError: null,
+    };
+  }
+
+  if (!raw.State || typeof raw.State !== "object") {
+    return {
+      physicallyStopped: false,
+      reason: "MISSING_STATE_OBJECT",
+      containerId: rawId,
+      rawStatus: null,
+      exitCode: null,
+      rawError: null,
+    };
+  }
+
+  const stateObj = raw.State as {
+    Status?: unknown;
+    Running?: unknown;
+    Paused?: unknown;
+    Restarting?: unknown;
+    Pid?: unknown;
+    ExitCode?: unknown;
+    Error?: unknown;
+  };
+
+  const rawStatus = typeof stateObj.Status === "string" ? stateObj.Status.trim().toLowerCase() : "";
+  const exitCode = typeof stateObj.ExitCode === "number" && Number.isInteger(stateObj.ExitCode) ? stateObj.ExitCode : null;
+  const rawError =
+    typeof stateObj.Error === "string" && stateObj.Error.length > 0 ? sanitizeDiagnosticLine(stateObj.Error) : null;
+
+  if (!rawStatus || !PHYSICALLY_STOPPED_RAW_STATUSES.has(rawStatus)) {
+    return {
+      physicallyStopped: false,
+      reason: `NON_STOPPED_RAW_STATUS:${rawStatus || "empty"}`,
+      containerId: rawId,
+      rawStatus: rawStatus || null,
+      exitCode,
+      rawError,
+    };
+  }
+
+  if (typeof stateObj.Running !== "boolean" || stateObj.Running !== false) {
+    return {
+      physicallyStopped: false,
+      reason: "CONTAINER_RUNNING_OR_INVALID_FLAG",
+      containerId: rawId,
+      rawStatus,
+      exitCode,
+      rawError,
+    };
+  }
+
+  if (typeof stateObj.Paused !== "boolean" || stateObj.Paused !== false) {
+    return {
+      physicallyStopped: false,
+      reason: "CONTAINER_PAUSED_OR_INVALID_FLAG",
+      containerId: rawId,
+      rawStatus,
+      exitCode,
+      rawError,
+    };
+  }
+
+  if (stateObj.Restarting === true) {
+    return {
+      physicallyStopped: false,
+      reason: "CONTAINER_RESTARTING",
+      containerId: rawId,
+      rawStatus,
+      exitCode,
+      rawError,
+    };
+  }
+
+  if (typeof stateObj.Pid !== "number" || !Number.isInteger(stateObj.Pid) || stateObj.Pid > 0) {
+    return {
+      physicallyStopped: false,
+      reason: "CONTAINER_ACTIVE_OR_INVALID_PID",
+      containerId: rawId,
+      rawStatus,
+      exitCode,
+      rawError,
+    };
+  }
+
+  return {
+    physicallyStopped: true,
+    reason: "VERIFIED_PHYSICALLY_STOPPED",
+    containerId: rawId,
+    rawStatus,
+    exitCode,
+    rawError,
+  };
+}
+
 export class PodmanRuntime implements SandboxRuntime {
   private readonly dataRoot: string;
   private readonly durableRuntimeRoot: string;
@@ -804,6 +971,7 @@ export class PodmanRuntime implements SandboxRuntime {
   private readonly verificationReportPath: string;
   private readonly quarantineStore: SandboxQuarantineStore;
   private readonly activeExecsBySandbox = new Map<string, Map<string, AbortController>>();
+  private readonly activeConvergenceStops = new Map<string, Promise<RawPhysicalStopEvaluation>>();
   private installationId: string | null = null;
   private cachedCapabilities: RuntimeCapabilities;
   private resolvedPodmanBinary: string | null = null;
@@ -2359,13 +2527,113 @@ export class PodmanRuntime implements SandboxRuntime {
     this.logs.write("INFO", "sandbox", "沙盒已从冻结状态恢复运行。", { code: "SANDBOX_RESUMED", scope: validId });
   }
 
+  private async verifyOwnedContainerPhysicallyStopped(
+    validId: string,
+    expectedContainerId: string | null,
+    signal?: AbortSignal,
+  ): Promise<RawPhysicalStopEvaluation> {
+    const installationId = await this.ensureInstallationId();
+    let raw: Record<string, unknown>;
+    try {
+      raw = await this.inspectOwnedRawContainer(validId, signal);
+    } catch (err) {
+      return {
+        physicallyStopped: false,
+        reason: err instanceof SandboxRuntimeError ? err.code : "INSPECT_FAILED",
+        containerId: null,
+        rawStatus: null,
+        exitCode: null,
+        rawError: null,
+      };
+    }
+    return evaluateRawContainerPhysicallyStopped(raw, {
+      sandboxId: validId,
+      installationId,
+      expectedContainerId,
+    });
+  }
+
+  private async performVerifiedContainerStop(
+    validId: string,
+    expectedContainerId: string | null,
+  ): Promise<RawPhysicalStopEvaluation> {
+    const cName = this.containerNameFor(validId);
+    const installationId = await this.ensureInstallationId();
+
+    // 1. Pre-inspect raw owned container:
+    //    - If a sibling concurrent execution cancellation already stopped this exact container, return its verified
+    //      stopped state without issuing a redundant `podman container kill` on a stopped container.
+    //    - If frozen/paused in cgroup freezer, unpause first so termination signals are delivered cleanly.
+    const preRaw = await this.inspectOwnedRawContainer(validId).catch(() => null);
+    if (preRaw) {
+      const preEval = evaluateRawContainerPhysicallyStopped(preRaw, {
+        sandboxId: validId,
+        installationId,
+        expectedContainerId,
+      });
+      if (preEval.physicallyStopped) {
+        return preEval;
+      }
+      const preStateObj = (preRaw.State as { Status?: string; Running?: boolean; Paused?: boolean } | undefined) ?? {};
+      const { paused: prePaused } = this.parseRawRunPauseFlags(preStateObj);
+      if (prePaused) {
+        await this.execPodman(["container", "unpause", "--", cName], { timeoutMs: 8_000 }).catch(() => null);
+      }
+    }
+
+    // 2. Forcefully terminate via `podman container kill`, then immediately verify raw owned inspect state.
+    //    Never trust `killRes.exitCode === 0` without raw inspect; only skip `stop` when raw inspect already proves physical stop.
+    const killRes = await this.execPodman(["container", "kill", "--", cName], { timeoutMs: 8_000 }).catch(() => null);
+    if (killRes && killRes.exitCode === 0) {
+      const afterKillEval = await this.verifyOwnedContainerPhysicallyStopped(validId, expectedContainerId);
+      if (afterKillEval.physicallyStopped) {
+        return afterKillEval;
+      }
+    }
+
+    // 3. Issue `podman container stop -t 1` (which may succeed with 0 or report "already stopped" idempotently after `kill`),
+    //    and perform the authoritative raw owned `container inspect` physical stop check.
+    await this.execPodman(["container", "stop", "-t", "1", "--", cName], { timeoutMs: 8_000 }).catch(() => null);
+
+    return await this.verifyOwnedContainerPhysicallyStopped(validId, expectedContainerId);
+  }
+
+  private async convergeSandboxByStoppingContainer(
+    validId: string,
+    expectedContainerId: string | null,
+  ): Promise<RawPhysicalStopEvaluation> {
+    let inflight = this.activeConvergenceStops.get(validId);
+    if (!inflight) {
+      inflight = this.performVerifiedContainerStop(validId, expectedContainerId).finally(() => {
+        if (this.activeConvergenceStops.get(validId) === inflight) {
+          this.activeConvergenceStops.delete(validId);
+        }
+      });
+      this.activeConvergenceStops.set(validId, inflight);
+    }
+    const result = await inflight;
+    if (expectedContainerId && result.containerId !== expectedContainerId) {
+      return {
+        ...result,
+        physicallyStopped: false,
+        reason: "CONTAINER_ID_MISMATCH",
+      };
+    }
+    return result;
+  }
+
   async stop(id: string, options: { signal?: AbortSignal; timeoutSeconds?: number } = {}): Promise<void> {
     const validId = validateSandboxId(id);
     const pre = await this.inspect(validId, { signal: options.signal });
     if (pre.state === "stopped" || pre.state === "created") return;
+    const preStopEval = await this.verifyOwnedContainerPhysicallyStopped(validId, pre.containerId, options.signal);
+    if (preStopEval.physicallyStopped) {
+      await this.quarantineStore.clear(validId);
+      return;
+    }
 
     const cName = this.containerNameFor(validId);
-    if (pre.state === "frozen") {
+    if (pre.state === "frozen" || pre.paused) {
       await this.execPodman(["container", "unpause", "--", cName], { timeoutMs: 8_000 }).catch(() => {});
     }
 
@@ -2378,11 +2646,14 @@ export class PodmanRuntime implements SandboxRuntime {
       timeoutMs: (stopTimeout + 10) * 1000,
       ...(options.signal ? { signal: options.signal } : {}),
     });
-    if (res.exitCode !== 0) {
+    const postStopEval = await this.verifyOwnedContainerPhysicallyStopped(validId, pre.containerId, options.signal);
+    if (!postStopEval.physicallyStopped) {
       throw new SandboxRuntimeError(
         "SANDBOX_COMMAND_FAILED",
         503,
-        `停止沙盒失败：${sanitizeDiagnosticLine(res.stderr.toString("utf8"))}`,
+        res.exitCode !== 0
+          ? `停止沙盒失败：${sanitizeDiagnosticLine(res.stderr.toString("utf8"))}`
+          : `停止沙盒后容器未进入物理停机状态（${postStopEval.reason}）。`,
       );
     }
     await this.quarantineStore.clear(validId);
@@ -2661,8 +2932,8 @@ export class PodmanRuntime implements SandboxRuntime {
         processConverged = true;
         convergenceAction = "reaped_exec_tree";
       } else {
-        // Fallback safe convergence: stop entire sandbox container, report impact on concurrent execs,
-        // AND verify actual stopped container state via inspect() rather than trusting kill/stop exit code alone!
+        // Fallback safe convergence: coalesce per-sandbox stop, report impact on concurrent execs,
+        // and verify actual physical container stop via raw owned Podman inspect (decoupled from business `error` state).
         stoppedSandboxToConverge = true;
         const currentRemainingMap = this.activeExecsBySandbox.get(validId);
         if (currentRemainingMap) {
@@ -2673,17 +2944,8 @@ export class PodmanRuntime implements SandboxRuntime {
             }
           }
         }
-        const killRes = await this.execPodman(["container", "kill", "--", cName], { timeoutMs: 8_000 }).catch(() => null);
-        const stopRes = await this.execPodman(["container", "stop", "-t", "1", "--", cName], { timeoutMs: 8_000 }).catch(() => null);
-        const stopCmdOk = Boolean((killRes && killRes.exitCode === 0) || (stopRes && stopRes.exitCode === 0));
-        const postStopState = stopCmdOk ? await this.inspect(validId).catch(() => null) : null;
-        const verifiedStopped = Boolean(
-          stopCmdOk &&
-            postStopState &&
-            !postStopState.running &&
-            !postStopState.paused &&
-            (postStopState.state === "stopped" || postStopState.state === "created"),
-        );
+        const stopEval = await this.convergeSandboxByStoppingContainer(validId, currentState.containerId);
+        const verifiedStopped = stopEval.physicallyStopped;
         processConverged = verifiedStopped;
         convergenceAction = verifiedStopped ? "container_stopped" : "unverified";
         this.logs.write(
@@ -2691,7 +2953,7 @@ export class PodmanRuntime implements SandboxRuntime {
           "sandbox",
           verifiedStopped
             ? "命令超时或取消后检测到脱离环境变量追踪的子进程或回收失败，已安全停止整个沙盒容器并核验停机状态。"
-            : "命令超时或取消后尝试停止整个沙盒容器，但未能核验容器已进入停止状态。",
+            : `命令超时或取消后尝试停止整个沙盒容器，但未能核验容器已进入停止状态（${stopEval.reason}）。`,
           {
             code: verifiedStopped ? "SANDBOX_EXEC_CONVERGED_BY_STOP" : "SANDBOX_EXEC_CONVERGENCE_UNVERIFIED",
             scope: validId,
@@ -2927,9 +3189,9 @@ export class PodmanRuntime implements SandboxRuntime {
             throw new Error(sanitizeDiagnosticLine(stopRes.stderr.toString("utf8") || "PODMAN_STOP_FAILED"));
           }
         }
-        const verifyState = await this.inspect(inst.id);
-        if (verifyState.running || verifyState.paused) {
-          throw new Error("CONTAINER_STILL_RUNNING_AFTER_STOP");
+        const verifyEval = await this.verifyOwnedContainerPhysicallyStopped(inst.id, inst.containerId);
+        if (!verifyEval.physicallyStopped) {
+          throw new Error(`CONTAINER_NOT_PHYSICALLY_STOPPED:${verifyEval.reason}`);
         }
         await this.quarantineStore.clear(inst.id);
         isolatedCount++;
