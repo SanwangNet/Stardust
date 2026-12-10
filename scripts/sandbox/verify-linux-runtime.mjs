@@ -44,6 +44,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
  * @typedef {import("../../apps/server/src/sandbox-worker-client.js").WorkerSandboxRuntimeClient} WorkerSandboxRuntimeClientInstance
  * @typedef {import("../../apps/server/src/storage-service.js").StarcoreDescriptor} StarcoreDescriptor
  * @typedef {import("../../apps/server/src/sandbox-runtime.js").RuntimeCapabilities} RuntimeCapabilities
+ * @typedef {import("../../apps/server/src/sandbox-runtime.js").SandboxExecuteRequest} SandboxExecuteRequest
+ * @typedef {import("../../apps/server/src/sandbox-runtime.js").SandboxExecuteResult} SandboxExecuteResult
  * @typedef {import("../../apps/server/src/sandbox-runtime.js").SandboxVerificationReport} SandboxVerificationReport
  * @typedef {import("../../apps/server/src/sandbox-runtime.js").SandboxVerificationScenarioResult} SandboxVerificationScenarioResult
  */
@@ -328,6 +330,39 @@ export function isExecutedAsMainModule(meta, argv1 = process.argv[1], execArgv =
   } catch {
     return resolve(argv1) === resolve(fileURLToPath(meta.url));
   }
+}
+
+/**
+ * Sanitize and bound diagnostic strings (redacting IPC tokens, API keys, Bearer tokens, and secret assignments)
+ * so failure diagnostics in reports and CI logs never leak credentials or blow up log size.
+ *
+ * @param {string | null | undefined} rawText
+ * @param {readonly string[]} [explicitSecrets]
+ * @param {number} [maxChars]
+ * @returns {string}
+ */
+export function sanitizeSelfCheckDiagnostic(rawText, explicitSecrets = [], maxChars = 640) {
+  if (typeof rawText !== "string" || rawText.length === 0) {
+    return "";
+  }
+  let cleaned = rawText;
+  for (const secret of explicitSecrets) {
+    if (typeof secret === "string" && secret.length >= 8) {
+      cleaned = cleaned.split(secret).join("[REDACTED]");
+    }
+  }
+  cleaned = cleaned
+    .replace(/\bsk-[A-Za-z0-9_-]{8,}\b/g, "sk-[REDACTED]")
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, "Bearer [REDACTED]")
+    .replace(
+      /\b((?:IPC_TOKEN|AUTH_TOKEN|ACCESS_TOKEN|API_KEY|SECRET|PASSWORD|PRIVATE_KEY)[A-Z0-9_]*\s*[:=]\s*)([^\s"'`]+)/gi,
+      "$1[REDACTED]",
+    )
+    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, "");
+  if (cleaned.length > maxChars) {
+    return `${cleaned.slice(0, maxChars)}…[truncated ${cleaned.length - maxChars} chars]`;
+  }
+  return cleaned;
 }
 
 /**
@@ -723,16 +758,116 @@ async function runLiveSelfCheckCli() {
   const scenarios = [];
 
   /**
+   * @typedef {{
+   *   substep: string;
+   *   exitCode: number | null;
+   *   stdout: string;
+   *   stderr: string;
+   *   timedOut: boolean;
+   *   cancelled: boolean;
+   *   processConverged: boolean;
+   *   convergenceAction: string;
+   *   stoppedSandboxToConverge: boolean;
+   *   interruptedConcurrentExecIds: string[];
+   * }} SanitizedExecDiagnostic
+   */
+
+  /**
+   * @typedef {{
+   *   step: (substepName: string) => void;
+   *   makeSandbox: (tag: string) => string;
+   *   releaseSandbox: (sandboxId: string) => Promise<void>;
+   *   recordExec: (substepName: string, res: SandboxExecuteResult) => SandboxExecuteResult;
+   *   execOk: (substepName: string, sandboxId: string, req: SandboxExecuteRequest, failurePrefix?: string) => Promise<SandboxExecuteResult>;
+   *   setExtraDetail: (key: string, value: unknown) => void;
+   * }} ScenarioDiagnosticContext
+   */
+
+  /**
+   * @param {string | null | undefined} text
+   * @param {number} [maxChars]
+   * @returns {string}
+   */
+  function redactDiag(text, maxChars = 640) {
+    return sanitizeSelfCheckDiagnostic(text, [ipcSharedToken], maxChars);
+  }
+
+  /**
+   * @param {string} substep
+   * @param {SandboxExecuteResult} res
+   * @returns {SanitizedExecDiagnostic}
+   */
+  function summarizeExecForDiag(substep, res) {
+    return {
+      substep,
+      exitCode: res.exitCode,
+      stdout: redactDiag(res.stdout, 512),
+      stderr: redactDiag(res.stderr, 512),
+      timedOut: res.timedOut,
+      cancelled: res.cancelled,
+      processConverged: res.processConverged,
+      convergenceAction: res.convergenceAction,
+      stoppedSandboxToConverge: Boolean(res.stoppedSandboxToConverge),
+      interruptedConcurrentExecIds: [...(res.interruptedConcurrentExecIds ?? [])],
+    };
+  }
+
+  /**
    * @param {SandboxVerificationScenarioResult["id"]} id
    * @param {string} name
-   * @param {() => Promise<{ summary: string; details?: Record<string, unknown> }>} fn
+   * @param {(ctx: ScenarioDiagnosticContext) => Promise<{ summary: string; details?: Record<string, unknown> }>} fn
    * @returns {Promise<void>}
    */
   async function runScenario(id, name, fn) {
     const t0 = Date.now();
+    let currentSubstep = "init";
+    /** @type {SanitizedExecDiagnostic | null} */
+    let lastExecDiag = null;
+    /** @type {Set<string>} */
+    const scenarioSandboxes = new Set();
+    /** @type {Record<string, unknown>} */
+    const extraDiagDetails = {};
+
+    /** @type {ScenarioDiagnosticContext} */
+    const ctx = {
+      step: (substepName) => {
+        currentSubstep = substepName;
+      },
+      makeSandbox: (tag) => {
+        const sbId = makeTestSandboxId(tag);
+        scenarioSandboxes.add(sbId);
+        return sbId;
+      },
+      releaseSandbox: async (sandboxId) => {
+        await activeRuntimeForCleanup.destroy(sandboxId);
+        createdSandboxIds.delete(sandboxId);
+        scenarioSandboxes.delete(sandboxId);
+      },
+      recordExec: (substepName, res) => {
+        currentSubstep = substepName;
+        lastExecDiag = summarizeExecForDiag(substepName, res);
+        return res;
+      },
+      execOk: async (substepName, sandboxId, req, failurePrefix = "沙盒命令执行返回非零退出码") => {
+        currentSubstep = substepName;
+        const res = await activeRuntimeForCleanup.execute(sandboxId, req);
+        const diag = summarizeExecForDiag(substepName, res);
+        lastExecDiag = diag;
+        if (res.exitCode !== 0) {
+          throw new Error(
+            `[${substepName}] ${failurePrefix} (exitCode=${String(res.exitCode)}, stdout=${JSON.stringify(diag.stdout)}, stderr=${JSON.stringify(diag.stderr)})`,
+          );
+        }
+        return res;
+      },
+      setExtraDetail: (key, value) => {
+        extraDiagDetails[key] = value;
+      },
+    };
+
     process.stdout.write(`[Scenario ${id}] ${name} ... `);
     try {
-      const result = await fn();
+      const result = await fn(ctx);
       const durationMs = Date.now() - t0;
       console.log(`PASS (${durationMs}ms) — ${result.summary}`);
       scenarios.push({
@@ -745,16 +880,63 @@ async function runLiveSelfCheckCli() {
       });
     } catch (err) {
       const durationMs = Date.now() - t0;
-      const message = err instanceof Error ? err.message : String(err);
-      console.log(`FAIL (${durationMs}ms) — ${message}`);
+      const rawMessage = err instanceof Error ? err.message : String(err);
+      const message = redactDiag(rawMessage, 800);
+
+      /** @type {Array<Record<string, unknown>>} */
+      const containerStates = [];
+      for (const sbId of [...scenarioSandboxes]) {
+        try {
+          const snap = await activeRuntimeForCleanup.inspect(sbId);
+          containerStates.push({
+            id: sbId,
+            state: snap.state,
+            running: snap.running,
+            paused: snap.paused,
+            exitCode: snap.exitCode,
+            oomKilled: snap.oomKilled,
+            reconfigurationRequired: snap.mountStatus.reconfigurationRequired,
+            mounts: snap.mountStatus.mounts.map((m) => m.mountPath),
+            errorDiagnostic: redactDiag(snap.errorDiagnostic, 240),
+          });
+        } catch (inspectErr) {
+          containerStates.push({
+            id: sbId,
+            inspectError: redactDiag(inspectErr instanceof Error ? inspectErr.message : String(inspectErr), 240),
+          });
+        }
+      }
+
+      /** @type {Record<string, unknown>} */
+      const failureDetails = {
+        failedSubstep: currentSubstep,
+        ...(lastExecDiag ? { lastExec: lastExecDiag } : {}),
+        ...(containerStates.length > 0 ? { containerStates } : {}),
+        ...extraDiagDetails,
+      };
+
+      console.log(`FAIL (${durationMs}ms) [substep=${currentSubstep}] — ${message}`);
+      console.log(`  [Scenario ${id} Diagnostic] ${JSON.stringify(failureDetails)}`);
       scenarios.push({
         id,
         name,
         passed: false,
         durationMs,
-        summary: "验证未通过",
+        summary: `验证未通过（子步骤：${currentSubstep}）`,
         error: message,
+        details: failureDetails,
       });
+    } finally {
+      // Clean up any remaining sandboxes created by this scenario before advancing to the next scenario
+      for (const sbId of [...scenarioSandboxes]) {
+        try {
+          await activeRuntimeForCleanup.destroy(sbId);
+          createdSandboxIds.delete(sbId);
+        } catch {
+          // Outer cleanupAllTestArtifacts() retains fallback Podman cleanup if Worker disconnected
+        }
+        scenarioSandboxes.delete(sbId);
+      }
     }
   }
 
@@ -853,8 +1035,9 @@ async function runLiveSelfCheckCli() {
     }
 
     // Scenario A: Complete minimal Linux dev environment
-    await runScenario("A", "完整且精简的 Linux 开发环境验证", async () => {
-      const id = makeTestSandboxId("devenv");
+    await runScenario("A", "完整且精简的 Linux 开发环境验证", async (ctx) => {
+      ctx.step("A.1-create-and-start");
+      const id = ctx.makeSandbox("devenv");
       const created = await runtime.create({
         id,
         displayName: "Scenario A DevEnv",
@@ -879,147 +1062,284 @@ async function runLiveSelfCheckCli() {
         'echo "PID1=$comm1 UID=$(id -u)"',
       ].join(" && ");
 
-      const res = await runtime.execute(id, {
-        shellCommand: checkCmd,
-        timeoutMs: 30_000,
-        allowDegradedForAdminVerify: true,
-      });
-      assert.equal(res.exitCode, 0, `开发环境自检失败: ${res.stderr}`);
+      const res = await ctx.execOk(
+        "A.2-verify-toolchains-and-minimal-init",
+        id,
+        {
+          shellCommand: checkCmd,
+          timeoutMs: 30_000,
+          allowDegradedForAdminVerify: true,
+        },
+        "开发环境自检失败",
+      );
       assert.match(res.stdout, /UID=1000/);
 
-      await runtime.destroy(id);
-      createdSandboxIds.delete(id);
+      ctx.step("A.3-destroy");
+      await ctx.releaseSandbox(id);
       return {
         summary: "Bash、Python3/venv、Node.js/npm、Git 可用，以 UID 1000 运行且容器内无 systemd/sshd 守护进程。",
       };
     });
 
     // Scenario B: Persistent filesystem across stop/start & cross-sandbox isolation
-    await runScenario("B", "持久文件系统保留与多沙盒隔离验证", async () => {
-      const id1 = makeTestSandboxId("persist1");
-      const id2 = makeTestSandboxId("persist2");
+    await runScenario("B", "持久文件系统保留与多沙盒隔离验证", async (ctx) => {
+      ctx.step("B.1-create-two-sandboxes");
+      const id1 = ctx.makeSandbox("persist1");
+      const id2 = ctx.makeSandbox("persist2");
       await runtime.create({ id: id1, allowDegradedForAdminVerify: true });
       await runtime.create({ id: id2, allowDegradedForAdminVerify: true });
       await runtime.start(id1, { allowDegradedForAdminVerify: true });
       await runtime.start(id2, { allowDegradedForAdminVerify: true });
 
-      const writeRes = await runtime.execute(id1, {
-        shellCommand:
-          "echo 'persistent-note-v1' > /home/agent/work.txt && echo 'output-artifact' > /output/result.txt && python3 -m venv /home/agent/pvenv",
-        timeoutMs: 25_000,
-        allowDegradedForAdminVerify: true,
-      });
-      assert.equal(writeRes.exitCode, 0);
+      await ctx.execOk(
+        "B.2-write-persistent-files-and-venv",
+        id1,
+        {
+          shellCommand:
+            "echo 'persistent-note-v1' > /home/agent/work.txt && echo 'output-artifact' > /output/result.txt && python3 -m venv /home/agent/pvenv",
+          timeoutMs: 25_000,
+          allowDegradedForAdminVerify: true,
+        },
+        "写入持久文件与虚拟环境失败",
+      );
 
       // Sandbox 2 must NOT see Sandbox 1's files
-      const isoRes = await runtime.execute(id2, {
-        shellCommand: "test ! -e /home/agent/work.txt && test ! -e /output/result.txt",
-        allowDegradedForAdminVerify: true,
-      });
-      assert.equal(isoRes.exitCode, 0, "不同沙盒的可写工作目录未正确隔离");
+      await ctx.execOk(
+        "B.3-verify-cross-sandbox-isolation",
+        id2,
+        {
+          shellCommand: "test ! -e /home/agent/work.txt && test ! -e /output/result.txt",
+          allowDegradedForAdminVerify: true,
+        },
+        "不同沙盒的可写工作目录未正确隔离",
+      );
 
       // Stop Sandbox 1 and restart it -> files and venv must survive
+      ctx.step("B.4-stop-and-restart-sandbox1");
       await runtime.stop(id1);
       const stoppedState = await runtime.inspect(id1);
       assert.equal(stoppedState.state, "stopped");
       assert.equal(stoppedState.running, false);
 
       await runtime.start(id1, { allowDegradedForAdminVerify: true });
-      const checkAfterRestart = await runtime.execute(id1, {
-        shellCommand:
-          'test "$(cat /home/agent/work.txt)" = "persistent-note-v1" && test "$(cat /output/result.txt)" = "output-artifact" && /home/agent/pvenv/bin/python --version',
-        allowDegradedForAdminVerify: true,
-      });
-      assert.equal(checkAfterRestart.exitCode, 0, "停止重启后持久文件或 Python 虚拟环境丢失");
+      await ctx.execOk(
+        "B.5-verify-files-after-restart",
+        id1,
+        {
+          shellCommand:
+            'test "$(cat /home/agent/work.txt)" = "persistent-note-v1" && test "$(cat /output/result.txt)" = "output-artifact" && /home/agent/pvenv/bin/python --version',
+          allowDegradedForAdminVerify: true,
+        },
+        "停止重启后持久文件或 Python 虚拟环境丢失",
+      );
 
-      await runtime.destroy(id1);
-      await runtime.destroy(id2);
-      createdSandboxIds.delete(id1);
-      createdSandboxIds.delete(id2);
+      ctx.step("B.6-destroy");
+      await ctx.releaseSandbox(id1);
+      await ctx.releaseSandbox(id2);
       return {
         summary: "停止并重启后 /home/agent、/output 与虚拟环境完整保留，不同沙盒间文件系统严格隔离。",
       };
     });
 
     // Scenario C: True cgroup freeze & resume (same PID pauses advancing while frozen, then continues counting)
-    await runScenario("C", "真实进程冻结（cgroup freezer）与原进程恢复验证", async () => {
-      const id = makeTestSandboxId("freeze");
+    await runScenario("C", "真实进程冻结（cgroup freezer）与原进程恢复验证", async (ctx) => {
+      ctx.step("C.1-create-and-start");
+      const id = ctx.makeSandbox("freeze");
       await runtime.create({ id, allowDegradedForAdminVerify: true });
       await runtime.start(id, { allowDegradedForAdminVerify: true });
 
-      const counterScript = [
+      const counterPySource = [
         "import os, time",
-        "p = os.getpid()",
-        "prev = time.time()",
+        "pid = os.getpid()",
+        "prev = time.monotonic()",
         "max_gap = 0.0",
-        "for i in range(1, 2000):",
-        "    tmp = '/home/agent/cnt.tmp'",
-        "    with open(tmp, 'w') as fh:",
-        "        fh.write(f'{p}:{i}:{max_gap:.3f}')",
-        "    os.replace(tmp, '/home/agent/cnt')",
-        "    time.sleep(0.05)",
-        "    now = time.time()",
+        "for i in range(1, 6000):",
+        "    tmp_path = '/home/agent/cnt.tmp'",
+        "    with open(tmp_path, 'w', encoding='utf-8') as fh:",
+        "        fh.write(f'{pid}:{i}:{max_gap:.3f}\\n')",
+        "        fh.flush()",
+        "    os.replace(tmp_path, '/home/agent/cnt')",
+        "    time.sleep(0.04)",
+        "    now = time.monotonic()",
         "    gap = now - prev",
         "    if gap > max_gap:",
         "        max_gap = gap",
         "    prev = now",
+        "",
       ].join("\n");
 
-      const startCounter = await runtime.execute(id, {
-        shellCommand: `nohup python3 -u -c ${JSON.stringify(counterScript)} >/dev/null 2>&1 & for _ in 1 2 3 4 5 6 7 8 9 10; do [ -s /home/agent/cnt ] && break; sleep 0.05; done && cat /home/agent/cnt`,
-        allowDegradedForAdminVerify: true,
-      });
-      assert.equal(startCounter.exitCode, 0, `启动持续计数进程失败: ${startCounter.stderr}`);
-      const [origPid, origCountStr] = startCounter.stdout.trim().split(":");
-      assert.ok(origPid && /^\d+$/.test(origPid), `无效的计数进程 PID: ${startCounter.stdout}`);
-      const origCount = Number(origCountStr);
-      assert.ok(Number.isFinite(origCount) && origCount >= 1);
+      // Write Python script via structured argv + stdin (zero shell string escaping!)
+      await ctx.execOk(
+        "C.2-stage-counter-script",
+        id,
+        {
+          argv: ["/bin/sh", "-c", "cat > /home/agent/freeze_counter.py"],
+          stdin: counterPySource,
+          allowDegradedForAdminVerify: true,
+        },
+        "写入冻结计数脚本失败",
+      );
 
+      const launchShell = [
+        "rm -f /home/agent/cnt /home/agent/cnt.tmp /home/agent/freeze_counter.err /home/agent/freeze_counter.out",
+        "nohup python3 -u /home/agent/freeze_counter.py >/home/agent/freeze_counter.out 2>/home/agent/freeze_counter.err </dev/null &",
+        "bg_pid=$!",
+        "attempt=0",
+        "while [ \"$attempt\" -lt 80 ]; do",
+        "  if [ -s /home/agent/cnt ] && kill -0 \"$bg_pid\" 2>/dev/null; then",
+        "    cat /home/agent/cnt",
+        "    exit 0",
+        "  fi",
+        "  if ! kill -0 \"$bg_pid\" 2>/dev/null; then",
+        "    echo \"COUNTER_EXITED_EARLY pid=$bg_pid\" >&2",
+        "    cat /home/agent/freeze_counter.err >&2 2>/dev/null || true",
+        "    exit 11",
+        "  fi",
+        "  sleep 0.05",
+        "  attempt=$((attempt + 1))",
+        "done",
+        "echo \"COUNTER_READY_TIMEOUT pid=$bg_pid\" >&2",
+        "cat /home/agent/freeze_counter.err >&2 2>/dev/null || true",
+        "exit 12",
+      ].join("\n");
+
+      const startCounter = await ctx.execOk(
+        "C.3-launch-counter-and-await-ready",
+        id,
+        {
+          argv: ["/bin/sh", "-c", launchShell],
+          timeoutMs: 15_000,
+          allowDegradedForAdminVerify: true,
+        },
+        "启动持续计数后台进程失败",
+      );
+
+      /**
+       * @param {string} rawLine
+       * @param {string} stageLabel
+       * @returns {{ pid: string; count: number; maxGap: number }}
+       */
+      const parseCounterSample = (rawLine, stageLabel) => {
+        const [pidPart = "", countPart = "", gapPart = ""] = rawLine.trim().split(":");
+        const countNum = Number(countPart);
+        const gapNum = Number(gapPart);
+        assert.ok(
+          /^\d+$/.test(pidPart) && Number.isFinite(countNum) && countNum >= 1 && Number.isFinite(gapNum),
+          `[${stageLabel}] 无效的计数样本输出: ${JSON.stringify(rawLine)}`,
+        );
+        return { pid: pidPart, count: countNum, maxGap: gapNum };
+      };
+
+      const sample1 = parseCounterSample(startCounter.stdout, "C.3-initial");
+
+      // Confirm counter is actively advancing before freeze
+      await new Promise((r) => setTimeout(r, 180));
+      const preFreezeRead = await ctx.execOk(
+        "C.4-verify-advancing-before-freeze",
+        id,
+        {
+          argv: ["cat", "/home/agent/cnt"],
+          allowDegradedForAdminVerify: true,
+        },
+        "冻结前读取计数状态失败",
+      );
+      const sampleBeforeFreeze = parseCounterSample(preFreezeRead.stdout, "C.4-pre-freeze");
+      assert.equal(sampleBeforeFreeze.pid, sample1.pid, "冻结前计数进程 PID 意外变化");
+      assert.ok(
+        sampleBeforeFreeze.count > sample1.count,
+        `冻结前计数进程未正常推进 (${sample1.count} -> ${sampleBeforeFreeze.count})`,
+      );
+
+      // Freeze sandbox via real cgroup freezer (`podman container pause`)
+      ctx.step("C.5-freeze-and-verify-paused-state");
       await runtime.freeze(id);
       const frozenSnap1 = await runtime.inspect(id);
       assert.equal(frozenSnap1.state, "frozen");
       assert.equal(frozenSnap1.paused, true);
 
-      await new Promise((r) => setTimeout(r, 650));
+      // Hold frozen for 700ms (~17.5 ticks at 40ms/tick if unfrozen!)
+      await new Promise((r) => setTimeout(r, 700));
       const frozenSnap2 = await runtime.inspect(id);
       assert.equal(frozenSnap2.state, "frozen");
       assert.equal(frozenSnap2.paused, true);
 
       // Executing while frozen must be rejected with SANDBOX_INVALID_STATE
+      ctx.step("C.6-reject-exec-while-frozen");
       await assert.rejects(
-        runtime.execute(id, { shellCommand: "cat /home/agent/cnt", allowDegradedForAdminVerify: true }),
+        runtime.execute(id, { argv: ["cat", "/home/agent/cnt"], allowDegradedForAdminVerify: true }),
         { code: "SANDBOX_INVALID_STATE" },
       );
 
+      // Resume sandbox (`podman container unpause`), immediately read counter, then wait 320ms and read again
+      ctx.step("C.7-resume-and-verify-halt-and-continuation");
       await runtime.resume(id, { allowDegradedForAdminVerify: true });
       const resumedSnap = await runtime.inspect(id);
       assert.equal(resumedSnap.state, "running");
       assert.equal(resumedSnap.paused, false);
 
-      await new Promise((r) => setTimeout(r, 350));
-      const afterResume = await runtime.execute(id, {
-        shellCommand: "cat /home/agent/cnt",
-        allowDegradedForAdminVerify: true,
+      const immediateRead = await ctx.execOk(
+        "C.8-read-counter-immediately-after-resume",
+        id,
+        {
+          argv: ["cat", "/home/agent/cnt"],
+          allowDegradedForAdminVerify: true,
+        },
+        "恢复后立即读取计数状态失败",
+      );
+      const sampleImmediate = parseCounterSample(immediateRead.stdout, "C.8-immediate-post-resume");
+
+      await new Promise((r) => setTimeout(r, 320));
+      const laterRead = await ctx.execOk(
+        "C.9-read-counter-after-resumed-run",
+        id,
+        {
+          argv: ["cat", "/home/agent/cnt"],
+          allowDegradedForAdminVerify: true,
+        },
+        "恢复运行后再次读取计数状态失败",
+      );
+      const sampleLater = parseCounterSample(laterRead.stdout, "C.9-later-post-resume");
+
+      ctx.setExtraDetail("counterSamples", {
+        initial: sample1,
+        beforeFreeze: sampleBeforeFreeze,
+        immediateAfterResume: sampleImmediate,
+        laterAfterResume: sampleLater,
       });
-      assert.equal(afterResume.exitCode, 0);
-      const [resumedPid, resumedCountStr, maxGapStr] = afterResume.stdout.trim().split(":");
-      assert.equal(resumedPid, origPid, "恢复后进程 PID 变化，并非真实原进程恢复");
-      assert.ok(Number(resumedCountStr) > origCount, "恢复后原进程未能继续推进计数");
+
+      assert.equal(sampleImmediate.pid, sample1.pid, "恢复后进程 PID 变化，并非真实原进程恢复");
+      assert.equal(sampleLater.pid, sample1.pid, "恢复持续运行后进程 PID 变化，并非同一进程");
       assert.ok(
-        Number(maxGapStr) >= 0.45,
-        `冻结期间进程未被真实暂停（观测到的最大单步挂钟间隔仅为 ${maxGapStr ?? "unknown"}s）`,
+        sampleImmediate.count - sampleBeforeFreeze.count < 12,
+        `冻结 700ms 期间计数仍大幅推进 (${sampleBeforeFreeze.count} -> ${sampleImmediate.count})，进程未被真实冻结`,
+      );
+      assert.ok(
+        sampleLater.maxGap >= 0.45,
+        `冻结期间未观测到预期的单步挂钟暂停间隔（maxGap=${sampleLater.maxGap}s < 0.45s）`,
+      );
+      assert.ok(
+        sampleLater.count > sampleImmediate.count,
+        `恢复后原进程未能继续推进计数 (${sampleImmediate.count} -> ${sampleLater.count})`,
       );
 
-      await runtime.destroy(id);
-      createdSandboxIds.delete(id);
+      ctx.step("C.10-destroy");
+      await ctx.releaseSandbox(id);
       return {
-        summary: `成功冻结并恢复同一进程（PID ${origPid}），冻结期间停止推进且内存状态完整保留。`,
-        details: { frozenMemoryBytes: frozenSnap1.memoryUsageBytes },
+        summary: `成功冻结并恢复同一进程（PID ${sample1.pid}），冻结期间停止推进（maxGap=${sampleLater.maxGap}s）且恢复后继续计数。`,
+        details: {
+          frozenMemoryBytes: frozenSnap1.memoryUsageBytes,
+          pid: Number(sample1.pid),
+          countBeforeFreeze: sampleBeforeFreeze.count,
+          countImmediateAfterResume: sampleImmediate.count,
+          countAfterResumedRun: sampleLater.count,
+          observedFreezeGapSec: sampleLater.maxGap,
+        },
       };
     });
 
     // Scenario D: Storage read-only mount, unauthorized isolation, symlink escape block & grant revocation quarantine
-    await runScenario("D", "Storage 只读挂载、越界链接阻断与撤销授权隔离验证", async () => {
+    await runScenario("D", "Storage 只读挂载、越界链接阻断与撤销授权隔离验证", async (ctx) => {
+      ctx.step("D.1-prepare-storage-grants");
       const hostEnvSecret = join(mockDurableRoot, ".env");
       writeFileSync(hostEnvSecret, "OPENAI_API_KEY=sk-selfcheck-do-not-leak\n", { mode: 0o600 });
       writeFileSync(join(outsideSecretDir, "outside.txt"), "OUTSIDE_HOST_SECRET\n", { mode: 0o600 });
@@ -1033,31 +1353,57 @@ async function runLiveSelfCheckCli() {
         sandboxDirectories: ["allowed-pack"],
       });
 
-      const id = makeTestSandboxId("romount");
+      const id = ctx.makeSandbox("romount");
       await runtime.create({ id, starcoreId: "selfcheck-star", allowDegradedForAdminVerify: true });
       await runtime.start(id, { allowDegradedForAdminVerify: true });
 
-      // Authorized dir readable, write fails with EROFS, unauthorized dir absent;
-      // also write rootfs writable-layer state (/var/tmp) + volume state (/home/agent, /output) and spawn a background job
-      const roCheck = await runtime.execute(id, {
-        shellCommand: [
-          'test "$(cat /mnt/allowed-pack/readme.txt)" = "RO_MOUNT_OK"',
-          "! touch /mnt/allowed-pack/write-attempt.txt 2>/dev/null",
-          "test ! -e /mnt/forbidden-pack",
-          "test ! -e /mnt/.env",
-          "echo 'home-kept' > /home/agent/reconf-home.txt",
-          "echo 'output-kept' > /output/reconf-out.txt",
-          "echo 'rootfs-upperdir-kept' > /var/tmp/reconf-rootfs.txt",
-          "nohup sleep 120 >/dev/null 2>&1 &",
-        ].join(" && "),
-        allowDegradedForAdminVerify: true,
-      });
-      assert.equal(roCheck.exitCode, 0, `Storage 只读挂载或未授权隔离校验失败: ${roCheck.stderr}`);
+      // D.2 Verify authorized read-only mount & unauthorized isolation
+      await ctx.execOk(
+        "D.2-verify-readonly-mount-and-isolation",
+        id,
+        {
+          shellCommand: [
+            'test "$(cat /mnt/allowed-pack/readme.txt)" = "RO_MOUNT_OK"',
+            "! touch /mnt/allowed-pack/write-attempt.txt 2>/dev/null",
+            "test ! -e /mnt/forbidden-pack",
+            "test ! -e /mnt/.env",
+          ].join(" && "),
+          allowDegradedForAdminVerify: true,
+        },
+        "Storage 只读挂载或未授权目录隔离校验失败",
+      );
 
-      // Revoking directory grant MUST IMMEDIATELY stop the running sandbox (without waiting for next execute!)
+      // D.3 Seed persistent files across /home/agent, /output, and rootfs writable layer (/var/tmp, /tmp) + background job
+      await ctx.execOk(
+        "D.3-seed-persistent-volumes-and-rootfs",
+        id,
+        {
+          shellCommand: [
+            "set -e",
+            "printf 'home-kept-v1\\n' > /home/agent/reconf-home.txt",
+            "printf 'output-kept-v1\\n' > /output/reconf-out.txt",
+            "printf 'rootfs-upperdir-kept-v1\\n' > /var/tmp/reconf-rootfs.txt",
+            "printf 'tmp-upperdir-kept-v1\\n' > /tmp/reconf-tmp.txt",
+            "sync",
+            "nohup sleep 120 >/dev/null 2>&1 &",
+          ].join("\n"),
+          allowDegradedForAdminVerify: true,
+        },
+        "写入挂载重配置前持久化测试文件失败",
+      );
+
+      // D.4 Revoking directory grant MUST IMMEDIATELY stop the running sandbox (without waiting for next execute!)
+      ctx.step("D.4-revoke-grant-and-verify-immediate-stop");
       await mockStorage.updateStarcorePermissions("selfcheck-star", {
         sandboxDirectories: [],
       });
+      // Add a new file on the host in allowed-pack AFTER revocation to confirm zero host mount exposure post-reconfigure
+      await mockStorage.uploadStream(
+        "allowed-pack",
+        "post-revoke-secret.txt",
+        Readable.from([Buffer.from("POST_REVOKE_NEVER_VISIBLE")]),
+      );
+
       const quarantinedImmediately = await runtime.inspect(id);
       assert.equal(
         quarantinedImmediately.state,
@@ -1065,26 +1411,153 @@ async function runLiveSelfCheckCli() {
         "授权撤销后正在运行且存在后台进程的旧挂载容器必须被立即停止隔离",
       );
       await assert.rejects(
-        runtime.execute(id, { shellCommand: "cat /mnt/allowed-pack/readme.txt", allowDegradedForAdminVerify: true }),
+        runtime.execute(id, { argv: ["cat", "/mnt/allowed-pack/readme.txt"], allowDegradedForAdminVerify: true }),
         { code: "SANDBOX_MOUNT_RECONFIG_REQUIRED" },
       );
 
-      // Reconfigure mounts preserving /home/agent, /output AND container rootfs writable layer (/var/tmp/reconf-rootfs.txt)
+      // D.5 Reconfigure mounts and inspect host Podman Mounts metadata before starting
+      ctx.step("D.5-reconfigure-mounts-and-inspect-container-spec");
       const reconfigured = await runtime.reconfigureMounts(id, { allowDegradedForAdminVerify: true });
       assert.equal(reconfigured.rootfsPreservationMode, "committed_rootfs_snapshot");
-      await runtime.start(id, { allowDegradedForAdminVerify: true });
-      const postReconf = await runtime.execute(id, {
-        shellCommand: [
-          "test ! -e /mnt/allowed-pack",
-          'test "$(cat /home/agent/reconf-home.txt)" = "home-kept"',
-          'test "$(cat /output/reconf-out.txt)" = "output-kept"',
-          'test "$(cat /var/tmp/reconf-rootfs.txt)" = "rootfs-upperdir-kept"',
-        ].join(" && "),
-        allowDegradedForAdminVerify: true,
-      });
-      assert.equal(postReconf.exitCode, 0, "重配置挂载后持久工作目录或容器根文件系统可写层丢失");
+      assert.equal(reconfigured.mountStatus.reconfigurationRequired, false);
+      assert.equal(reconfigured.mountStatus.mounts.length, 0);
 
-      // Symlink inside Storage directory must block mount creation before container launch
+      if (initialCaps.podmanBinary) {
+        const rawInspect = spawnSync(
+          initialCaps.podmanBinary,
+          [...buildPodmanCliPrefix(), "container", "inspect", "--format", "json", "--", `stardust-sbx-${id}`],
+          { encoding: "utf8", env: buildPodmanCliEnv() },
+        );
+        assert.equal(rawInspect.status, 0, `重配置后 podman container inspect 失败: ${rawInspect.stderr}`);
+        const rawArr = /** @type {Array<{
+          Config?: { Image?: string };
+          Mounts?: Array<{ Type?: string; Name?: string; Source?: string; Destination?: string }>;
+        }>} */ (JSON.parse(rawInspect.stdout));
+        const rawContainer = rawArr[0];
+        assert.ok(rawContainer, "podman container inspect 返回空数组");
+        const podmanMounts = rawContainer.Mounts ?? [];
+        ctx.setExtraDetail(
+          "reconfiguredPodmanMounts",
+          podmanMounts.map((m) => ({ type: m.Type, name: m.Name, dst: m.Destination })),
+        );
+        assert.equal(
+          podmanMounts.some((m) => m.Type === "bind" || (m.Destination ?? "").startsWith("/mnt/")),
+          false,
+          `重配置后容器仍残留 /mnt bind 挂载项: ${JSON.stringify(podmanMounts)}`,
+        );
+        assert.equal(
+          podmanMounts.some((m) => m.Destination === "/home/agent"),
+          true,
+          "重配置后容器缺少 /home/agent 持久命名卷挂载",
+        );
+        assert.equal(
+          podmanMounts.some((m) => m.Destination === "/output"),
+          true,
+          "重配置后容器缺少 /output 持久命名卷挂载",
+        );
+      }
+
+      await runtime.start(id, { allowDegradedForAdminVerify: true });
+
+      // D.6 Independently verify kernel /proc/self/mountinfo & absence of revoked Storage files
+      //     (distinguishing an empty OCI mountpoint stub directory in committed upperdir from an active mount or leaked file!)
+      const verifyUnmountedPy = [
+        "import json, os, sys",
+        "mnt_mounts = []",
+        "with open('/proc/self/mountinfo', 'r', encoding='utf-8') as fh:",
+        "    for line in fh:",
+        "        parts = line.split()",
+        "        if len(parts) >= 5:",
+        "            mp = parts[4].replace('\\\\040', ' ')",
+        "            if mp == '/mnt' or mp.startswith('/mnt/'):",
+        "                mnt_mounts.append(mp)",
+        "leaked_paths = [",
+        "    p for p in (",
+        "        '/mnt/allowed-pack/readme.txt',",
+        "        '/mnt/allowed-pack/post-revoke-secret.txt',",
+        "        '/mnt/forbidden-pack',",
+        "        '/mnt/.env',",
+        "    ) if os.path.lexists(p)",
+        "]",
+        "stub_exists = os.path.lexists('/mnt/allowed-pack')",
+        "stub_is_plain_dir = os.path.isdir('/mnt/allowed-pack') and not os.path.islink('/mnt/allowed-pack')",
+        "stub_entries = os.listdir('/mnt/allowed-pack') if stub_is_plain_dir else None",
+        "report = {",
+        "    'mntMounts': mnt_mounts,",
+        "    'leakedPaths': leaked_paths,",
+        "    'stubExists': stub_exists,",
+        "    'stubIsPlainDir': stub_is_plain_dir,",
+        "    'stubEntries': stub_entries,",
+        "}",
+        "print(json.dumps(report))",
+        "if mnt_mounts or leaked_paths or (stub_exists and (not stub_is_plain_dir or len(stub_entries or []) > 0)):",
+        "    sys.exit(1)",
+      ].join("\n");
+
+      const mountCheckRes = await ctx.execOk(
+        "D.6-verify-kernel-mountinfo-and-no-storage-leak",
+        id,
+        {
+          argv: ["python3", "-c", verifyUnmountedPy],
+          allowDegradedForAdminVerify: true,
+        },
+        "重配置后原 Storage 授权挂载未解除或存在文件泄漏",
+      );
+      ctx.setExtraDetail("inContainerMountCheck", JSON.parse(mountCheckRes.stdout.trim()));
+
+      // D.7 Independently verify /home/agent persistent volume data
+      const homeReadRes = await ctx.execOk(
+        "D.7-verify-home-volume-persisted",
+        id,
+        {
+          argv: ["cat", "/home/agent/reconf-home.txt"],
+          allowDegradedForAdminVerify: true,
+        },
+        "重配置挂载后 /home/agent 持久卷文件读取失败",
+      );
+      assert.equal(homeReadRes.stdout.trim(), "home-kept-v1", "/home/agent/reconf-home.txt 内容与重配置前不一致");
+
+      // D.8 Independently verify /output persistent volume data
+      const outputReadRes = await ctx.execOk(
+        "D.8-verify-output-volume-persisted",
+        id,
+        {
+          argv: ["cat", "/output/reconf-out.txt"],
+          allowDegradedForAdminVerify: true,
+        },
+        "重配置挂载后 /output 持久卷文件读取失败",
+      );
+      assert.equal(outputReadRes.stdout.trim(), "output-kept-v1", "/output/reconf-out.txt 内容与重配置前不一致");
+
+      // D.9 Independently verify container rootfs writable layer (/var/tmp & /tmp) persisted across commit
+      const rootfsVarTmpRes = await ctx.execOk(
+        "D.9-verify-rootfs-upperdir-var-tmp-persisted",
+        id,
+        {
+          argv: ["cat", "/var/tmp/reconf-rootfs.txt"],
+          allowDegradedForAdminVerify: true,
+        },
+        "重配置挂载后容器根文件系统可写层 (/var/tmp/reconf-rootfs.txt) 丢失",
+      );
+      assert.equal(
+        rootfsVarTmpRes.stdout.trim(),
+        "rootfs-upperdir-kept-v1",
+        "/var/tmp/reconf-rootfs.txt 内容与重配置前不一致",
+      );
+
+      const rootfsTmpRes = await ctx.execOk(
+        "D.10-verify-rootfs-upperdir-tmp-persisted",
+        id,
+        {
+          argv: ["cat", "/tmp/reconf-tmp.txt"],
+          allowDegradedForAdminVerify: true,
+        },
+        "重配置挂载后容器根文件系统可写层 (/tmp/reconf-tmp.txt) 丢失",
+      );
+      assert.equal(rootfsTmpRes.stdout.trim(), "tmp-upperdir-kept-v1", "/tmp/reconf-tmp.txt 内容与重配置前不一致");
+
+      // D.11 Symlink inside Storage directory must block mount creation before container launch
+      ctx.step("D.11-verify-symlink-escape-blocked");
       symlinkSync(join(outsideSecretDir, "outside.txt"), join(mockDurableRoot, "storage", "allowed-pack", "escape.lnk"));
       await mockStorage.updateStarcorePermissions("selfcheck-star", {
         sandboxDirectories: ["allowed-pack"],
@@ -1096,16 +1569,18 @@ async function runLiveSelfCheckCli() {
       );
       createdSandboxIds.delete(badId);
 
-      await runtime.destroy(id);
-      createdSandboxIds.delete(id);
+      ctx.step("D.12-destroy");
+      await ctx.releaseSandbox(id);
       return {
-        summary: "已授权目录严格只读、未授权目录不可见、符号链接挂载前阻断、撤销授权立即停机隔离。",
+        summary:
+          "已授权目录严格只读、未授权目录不可见、撤销授权立即停机、重配置后内核挂载已解除且 /home/agent、/output 与 rootfs 可写层完整保留。",
       };
     });
 
     // Scenario E: Actual cgroup v2 CPU, Memory, PIDs limits & Network Isolation (with localhost loopback working)
-    await runScenario("E", "CPU / 内存 / PIDs 实际 cgroup 限制与网络隔离验证", async () => {
-      const id = makeTestSandboxId("limits");
+    await runScenario("E", "CPU / 内存 / PIDs 实际 cgroup 限制与网络隔离验证", async (ctx) => {
+      ctx.step("E.1-create-and-start-with-limits");
+      const id = ctx.makeSandbox("limits");
       await runtime.create({
         id,
         resources: {
@@ -1118,131 +1593,344 @@ async function runLiveSelfCheckCli() {
       await runtime.start(id, { allowDegradedForAdminVerify: true });
 
       // 1. Verify kernel cgroup v2 files inside container
-      const cgRes = await runtime.execute(id, {
-        shellCommand: [
-          "cat /sys/fs/cgroup/cpu.max",
-          "cat /sys/fs/cgroup/memory.max",
-          "cat /sys/fs/cgroup/pids.max",
-        ].join(" && "),
-        allowDegradedForAdminVerify: true,
-      });
-      assert.equal(cgRes.exitCode, 0, `读取沙盒内部 cgroup 文件失败: ${cgRes.stderr}`);
+      const cgRes = await ctx.execOk(
+        "E.2-verify-cgroup-v2-limits",
+        id,
+        {
+          shellCommand: [
+            "cat /sys/fs/cgroup/cpu.max",
+            "cat /sys/fs/cgroup/memory.max",
+            "cat /sys/fs/cgroup/pids.max",
+          ].join(" && "),
+          allowDegradedForAdminVerify: true,
+        },
+        "读取沙盒内部 cgroup 文件失败",
+      );
       const [cpuLine = "", memLine = "", pidsLine = ""] = cgRes.stdout.trim().split(/\r?\n/);
       assert.notEqual(cpuLine.split(/\s+/)[0], "max", `CPU 配额未实际生效: ${cpuLine}`);
       assert.equal(Number(memLine.trim()), 256 * 1024 ** 2, `内存硬限制未实际生效: ${memLine}`);
       assert.equal(Number(pidsLine.trim()), 64, `PIDs 硬限制未实际生效: ${pidsLine}`);
 
       // 2. Verify external network & cloud metadata blocked, while internal 127.0.0.1 HTTP server works!
-      const netRes = await runtime.execute(id, {
-        shellCommand: [
-          "python3 -c 'import socket,sys\ns=socket.socket()\ns.settimeout(1.5)\ntry:\n s.connect((\"169.254.169.254\",80)); sys.exit(1)\nexcept OSError:\n pass'",
-          "node -e 'const http=require(\"http\"); const srv=http.createServer((_,res)=>{res.setHeader(\"Connection\",\"close\");res.end(\"LOCAL_OK\");}); srv.listen(0,\"127.0.0.1\",async()=>{ const addr=srv.address(); const port=typeof addr===\"object\"&&addr?addr.port:0; const r=await fetch(\"http://127.0.0.1:\"+port); const t=await r.text(); srv.close(()=>process.exit(t===\"LOCAL_OK\"?0:1)); });'",
-        ].join(" && "),
-        timeoutMs: 15_000,
-        allowDegradedForAdminVerify: true,
-      });
-      assert.equal(netRes.exitCode, 0, `网络隔离或容器内部 localhost 回环测试失败: ${netRes.stderr}`);
+      await ctx.execOk(
+        "E.3-verify-network-isolation-and-loopback",
+        id,
+        {
+          shellCommand: [
+            "python3 -c 'import socket,sys\ns=socket.socket()\ns.settimeout(1.5)\ntry:\n s.connect((\"169.254.169.254\",80)); sys.exit(1)\nexcept OSError:\n pass'",
+            "node -e 'const http=require(\"http\"); const srv=http.createServer((_,res)=>{res.setHeader(\"Connection\",\"close\");res.end(\"LOCAL_OK\");}); srv.listen(0,\"127.0.0.1\",async()=>{ const addr=srv.address(); const port=typeof addr===\"object\"&&addr?addr.port:0; const r=await fetch(\"http://127.0.0.1:\"+port); const t=await r.text(); srv.close(()=>process.exit(t===\"LOCAL_OK\"?0:1)); });'",
+          ].join(" && "),
+          timeoutMs: 15_000,
+          allowDegradedForAdminVerify: true,
+        },
+        "网络隔离或容器内部 localhost 回环测试失败",
+      );
 
-      await runtime.destroy(id);
-      createdSandboxIds.delete(id);
+      ctx.step("E.4-destroy");
+      await ctx.releaseSandbox(id);
       return {
         summary: `cgroup v2 实测生效（cpu.max=${cpuLine}, memory.max=${memLine}, pids.max=${pidsLine}），外部网络阻断且内部 localhost 可用。`,
       };
     });
 
     // Scenario F: Exec exit codes, stdin, stdout/stderr separation, output truncation, timeout, cancellation & orphan reaping
-    await runScenario("F", "命令执行、标准输入、输出截断、超时取消及子进程收敛验证", async () => {
-      const id = makeTestSandboxId("exec");
+    await runScenario("F", "命令执行、标准输入、输出截断、超时取消及子进程收敛验证", async (ctx) => {
+      ctx.step("F.1-create-and-start");
+      const id = ctx.makeSandbox("exec");
       await runtime.create({ id, allowDegradedForAdminVerify: true });
       await runtime.start(id, { allowDegradedForAdminVerify: true });
 
-      // Normal stdin + stdout/stderr + non-zero exit code
-      const ioRes = await runtime.execute(id, {
-        shellCommand: 'read line; printf "OUT:%s" "$line"; printf "ERR_MSG" >&2; exit 42',
-        stdin: "hello-sandbox\n",
-        allowDegradedForAdminVerify: true,
-      });
+      // Stage `/home/agent/proc_audit.py` & `/home/agent/spawn_sleeper.py` via structured argv + stdin
+      // to inspect `/proc/<pid>/stat` (pid + starttime) and NUL-delimited `/proc/<pid>/cmdline` WITHOUT ps/grep false positives!
+      const procAuditPy = [
+        "import json, os, sys",
+        "pid_file = sys.argv[1]",
+        "marker = sys.argv[2]",
+        "self_pid = os.getpid()",
+        "def read_stat_tail(pid_num):",
+        "    try:",
+        "        raw = open(f'/proc/{pid_num}/stat', 'r', encoding='utf-8', errors='replace').read()",
+        "        idx = raw.rfind(')')",
+        "        if idx == -1:",
+        "            return None",
+        "        fields = raw[idx + 1:].split()",
+        "        if len(fields) < 20:",
+        "            return None",
+        "        return {'state': fields[0], 'ppid': int(fields[1]), 'pgrp': int(fields[2]), 'sess': int(fields[3]), 'starttime': fields[19]}",
+        "    except OSError:",
+        "        return None",
+        "survivors = []",
+        "if os.path.isfile(pid_file):",
+        "    rec = open(pid_file, 'r', encoding='utf-8').read().strip()",
+        "    if ':' in rec:",
+        "        rec_pid_s, rec_start = rec.split(':', 1)",
+        "        if rec_pid_s.isdigit():",
+        "            st = read_stat_tail(int(rec_pid_s))",
+        "            if st and st['state'] != 'Z' and st['starttime'] == rec_start:",
+        "                survivors.append({'match': 'pid_starttime', 'pid': int(rec_pid_s), **st})",
+        "for entry in os.listdir('/proc'):",
+        "    if not entry.isdigit():",
+        "        continue",
+        "    p = int(entry)",
+        "    if p == self_pid:",
+        "        continue",
+        "    st = read_stat_tail(p)",
+        "    if not st or st['state'] == 'Z':",
+        "        continue",
+        "    try:",
+        "        raw_cmd = open(f'/proc/{p}/cmdline', 'rb').read()",
+        "        argv = [x.decode('utf-8', 'replace') for x in raw_cmd.split(b'\\x00') if x]",
+        "    except OSError:",
+        "        continue",
+        "    if marker in argv:",
+        "        survivors.append({'match': 'argv_marker', 'pid': p, 'argv': argv, **st})",
+        "if survivors:",
+        "    print(json.dumps({'clean': False, 'survivors': survivors}))",
+        "    sys.exit(1)",
+        "print(json.dumps({'clean': True}))",
+        "",
+      ].join("\n");
+
+      const sleeperChildPy = [
+        "import os, sys, time",
+        "pid_file = sys.argv[1]",
+        "pid = os.getpid()",
+        "raw = open(f'/proc/{pid}/stat', 'r', encoding='utf-8').read()",
+        "starttime = raw[raw.rfind(')') + 1:].split()[19]",
+        "tmp = pid_file + '.tmp'",
+        "with open(tmp, 'w', encoding='utf-8') as fh:",
+        "    fh.write(f'{pid}:{starttime}\\n')",
+        "    fh.flush()",
+        "os.replace(tmp, pid_file)",
+        "time.sleep(120)",
+        "",
+      ].join("\n");
+
+      await ctx.execOk(
+        "F.2-stage-proc-audit-helpers",
+        id,
+        {
+          argv: ["/bin/sh", "-c", "cat > /home/agent/proc_audit.py"],
+          stdin: procAuditPy,
+          allowDegradedForAdminVerify: true,
+        },
+        "写入进程身份审计脚本失败",
+      );
+      await ctx.execOk(
+        "F.2b-stage-sleeper-helper",
+        id,
+        {
+          argv: ["/bin/sh", "-c", "cat > /home/agent/sleeper_child.py"],
+          stdin: sleeperChildPy,
+          allowDegradedForAdminVerify: true,
+        },
+        "写入受控长睡眠子进程脚本失败",
+      );
+
+      // F.3 Normal stdin + stdout/stderr + non-zero exit code
+      ctx.step("F.3-stdin-stdout-stderr-exitcode");
+      const ioRes = ctx.recordExec(
+        "F.3-stdin-stdout-stderr-exitcode",
+        await runtime.execute(id, {
+          shellCommand: 'read line; printf "OUT:%s" "$line"; printf "ERR_MSG" >&2; exit 42',
+          stdin: "hello-sandbox\n",
+          allowDegradedForAdminVerify: true,
+        }),
+      );
       assert.equal(ioRes.exitCode, 42);
       assert.equal(ioRes.stdout, "OUT:hello-sandbox");
       assert.equal(ioRes.stderr, "ERR_MSG");
 
-      // Output byte limit truncation
-      const truncRes = await runtime.execute(id, {
-        shellCommand: "head -c 4096 /dev/zero | tr '\\0' 'A'",
-        maxOutputBytes: 1024,
-        allowDegradedForAdminVerify: true,
-      });
+      // F.4 Output byte limit truncation
+      ctx.step("F.4-output-truncation");
+      const truncRes = ctx.recordExec(
+        "F.4-output-truncation",
+        await runtime.execute(id, {
+          shellCommand: "head -c 4096 /dev/zero | tr '\\0' 'A'",
+          maxOutputBytes: 1024,
+          allowDegradedForAdminVerify: true,
+        }),
+      );
       assert.equal(truncRes.stdoutBytes, 1024);
       assert.equal(truncRes.stdoutTruncated, true);
 
-      // Timeout with detached background grandchild -> must reap grandchild cleanly!
-      const timeoutRes = await runtime.execute(id, {
-        shellCommand: "(sleep 120 >/dev/null 2>&1 &) ; sleep 120",
-        timeoutMs: 1_200,
-        allowDegradedForAdminVerify: true,
-      });
+      // F.5 Timeout with detached background grandchild -> must reap grandchild cleanly!
+      ctx.step("F.5-timeout-background-child-reap");
+      const timeoutMarker = `stardust-f-timeout-${randomUUID().slice(0, 8)}`;
+      const timeoutPidFile = "/home/agent/f_timeout.pid";
+      const timeoutRes = ctx.recordExec(
+        "F.5-timeout-background-child-reap",
+        await runtime.execute(id, {
+          argv: [
+            "/bin/sh",
+            "-c",
+            `rm -f ${timeoutPidFile}; (python3 /home/agent/sleeper_child.py ${timeoutPidFile} ${timeoutMarker} >/dev/null 2>&1 &) ; while [ ! -s ${timeoutPidFile} ]; do sleep 0.02; done; sleep 120`,
+          ],
+          timeoutMs: 1_500,
+          allowDegradedForAdminVerify: true,
+        }),
+      );
       assert.equal(timeoutRes.timedOut, true);
       assert.equal(timeoutRes.processConverged, true);
       if (timeoutRes.stoppedSandboxToConverge) {
         await runtime.start(id, { allowDegradedForAdminVerify: true });
       }
+      await ctx.execOk(
+        "F.5b-verify-timeout-child-reaped",
+        id,
+        {
+          argv: ["python3", "/home/agent/proc_audit.py", timeoutPidFile, timeoutMarker],
+          allowDegradedForAdminVerify: true,
+        },
+        "超时后后台子进程未被彻底回收",
+      );
 
-      // Deterministic user cancellation via AbortController once in-container process signals READY on stdout!
+      // F.6 Deterministic user cancellation via AbortController once background child PID is recorded & READY emitted
+      ctx.step("F.6-cancel-background-child-reap");
+      const cancelMarker = `stardust-f-cancel-${randomUUID().slice(0, 8)}`;
+      const cancelPidFile = "/home/agent/f_cancel.pid";
       const abortCtrl = new AbortController();
       let cancelTriggered = false;
-      const cancelRes = await runtime.execute(id, {
-        shellCommand: '(sleep 120 >/dev/null 2>&1 &) ; printf "READY\\n"; sleep 120',
-        timeoutMs: 30_000,
-        signal: abortCtrl.signal,
-        onStdoutChunk: (chunk) => {
-          if (!cancelTriggered && chunk.toString("utf8").includes("READY")) {
-            cancelTriggered = true;
-            abortCtrl.abort();
-          }
-        },
-        allowDegradedForAdminVerify: true,
-      });
+      const cancelRes = ctx.recordExec(
+        "F.6-cancel-background-child-reap",
+        await runtime.execute(id, {
+          argv: [
+            "/bin/sh",
+            "-c",
+            `rm -f ${cancelPidFile}; (python3 /home/agent/sleeper_child.py ${cancelPidFile} ${cancelMarker} >/dev/null 2>&1 &) ; while [ ! -s ${cancelPidFile} ]; do sleep 0.02; done; printf "READY\\n"; sleep 120`,
+          ],
+          timeoutMs: 30_000,
+          signal: abortCtrl.signal,
+          onStdoutChunk: (chunk) => {
+            if (!cancelTriggered && chunk.toString("utf8").includes("READY")) {
+              cancelTriggered = true;
+              abortCtrl.abort();
+            }
+          },
+          allowDegradedForAdminVerify: true,
+        }),
+      );
       assert.equal(cancelRes.cancelled, true);
       assert.equal(cancelRes.processConverged, true);
       if (cancelRes.stoppedSandboxToConverge) {
         await runtime.start(id, { allowDegradedForAdminVerify: true });
       }
+      await ctx.execOk(
+        "F.6b-verify-cancel-child-reaped",
+        id,
+        {
+          argv: ["python3", "/home/agent/proc_audit.py", cancelPidFile, cancelMarker],
+          allowDegradedForAdminVerify: true,
+        },
+        "取消执行后后台子进程未被彻底回收",
+      );
 
-      // Confirm zero leftover `sleep 120` processes remain inside the sandbox!
-      const psCheck = await runtime.execute(id, {
-        shellCommand: "! ps -ef | grep '[s]leep 120'",
+      // F.7 Detached session (`setsid`) + wiped environment (`env={}`) + closed FDs (`close_fds=True`) orphan adopted by PID 1,
+      //     PLUS concurrent execution impact verification (`interruptedConcurrentExecIds` + verified container stop)!
+      ctx.step("F.7-stealth-setsid-convergence-and-concurrent-impact");
+      const stealthMarker = `stardust-f-stealth-${randomUUID().slice(0, 8)}`;
+      const stealthPidFile = "/home/agent/f_stealth.pid";
+
+      /** @type {() => void} */
+      let markConcurrentReady = () => {};
+      const concurrentReadyPromise = new Promise((resolveReady) => {
+        markConcurrentReady = () => resolveReady(undefined);
+      });
+      const concurrentExecPromise = runtime.execute(id, {
+        argv: ["/bin/sh", "-c", 'printf "CONCURRENT_READY\\n"; exec sleep 60'],
+        timeoutMs: 45_000,
+        onStdoutChunk: (chunk) => {
+          if (chunk.toString("utf8").includes("CONCURRENT_READY")) {
+            markConcurrentReady();
+          }
+        },
         allowDegradedForAdminVerify: true,
       });
-      assert.equal(psCheck.exitCode, 0, "超时或取消后沙盒内部仍残留后台子进程");
+      await concurrentReadyPromise;
 
-      // Also verify process that detaches (setsid), wipes environment (env={}), AND closes FDs (close_fds=True):
-      // Reaper must never blindly assume convergence when environ match is empty; it must converge (by reaping or stopping container).
-      const stealthRes = await runtime.execute(id, {
-        shellCommand:
-          "python3 -c 'import subprocess,time; subprocess.Popen([\"sleep\",\"120\"], start_new_session=True, env={}, close_fds=True); time.sleep(120)'",
-        timeoutMs: 1_200,
-        allowDegradedForAdminVerify: true,
+      const stealthLauncherPy = [
+        "import os, subprocess, sys, time",
+        "pid_file = sys.argv[1]",
+        "marker = sys.argv[2]",
+        "try:",
+        "    os.unlink(pid_file)",
+        "except OSError:",
+        "    pass",
+        "subprocess.Popen(",
+        "    ['/usr/bin/python3', '/home/agent/sleeper_child.py', pid_file, marker],",
+        "    start_new_session=True,",
+        "    env={},",
+        "    close_fds=True,",
+        "    stdin=subprocess.DEVNULL,",
+        "    stdout=subprocess.DEVNULL,",
+        "    stderr=subprocess.DEVNULL,",
+        ")",
+        "deadline = time.monotonic() + 5.0",
+        "while time.monotonic() < deadline:",
+        "    if os.path.isfile(pid_file) and os.path.getsize(pid_file) > 0:",
+        "        break",
+        "    time.sleep(0.02)",
+        "time.sleep(120)",
+      ].join("\n");
+
+      const stealthRes = ctx.recordExec(
+        "F.7-stealth-setsid-timeout",
+        await runtime.execute(id, {
+          argv: ["python3", "-c", stealthLauncherPy, stealthPidFile, stealthMarker],
+          timeoutMs: 1_800,
+          allowDegradedForAdminVerify: true,
+        }),
+      );
+      const concurrentRes = await concurrentExecPromise;
+      ctx.setExtraDetail("stealthConvergence", {
+        convergenceAction: stealthRes.convergenceAction,
+        stoppedSandboxToConverge: stealthRes.stoppedSandboxToConverge,
+        interruptedConcurrentExecIds: stealthRes.interruptedConcurrentExecIds,
+        concurrentExecId: concurrentRes.execId,
       });
+
       assert.equal(stealthRes.timedOut, true);
-      assert.equal(stealthRes.processConverged, true);
-      if (stealthRes.stoppedSandboxToConverge) {
-        await runtime.start(id, { allowDegradedForAdminVerify: true });
-      }
-      const postStealthPs = await runtime.execute(id, {
-        shellCommand: "! ps -ef | grep '[s]leep 120'",
-        allowDegradedForAdminVerify: true,
-      });
-      assert.equal(postStealthPs.exitCode, 0, "清除环境变量并脱离会话的子进程未被彻底收敛");
+      assert.equal(stealthRes.processConverged, true, "脱离会话且清空环境变量的子进程必须完成安全收敛");
+      assert.equal(
+        stealthRes.stoppedSandboxToConverge,
+        true,
+        "无法归属的脱离会话孤儿进程必须触发停止整个沙盒容器以保证彻底收敛",
+      );
+      assert.equal(stealthRes.convergenceAction, "container_stopped");
+      assert.ok(
+        Array.isArray(stealthRes.interruptedConcurrentExecIds) &&
+          stealthRes.interruptedConcurrentExecIds.includes(concurrentRes.execId),
+        `停止沙盒收敛时必须如实报告受影响的并发执行 ID（expected ${concurrentRes.execId}, got ${JSON.stringify(stealthRes.interruptedConcurrentExecIds)}）`,
+      );
 
-      await runtime.destroy(id);
-      createdSandboxIds.delete(id);
+      // Verify actual container state is genuinely stopped after fallback container-stop convergence
+      const stoppedAfterStealth = await runtime.inspect(id);
+      assert.equal(stoppedAfterStealth.state, "stopped", "停机收敛后沙盒真实状态必须为 stopped");
+      assert.equal(stoppedAfterStealth.running, false);
+
+      // Restart sandbox and verify by exact (pid, starttime) & argv marker that zero stealth processes remain
+      await runtime.start(id, { allowDegradedForAdminVerify: true });
+      await ctx.execOk(
+        "F.7b-verify-stealth-orphan-eliminated",
+        id,
+        {
+          argv: ["python3", "/home/agent/proc_audit.py", stealthPidFile, stealthMarker],
+          allowDegradedForAdminVerify: true,
+        },
+        "清除环境变量并脱离会话的子进程未被彻底收敛清零",
+      );
+
+      ctx.step("F.8-destroy");
+      await ctx.releaseSandbox(id);
       return {
-        summary: "退出码、stdin、流截断、超时及取消均正常，后台派生的子进程树已被完全回收清零。",
+        summary:
+          "退出码、stdin、流截断、超时取消、脱离会话孤儿进程停机收敛核验及并发执行影响报告均通过，无任何残留进程。",
       };
     });
 
     // Scenario G: Non-Stardust container ownership isolation
-    await runScenario("G", "Runtime 实例所有权边界验证（不接管/不销毁外部容器）", async () => {
+    await runScenario("G", "Runtime 实例所有权边界验证（不接管/不销毁外部容器）", async (ctx) => {
+      ctx.step("G.1-create-external-and-spoof-containers");
       const podmanBin = initialCaps.podmanBinary;
       if (!podmanBin) {
         throw new Error("缺少可用的 Podman 可执行文件路径");
@@ -1290,6 +1978,7 @@ async function runLiveSelfCheckCli() {
         );
         assert.equal(mkSpoof.status, 0, `创建伪造同名对照容器失败: ${mkSpoof.stderr}`);
 
+        ctx.step("G.2-verify-list-and-ownership-rejection");
         const listed = await runtime.list();
         assert.equal(
           listed.some((item) => item.containerName === extName || item.containerName === spoofContainerName),
@@ -1306,6 +1995,7 @@ async function runLiveSelfCheckCli() {
         await assert.rejects(runtime.destroy(spoofId), { code: "SANDBOX_OWNERSHIP_MISMATCH" });
 
         // Confirm neither external container was deleted by any of the rejected operations above
+        ctx.step("G.3-verify-external-containers-intact");
         for (const cName of [extName, spoofContainerName]) {
           /** @type {number | null} */
           const existsStatus = spawnSync(
@@ -1331,16 +2021,22 @@ async function runLiveSelfCheckCli() {
     });
 
     // Scenario H: Restart discovery across fresh Worker & Core Runtime instances
-    await runScenario("H", "重启后持久沙盒实例重新发现验证", async () => {
-      const id = makeTestSandboxId("rediscover");
+    await runScenario("H", "重启后持久沙盒实例重新发现验证", async (ctx) => {
+      ctx.step("H.1-create-start-and-seed-marker");
+      const id = ctx.makeSandbox("rediscover");
       await runtime.create({ id, displayName: "Restart Persist", allowDegradedForAdminVerify: true });
       await runtime.start(id, { allowDegradedForAdminVerify: true });
-      const writeMarker = await runtime.execute(id, {
-        shellCommand: "echo 'survived-restart' > /home/agent/marker.txt",
-        allowDegradedForAdminVerify: true,
-      });
-      assert.equal(writeMarker.exitCode, 0);
+      await ctx.execOk(
+        "H.1b-write-marker",
+        id,
+        {
+          shellCommand: "echo 'survived-restart' > /home/agent/marker.txt",
+          allowDegradedForAdminVerify: true,
+        },
+        "写入重启验证标记文件失败",
+      );
 
+      ctx.step("H.2-restart-worker-and-reconnect-client");
       /** @type {WorkerSandboxRuntimeClientInstance | PodmanRuntimeInstance} */
       let restartedRuntime;
       if (args.viaWorker && activeWorkerServer) {
@@ -1372,6 +2068,7 @@ async function runLiveSelfCheckCli() {
 
       await restartedRuntime.probe({ mode: "lightweight" });
 
+      ctx.step("H.3-verify-rediscovery-and-marker");
       const discovered = await restartedRuntime.list();
       const found = discovered.find((item) => item.id === id);
       assert.ok(found, "新 Runtime 实例未能重新发现此前创建的持久沙盒");
@@ -1382,15 +2079,19 @@ async function runLiveSelfCheckCli() {
       assert.equal(inspected.state, "running");
       assert.equal(inspected.running, true);
 
-      const readMarker = await restartedRuntime.execute(id, {
-        shellCommand: "cat /home/agent/marker.txt",
-        allowDegradedForAdminVerify: true,
-      });
-      assert.equal(readMarker.exitCode, 0);
+      const readMarker = await ctx.execOk(
+        "H.3b-read-marker-after-restart",
+        id,
+        {
+          argv: ["cat", "/home/agent/marker.txt"],
+          allowDegradedForAdminVerify: true,
+        },
+        "重启后读取持久标记文件失败",
+      );
       assert.equal(readMarker.stdout.trim(), "survived-restart");
 
-      await restartedRuntime.destroy(id);
-      createdSandboxIds.delete(id);
+      ctx.step("H.4-destroy-and-verify-absent");
+      await ctx.releaseSandbox(id);
 
       const postDestroyList = await restartedRuntime.list();
       assert.equal(

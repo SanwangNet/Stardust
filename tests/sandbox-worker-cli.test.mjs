@@ -1860,3 +1860,271 @@ test("4. Self-check directory isolation under TMPDIR=$runtime_root/tmp, Worker s
     await workerSrv.stop({ stopManagedContainers: false });
   }
 });
+
+test("5. Reaper Tini PID 1 vs hold process identification, post-kill container state verification, and bounded diagnostic redaction", async (t) => {
+  const baseDir = makeTempDir("stardust-reaper-audit-");
+  t.after(() => safeRm(baseDir));
+
+  const staged = stageReleaseLayoutWithCurrentSymlink(baseDir);
+  const verifyMod = /** @type {VerifyLinuxRuntimeModule} */ (
+    await import(pathToFileURL(staged.verifyViaCurrent).href)
+  );
+  const { PodmanRuntime, IN_CONTAINER_REAPER_SCRIPT } = /** @type {PodmanRuntimeModule} */ (
+    await import(pathToFileURL(staged.podmanViaCurrent).href)
+  );
+  const { LogService } = /** @type {LoggerModule} */ (await import(pathToFileURL(staged.loggerViaCurrent).href));
+
+  // 5.1 Bounded & sanitized failure diagnostics
+  const rawLeak = `substep failed: token=supersecret1234567890 OPENAI_API_KEY=sk-proj-1234567890abcdef Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload\x00 ${"X".repeat(800)}`;
+  const sanitized = verifyMod.sanitizeSelfCheckDiagnostic(rawLeak, ["supersecret1234567890"], 220);
+  assert.equal(sanitized.includes("supersecret1234567890"), false);
+  assert.equal(sanitized.includes("sk-proj-1234567890abcdef"), false);
+  assert.equal(sanitized.includes("eyJhbGciOiJIUzI1NiJ9"), false);
+  assert.equal(sanitized.includes("\x00"), false);
+  assert.match(sanitized, /\[REDACTED\]/);
+  assert.match(sanitized, /\[truncated \d+ chars\]$/);
+
+  // 5.2 Reaper script structural guardrails: never substring-matches `*stardust-sandbox-hold*` or unconditionally skips `st_ppid = hold_pid`
+  assert.equal(
+    IN_CONTAINER_REAPER_SCRIPT.includes("*stardust-sandbox-hold*"),
+    false,
+    "Reaper must NOT use substring glob *stardust-sandbox-hold* which falsely matches Tini PID 1 cmdline",
+  );
+  assert.equal(
+    IN_CONTAINER_REAPER_SCRIPT.includes('[ "$st_ppid" = "$hold_pid" ] && continue'),
+    false,
+    "Reaper must NOT unconditionally exclude all children of hold_pid",
+  );
+
+  // 5.3 PodmanRuntime.execute MUST verify actual stopped container state via inspect() after kill/stop,
+  //     refusing to claim `processConverged: true` solely from kill/stop exit code 0!
+  const runtimeRoot = join(baseDir, "rt-root");
+  const runRoot = join(baseDir, "run-root");
+  const coreShared = join(baseDir, "core-shared");
+  for (const d of [runtimeRoot, runRoot, coreShared]) {
+    mkdirSync(d, { recursive: true, mode: 0o700 });
+  }
+  const fakePodman = createFakePodmanExecutable(baseDir, runtimeRoot);
+  const hostInspector = createSimulatedLinuxHostInspector(fakePodman.implPath, runtimeRoot);
+  let killPretendsOkWhileStillRunning = true;
+
+  /** @type {PodmanCommandRunner} */
+  const customRunner = async (_bin, argv, options) => {
+    const subIdx = argv.findIndex((a) => a === "info" || a === "image" || a === "volume" || a === "container");
+    const sub = subIdx >= 0 ? argv.slice(subIdx) : argv;
+    if (sub[0] === "container" && sub[1] === "exec") {
+      const sepIdx = sub.indexOf("--");
+      const rawCmd = sub.slice(sepIdx + 2);
+      if (rawCmd[0] === "/bin/sh" && rawCmd[1] === "-c" && rawCmd[3] === "reap") {
+        // Simulate stealth orphan detected by baseline audit (exit 42)
+        return {
+          exitCode: 42,
+          signalName: null,
+          stdout: Buffer.alloc(0),
+          stderr: Buffer.from("unaccounted stealth orphan", "utf8"),
+          stdoutTruncated: false,
+          stderrTruncated: false,
+          timedOut: false,
+          cancelled: false,
+        };
+      }
+      return {
+        exitCode: null,
+        signalName: "SIGTERM",
+        stdout: Buffer.alloc(0),
+        stderr: Buffer.alloc(0),
+        stdoutTruncated: false,
+        stderrTruncated: false,
+        timedOut: true,
+        cancelled: false,
+      };
+    }
+    if (killPretendsOkWhileStillRunning && sub[0] === "container" && (sub[1] === "kill" || sub[1] === "stop")) {
+      // Return exitCode 0 WITHOUT stopping the container in statePath!
+      return {
+        exitCode: 0,
+        signalName: null,
+        stdout: Buffer.from("ok\n", "utf8"),
+        stderr: Buffer.alloc(0),
+        stdoutTruncated: false,
+        stderrTruncated: false,
+        timedOut: false,
+        cancelled: false,
+      };
+    }
+    return await createRealProcessFakePodmanRunner()(fakePodman.implPath, argv, options);
+  };
+
+  const rt = new PodmanRuntime({
+    durableRuntimeRoot: coreShared,
+    sandboxRuntimeRoot: runtimeRoot,
+    sandboxRunRoot: runRoot,
+    podmanBinary: fakePodman.implPath,
+    hostInspector,
+    runner: customRunner,
+    logs: new LogService(100, () => {}),
+  });
+  await rt.probe({ mode: "lightweight" });
+  await rt.create({ id: "sbx-verify-stop-01", allowDegradedForAdminVerify: true });
+  await rt.start("sbx-verify-stop-01", { allowDegradedForAdminVerify: true });
+
+  // Case 1: kill/stop returned exitCode 0, but inspect() still shows Running: true -> MUST report unverified!
+  const unverifiedRes = await rt.execute("sbx-verify-stop-01", {
+    argv: ["sleep", "30"],
+    timeoutMs: 200,
+    allowDegradedForAdminVerify: true,
+  });
+  assert.equal(unverifiedRes.timedOut, true);
+  assert.equal(unverifiedRes.stoppedSandboxToConverge, true);
+  assert.equal(unverifiedRes.processConverged, false, "Must NOT claim convergence when inspect still shows container running");
+  assert.equal(unverifiedRes.convergenceAction, "unverified");
+
+  // Case 2: kill/stop genuinely stops container -> inspect() confirms stopped -> reports container_stopped!
+  killPretendsOkWhileStillRunning = false;
+  const convergedRes = await rt.execute("sbx-verify-stop-01", {
+    argv: ["sleep", "30"],
+    timeoutMs: 200,
+    allowDegradedForAdminVerify: true,
+  });
+  assert.equal(convergedRes.timedOut, true);
+  assert.equal(convergedRes.stoppedSandboxToConverge, true);
+  assert.equal(convergedRes.processConverged, true);
+  assert.equal(convergedRes.convergenceAction, "container_stopped");
+  assert.equal((await rt.inspect("sbx-verify-stop-01")).state, "stopped");
+
+  // 5.4 On Linux, execute the real IN_CONTAINER_REAPER_SCRIPT in /bin/sh against simulated /proc trees
+  //     to prove Tini PID 1 (`/usr/bin/tini -- /usr/local/bin/stardust-sandbox-hold`), PID-1-adopted setsid orphans,
+  //     rogue hold_pid children, PID-reuse starttime mismatches, and spoofed hold processes are all handled accurately.
+  if (process.platform === "linux") {
+    const fakeProc = join(baseDir, "fake-proc");
+    const fakeShm = join(baseDir, "fake-shm");
+    const testableReaperScript = IN_CONTAINER_REAPER_SCRIPT
+      .replaceAll("/proc/", `${fakeProc}/`)
+      .replaceAll("/dev/shm/", `${fakeShm}/`);
+
+    /**
+     * @param {string} pidStr
+     * @param {{ comm: string; state?: string; ppid: number; pgrp: number; sess: number; starttime: number; argv: string[]; env?: string[] }} spec
+     */
+    const writeFakeProc = (pidStr, spec) => {
+      const pDir = join(fakeProc, pidStr);
+      mkdirSync(join(pDir, "fd"), { recursive: true, mode: 0o700 });
+      const zeros = Array.from({ length: 15 }, () => "0").join(" ");
+      // Fields after `)`: 1=state, 2=ppid, 3=pgrp, 4=session, 5..19=zeros(15), 20=starttime
+      const statLine = `${pidStr} (${spec.comm}) ${spec.state ?? "S"} ${spec.ppid} ${spec.pgrp} ${spec.sess} ${zeros} ${spec.starttime} 0 0\n`;
+      writeFileSync(join(pDir, "stat"), statLine, "utf8");
+      writeFileSync(join(pDir, "cmdline"), `${spec.argv.join("\x00")}\x00`, "utf8");
+      writeFileSync(join(pDir, "environ"), spec.env && spec.env.length > 0 ? `${spec.env.join("\x00")}\x00` : "", "utf8");
+    };
+
+    const resetBaselineFixture = () => {
+      safeRm(fakeProc);
+      safeRm(fakeShm);
+      mkdirSync(fakeProc, { recursive: true, mode: 0o700 });
+      mkdirSync(fakeShm, { recursive: true, mode: 0o700 });
+      // PID 1: Tini whose cmdline ALSO contains `/usr/local/bin/stardust-sandbox-hold`!
+      writeFakeProc("1", {
+        comm: "tini",
+        ppid: 0,
+        pgrp: 1,
+        sess: 1,
+        starttime: 100,
+        argv: ["/usr/bin/tini", "--", "/usr/local/bin/stardust-sandbox-hold"],
+      });
+      // PID 2: Genuine stardust-sandbox-hold keepalive shell
+      writeFakeProc("2", {
+        comm: "stardust-sandbo",
+        ppid: 1,
+        pgrp: 2,
+        sess: 1,
+        starttime: 102,
+        argv: ["/bin/sh", "/usr/local/bin/stardust-sandbox-hold"],
+      });
+      // PID 3: Genuine sleep 86400 child of PID 2
+      writeFakeProc("3", {
+        comm: "sleep",
+        ppid: 2,
+        pgrp: 2,
+        sess: 1,
+        starttime: 103,
+        argv: ["sleep", "86400"],
+      });
+      writeFileSync(join(fakeShm, ".stardust-base-execA"), "1:100\n2:102\n3:103\n", "utf8");
+      writeFileSync(join(fakeShm, ".stardust-leader-execA"), "999999 500\n", "utf8");
+    };
+
+    const runReaper = (/** @type {string} */ otherCsv = "") =>
+      spawnSync("/bin/sh", ["-c", testableReaperScript, "reap", "execA", otherCsv], {
+        encoding: "utf8",
+        timeout: 5_000,
+      });
+
+    // Case A: Clean baseline + rolled-over sleep 86400 child of genuine hold_pid -> exit 0
+    resetBaselineFixture();
+    writeFakeProc("4", {
+      comm: "sleep",
+      ppid: 2,
+      pgrp: 2,
+      sess: 1,
+      starttime: 550,
+      argv: ["sleep", "86400"],
+    });
+    assert.equal(runReaper().status, 0, "Baseline + genuine hold sleep 86400 rollover must exit 0");
+
+    // Case B: Exact Scenario F regression — setsid + env={} + close_fds=True orphan adopted by PID 1 (`ppid: 1`) -> MUST exit 42!
+    resetBaselineFixture();
+    writeFakeProc("45", {
+      comm: "sleep",
+      ppid: 1,
+      pgrp: 45,
+      sess: 45,
+      starttime: 600,
+      argv: ["sleep", "120"],
+      env: [],
+    });
+    assert.equal(
+      runReaper().status,
+      42,
+      "PID-1-adopted setsid orphan MUST NOT be excused via Tini PID 1 cmdline substring match",
+    );
+
+    // Case C: Non-sleep rogue child under hold_pid (`ppid: 2`) -> MUST exit 42!
+    resetBaselineFixture();
+    writeFakeProc("46", {
+      comm: "python3",
+      ppid: 2,
+      pgrp: 2,
+      sess: 1,
+      starttime: 610,
+      argv: ["python3", "rogue.py"],
+      env: [],
+    });
+    assert.equal(runReaper().status, 42, "Arbitrary child of hold_pid must NOT be unconditionally excluded");
+
+    // Case D: PID reuse with different starttime (`3:999` vs baseline `3:103` and non-sleep argv) -> MUST exit 42!
+    resetBaselineFixture();
+    writeFakeProc("3", {
+      comm: "python3",
+      ppid: 1,
+      pgrp: 3,
+      sess: 3,
+      starttime: 999,
+      argv: ["python3", "-c", "sleep"],
+      env: [],
+    });
+    assert.equal(runReaper().status, 42, "Recycled PID with changed starttime must be caught");
+
+    // Case E: Spoofed stardust-sandbox-hold spawned during exec (not in baseline) -> MUST exit 42!
+    resetBaselineFixture();
+    writeFakeProc("60", {
+      comm: "sh",
+      ppid: 1,
+      pgrp: 60,
+      sess: 60,
+      starttime: 800,
+      argv: ["/bin/sh", "/usr/local/bin/stardust-sandbox-hold"],
+      env: [],
+    });
+    assert.equal(runReaper().status, 42, "Spoofed stardust-sandbox-hold not in baseline must be caught");
+  }
+});

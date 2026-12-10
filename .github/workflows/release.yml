@@ -65,6 +65,13 @@ jobs:
           XDG_RUNTIME_DIR="/run/user/$(id -u)" \
           DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u)/bus" \
           node --experimental-sqlite scripts/verify-base-image-oci.mjs
+      - name: Archive structured Sandbox A-H self-check report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sandbox-selfcheck-report
+          path: ${{ runner.temp }}/stardust-s1-selfcheck-report.json
+          if-no-files-found: ignore
       - name: Package production files
         run: |
           stage="$RUNNER_TEMP/stardust-package"

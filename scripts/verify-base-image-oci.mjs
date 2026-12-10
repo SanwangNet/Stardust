@@ -21,6 +21,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
   appendFileSync,
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -454,30 +455,34 @@ try {
   );
   if (selfCheckRes.stdout) process.stdout.write(selfCheckRes.stdout);
   if (selfCheckRes.stderr) process.stderr.write(selfCheckRes.stderr);
-  assert.equal(
-    selfCheckRes.status,
-    0,
-    `verify-linux-runtime.mjs A–H live self-check failed (exit=${selfCheckRes.status}):\n${selfCheckRes.stderr || selfCheckRes.stdout}`,
-  );
   const selfCheckDurationSec = ((Date.now() - selfCheckStart) / 1000).toFixed(1);
 
-  // 6a. Validate structured verification report contains exact A–H scenarios, all passed, overallPassed === true
-  assert.equal(existsSync(reportPath), true, "verify-linux-runtime.mjs must write --report-out JSON file");
+  // Preserve structured report to $RUNNER_TEMP (outside simCoreRoot) EVEN WHEN self-check fails!
+  const preservedReportPath = join(
+    process.env.RUNNER_TEMP?.trim() || baseTmp,
+    "stardust-s1-selfcheck-report.json",
+  );
+  assert.equal(existsSync(reportPath), true, "verify-linux-runtime.mjs must always write --report-out JSON file");
+  copyFileSync(reportPath, preservedReportPath);
+  console.log(`[Stardust OCI Verify] 已归档结构化 A–H 自检报告：${preservedReportPath}`);
+
   const reportJson = /** @type {SandboxVerificationReport} */ (JSON.parse(readFileSync(reportPath, "utf8")));
   assert.equal(reportJson.format, 1);
   assert.equal(reportJson.baseImage, imageTag);
-  assert.equal(reportJson.overallPassed, true, "Report overallPassed must be true");
   assert.ok(Array.isArray(reportJson.scenarios), "Report scenarios must be an array");
-  assert.deepEqual(
-    reportJson.scenarios.map((s) => s.id),
-    ["A", "B", "C", "D", "E", "F", "G", "H"],
-    "Report scenarios must contain exact complete A–H list",
-  );
-  for (const sc of reportJson.scenarios) {
-    assert.equal(sc.passed, true, `Scenario ${sc.id} (${sc.name}) did not pass: ${sc.error ?? sc.summary}`);
+
+  const failedScenarios = reportJson.scenarios.filter((s) => !s.passed);
+  if (failedScenarios.length > 0) {
+    console.error("[Stardust OCI Verify] 检测到未通过的 A–H 自检场景诊断详情：");
+    for (const fs of failedScenarios) {
+      console.error(
+        `  - Scenario ${fs.id} (${fs.name}): error=${fs.error ?? "unknown"} | details=${JSON.stringify(fs.details ?? {})}`,
+      );
+    }
   }
 
-  // 6b. Confirm zero leftover test containers, volumes, snapshot images, or self-check temp directories
+  // 6a. Verify test resource cleanup, production container non-interference, and Core data integrity
+  //     BEFORE asserting selfCheckRes.status === 0 so cleanup correctness is verified even on failure!
   const postPs = runPodman(["container", "ls", "--all", "--format", "{{.Names}}"]);
   const remainingContainers = postPs.stdout
     .split(/\r?\n/)
@@ -525,7 +530,7 @@ try {
     assert.deepEqual(leaked, [], `Self-check leaked temporary workdir in ${dirLabel}: ${JSON.stringify(leaked)}`);
   }
 
-  // 6c. Confirm pre-existing external, running production, and frozen production containers kept their exact states!
+  // 6b. Confirm pre-existing external, running production, and frozen production containers kept their exact states!
   for (const [cName, expectedRunning, expectedPaused] of /** @type {const} */ ([
     [preExternalContainer, true, false],
     [preProdRunningContainer, true, false],
@@ -547,7 +552,7 @@ try {
     );
   }
 
-  // 6d. Confirm simulated Core data, Storage, and production Worker state were not modified
+  // 6c. Confirm simulated Core data, Storage, and production Worker state were not modified
   assert.equal(readFileSync(coreSentinelPath, "utf8"), coreSentinelContent);
   assert.deepEqual(readdirSync(simCoreDataDir), ["core-sentinel.json"]);
   assert.equal(readFileSync(storageSentinelPath, "utf8"), storageSentinelContent);
@@ -555,23 +560,42 @@ try {
   assert.equal(readFileSync(workerSentinelPath, "utf8"), workerSentinelContent);
   assert.deepEqual(readdirSync(prodWorkerStateDir), ["prod-worker-sentinel.json"]);
 
+  const passedCount = reportJson.scenarios.filter((s) => s.passed).length;
   if (process.env.GITHUB_STEP_SUMMARY) {
-    appendFileSync(
-      process.env.GITHUB_STEP_SUMMARY,
-      [
-        "### Stardust Sandbox S1 Official OCI Base Image & Live A–H Self-Check Verification",
-        `- **Podman Version**: \`${infoJson.version?.Version ?? "unknown"}\` (Rootless, UID \`${process.getuid?.()}\`)`,
-        `- **ImageDigest**: \`${img.Id}\``,
-        `- **Actual Image Size**: \`${sizeBytes.toLocaleString("en-US")} bytes\` (**${sizeMiB} MiB**)`,
-        "- **Default User / Workdir**: `1000:1000` (`agent:agent`) / `/home/agent`",
-        "- **Verified Toolchains**: Bash, Python 3, pip, venv, Node.js, npm, Git, Tini + `stardust-sandbox-hold`",
-        "- **Network Isolation**: `--network=none` verified (`echo hello` passed, external egress blocked)",
-        `- **Live A–H Self-Check (\`TMPDIR=$runtime_root/tmp\`)**: **8/8 scenarios passed** (\`${selfCheckDurationSec}s\`), zero leaked containers/volumes/tempdirs, running & frozen production containers untouched`,
-        "",
-      ].join("\n"),
-      "utf8",
-    );
+    const summaryLines = [
+      "### Stardust Sandbox S1 Official OCI Base Image & Live A–H Self-Check Verification",
+      `- **Podman Version**: \`${infoJson.version?.Version ?? "unknown"}\` (Rootless, UID \`${process.getuid?.()}\`)`,
+      `- **ImageDigest**: \`${img.Id}\``,
+      `- **Actual Image Size**: \`${sizeBytes.toLocaleString("en-US")} bytes\` (**${sizeMiB} MiB**)`,
+      "- **Default User / Workdir**: `1000:1000` (`agent:agent`) / `/home/agent`",
+      "- **Verified Toolchains**: Bash, Python 3, pip, venv, Node.js, npm, Git, Tini + `stardust-sandbox-hold`",
+      "- **Network Isolation**: `--network=none` verified (`echo hello` passed, external egress blocked)",
+      `- **Live A–H Self-Check (\`TMPDIR=$runtime_root/tmp\`)**: **${passedCount}/${reportJson.scenarios.length} scenarios passed** (\`${selfCheckDurationSec}s\`), zero leaked containers/volumes/tempdirs, running & frozen production containers untouched`,
+    ];
+    for (const fs of failedScenarios) {
+      summaryLines.push(
+        `  - **FAIL Scenario ${fs.id} (${fs.name})**: \`${fs.error ?? fs.summary}\` — \`${JSON.stringify(fs.details ?? {})}\``,
+      );
+    }
+    summaryLines.push("");
+    appendFileSync(process.env.GITHUB_STEP_SUMMARY, summaryLines.join("\n"), "utf8");
   }
+
+  // 6d. Strictly enforce exit code 0 and complete A–H pass
+  assert.equal(
+    selfCheckRes.status,
+    0,
+    `verify-linux-runtime.mjs A–H live self-check failed (exit=${selfCheckRes.status}); preserved report at ${preservedReportPath}`,
+  );
+  assert.deepEqual(
+    reportJson.scenarios.map((s) => s.id),
+    ["A", "B", "C", "D", "E", "F", "G", "H"],
+    "Report scenarios must contain exact complete A–H list",
+  );
+  for (const sc of reportJson.scenarios) {
+    assert.equal(sc.passed, true, `Scenario ${sc.id} (${sc.name}) did not pass: ${sc.error ?? sc.summary}`);
+  }
+  assert.equal(reportJson.overallPassed, true, "Report overallPassed must be true");
 
   console.log(
     `[Stardust OCI Verify] 全部真实 Rootless Podman OCI 基础镜像与 A–H 实机自检验收通过（镜像大小：${sizeBytes} bytes / ${sizeMiB} MiB，A–H 耗时：${selfCheckDurationSec}s）。`,
