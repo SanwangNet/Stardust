@@ -811,10 +811,49 @@ text = re.sub(
 )
 text = re.sub(r"(?<!sha256:)(?<!releases/)\b[a-fA-F0-9]{64}\b", "[REDACTED_IPC_TOKEN]", text)
 
+def unwrap_build_wrapper(raw_line: str) -> str:
+    line = raw_line.strip()
+    line = re.sub(
+        r"^error running container:\s*(?:from\s+\S+\s+)?creating container for\s+\[.*\]\s*:\s*",
+        "",
+        line,
+        flags=re.I,
+    )
+    if re.match(r'^Error:\s*building at STEP\s+"', line, re.I):
+        m_tail = re.search(
+            r'\s*":\s*((?:while running runtime|error running container|creating container|pasta failed|netavark|slirp4netns|setup network|exec:\s*"|open\s+/|stat\s+|lstat\s+|fstat\s+|evaluating symlinks|copying\s+|configuring\s+|mounting\s+|unmounting\s+|chown\s+|chmod\s+|exit status\s+\d+|oci runtime|subprocess exited)[\s\S]*)$',
+            line,
+            re.I,
+        )
+        if m_tail:
+            line = m_tail.group(1).strip()
+        else:
+            m_pref = re.match(r'^Error:\s*building at STEP\s+"', line, re.I)
+            min_idx = m_pref.end() if m_pref else 24
+            last_delim = line.rfind('": ')
+            if last_delim >= min_idx:
+                line = line[last_delim + 3 :].strip()
+        line = re.sub(
+            r"^error running container:\s*(?:from\s+\S+\s+)?creating container for\s+\[.*\]\s*:\s*",
+            "",
+            line,
+            flags=re.I,
+        )
+    return re.sub(r"\s+", " ", line).strip()
+
 last_step = ""
 cleaned = []
+saw_parent_eof = False
 noise_re = re.compile(
-    r"^(?:Trying to pull|Getting image source|Copying blob|Copying config|Writing manifest|Storing signatures|-->\s*[0-9a-f]{6,}|\[Stardust Sandbox(?:\s+Runtime)?\]\s*正在)",
+    r"^(?:Trying to pull|Getting image source|Copying blob|Copying config|Writing manifest|Storing signatures|-->\s*[0-9a-f]{6,}|COMMIT\s+\S+|\[Stardust Sandbox(?:\s+Runtime)?\]\s*正在)",
+    re.I,
+)
+generic_exit_re = re.compile(
+    r"^(?::?\s*)?(?:while running runtime:\s*)?(?:error running container:\s*)?(?:subprocess exited with status \d+|exit status\s+\d+)\s*$",
+    re.I,
+)
+parent_eof_re = re.compile(
+    r"^(?:error running container:\s*)?did not get container start message from parent:\s*EOF\s*$",
     re.I,
 )
 for raw in text.split("\n"):
@@ -825,42 +864,45 @@ for raw in text.split("\n"):
     if m_step:
         last_step = m_step.group(1).upper()
         continue
-    if noise_re.match(line) or re.match(r"^:?\s*exit status\s+\d+\s*$", line, re.I):
+    if noise_re.match(line):
         continue
-    line = re.sub(
-        r"^error running container:\s*(?:from\s+\S+\s+)?creating container for\s+\[[^\]]*\]\s*:\s*",
-        "",
-        line,
-        flags=re.I,
-    )
-    line = re.sub(r"\s+", " ", line).strip()
-    if line:
-        cleaned.append(line)
+    line = unwrap_build_wrapper(line)
+    if not line or generic_exit_re.match(line):
+        continue
+    if parent_eof_re.match(line):
+        saw_parent_eof = True
+        continue
+    cleaned.append(line)
 
-generic_re = re.compile(r"^Error:\s*building at STEP\b.*:\s*while running runtime:\s*exit status\s+\d+\s*$", re.I)
+if not cleaned and saw_parent_eof:
+    cleaned.append("error running container: did not get container start message from parent: EOF")
+
 high_re = re.compile(
-    r"(?:setup network:|network namespace can't be configured|exec:\s*\"|executable file not found|not found in \$PATH|no space left on device|disk quota exceeded|permission denied|operation not permitted|read-only file system|subuid|subgid|newuidmap|newgidmap|fuse-overlayfs|^E:\s|^Err:\d+\s|Temporary failure|Failed to fetch|dial tcp|i/o timeout|TLS handshake timeout|connection refused|connection reset|unauthorized|authentication required|manifest unknown|too many requests|^错误[:：]|^Error:\s)",
+    r"(?:setup network:|network namespace can't be configured|pasta failed|netavark|slirp4netns|/dev/net/tun|/dev/fuse|tun device|TUNSETIFF|Failed to open|Couldn't open|exec:\s*\"|executable file not found|not found in \$PATH|command not found|(?::\s*(?:\d+:\s*)?[^:\s]+:\s*not found\b)|No such file or directory|Forbidden binary present|no space left on device|disk quota exceeded|cannot allocate memory|permission denied|operation not permitted|read-only file system|subuid|subgid|newuidmap|newgidmap|fuse-overlayfs|^E:\s|^Err:\d+\s|^dpkg:|Unable to locate package|unmet dependencies|Temporary failure|Failed to fetch|dial tcp|i/o timeout|TLS handshake timeout|connection refused|connection reset|unauthorized|authentication required|manifest unknown|too many requests|^错误[:：]|^Error:\s(?!building at STEP\b))",
     re.I,
 )
+shell_trace_re = re.compile(r"^\++\s+\S+")
 
 specific = []
 idx = 0
 while idx < len(cleaned):
     ln = cleaned[idx]
-    if not generic_re.match(ln) and high_re.search(ln):
+    if not generic_exit_re.match(ln) and high_re.search(ln):
+        if idx > 0 and shell_trace_re.match(cleaned[idx - 1]) and len(cleaned[idx - 1]) <= 96 and cleaned[idx - 1] not in specific:
+            specific.append(cleaned[idx - 1])
         specific.append(ln)
         cur = ln
         nxt = idx + 1
-        while nxt < len(cleaned) and len(specific) < 6 and cur.endswith((",", ":", "：")) and not generic_re.match(cleaned[nxt]):
+        while nxt < len(cleaned) and len(specific) < 6 and cur.endswith((",", ":", "：")) and not generic_exit_re.match(cleaned[nxt]) and not shell_trace_re.match(cleaned[nxt]):
             specific.append(cleaned[nxt])
             cur = cleaned[nxt]
             idx = nxt
             nxt += 1
     idx += 1
 
-pool = specific[-4:] if specific else [x for x in cleaned if not generic_re.match(x)][-2:]
+pool = specific[-4:] if specific else [x for x in cleaned if not generic_exit_re.match(x)][-2:]
 if not pool and cleaned:
-    pool = [re.sub(r'^Error:\s*building at STEP\s+"[^"]{48,}"', "Error: building image step", cleaned[-1], flags=re.I)]
+    pool = [re.sub(r'^Error:\s*building at STEP\s+"[\s\S]*"', "Error: building image step", cleaned[-1], flags=re.I)]
 
 chosen = []
 for item in pool:

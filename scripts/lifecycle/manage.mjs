@@ -12,11 +12,36 @@ import { runningEndpoints } from './running-port.mjs';
 export const SANDBOX_MANAGEMENT_PROTOCOL=1;
 export const MAX_SANDBOX_ERROR_DETAIL_CHARS=240;
 
+function unwrapContainerBuildWrapper(rawLine){
+  let line=rawLine.trim();
+  // Strip `error running container: [from /usr/bin/crun] creating container for [/bin/sh -c ...]: <actual cause>`
+  // Greedy `\[.*\]` handles nested `[ -e ... ]` tests inside Containerfile RUN scripts!
+  line=line.replace(/^error running container:\s*(?:from\s+\S+\s+)?creating container for\s+\[.*\]\s*:\s*/i,'');
+  if(/^Error:\s*building at STEP\s+"/i.test(line)){
+    const knownTailMatch=/\s*":\s*((?:while running runtime|error running container|creating container|pasta failed|netavark|slirp4netns|setup network|exec:\s*"|open\s+\/|stat\s+|lstat\s+|fstat\s+|evaluating symlinks|copying\s+|configuring\s+|mounting\s+|unmounting\s+|chown\s+|chmod\s+|exit status\s+\d+|oci runtime|subprocess exited)[\s\S]*)$/i.exec(line);
+    if(knownTailMatch){
+      line=knownTailMatch[1].trim();
+    }else{
+      const prefixMatch=/^Error:\s*building at STEP\s+"/i.exec(line);
+      const minIdx=prefixMatch?prefixMatch[0].length:24;
+      const lastDelim=line.lastIndexOf('": ');
+      if(lastDelim>=minIdx){
+        line=line.slice(lastDelim+3).trim();
+      }
+    }
+    line=line.replace(/^error running container:\s*(?:from\s+\S+\s+)?creating container for\s+\[.*\]\s*:\s*/i,'');
+  }
+  return line.replace(/\s+/g,' ').trim();
+}
+
 export function summarizeSandboxBuildFailure(rawLog,extraSecrets=[],maxChars=MAX_SANDBOX_ERROR_DETAIL_CHARS){
   const sanitized=sanitizeSandboxLogText(rawLog,extraSecrets);
   const lines=sanitized.split('\n').map(l=>l.trim()).filter(Boolean);
   let lastStep='';
+  const genericExitWrapperRe=/^(?::?\s*)?(?:while running runtime:\s*)?(?:error running container:\s*)?(?:subprocess exited with status \d+|exit status\s+\d+)\s*$/i;
+  const parentPipeEofRe=/^(?:error running container:\s*)?did not get container start message from parent:\s*EOF\s*$/i;
   const cleaned=[];
+  let sawParentPipeEof=false;
   for(const raw of lines){
     if(/^@@STARDUST_(?:STAGE|ERROR):/.test(raw)||/^\[错误\s+[A-Z0-9_]+\]/.test(raw))continue;
     const stepMatch=/^(STEP\s+\d+\/\d+)\s*:/i.exec(raw);
@@ -24,25 +49,32 @@ export function summarizeSandboxBuildFailure(rawLog,extraSecrets=[],maxChars=MAX
       lastStep=stepMatch[1].toUpperCase();
       continue;
     }
-    if(/^(?:Trying to pull|Getting image source|Copying blob|Copying config|Writing manifest|Storing signatures|-->\s*[0-9a-f]{6,}|\[Stardust Sandbox(?:\s+Runtime)?\]\s*正在)/i.test(raw))continue;
-    if(/^:?\s*exit status\s+\d+\s*$/i.test(raw))continue;
-    const stripped=raw
-      .replace(/^error running container:\s*(?:from\s+\S+\s+)?creating container for\s+\[[^\]]*\]\s*:\s*/i,'')
-      .replace(/\s+/g,' ')
-      .trim();
-    if(stripped)cleaned.push(stripped);
+    if(/^(?:Trying to pull|Getting image source|Copying blob|Copying config|Writing manifest|Storing signatures|-->\s*[0-9a-f]{6,}|COMMIT\s+\S+|\[Stardust Sandbox(?:\s+Runtime)?\]\s*正在)/i.test(raw))continue;
+    const stripped=unwrapContainerBuildWrapper(raw);
+    if(!stripped||genericExitWrapperRe.test(stripped))continue;
+    if(parentPipeEofRe.test(stripped)){
+      sawParentPipeEof=true;
+      continue;
+    }
+    cleaned.push(stripped);
   }
-  const genericStepWrapperRe=/^Error:\s*building at STEP\b.*:\s*while running runtime:\s*exit status\s+\d+\s*$/i;
-  const highSignalRe=/(?:setup network:|network namespace can't be configured|exec:\s*"|executable file not found|not found in \$PATH|no space left on device|disk quota exceeded|permission denied|operation not permitted|read-only file system|subuid|subgid|newuidmap|newgidmap|fuse-overlayfs|^E:\s|^Err:\d+\s|Temporary failure|Failed to fetch|dial tcp|i\/o timeout|TLS handshake timeout|connection refused|connection reset|unauthorized|authentication required|manifest unknown|too many requests|^错误[:：]|^Error:\s)/i;
+  if(cleaned.length===0&&sawParentPipeEof){
+    cleaned.push('error running container: did not get container start message from parent: EOF');
+  }
+  const highSignalRe=/(?:setup network:|network namespace can't be configured|pasta failed|netavark|slirp4netns|\/dev\/net\/tun|\/dev\/fuse|tun device|TUNSETIFF|Failed to open|Couldn't open|exec:\s*"|executable file not found|not found in \$PATH|command not found|(?::\s*(?:\d+:\s*)?[^:\s]+:\s*not found\b)|No such file or directory|Forbidden binary present|no space left on device|disk quota exceeded|cannot allocate memory|permission denied|operation not permitted|read-only file system|subuid|subgid|newuidmap|newgidmap|fuse-overlayfs|^E:\s|^Err:\d+\s|^dpkg:|Unable to locate package|unmet dependencies|Temporary failure|Failed to fetch|dial tcp|i\/o timeout|TLS handshake timeout|connection refused|connection reset|unauthorized|authentication required|manifest unknown|too many requests|^错误[:：]|^Error:\s(?!building at STEP\b))/i;
+  const shellTraceRe=/^\++\s+\S+/;
   const specific=[];
   for(let i=0;i<cleaned.length;i++){
     const line=cleaned[i];
-    if(genericStepWrapperRe.test(line))continue;
+    if(genericExitWrapperRe.test(line))continue;
     if(highSignalRe.test(line)){
+      if(i>0&&shellTraceRe.test(cleaned[i-1])&&cleaned[i-1].length<=96&&!specific.includes(cleaned[i-1])){
+        specific.push(cleaned[i-1]);
+      }
       specific.push(line);
       let cur=line;
       let j=i+1;
-      while(j<cleaned.length&&specific.length<6&&/[,:：]$/.test(cur)&&!genericStepWrapperRe.test(cleaned[j])){
+      while(j<cleaned.length&&specific.length<6&&/[,:：]$/.test(cur)&&!genericExitWrapperRe.test(cleaned[j])&&!shellTraceRe.test(cleaned[j])){
         specific.push(cleaned[j]);
         cur=cleaned[j];
         i=j;
@@ -51,8 +83,8 @@ export function summarizeSandboxBuildFailure(rawLog,extraSecrets=[],maxChars=MAX
     }
   }
   const chosen=[];
-  const pool=specific.length>0?specific.slice(-4):cleaned.filter(l=>!genericStepWrapperRe.test(l)).slice(-2);
-  const fallbackPool=pool.length>0?pool:cleaned.slice(-1).map(l=>l.replace(/^Error:\s*building at STEP\s+"[^"]{48,}"/i,'Error: building image step'));
+  const pool=specific.length>0?specific.slice(-4):cleaned.filter(l=>!genericExitWrapperRe.test(l)).slice(-2);
+  const fallbackPool=pool.length>0?pool:cleaned.slice(-1).map(l=>l.replace(/^Error:\s*building at STEP\s+"[\s\S]*"/i,'Error: building image step'));
   for(const item of fallbackPool){
     if(!chosen.includes(item))chosen.push(item);
   }

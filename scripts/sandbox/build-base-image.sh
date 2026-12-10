@@ -59,6 +59,32 @@ if [[ -z "$PASTA_BIN" ]]; then
   exit 1
 fi
 
+if [[ ! -c /dev/net/tun ]]; then
+  echo "错误：未检测到 /dev/net/tun 字符设备，pasta 无法配置镜像构建容器网络命名空间。若运行在 PVE 非特权 LXC 中，请在外层宿主机为该容器直通 /dev/net/tun（如 dev0: /dev/net/tun 或 lxc.cgroup2.devices.allow: c 10:200 rwm + lxc.mount.entry），严禁共享宿主机网络命名空间绕过隔离。" >&2
+  exit 1
+fi
+if command -v python3 >/dev/null 2>&1; then
+  if ! tun_open_err="$(python3 -c '
+import os, stat, sys
+try:
+    fd = os.open("/dev/net/tun", os.O_RDWR | getattr(os, "O_NONBLOCK", 0))
+    st = os.fstat(fd)
+    os.close(fd)
+    if not stat.S_ISCHR(st.st_mode):
+        print("NOT_CHAR_DEVICE", end="")
+        sys.exit(1)
+except OSError as exc:
+    print(f"{exc.strerror or exc} (errno={exc.errno})", end="")
+    sys.exit(1)
+' 2>&1)"; then
+    echo "错误：无法读写打开 /dev/net/tun（${tun_open_err}），pasta 无法创建构建期网络接口。若运行在 PVE 非特权 LXC 中，请在外层宿主机确认已放行 c 10:200 rwm 且 /dev/net/tun 权限为 0666，严禁共享宿主机网络命名空间绕过隔离。" >&2
+    exit 1
+  fi
+elif [[ ! -r /dev/net/tun || ! -w /dev/net/tun ]]; then
+  echo "错误：当前非特权账户对 /dev/net/tun 缺少读写权限（需 0666），pasta 无法创建构建期网络接口。" >&2
+  exit 1
+fi
+
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 if [[ -d "${SCRIPT_DIR}/../containers/sandbox-base" ]]; then
   CONTEXT_DIR="$(cd -- "${SCRIPT_DIR}/../containers/sandbox-base" && pwd -P)"

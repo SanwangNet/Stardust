@@ -48,6 +48,7 @@ import { SetupService } from "../apps/server/dist/setup.js";
 import { initManagement } from "../apps/web/dist/management-ui.js";
 import {
   computeStageChecklist,
+  evaluateInstalledRuntimeStatusBadge,
   initializeSandboxUI,
   mapSandboxReasonText,
   SANDBOX_INSTALL_STAGES,
@@ -139,10 +140,19 @@ function createMockPreflightHost(overrides = {}) {
     ["/", { exists: true, isDirectory: true, dev: 28 }],
     ["/opt/stardust/shared", { exists: true, isDirectory: true, dev: 28 }],
     ["/run/systemd/system", { exists: true, isDirectory: true, dev: 20 }],
-    ["/dev/fuse", { exists: overrides.fuseExists ?? true, isCharacterDevice: overrides.fuseExists ?? true, dev: 5 }],
+    ["/dev/fuse", { exists: overrides.fuseExists ?? true, isCharacterDevice: overrides.fuseExists ?? true, mode: 0o666, dev: 5 }],
+    [
+      "/dev/net/tun",
+      {
+        exists: overrides.tunExists ?? true,
+        isCharacterDevice: overrides.tunIsCharDevice ?? (overrides.tunExists ?? true),
+        mode: overrides.tunMode ?? 0o666,
+        dev: 5,
+      },
+    ],
     [
       "/dev/loop-control",
-      { exists: overrides.loopControlExists ?? false, isCharacterDevice: overrides.loopControlExists ?? false, dev: 5 },
+      { exists: overrides.loopControlExists ?? false, isCharacterDevice: overrides.loopControlExists ?? false, mode: 0o600, dev: 5 },
     ],
     ...(overrides.extraStats ?? []),
   ]);
@@ -191,6 +201,19 @@ function createMockPreflightHost(overrides = {}) {
         if (defaultBins.has(c)) return c;
       }
       return null;
+    },
+    probeDeviceRw: async (p) => {
+      const s = stats.get(p);
+      if (!s?.exists) return { ok: false, errorCode: "ENOENT" };
+      if (!s.isCharacterDevice) return { ok: false, errorCode: "NOT_CHAR_DEVICE" };
+      if (overrides.tunAccessError && p === "/dev/net/tun") {
+        return { ok: false, errorCode: overrides.tunAccessError };
+      }
+      const mode = s.mode ?? 0o666;
+      if ((mode & 0o006) !== 0o006) {
+        return { ok: false, errorCode: "MODE_NOT_WORLD_RW" };
+      }
+      return { ok: true, errorCode: null };
     },
   };
 }
@@ -1915,6 +1938,7 @@ test("11. Refactored Sandbox S1.2 UI: compact layout, expandable details, pendin
       availableBytes: Math.round(7.4 * 1024 ** 3),
     }),
     resolveExecutable: (cands) => buildHostForScenario().resolveExecutable(cands),
+    probeDeviceRw: (p) => buildHostForScenario().probeDeviceRw(p),
   };
 
   const server = createStardustServer({
@@ -2340,6 +2364,232 @@ test("11. Refactored Sandbox S1.2 UI: compact layout, expandable details, pendin
   assert.equal(confirmDialog.open, true);
   assert.ok(confirmDialog.querySelector("[data-sandbox-confirm-uninstall]"));
   closeBtn.click();
+});
+
+test("14. Containerfile root PATH/passwd/sbin contract, /dev/net/tun PVE LXC preflight & access diagnostics, WebUI 待构建镜像 status, and real build-error extraction", async (t) => {
+  const workDir = makeTempDir("stardust-s12-img-tun-");
+  t.after(() => safeRm(workDir));
+
+  // 14.1 Containerfile security & build-stage PATH contract
+  const containerfile = readFileSync(join(process.cwd(), "containers", "sandbox-base", "Containerfile"), "utf8");
+  const userSwitchIdx = containerfile.indexOf("\nUSER 1000:1000");
+  assert.notEqual(userSwitchIdx, -1, "Containerfile must explicitly switch to USER 1000:1000");
+
+  const rootBuildSection = containerfile.slice(0, userSwitchIdx);
+  const postRootSection = containerfile.slice(userSwitchIdx);
+
+  // Root build stage uses trusted system PATH including /usr/local/sbin, /usr/sbin, /sbin, and excludes /home/agent/.local/bin
+  assert.match(
+    rootBuildSection,
+    /PATH=\/usr\/local\/sbin:\/usr\/local\/bin:\/usr\/sbin:\/usr\/bin:\/sbin:\/bin/,
+    "Root build stage must use complete trusted system PATH including sbin directories",
+  );
+  assert.doesNotMatch(
+    rootBuildSection,
+    /PATH=[^\n]*\/home\/agent/,
+    "Root build stage must NOT put writable /home/agent directories into root's PATH",
+  );
+  assert.doesNotMatch(
+    rootBuildSection,
+    /\bHOME=\/home\/agent\b|\bUSER=agent\b/,
+    "HOME=/home/agent and USER=agent must NOT be set during root build stages",
+  );
+  assert.match(rootBuildSection, /\bpasswd\b/, "Containerfile must explicitly declare `passwd` package for groupadd/useradd");
+  assert.match(rootBuildSection, /groupadd --gid 1000 agent/);
+  assert.match(rootBuildSection, /useradd --uid 1000 --gid 1000 --create-home --home-dir \/home\/agent --shell \/bin\/bash agent/);
+  assert.match(
+    rootBuildSection,
+    /for sysdir in \/usr\/local\/sbin \/usr\/local\/bin \/usr\/sbin \/usr\/bin \/sbin \/bin/,
+    "Forbidden binary check must explicitly cover sbin and bin directories",
+  );
+
+  // Agent HOME, USER, and user-level PATH are set ONLY after root build actions finish
+  assert.match(postRootSection, /\bHOME=\/home\/agent\b/);
+  assert.match(postRootSection, /\bUSER=agent\b/);
+  assert.match(postRootSection, /PATH=\/home\/agent\/\.local\/bin:\/usr\/local\/bin:\/usr\/bin:\/bin/);
+  assert.match(postRootSection, /WORKDIR \/home\/agent/);
+  assert.match(postRootSection, /ENTRYPOINT \["\/usr\/bin\/tini", "--", "\/usr\/local\/bin\/stardust-sandbox-hold"\]/);
+
+  // 14.2 `/dev/net/tun` preflight detection & actual R/W access diagnostics (PVE LXC passthrough guidance)
+  const tunReadyReport = await runSandboxDeploymentPreflight({
+    host: createMockPreflightHost({ tunExists: true, tunMode: 0o666 }),
+    stardustSharedRoot: "/opt/stardust/shared",
+    verificationReportPath: "/opt/stardust/shared/data/sandbox-verification-report.json",
+    managementSupport: { enabled: true, sandboxProtocolSupported: true, protocolVersion: 1, reason: null },
+  });
+  assert.equal(tunReadyReport.hostSummary.tunDeviceAvailable, true);
+  assert.equal(tunReadyReport.hostSummary.tunDeviceError, null);
+  const tunOkItem = tunReadyReport.checks.find((c) => c.id === "tun_device");
+  assert.ok(tunOkItem);
+  assert.equal(tunOkItem.status, "satisfied");
+  assert.equal(tunOkItem.blockingForInstall, false);
+
+  // Missing `/dev/net/tun` inside PVE unprivileged LXC -> blocks install with actionable PVE passthrough guidance
+  const lxcMissingTunReport = await runSandboxDeploymentPreflight({
+    host: createMockPreflightHost({ tunExists: false }),
+    stardustSharedRoot: "/opt/stardust/shared",
+    verificationReportPath: "/opt/stardust/shared/data/sandbox-verification-report.json",
+    managementSupport: { enabled: true, sandboxProtocolSupported: true, protocolVersion: 1, reason: null },
+  });
+  assert.equal(lxcMissingTunReport.hostSummary.virtualization, "lxc");
+  assert.equal(lxcMissingTunReport.hostSummary.tunDeviceAvailable, false);
+  assert.equal(lxcMissingTunReport.hostSummary.tunDeviceError, "ENOENT");
+  assert.equal(lxcMissingTunReport.installAllowed, false);
+  const tunMissingItem = lxcMissingTunReport.checks.find((c) => c.id === "tun_device");
+  assert.ok(tunMissingItem);
+  assert.equal(tunMissingItem.status, "admin_required");
+  assert.equal(tunMissingItem.blockingForInstall, true);
+  assert.match(tunMissingItem.detail ?? "", /LXC[\s\S]*\/dev\/net\/tun/);
+  assert.match(tunMissingItem.remediation ?? "", /PVE[\s\S]*(?:dev0:\s*\/dev\/net\/tun|lxc\.cgroup2\.devices\.allow:\s*c 10:200 rwm)/);
+  assert.match(tunMissingItem.remediation ?? "", /--network=none/);
+  assert.doesNotMatch(tunMissingItem.remediation ?? "", /--network=host/);
+
+  // `/dev/net/tun` node exists in LXC, but opening fails with EPERM (outer cgroup2 device filter) or 0600 permissions
+  const lxcEpermTunReport = await runSandboxDeploymentPreflight({
+    host: createMockPreflightHost({ tunExists: true, tunMode: 0o666, tunAccessError: "EPERM" }),
+    stardustSharedRoot: "/opt/stardust/shared",
+    verificationReportPath: "/opt/stardust/shared/data/sandbox-verification-report.json",
+    managementSupport: { enabled: true, sandboxProtocolSupported: true, protocolVersion: 1, reason: null },
+  });
+  assert.equal(lxcEpermTunReport.hostSummary.tunDeviceAvailable, false);
+  assert.equal(lxcEpermTunReport.hostSummary.tunDeviceError, "EPERM");
+  assert.equal(lxcEpermTunReport.installAllowed, false);
+  const tunEpermItem = lxcEpermTunReport.checks.find((c) => c.id === "tun_device");
+  assert.equal(tunEpermItem?.status, "admin_required");
+  assert.match(tunEpermItem?.value ?? "", /EPERM/);
+  assert.match(tunEpermItem?.detail ?? "", /cgroup2/);
+
+  const badModeTunReport = await runSandboxDeploymentPreflight({
+    host: createMockPreflightHost({ tunExists: true, tunMode: 0o600 }),
+    stardustSharedRoot: "/opt/stardust/shared",
+    verificationReportPath: "/opt/stardust/shared/data/sandbox-verification-report.json",
+    managementSupport: { enabled: true, sandboxProtocolSupported: true, protocolVersion: 1, reason: null },
+  });
+  assert.equal(badModeTunReport.hostSummary.tunDeviceAvailable, false);
+  assert.equal(badModeTunReport.hostSummary.tunDeviceError, "MODE_NOT_WORLD_RW");
+  assert.match(badModeTunReport.checks.find((c) => c.id === "tun_device")?.detail ?? "", /0666/);
+
+  // 14.3 WebUI status badge: Worker connected + missing base image MUST show「待构建镜像」, NEVER「连接异常」
+  const missingImgBadge = evaluateInstalledRuntimeStatusBadge({
+    taskActive: false,
+    status: "unavailable",
+    verificationStatus: "unexecuted",
+    workerConnected: true,
+    baseImagePresent: false,
+    failureReasons: [{ code: "BASE_IMAGE_MISSING", message: "缺少沙盒基础镜像" }],
+  });
+  assert.equal(missingImgBadge.stripText, "待构建镜像");
+  assert.equal(missingImgBadge.cardText, "待构建镜像");
+  assert.equal(missingImgBadge.tone, "warn");
+  assert.equal(missingImgBadge.missingBaseImageOnly, true);
+
+  const disconnectedBadge = evaluateInstalledRuntimeStatusBadge({
+    taskActive: false,
+    status: "unavailable",
+    verificationStatus: "unexecuted",
+    workerConnected: false,
+    baseImagePresent: null,
+    failureReasons: [{ code: "WORKER_BRIDGE_UNAVAILABLE", message: "无法连接 Worker" }],
+  });
+  assert.equal(disconnectedBadge.stripText, "连接异常");
+  assert.equal(disconnectedBadge.cardText, "不可用");
+  assert.equal(disconnectedBadge.tone, "err");
+
+  const otherFatalConnectedBadge = evaluateInstalledRuntimeStatusBadge({
+    taskActive: false,
+    status: "unavailable",
+    verificationStatus: "unexecuted",
+    workerConnected: true,
+    baseImagePresent: true,
+    failureReasons: [{ code: "SUBUID_SUBGID_MISSING", message: "缺少 subuid" }],
+  });
+  assert.equal(otherFatalConnectedBadge.stripText, "运行环境受阻");
+  assert.equal(otherFatalConnectedBadge.tone, "err");
+
+  // 14.4 Build error summary extraction on real log samples (no giant Containerfile RUN truncation!)
+  const longAptRunCmd =
+    'RUN set -eux; apt-get update; apt-get install -y --no-install-recommends bash ca-certificates coreutils curl findutils gawk git grep gzip nodejs npm openssh-client passwd procps psmisc python3 python3-pip python3-venv sed tar tini unzip wget xz-utils zip; for forbidden in systemctl systemd sshd cron rsyslogd dbus-daemon gcc g++ clang rustc ffmpeg chromium podman docker; do if command -v "$forbidden" >/dev/null 2>&1; then echo "Forbidden binary present in minimal sandbox base image: $forbidden" >&2; exit 1; fi; for sysdir in /usr/local/sbin /usr/local/bin /usr/sbin /usr/bin /sbin /bin; do if [ -e "$sysdir/$forbidden" ]; then exit 1; fi; done; done';
+
+  // Sample 1: Real `/dev/net/tun` missing error wrapped after 650+ char `Error: building at STEP "RUN ...": pasta failed...`
+  const realTunMissingLog = [
+    "[Stardust Sandbox] 正在使用 Rootless Podman 构建基础镜像：localhost/stardust-sandbox-base:debian13-s1",
+    "STEP 1/9: FROM docker.io/library/debian:trixie-slim",
+    `STEP 4/9: ${longAptRunCmd}`,
+    "error running container: did not get container start message from parent: EOF",
+    `Error: building at STEP "${longAptRunCmd}": pasta failed with exit code 1:`,
+    "Failed to open /dev/net/tun: No such file or directory",
+  ].join("\n");
+
+  const tunSummary = summarizeSandboxBuildFailure(realTunMissingLog);
+  assert.ok(tunSummary);
+  assert.match(tunSummary, /STEP 4\/9:/);
+  assert.match(tunSummary, /pasta failed with exit code 1:/);
+  assert.match(tunSummary, /Failed to open \/dev\/net\/tun: No such file or directory/);
+  assert.doesNotMatch(tunSummary, /apt-get install -y --no-install-recommends/, "Must NOT include giant Containerfile RUN body");
+  assert.ok(tunSummary.length <= MAX_SANDBOX_ERROR_DETAIL_CHARS);
+
+  // Sample 2: Real STEP 5/9 `groupadd: not found` failure followed by 400-char `Error: building at STEP "RUN ..."`
+  const longUserRunCmd =
+    "RUN set -eux; groupadd --gid 1000 agent; useradd --uid 1000 --gid 1000 --create-home --home-dir /home/agent --shell /bin/bash agent; install -d -o agent -g agent -m 0755 /home/agent /home/agent/.local/bin /output; install -d -o root -g root -m 0555 /mnt; install -d -o root -g root -m 0755 /opt; chmod 1777 /tmp /var/tmp";
+  const realGroupaddMissingLog = [
+    `STEP 5/9: ${longUserRunCmd}`,
+    "+ groupadd --gid 1000 agent",
+    "/bin/sh: 1: groupadd: not found",
+    `Error: building at STEP "${longUserRunCmd}": while running runtime: exit status 127`,
+  ].join("\n");
+
+  const groupaddSummary = summarizeSandboxBuildFailure(realGroupaddMissingLog);
+  assert.ok(groupaddSummary);
+  assert.match(groupaddSummary, /STEP 5\/9:/);
+  assert.match(groupaddSummary, /groupadd --gid 1000 agent/);
+  assert.match(groupaddSummary, /\/bin\/sh: 1: groupadd: not found/);
+  assert.doesNotMatch(groupaddSummary, /useradd --uid 1000/, "Must NOT truncate long Containerfile RUN instruction");
+  assert.ok(groupaddSummary.length <= MAX_SANDBOX_ERROR_DETAIL_CHARS);
+
+  // Sample 3: Multi-line `pasta` missing executable with nested `[ -e ... ]` brackets in `creating container for [...]`
+  const nestedBracketPastaLog = [
+    `STEP 4/9: ${longAptRunCmd}`,
+    `error running container: from /usr/bin/crun creating container for [/bin/sh -c ${longAptRunCmd}]: setup network: could not find pasta,`,
+    "the network namespace can't be configured:",
+    'exec: "pasta": executable file not found in $PATH',
+    ": exit status 1",
+    `Error: building at STEP "${longAptRunCmd}": exit status 1`,
+  ].join("\n");
+
+  const nestedPastaSummary = summarizeSandboxBuildFailure(nestedBracketPastaLog);
+  assert.ok(nestedPastaSummary);
+  assert.match(nestedPastaSummary, /STEP 4\/9:/);
+  assert.match(nestedPastaSummary, /setup network: could not find pasta/);
+  assert.match(nestedPastaSummary, /exec: "pasta": executable file not found in \$PATH/);
+  assert.doesNotMatch(nestedPastaSummary, /apt-get install -y/, "Greedy wrapper strip must remove nested `[ ... ]` RUN argv");
+
+  // Also verify embedded Python `extract_build_failure_detail` in `install-linux-runtime.sh` matches the exact same samples!
+  const installSh = readFileSync(join(process.cwd(), "scripts", "sandbox", "install-linux-runtime.sh"), "utf8");
+  const pyBuildErrMatch = /<<'PYBUILDERR'\n([\s\S]*?)\nPYBUILDERR/.exec(installSh);
+  assert.ok(pyBuildErrMatch, "Expected PYBUILDERR block in install-linux-runtime.sh");
+  const pyCandidates = process.platform === "win32" ? ["python", "python3"] : ["python3", "python"];
+  const pyBin = pyCandidates.find((cand) => {
+    const r = spawnSync(cand, ["-I", "-c", "print('ok')"], { encoding: "utf8" });
+    return r.status === 0 && r.stdout.trim() === "ok";
+  });
+  if (pyBin) {
+    const pyScriptFile = join(workDir, "extract_build_err.py");
+    writeFileSync(pyScriptFile, pyBuildErrMatch[1], "utf8");
+    for (const [sampleName, rawSample, expectedRe] of [
+      ["tun", realTunMissingLog, /STEP 4\/9:.*pasta failed with exit code 1:.*Failed to open \/dev\/net\/tun/],
+      ["groupadd", realGroupaddMissingLog, /STEP 5\/9:.*\/bin\/sh: 1: groupadd: not found/],
+      ["nested-pasta", nestedBracketPastaLog, /STEP 4\/9:.*setup network: could not find pasta.*executable file not found/],
+    ]) {
+      const sampleFile = join(workDir, `sample-${sampleName}.log`);
+      writeFileSync(sampleFile, rawSample, "utf8");
+      const pyRes = spawnSync(pyBin, ["-I", pyScriptFile, sampleFile, ""], { encoding: "utf8", timeout: 10_000 });
+      assert.equal(pyRes.status, 0, `PYBUILDERR failed on ${sampleName}: ${pyRes.stderr}`);
+      const pySummary = pyRes.stdout.trim();
+      assert.match(pySummary, expectedRe);
+      assert.doesNotMatch(pySummary, /apt-get install -y|useradd --uid 1000/);
+      assert.ok(pySummary.length <= MAX_SANDBOX_ERROR_DETAIL_CHARS);
+    }
+  }
 });
 
 test("12. Real-machine S1.2 deployment regressions: passt (pasta) dependency & repair healing, sanitized BASE_IMAGE_BUILD_FAILED root-cause diagnostic, and Socket Activation directory/ordering contract", async (t) => {

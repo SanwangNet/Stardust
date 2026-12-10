@@ -119,6 +119,7 @@ export interface SandboxPreflightCheckItem {
     | "subordinate_id"
     | "host_dependencies"
     | "fuse_device"
+    | "tun_device"
     | "runtime_account_service"
     | "runtime_directory_mount"
     | "disk_capacity_protection"
@@ -173,6 +174,8 @@ export interface SandboxPreflightReport {
     cgroupV2: boolean;
     cgroupControllers: string[];
     fuseDeviceAvailable: boolean;
+    tunDeviceAvailable: boolean;
+    tunDeviceError: string | null;
     loopDeviceSupported: boolean;
     loopDeviceUnsupportedReason: string | null;
   };
@@ -233,6 +236,7 @@ export interface PreflightHostInspector {
   statPath: (path: string) => Promise<PreflightStatInfo>;
   statFs: (path: string) => Promise<PreflightStatFsInfo>;
   resolveExecutable: (candidates: readonly string[]) => Promise<string | null>;
+  probeDeviceRw?: (path: string) => Promise<{ ok: boolean; errorCode: string | null }>;
 }
 
 export function createDefaultPreflightHostInspector(): PreflightHostInspector {
@@ -335,6 +339,30 @@ export function createDefaultPreflightHostInspector(): PreflightHostInspector {
         }
       }
       return null;
+    },
+    probeDeviceRw: async (path: string) => {
+      let fh: Awaited<ReturnType<typeof open>> | null = null;
+      try {
+        fh = await open(path, fsConstants.O_RDWR | (fsConstants.O_NONBLOCK ?? 0));
+        const st = await fh.stat();
+        if (!st.isCharacterDevice()) {
+          return { ok: false, errorCode: "NOT_CHAR_DEVICE" };
+        }
+        if ((st.mode & 0o006) !== 0o006) {
+          return { ok: false, errorCode: "MODE_NOT_WORLD_RW" };
+        }
+        return { ok: true, errorCode: null };
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException | undefined)?.code;
+        return {
+          ok: false,
+          errorCode: typeof code === "string" && code ? code : "OPEN_FAILED",
+        };
+      } finally {
+        if (fh) {
+          await fh.close().catch(() => {});
+        }
+      }
     },
   };
 }
@@ -988,6 +1016,7 @@ export async function runSandboxDeploymentPreflight(
     deploymentMetaText,
     systemdRunDir,
     fuseStat,
+    tunStat,
     loopControlStat,
     runtimeDirStat,
     sharedDirStat,
@@ -1022,6 +1051,7 @@ export async function runSandboxDeploymentPreflight(
     host.readText(FIXED_SANDBOX_DEPLOYMENT_META_PATH, 8192),
     host.statPath("/run/systemd/system"),
     host.statPath("/dev/fuse"),
+    host.statPath("/dev/net/tun"),
     host.statPath("/dev/loop-control"),
     host.statPath(runtimeRoot),
     host.statPath(sharedRoot),
@@ -1435,6 +1465,66 @@ export async function runSandboxDeploymentPreflight(
 
   const memEnough = mem.memTotalBytes !== null && mem.memTotalBytes >= 1024 * 1024 * 1024; // >= 1 GiB
 
+  // TUN device (/dev/net/tun) existence & actual unprivileged R/W open capability probe (required by pasta during image build;
+  // zero ioctl/TUNSETIFF is issued, so probing creates no network interface and has zero host side effects).
+  let tunDeviceAvailable = false;
+  let tunDeviceError: string | null = null;
+  if (!isLinux) {
+    tunDeviceAvailable = false;
+    tunDeviceError = "UNSUPPORTED_PLATFORM";
+  } else if (!tunStat.exists) {
+    tunDeviceAvailable = false;
+    tunDeviceError = "ENOENT";
+  } else if (!tunStat.isCharacterDevice) {
+    tunDeviceAvailable = false;
+    tunDeviceError = "NOT_CHAR_DEVICE";
+  } else if (typeof host.probeDeviceRw === "function") {
+    const tunProbe = await host.probeDeviceRw("/dev/net/tun");
+    tunDeviceAvailable = tunProbe.ok;
+    tunDeviceError = tunProbe.ok ? null : (tunProbe.errorCode ?? "OPEN_FAILED");
+  } else if ((tunStat.mode & 0o777) !== 0o600 && (tunStat.mode & 0o006) !== 0o006) {
+    tunDeviceAvailable = false;
+    tunDeviceError = "MODE_NOT_WORLD_RW";
+  } else {
+    tunDeviceAvailable = true;
+    tunDeviceError = null;
+  }
+
+  const isContainerVirt = virt.kind === "lxc" || virt.kind === "container";
+  const tunValue = !isLinux
+    ? "不支持"
+    : tunDeviceAvailable
+      ? "/dev/net/tun 字符设备就绪（可读写访问）"
+      : !tunStat.exists
+        ? "未检测到 /dev/net/tun"
+        : !tunStat.isCharacterDevice
+          ? "/dev/net/tun 不是有效的字符设备"
+          : tunDeviceError === "MODE_NOT_WORLD_RW" || tunDeviceError === "EACCES"
+            ? "/dev/net/tun 权限不足（非特权账户不可读写）"
+            : `/dev/net/tun 实际访问被拒绝（${tunDeviceError ?? "OPEN_FAILED"}）`;
+
+  const tunDetail =
+    !isLinux || tunDeviceAvailable
+      ? null
+      : !tunStat.exists
+        ? isContainerVirt
+          ? "当前非特权 LXC 容器内缺少 /dev/net/tun 字符设备，Rootless Podman (pasta) 无法在构建基础镜像阶段配置网络命名空间。"
+          : "宿主机缺少 /dev/net/tun 字符设备，Rootless Podman (pasta) 无法在构建基础镜像阶段配置网络命名空间。"
+        : !tunStat.isCharacterDevice
+          ? "/dev/net/tun 路径存在但不是内核 TUN 字符设备（c 10:200），pasta 无法创建构建期网络接口。"
+          : tunDeviceError === "MODE_NOT_WORLD_RW" || tunDeviceError === "EACCES"
+            ? "/dev/net/tun 设备节点已存在，但权限不满足 0666（crw-rw-rw-），导致非特权 stardust-sandbox 账户无法读写该设备。"
+            : isContainerVirt
+              ? `/dev/net/tun 设备节点已存在，但实际读写打开失败（${tunDeviceError ?? "OPEN_FAILED"}），常见于外层 LXC 未放行 cgroup2 设备控制列表（c 10:200 rwm）。`
+              : `/dev/net/tun 设备节点已存在，但实际读写打开失败（${tunDeviceError ?? "OPEN_FAILED"}），请确认宿主机已加载 tun 内核模块。`;
+
+  const tunRemediation =
+    !isLinux || tunDeviceAvailable
+      ? null
+      : isContainerVirt
+        ? "请由管理员在外层 PVE 宿主机为该 LXC 配置 /dev/net/tun 设备直通（例如在 /etc/pve/lxc/<CTID>.conf 中添加 dev0: /dev/net/tun，或添加 lxc.cgroup2.devices.allow: c 10:200 rwm 与 lxc.mount.entry: /dev/net/tun dev/net/tun none bind,create=file），重启 LXC 容器后再执行安装；无需改为特权 LXC。该设备仅用于基础镜像构建期 pasta 网络命名空间，Agent 沙盒容器默认固定 --network=none 断网隔离。"
+        : "请由宿主机管理员加载 tun 内核模块（modprobe tun）并确认 /dev/net/tun 字符设备权限为 0666（crw-rw-rw-）。该设备仅用于基础镜像构建期 pasta 网络命名空间，Agent 沙盒容器默认固定 --network=none 断网隔离。";
+
   const checks: SandboxPreflightCheckItem[] = [
     {
       id: "os_kernel",
@@ -1617,6 +1707,16 @@ export async function runSandboxDeploymentPreflight(
           : null,
       remediation: null,
       blockingForInstall: false,
+    },
+    {
+      id: "tun_device",
+      label: "TUN 设备 (/dev/net/tun)",
+      status: !isLinux ? "unsupported" : tunDeviceAvailable ? "satisfied" : "admin_required",
+      statusLabel: statusLabelForPreflight(!isLinux ? "unsupported" : tunDeviceAvailable ? "satisfied" : "admin_required"),
+      value: tunValue,
+      detail: tunDetail,
+      remediation: tunRemediation,
+      blockingForInstall: isLinux && !tunDeviceAvailable && caps?.baseImagePresent !== true,
     },
     {
       id: "runtime_account_service",
@@ -1830,6 +1930,8 @@ export async function runSandboxDeploymentPreflight(
       cgroupV2,
       cgroupControllers,
       fuseDeviceAvailable: fuseStat.exists && fuseStat.isCharacterDevice,
+      tunDeviceAvailable,
+      tunDeviceError,
       loopDeviceSupported,
       loopDeviceUnsupportedReason,
     },

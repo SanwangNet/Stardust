@@ -406,6 +406,48 @@ export function summarizePreflightEnvironment(params: {
   };
 }
 
+export interface InstalledRuntimeBadgeEvaluation {
+  stripText: string;
+  cardText: string;
+  tone: StatusTagTone;
+  missingBaseImageOnly: boolean;
+}
+
+export function evaluateInstalledRuntimeStatusBadge(params: {
+  taskActive: boolean;
+  status: "available" | "degraded" | "unavailable" | "unknown";
+  verificationStatus: "unexecuted" | "running" | "passed" | "failed" | "stale";
+  workerConnected: boolean;
+  baseImagePresent: boolean | null;
+  failureReasons: readonly { code: string; message: string }[];
+}): InstalledRuntimeBadgeEvaluation {
+  const { taskActive, status, verificationStatus, workerConnected, baseImagePresent, failureReasons } = params;
+  const nonImageFailures = failureReasons.filter((r) => r.code !== "BASE_IMAGE_MISSING");
+  const missingBaseImageOnly =
+    workerConnected &&
+    nonImageFailures.length === 0 &&
+    (baseImagePresent === false || failureReasons.some((r) => r.code === "BASE_IMAGE_MISSING"));
+
+  if (taskActive) {
+    return { stripText: "执行中", cardText: "执行中", tone: "active", missingBaseImageOnly };
+  }
+  if (status === "available" && verificationStatus === "passed") {
+    return { stripText: "运行时已就绪", cardText: "已就绪", tone: "ok", missingBaseImageOnly: false };
+  }
+  if (missingBaseImageOnly) {
+    return { stripText: "待构建镜像", cardText: "待构建镜像", tone: "warn", missingBaseImageOnly: true };
+  }
+  if (status === "unavailable") {
+    return {
+      stripText: workerConnected ? "运行环境受阻" : "连接异常",
+      cardText: "不可用",
+      tone: "err",
+      missingBaseImageOnly: false,
+    };
+  }
+  return { stripText: "受限 / 待自检", cardText: "受限 / 待自检", tone: "warn", missingBaseImageOnly: false };
+}
+
 export function selectRecommendedStorageMode(
   options: readonly StorageModeOptionView[],
 ): SandboxStorageMode | null {
@@ -451,6 +493,8 @@ interface SandboxOverviewData {
       cgroupV2: boolean;
       cgroupControllers: string[];
       fuseDeviceAvailable: boolean;
+      tunDeviceAvailable?: boolean;
+      tunDeviceError?: string | null;
       loopDeviceSupported: boolean;
       loopDeviceUnsupportedReason: string | null;
     };
@@ -902,16 +946,15 @@ export function initializeSandboxUI(): { refresh: () => Promise<void> } | undefi
 
     if (!isUninstalledView) {
       const caps = data.runtime.capabilities;
-      let runtimeTag: HTMLElement;
-      if (taskActive) {
-        runtimeTag = createStatusTag("执行中", "active");
-      } else if (caps.status === "available" && data.verification.status === "passed") {
-        runtimeTag = createStatusTag("运行时已就绪", "ok");
-      } else if (caps.status === "unavailable") {
-        runtimeTag = createStatusTag("连接异常", "err");
-      } else {
-        runtimeTag = createStatusTag("受限 / 待自检", "warn");
-      }
+      const badgeEval = evaluateInstalledRuntimeStatusBadge({
+        taskActive,
+        status: caps.status,
+        verificationStatus: data.verification.status,
+        workerConnected: caps.workerBridge.connected,
+        baseImagePresent: caps.baseImagePresent,
+        failureReasons: caps.failureReasons,
+      });
+      const runtimeTag = createStatusTag(badgeEval.stripText, badgeEval.tone);
       const verifTag = createStatusTag(
         `实机自检：${data.verification.statusLabel}`,
         toneForVerificationStatus(data.verification.status),
@@ -1933,7 +1976,7 @@ export function initializeSandboxUI(): { refresh: () => Promise<void> } | undefi
       for (const fr of caps.failureReasons) {
         const p = document.createElement("p");
         p.className = "sd-alert-banner";
-        p.dataset.tone = "err";
+        p.dataset.tone = wb.connected && fr.code === "BASE_IMAGE_MISSING" ? "warn" : "err";
         p.textContent = `[${fr.code}] ${fr.message}`;
         diagBox.append(p);
       }
@@ -1951,10 +1994,15 @@ export function initializeSandboxUI(): { refresh: () => Promise<void> } | undefi
     rtHead.className = "sd-runtime-head";
     const rtH2 = document.createElement("h2");
     rtH2.textContent = "运行时状态";
-    const rtReady = caps.status === "available" && verif.status === "passed";
-    const rtTone: StatusTagTone = rtReady ? "ok" : caps.status === "unavailable" ? "err" : "warn";
-    const rtBadgeText = rtReady ? "已就绪" : caps.status === "unavailable" ? "不可用" : "受限 / 待自检";
-    rtHead.append(rtH2, createStatusTag(rtBadgeText, rtTone));
+    const rtBadgeEval = evaluateInstalledRuntimeStatusBadge({
+      taskActive: false,
+      status: caps.status,
+      verificationStatus: verif.status,
+      workerConnected: wb.connected,
+      baseImagePresent: caps.baseImagePresent,
+      failureReasons: caps.failureReasons,
+    });
+    rtHead.append(rtH2, createStatusTag(rtBadgeEval.cardText, rtBadgeEval.tone));
 
     const rtBody = document.createElement("div");
     rtBody.className = "sandbox-card-body";
@@ -2171,9 +2219,11 @@ export function initializeSandboxUI(): { refresh: () => Promise<void> } | undefi
       });
     });
 
+    const needsBaseImageFirst = rtBadgeEval.missingBaseImageOnly || caps.baseImagePresent === false;
+
     const selfCheckBtn = document.createElement("button");
     selfCheckBtn.type = "button";
-    selfCheckBtn.className = verif.status === "passed" ? "setup-secondary" : "setup-primary";
+    selfCheckBtn.className = !needsBaseImageFirst && verif.status !== "passed" ? "setup-primary" : "setup-secondary";
     selfCheckBtn.dataset.sandboxAction = "self-check";
     selfCheckBtn.disabled = !canMutate;
     selfCheckBtn.textContent = "执行实机自检";
@@ -2183,7 +2233,7 @@ export function initializeSandboxUI(): { refresh: () => Promise<void> } | undefi
 
     const buildImgBtn = document.createElement("button");
     buildImgBtn.type = "button";
-    buildImgBtn.className = "setup-secondary";
+    buildImgBtn.className = needsBaseImageFirst ? "setup-primary" : "setup-secondary";
     buildImgBtn.dataset.sandboxAction = "build-image";
     buildImgBtn.disabled = !canMutate;
     buildImgBtn.textContent = caps.baseImagePresent ? "更新基础镜像" : "构建基础镜像";

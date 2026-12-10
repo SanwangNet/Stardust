@@ -48,7 +48,8 @@ Rootless Podman (独立 graphroot + tmpfs runroot + UserNS + cgroup v2)
   - **可行性评估**：Node.js 原生支持监听 `systemd` 传递的 `LISTEN_FDS=1`（文件描述符 `fd: 3`）。通过 `/etc/tmpfiles.d/stardust-sandbox.conf` 与 `ExecStartPre` 确保父目录 `/run/stardust-sandbox` 始终为 `2750`（`stardust-sandbox:stardust-sandbox-ipc`，避免默认 `0750 root:root` 阻断 `stardust` 遍历或在 Worker 空闲退出时被未保留的 `RuntimeDirectory=` 误删），再由配置了 `Before=stardust.service` 的 `stardust-sandbox-worker.socket` 预先以 `0660`（`stardust-sandbox:stardust-sandbox-ipc`）创建 `/run/stardust-sandbox/worker.sock`，配合 Worker 的 `--idle-exit-ms 300000` 参数，可在无沙盒任务时保持 **0 常驻内存占用**，且在 Core 平滑重启或基础镜像构建失败后套接字仍稳定可连。
   - **部署模式**：`install-linux-runtime.sh` 同时支持 Socket Activation（WebUI 默认推荐，按需唤醒 + `300` 秒空闲自动退出）与 `--resident-worker` 常驻模式。
 - **Rootless 镜像构建期网络后端依赖（`passt` / `pasta`）与运行期无网隔离**：
-  - Debian 13 上的 Podman 5.x 默认使用 `pasta`（由 `passt` 软件包提供）作为 Rootless 网络后端，在**管理员构建官方基础镜像（`podman build`）**阶段配置构建容器网络命名空间。预检（`sandbox-preflight.ts`）、安装（`install`）、修复（`repair`）与镜像构建脚本（`build-base-image.sh`）均显式检查 `passt` 及 `pasta` 可执行文件的实际可用性，使部分安装成功的环境可直接通过「修复 Runtime」自动补齐缺失依赖。
+  - Debian 13 上的 Podman 5.x 默认使用 `pasta`（由 `passt` 软件包提供）作为 Rootless 网络后端，在**管理员构建官方基础镜像（`podman build`）**阶段配置构建容器网络命名空间。预检（`sandbox-preflight.ts`）、安装（`install`）、修复（`repair`）与镜像构建脚本（`build-base-image.sh`）均显式检查 `passt`、`pasta` 可执行文件以及 `/dev/net/tun` 字符设备的实际非特权读写打开能力。
+  - **PVE 非特权 LXC `/dev/net/tun` 直通要求**：在 PVE 非特权 LXC 中，构建基础镜像需由管理员在外层宿主机为该 LXC 配置 `/dev/net/tun` 设备直通（例如在 `/etc/pve/lxc/<CTID>.conf` 中配置 `dev0: /dev/net/tun`，或配置 `lxc.cgroup2.devices.allow: c 10:200 rwm` 与 `lxc.mount.entry: /dev/net/tun dev/net/tun none bind,create=file`）。Stardust 预检会检测节点与读写访问权限并给出指引，绝不自动修改外层 PVE 配置。
   - **绝不放宽运行期容器网络隔离**：基础镜像构建严禁使用 `--network=host`，所有普通沙盒实例仍强制执行 `--network=none` 完全断网隔离。
 
 ---
