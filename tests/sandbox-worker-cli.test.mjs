@@ -388,9 +388,9 @@ if (sub[0] === "container" && sub[1] === "inspect") {
     Created: new Date().toISOString(),
     State: {
       Status: status,
-      Running: Boolean(entry.running),
+      Running: Boolean(entry.running && !entry.paused),
       Paused: Boolean(entry.paused),
-      Pid: entry.running ? 4242 : 0,
+      Pid: entry.running || entry.paused ? 4242 : 0,
       ExitCode: 0,
       OOMKilled: false,
     },
@@ -422,11 +422,12 @@ if (sub[0] === "container" && sub[1] === "start") {
 
 if (sub[0] === "container" && sub[1] === "pause") {
   const cName = sub[sub.length - 1];
-  if (!state.containers[cName] || !state.containers[cName].running) {
+  if (!state.containers[cName] || (!state.containers[cName].running && !state.containers[cName].paused)) {
     save();
     console.error("Error: container " + cName + " is not running");
     process.exit(125);
   }
+  state.containers[cName].running = false;
   state.containers[cName].paused = true;
   save();
   console.log(cName);
@@ -440,6 +441,7 @@ if (sub[0] === "container" && sub[1] === "unpause") {
     console.error("Error: no such container " + cName);
     process.exit(125);
   }
+  state.containers[cName].running = true;
   state.containers[cName].paused = false;
   save();
   console.log(cName);
@@ -1063,12 +1065,21 @@ test("2. Cross-platform Worker RPC, Runtime API, package boundary, and fake-podm
   assert.equal(frozenState.state, "frozen");
   assert.equal(frozenState.paused, true);
   assert.equal(frozenState.running, false);
+  assert.equal(frozenState.pid, 4242);
+  assert.equal(
+    await worker.underlyingRuntime.hasActiveManagedContainers(),
+    true,
+    "hasActiveManagedContainers must detect Podman paused containers (Status=paused, Running=false, Paused=true)",
+  );
 
   await client.resume("sbx-cli-symlink-01", { allowDegradedForAdminVerify: true });
   const resumedState = await client.inspect("sbx-cli-symlink-01");
   assert.equal(resumedState.state, "running");
   assert.equal(resumedState.paused, false);
   assert.equal(resumedState.running, true);
+
+  // Freeze again before stopAllActiveSandboxes to prove paused containers (Running=false, Paused=true) are unpaused & stopped!
+  await client.freeze("sbx-cli-symlink-01");
 
   // Verify exact Podman container labels persisted in fake-podman state
   const rawPodmanState = /** @type {FakePodmanState} */ (JSON.parse(readFileSync(podmanStatePath, "utf8")));
@@ -1728,7 +1739,7 @@ test("4. Self-check directory isolation under TMPDIR=$runtime_root/tmp, Worker s
         },
       },
       "stardust-sbx-sbx-prod-frozen": {
-        running: true,
+        running: false,
         paused: true,
         everStarted: true,
         labels: {
@@ -1819,7 +1830,7 @@ test("4. Self-check directory isolation under TMPDIR=$runtime_root/tmp, Worker s
     const afterRevokePodman = JSON.parse(readFileSync(fakePodman.statePath, "utf8"));
     assert.equal(afterRevokePodman.containers["stardust-sbx-sbx-prod-running"]?.running, true);
     assert.equal(afterRevokePodman.containers["stardust-sbx-sbx-prod-running"]?.paused, false);
-    assert.equal(afterRevokePodman.containers["stardust-sbx-sbx-prod-frozen"]?.running, true);
+    assert.equal(afterRevokePodman.containers["stardust-sbx-sbx-prod-frozen"]?.running, false);
     assert.equal(afterRevokePodman.containers["stardust-sbx-sbx-prod-frozen"]?.paused, true);
 
     // Production worker-state directory must remain 100% untouched!
@@ -2126,5 +2137,353 @@ test("5. Reaper Tini PID 1 vs hold process identification, post-kill container s
       env: [],
     });
     assert.equal(runReaper().status, 42, "Spoofed stardust-sandbox-hold not in baseline must be caught");
+  }
+
+  // 5.5 Scenario F `SCENARIO_F_PROC_AUDIT_PY` positive & negative controls:
+  //     Verifies exact audit execution chain (`audit_self` + parent `IN_CONTAINER_EXEC_WRAPPER_SCRIPT` `/bin/sh`
+  //     carrying `marker` in its argv) vs real target residual processes (`pid+starttime+exe`, `exe+exact argv`,
+  //     clobbered-argv target, recycled PID, and non-excluded foreign `/bin/sh` processes).
+  const { IN_CONTAINER_EXEC_WRAPPER_SCRIPT } = /** @type {PodmanRuntimeModule} */ (
+    await import(pathToFileURL(staged.podmanViaCurrent).href)
+  );
+  assert.equal(typeof verifyMod.SCENARIO_F_PROC_AUDIT_PY, "string");
+  assert.equal(typeof verifyMod.SCENARIO_F_SLEEPER_CHILD_PY, "string");
+
+  const pythonCandidates = process.platform === "linux" ? ["python3"] : ["python3", "python"];
+  /** @type {string | null} */
+  let auditPythonBin = null;
+  for (const bin of pythonCandidates) {
+    const probePy = spawnSync(bin, ["-c", "import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)"], {
+      encoding: "utf8",
+      timeout: 5_000,
+    });
+    if (probePy.status === 0) {
+      auditPythonBin = bin;
+      break;
+    }
+  }
+  if (process.platform === "linux") {
+    assert.ok(auditPythonBin, "Linux CI must provide python3 >= 3.9 for proc_audit verification");
+  }
+
+  if (auditPythonBin) {
+    const auditWork = join(baseDir, "proc-audit-unit");
+    const simProc = join(auditWork, "proc");
+    const simShm = join(auditWork, "shm");
+    mkdirSync(auditWork, { recursive: true, mode: 0o700 });
+    const auditScriptFile = join(auditWork, "proc_audit.py");
+    const sleeperScriptFile = join(auditWork, "sleeper_child.py");
+    const targetPidFile = join(auditWork, "f_timeout.pid");
+    writeFileSync(auditScriptFile, verifyMod.SCENARIO_F_PROC_AUDIT_PY, "utf8");
+    writeFileSync(sleeperScriptFile, verifyMod.SCENARIO_F_SLEEPER_CHILD_PY, "utf8");
+
+    const auditExecId = "audit-exec-7777-8888";
+    const marker = "stardust-f-timeout-deadbeef";
+
+    /**
+     * @param {string} pidStr
+     * @param {{ comm: string; state?: string; ppid: number; pgrp: number; sess: number; starttime: string; argv: string[]; env?: string[]; exe?: string }} spec
+     */
+    const writeSimProcEntry = (pidStr, spec) => {
+      const pDir = join(simProc, pidStr);
+      mkdirSync(pDir, { recursive: true, mode: 0o700 });
+      const zeros = Array.from({ length: 15 }, () => "0").join(" ");
+      const statLine = `${pidStr} (${spec.comm}) ${spec.state ?? "S"} ${spec.ppid} ${spec.pgrp} ${spec.sess} ${zeros} ${spec.starttime} 0 0\n`;
+      writeFileSync(join(pDir, "stat"), statLine, "utf8");
+      writeFileSync(join(pDir, "cmdline"), spec.argv.length > 0 ? `${spec.argv.join("\x00")}\x00` : "", "utf8");
+      writeFileSync(join(pDir, "environ"), spec.env && spec.env.length > 0 ? `${spec.env.join("\x00")}\x00` : "", "utf8");
+      if (spec.exe) {
+        if (process.platform === "linux") {
+          symlinkSync(spec.exe, join(pDir, "exe"));
+        } else {
+          try {
+            symlinkSync(spec.exe, join(pDir, "exe"));
+          } catch {
+            // Unprivileged Windows without Developer Mode may disallow file symlinks; Linux enforces symlink creation strictly.
+          }
+        }
+      }
+    };
+
+    const resetSimAuditTree = () => {
+      safeRm(simProc);
+      safeRm(simShm);
+      mkdirSync(simProc, { recursive: true, mode: 0o700 });
+      mkdirSync(simShm, { recursive: true, mode: 0o700 });
+
+      writeSimProcEntry("1", {
+        comm: "tini",
+        ppid: 0,
+        pgrp: 1,
+        sess: 1,
+        starttime: "100",
+        exe: "/usr/bin/tini",
+        argv: ["/usr/bin/tini", "--", "/usr/local/bin/stardust-sandbox-hold"],
+      });
+      writeSimProcEntry("2", {
+        comm: "stardust-sandbo",
+        ppid: 1,
+        pgrp: 2,
+        sess: 1,
+        starttime: "102",
+        exe: "/usr/bin/dash",
+        argv: ["/bin/sh", "/usr/local/bin/stardust-sandbox-hold"],
+      });
+      // Exact parent `IN_CONTAINER_EXEC_WRAPPER_SCRIPT` `/bin/sh` (`pid 262`) carrying `marker` in its argv!
+      writeSimProcEntry("262", {
+        comm: "sh",
+        ppid: 0,
+        pgrp: 262,
+        sess: 262,
+        starttime: "42000",
+        exe: "/usr/bin/dash",
+        argv: [
+          "/bin/sh",
+          "-c",
+          IN_CONTAINER_EXEC_WRAPPER_SCRIPT,
+          "stardust-exec",
+          auditExecId,
+          "--",
+          "python3",
+          "/home/agent/proc_audit.py",
+          targetPidFile,
+          marker,
+        ],
+        env: [`__STARDUST_EXEC_ID=${auditExecId}`, "HOME=/home/agent"],
+      });
+      // Current `proc_audit.py` process (`pid 268`, child of `262`)
+      writeSimProcEntry("268", {
+        comm: "python3",
+        ppid: 262,
+        pgrp: 262,
+        sess: 262,
+        starttime: "42005",
+        exe: "/usr/bin/python3.13",
+        argv: ["python3", "/home/agent/proc_audit.py", targetPidFile, marker],
+        env: [`__STARDUST_EXEC_ID=${auditExecId}`, "HOME=/home/agent"],
+      });
+      writeFileSync(join(simShm, `.stardust-leader-${auditExecId}`), "262 42000\n", "utf8");
+      writeFileSync(
+        targetPidFile,
+        `${JSON.stringify({
+          pid: 259,
+          starttime: "41500",
+          exe: "/usr/bin/python3.13",
+          argv: ["python3", "/home/agent/sleeper_child.py", targetPidFile, marker],
+          marker,
+        })}\n`,
+        "utf8",
+      );
+    };
+
+    const runSimAudit = () =>
+      spawnSync(auditPythonBin, [auditScriptFile, targetPidFile, marker], {
+        encoding: "utf8",
+        timeout: 5_000,
+        env: {
+          ...process.env,
+          __STARDUST_EXEC_ID: auditExecId,
+          STARDUST_AUDIT_PROC_ROOT: simProc,
+          STARDUST_AUDIT_SHM_ROOT: simShm,
+          STARDUST_AUDIT_SELF_PID: "268",
+          STARDUST_AUDIT_SCRIPT_PATH: "/home/agent/proc_audit.py",
+          STARDUST_TARGET_SCRIPT_PATH: "/home/agent/sleeper_child.py",
+        },
+      });
+
+    // Case 1 (Negative Control — exact F.5b CI regression): target 259 exited while wrapper 262 with `marker` in argv is alive -> exit 0!
+    resetSimAuditTree();
+    const negSim = runSimAudit();
+    assert.equal(negSim.status, 0, `Negative control must pass when only audit wrapper 262 has marker: ${negSim.stdout} ${negSim.stderr}`);
+    const negParsed = JSON.parse(negSim.stdout.trim());
+    assert.equal(negParsed.clean, true);
+    assert.equal(
+      negParsed.auditChain.some((/** @type {{ pid?: number; role?: string }} */ item) => item.pid === 262 && item.role === "audit_exec_wrapper"),
+      true,
+    );
+
+    // Case 2 (Positive Control): target 259 is alive alongside wrapper 262 -> MUST exit 1 and report ONLY pid 259!
+    resetSimAuditTree();
+    writeSimProcEntry("259", {
+      comm: "python3",
+      ppid: 1,
+      pgrp: 259,
+      sess: 259,
+      starttime: "41500",
+      exe: "/usr/bin/python3.13",
+      argv: ["python3", "/home/agent/sleeper_child.py", targetPidFile, marker],
+    });
+    const posSim = runSimAudit();
+    assert.equal(posSim.status, 1, "Positive control must detect live target 259");
+    const posParsed = JSON.parse(posSim.stdout.trim());
+    assert.equal(posParsed.clean, false);
+    assert.deepEqual(
+      posParsed.survivors.map((/** @type {{ pid: number }} */ s) => s.pid),
+      [259],
+    );
+    assert.ok(posParsed.survivors[0].matches.includes("target_identity"));
+    assert.ok(posParsed.survivors[0].matches.includes("target_exe_and_argv"));
+
+    // Case 3 (Clobbered argv target): target 259 overwrote its cmdline to hide `marker`, still matched via `(pid, starttime, exe)`!
+    resetSimAuditTree();
+    writeSimProcEntry("259", {
+      comm: "worker",
+      ppid: 1,
+      pgrp: 259,
+      sess: 259,
+      starttime: "41500",
+      exe: "/usr/bin/python3.13",
+      argv: ["innocent-worker"],
+    });
+    const clobberedSim = runSimAudit();
+    assert.equal(clobberedSim.status, 1, "Target clobbering argv must still be caught by (pid, starttime, exe)");
+    assert.deepEqual(JSON.parse(clobberedSim.stdout.trim()).survivors[0].matches, ["target_identity"]);
+
+    // Case 4 (Forked replacement target with new PID): PID 259 exited, new PID 312 running exact target `(exe, argv)` -> caught!
+    resetSimAuditTree();
+    writeSimProcEntry("312", {
+      comm: "python3",
+      ppid: 1,
+      pgrp: 312,
+      sess: 312,
+      starttime: "41999",
+      exe: "/usr/bin/python3.13",
+      argv: ["python3", "/home/agent/sleeper_child.py", targetPidFile, marker],
+    });
+    const respawnSim = runSimAudit();
+    assert.equal(respawnSim.status, 1, "Forked target with new PID must be caught by target_exe_and_argv");
+    assert.ok(JSON.parse(respawnSim.stdout.trim()).survivors[0].matches.includes("target_exe_and_argv"));
+
+    // Case 5 (No broad `/bin/sh` exclusion): foreign `/bin/sh` wrapper from previous exec carrying `marker` -> MUST be caught!
+    resetSimAuditTree();
+    writeSimProcEntry("240", {
+      comm: "sh",
+      ppid: 1,
+      pgrp: 240,
+      sess: 240,
+      starttime: "41400",
+      exe: "/usr/bin/dash",
+      argv: ["/bin/sh", "-c", `python3 /home/agent/sleeper_child.py ${targetPidFile} ${marker}`],
+    });
+    const foreignShSim = runSimAudit();
+    assert.equal(foreignShSim.status, 1, "Foreign /bin/sh carrying marker outside current audit chain must NOT be ignored");
+    assert.deepEqual(
+      JSON.parse(foreignShSim.stdout.trim()).survivors.map((/** @type {{ pid: number }} */ s) => s.pid),
+      [240],
+    );
+
+    // Case 6 (PID reuse negative control): PID 259 recycled by unrelated process with different starttime -> exit 0!
+    resetSimAuditTree();
+    writeSimProcEntry("259", {
+      comm: "sleep",
+      ppid: 2,
+      pgrp: 2,
+      sess: 1,
+      starttime: "99999",
+      exe: "/usr/bin/sleep",
+      argv: ["sleep", "86400"],
+    });
+    const recycledSim = runSimAudit();
+    assert.equal(recycledSim.status, 0, "Recycled PID with different starttime must not false-positive");
+
+    // Case 7 (Real Linux `/proc` + `/dev/shm` live subprocess execution under actual `IN_CONTAINER_EXEC_WRAPPER_SCRIPT`)
+    if (process.platform === "linux") {
+      const livePidFile = join(auditWork, "live_ctrl.pid");
+      const liveMarker = `stardust-live-ctrl-${randomUUID().slice(0, 8)}`;
+      const liveSleeper = spawn(auditPythonBin, [sleeperScriptFile, livePidFile, liveMarker], {
+        detached: true,
+        stdio: "ignore",
+      });
+      const sleeperExitPromise = new Promise((resolveExit) => {
+        liveSleeper.once("exit", () => resolveExit(undefined));
+      });
+      try {
+        const waitDeadline = Date.now() + 5_000;
+        while (Date.now() < waitDeadline) {
+          if (existsSync(livePidFile) && readFileSync(livePidFile, "utf8").trim().length > 0) {
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        assert.equal(existsSync(livePidFile), true, "Live sleeper_child.py must write JSON target record");
+
+        const liveExecIdPos = `unit-pos-${randomUUID()}`;
+        const livePosRes = spawnSync(
+          "/bin/sh",
+          [
+            "-c",
+            IN_CONTAINER_EXEC_WRAPPER_SCRIPT,
+            "stardust-exec",
+            liveExecIdPos,
+            "--",
+            auditPythonBin,
+            auditScriptFile,
+            livePidFile,
+            liveMarker,
+          ],
+          {
+            encoding: "utf8",
+            timeout: 8_000,
+            env: {
+              ...process.env,
+              __STARDUST_EXEC_ID: liveExecIdPos,
+              STARDUST_AUDIT_SCRIPT_PATH: auditScriptFile,
+              STARDUST_TARGET_SCRIPT_PATH: sleeperScriptFile,
+            },
+          },
+        );
+        assert.equal(livePosRes.status, 1, `Live Linux positive control failed: ${livePosRes.stdout} ${livePosRes.stderr}`);
+        const livePosJson = JSON.parse(livePosRes.stdout.trim());
+        assert.equal(livePosJson.clean, false);
+        assert.equal(
+          livePosJson.auditChain.some((/** @type {{ role?: string }} */ r) => r.role === "audit_exec_wrapper"),
+          true,
+        );
+        assert.deepEqual(
+          livePosJson.survivors.map((/** @type {{ pid: number }} */ s) => s.pid),
+          [liveSleeper.pid],
+        );
+
+        liveSleeper.kill("SIGKILL");
+        await sleeperExitPromise;
+
+        const liveExecIdNeg = `unit-neg-${randomUUID()}`;
+        const liveNegRes = spawnSync(
+          "/bin/sh",
+          [
+            "-c",
+            IN_CONTAINER_EXEC_WRAPPER_SCRIPT,
+            "stardust-exec",
+            liveExecIdNeg,
+            "--",
+            auditPythonBin,
+            auditScriptFile,
+            livePidFile,
+            liveMarker,
+          ],
+          {
+            encoding: "utf8",
+            timeout: 8_000,
+            env: {
+              ...process.env,
+              __STARDUST_EXEC_ID: liveExecIdNeg,
+              STARDUST_AUDIT_SCRIPT_PATH: auditScriptFile,
+              STARDUST_TARGET_SCRIPT_PATH: sleeperScriptFile,
+            },
+          },
+        );
+        assert.equal(liveNegRes.status, 0, `Live Linux negative control failed: ${liveNegRes.stdout} ${liveNegRes.stderr}`);
+        const liveNegJson = JSON.parse(liveNegRes.stdout.trim());
+        assert.equal(liveNegJson.clean, true);
+        assert.equal(
+          liveNegJson.auditChain.some((/** @type {{ role?: string }} */ r) => r.role === "audit_exec_wrapper"),
+          true,
+        );
+      } finally {
+        try {
+          if (liveSleeper.pid) liveSleeper.kill("SIGKILL");
+        } catch {}
+      }
+    }
   }
 });

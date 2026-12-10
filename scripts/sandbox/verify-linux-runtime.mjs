@@ -365,6 +365,225 @@ export function sanitizeSelfCheckDiagnostic(rawText, explicitSecrets = [], maxCh
   return cleaned;
 }
 
+export const SCENARIO_F_SLEEPER_CHILD_PY = [
+  "import json, os, sys, time",
+  "pid_file = sys.argv[1]",
+  "marker = sys.argv[2] if len(sys.argv) > 2 else ''",
+  "pid = os.getpid()",
+  "raw = open(f'/proc/{pid}/stat', 'r', encoding='utf-8', errors='replace').read()",
+  "starttime = raw[raw.rfind(')') + 1:].split()[19]",
+  "try:",
+  "    exe_target = os.readlink(f'/proc/{pid}/exe')",
+  "    if exe_target.endswith(' (deleted)'):",
+  "        exe_target = exe_target[:-10]",
+  "    exe_path = os.path.realpath(exe_target) if os.path.exists(exe_target) else exe_target",
+  "except OSError:",
+  "    exe_path = ''",
+  "raw_cmd = open(f'/proc/{pid}/cmdline', 'rb').read()",
+  "parts = raw_cmd.split(b'\\x00') if raw_cmd else []",
+  "while parts and parts[-1] == b'':",
+  "    parts.pop()",
+  "argv = [x.decode('utf-8', 'replace') for x in parts]",
+  "record = {",
+  "    'pid': pid,",
+  "    'starttime': starttime,",
+  "    'exe': exe_path,",
+  "    'argv': argv,",
+  "    'marker': marker,",
+  "}",
+  "tmp = pid_file + '.tmp'",
+  "with open(tmp, 'w', encoding='utf-8') as fh:",
+  "    fh.write(json.dumps(record) + '\\n')",
+  "    fh.flush()",
+  "os.replace(tmp, pid_file)",
+  "time.sleep(120)",
+  "",
+].join("\n");
+
+export const SCENARIO_F_PROC_AUDIT_PY = [
+  "import json, os, sys",
+  "pid_file = sys.argv[1]",
+  "marker = sys.argv[2]",
+  "proc_root = os.environ.get('STARDUST_AUDIT_PROC_ROOT') or '/proc'",
+  "shm_root = os.environ.get('STARDUST_AUDIT_SHM_ROOT') or '/dev/shm'",
+  "self_pid = int(os.environ.get('STARDUST_AUDIT_SELF_PID') or os.getpid())",
+  "audit_exec_id = os.environ.get('__STARDUST_EXEC_ID', '').strip()",
+  "audit_script_path = os.environ.get('STARDUST_AUDIT_SCRIPT_PATH') or '/home/agent/proc_audit.py'",
+  "target_script_path = os.environ.get('STARDUST_TARGET_SCRIPT_PATH') or '/home/agent/sleeper_child.py'",
+  "",
+  "def read_stat_tail(pid_num):",
+  "    try:",
+  "        raw = open(f'{proc_root}/{pid_num}/stat', 'r', encoding='utf-8', errors='replace').read()",
+  "        idx = raw.rfind(')')",
+  "        if idx == -1:",
+  "            return None",
+  "        fields = raw[idx + 1:].split()",
+  "        if len(fields) < 20:",
+  "            return None",
+  "        return {",
+  "            'state': fields[0],",
+  "            'ppid': int(fields[1]),",
+  "            'pgrp': int(fields[2]),",
+  "            'sess': int(fields[3]),",
+  "            'starttime': fields[19],",
+  "        }",
+  "    except (OSError, ValueError):",
+  "        return None",
+  "",
+  "def read_cmdline(pid_num):",
+  "    try:",
+  "        raw_cmd = open(f'{proc_root}/{pid_num}/cmdline', 'rb').read()",
+  "        if not raw_cmd:",
+  "            return []",
+  "        parts = raw_cmd.split(b'\\x00')",
+  "        while parts and parts[-1] == b'':",
+  "            parts.pop()",
+  "        return [x.decode('utf-8', 'replace') for x in parts]",
+  "    except OSError:",
+  "        return []",
+  "",
+  "def read_exe_path(pid_num):",
+  "    try:",
+  "        target = os.readlink(f'{proc_root}/{pid_num}/exe')",
+  "        if target.endswith(' (deleted)'):",
+  "            target = target[:-10]",
+  "        if proc_root == '/proc' and os.path.exists(target):",
+  "            return os.path.realpath(target)",
+  "        return target",
+  "    except OSError:",
+  "        return ''",
+  "",
+  "def read_environ_set(pid_num):",
+  "    try:",
+  "        raw_env = open(f'{proc_root}/{pid_num}/environ', 'rb').read()",
+  "        return {x.decode('utf-8', 'replace') for x in raw_env.split(b'\\x00') if x}",
+  "    except OSError:",
+  "        return set()",
+  "",
+  "target_record = None",
+  "if os.path.isfile(pid_file):",
+  "    try:",
+  "        parsed = json.loads(open(pid_file, 'r', encoding='utf-8', errors='replace').read().strip())",
+  "        if isinstance(parsed, dict) and isinstance(parsed.get('pid'), int) and isinstance(parsed.get('starttime'), str):",
+  "            target_record = parsed",
+  "    except (OSError, ValueError):",
+  "        target_record = None",
+  "if target_record is None:",
+  "    print(json.dumps({'clean': False, 'error': 'missing_or_invalid_target_record', 'pidFile': pid_file}))",
+  "    sys.exit(2)",
+  "",
+  "leader_pid = None",
+  "leader_start = ''",
+  "if audit_exec_id:",
+  "    try:",
+  "        lparts = open(f'{shm_root}/.stardust-leader-{audit_exec_id}', 'r', encoding='utf-8', errors='replace').read().strip().split()",
+  "        if lparts and lparts[0].isdigit():",
+  "            leader_pid = int(lparts[0])",
+  "            leader_start = lparts[1] if len(lparts) > 1 else ''",
+  "    except OSError:",
+  "        pass",
+  "",
+  "audit_chain = {}",
+  "self_stat = read_stat_tail(self_pid)",
+  "audit_chain[self_pid] = {",
+  "    'pid': self_pid,",
+  "    'role': 'audit_self',",
+  "    'starttime': self_stat['starttime'] if self_stat else '',",
+  "    'exe': read_exe_path(self_pid),",
+  "}",
+  "if audit_exec_id and self_stat:",
+  "    cur_ppid = self_stat['ppid']",
+  "    visited = {self_pid}",
+  "    while cur_ppid > 1 and cur_ppid not in visited:",
+  "        visited.add(cur_ppid)",
+  "        anc_stat = read_stat_tail(cur_ppid)",
+  "        if not anc_stat or anc_stat['state'] == 'Z':",
+  "            break",
+  "        anc_argv = read_cmdline(cur_ppid)",
+  "        anc_env = read_environ_set(cur_ppid)",
+  "        anc_exe = read_exe_path(cur_ppid)",
+  "        anc_exe_base = os.path.basename(anc_exe) if anc_exe else ''",
+  "        leader_ok = (cur_ppid == leader_pid and (not leader_start or anc_stat['starttime'] == leader_start)) if leader_pid is not None else False",
+  "        env_ok = f'__STARDUST_EXEC_ID={audit_exec_id}' in anc_env",
+  "        shell_exe_ok = (not anc_exe) or anc_exe_base in ('sh', 'dash', 'bash', 'busybox')",
+  "        has_exact_audit_wrapper_argv = (",
+  "            len(anc_argv) == 10",
+  "            and anc_argv[0] == '/bin/sh'",
+  "            and anc_argv[1] == '-c'",
+  "            and 'leader_file=\"/dev/shm/.stardust-leader-$exec_id\"' in anc_argv[2]",
+  "            and anc_argv[3] == 'stardust-exec'",
+  "            and anc_argv[4] == audit_exec_id",
+  "            and anc_argv[5] == '--'",
+  "            and os.path.basename(anc_argv[6]).startswith('python3')",
+  "            and anc_argv[7] == audit_script_path",
+  "            and anc_argv[8] == pid_file",
+  "            and anc_argv[9] == marker",
+  "        )",
+  "        if (leader_ok or env_ok) and (leader_pid is None or leader_ok) and shell_exe_ok and has_exact_audit_wrapper_argv:",
+  "            audit_chain[cur_ppid] = {",
+  "                'pid': cur_ppid,",
+  "                'role': 'audit_exec_wrapper',",
+  "                'starttime': anc_stat['starttime'],",
+  "                'exe': anc_exe,",
+  "            }",
+  "            cur_ppid = anc_stat['ppid']",
+  "        else:",
+  "            break",
+  "",
+  "rec_pid = int(target_record['pid'])",
+  "rec_start = str(target_record['starttime'])",
+  "rec_exe = str(target_record.get('exe') or '')",
+  "sys_py_exe = os.path.realpath(sys.executable) if proc_root == '/proc' else ''",
+  "survivors = []",
+  "for entry in sorted(os.listdir(proc_root), key=lambda s: int(s) if s.isdigit() else -1):",
+  "    if not entry.isdigit():",
+  "        continue",
+  "    p = int(entry)",
+  "    if p in audit_chain:",
+  "        continue",
+  "    st = read_stat_tail(p)",
+  "    if not st or st['state'] == 'Z':",
+  "        continue",
+  "    exe = read_exe_path(p)",
+  "    argv = read_cmdline(p)",
+  "    matches = []",
+  "    if p == rec_pid and st['starttime'] == rec_start and (not rec_exe or not exe or exe == rec_exe):",
+  "        matches.append('target_identity')",
+  "    exe_base = os.path.basename(exe) if exe else ''",
+  "    exe_is_python = bool(exe) and (",
+  "        (rec_exe and exe == rec_exe)",
+  "        or (sys_py_exe and exe == sys_py_exe)",
+  "        or exe_base == 'python3'",
+  "        or exe_base.startswith('python3.')",
+  "    )",
+  "    argv0_base = os.path.basename(argv[0]) if len(argv) >= 1 and argv[0] else ''",
+  "    argv_is_exact_target = (",
+  "        len(argv) == 4",
+  "        and (argv0_base == 'python3' or argv0_base.startswith('python3.'))",
+  "        and argv[1] == target_script_path",
+  "        and argv[2] == pid_file",
+  "        and argv[3] == marker",
+  "    )",
+  "    if (exe_is_python or not exe) and argv_is_exact_target:",
+  "        matches.append('target_exe_and_argv')",
+  "    if any(marker in arg for arg in argv):",
+  "        matches.append('residual_exec_marker')",
+  "    if matches:",
+  "        survivors.append({",
+  "            'pid': p,",
+  "            'matches': matches,",
+  "            'exe': exe,",
+  "            'argv': argv,",
+  "            **st,",
+  "        })",
+  "audit_chain_list = list(audit_chain.values())",
+  "if survivors:",
+  "    print(json.dumps({'clean': False, 'auditChain': audit_chain_list, 'survivors': survivors}))",
+  "    sys.exit(1)",
+  "print(json.dumps({'clean': True, 'auditChain': audit_chain_list}))",
+  "",
+].join("\n");
+
 /**
  * @typedef {{
  *   confirmed: boolean;
@@ -1640,78 +1859,15 @@ async function runLiveSelfCheckCli() {
       await runtime.create({ id, allowDegradedForAdminVerify: true });
       await runtime.start(id, { allowDegradedForAdminVerify: true });
 
-      // Stage `/home/agent/proc_audit.py` & `/home/agent/spawn_sleeper.py` via structured argv + stdin
-      // to inspect `/proc/<pid>/stat` (pid + starttime) and NUL-delimited `/proc/<pid>/cmdline` WITHOUT ps/grep false positives!
-      const procAuditPy = [
-        "import json, os, sys",
-        "pid_file = sys.argv[1]",
-        "marker = sys.argv[2]",
-        "self_pid = os.getpid()",
-        "def read_stat_tail(pid_num):",
-        "    try:",
-        "        raw = open(f'/proc/{pid_num}/stat', 'r', encoding='utf-8', errors='replace').read()",
-        "        idx = raw.rfind(')')",
-        "        if idx == -1:",
-        "            return None",
-        "        fields = raw[idx + 1:].split()",
-        "        if len(fields) < 20:",
-        "            return None",
-        "        return {'state': fields[0], 'ppid': int(fields[1]), 'pgrp': int(fields[2]), 'sess': int(fields[3]), 'starttime': fields[19]}",
-        "    except OSError:",
-        "        return None",
-        "survivors = []",
-        "if os.path.isfile(pid_file):",
-        "    rec = open(pid_file, 'r', encoding='utf-8').read().strip()",
-        "    if ':' in rec:",
-        "        rec_pid_s, rec_start = rec.split(':', 1)",
-        "        if rec_pid_s.isdigit():",
-        "            st = read_stat_tail(int(rec_pid_s))",
-        "            if st and st['state'] != 'Z' and st['starttime'] == rec_start:",
-        "                survivors.append({'match': 'pid_starttime', 'pid': int(rec_pid_s), **st})",
-        "for entry in os.listdir('/proc'):",
-        "    if not entry.isdigit():",
-        "        continue",
-        "    p = int(entry)",
-        "    if p == self_pid:",
-        "        continue",
-        "    st = read_stat_tail(p)",
-        "    if not st or st['state'] == 'Z':",
-        "        continue",
-        "    try:",
-        "        raw_cmd = open(f'/proc/{p}/cmdline', 'rb').read()",
-        "        argv = [x.decode('utf-8', 'replace') for x in raw_cmd.split(b'\\x00') if x]",
-        "    except OSError:",
-        "        continue",
-        "    if marker in argv:",
-        "        survivors.append({'match': 'argv_marker', 'pid': p, 'argv': argv, **st})",
-        "if survivors:",
-        "    print(json.dumps({'clean': False, 'survivors': survivors}))",
-        "    sys.exit(1)",
-        "print(json.dumps({'clean': True}))",
-        "",
-      ].join("\n");
-
-      const sleeperChildPy = [
-        "import os, sys, time",
-        "pid_file = sys.argv[1]",
-        "pid = os.getpid()",
-        "raw = open(f'/proc/{pid}/stat', 'r', encoding='utf-8').read()",
-        "starttime = raw[raw.rfind(')') + 1:].split()[19]",
-        "tmp = pid_file + '.tmp'",
-        "with open(tmp, 'w', encoding='utf-8') as fh:",
-        "    fh.write(f'{pid}:{starttime}\\n')",
-        "    fh.flush()",
-        "os.replace(tmp, pid_file)",
-        "time.sleep(120)",
-        "",
-      ].join("\n");
-
+      // Stage `/home/agent/proc_audit.py` & `/home/agent/sleeper_child.py` via structured argv + stdin
+      // to inspect target `(pid, starttime, exe, exact argv)` while precisely excluding ONLY the current
+      // audit command's verified `(audit_self + IN_CONTAINER_EXEC_WRAPPER_SCRIPT)` execution chain.
       await ctx.execOk(
         "F.2-stage-proc-audit-helpers",
         id,
         {
           argv: ["/bin/sh", "-c", "cat > /home/agent/proc_audit.py"],
-          stdin: procAuditPy,
+          stdin: SCENARIO_F_PROC_AUDIT_PY,
           allowDegradedForAdminVerify: true,
         },
         "写入进程身份审计脚本失败",
@@ -1721,10 +1877,149 @@ async function runLiveSelfCheckCli() {
         id,
         {
           argv: ["/bin/sh", "-c", "cat > /home/agent/sleeper_child.py"],
-          stdin: sleeperChildPy,
+          stdin: SCENARIO_F_SLEEPER_CHILD_PY,
           allowDegradedForAdminVerify: true,
         },
         "写入受控长睡眠子进程脚本失败",
+      );
+
+      // F.2c Positive control: while a real target `sleeper_child.py` is alive, `proc_audit.py`
+      //      (running under `IN_CONTAINER_EXEC_WRAPPER_SCRIPT` whose own `/bin/sh` argv ALSO contains `ctrlMarker`)
+      //      MUST detect the live target (`exitCode === 1`) and MUST NOT report the audit wrapper in `survivors`.
+      ctx.step("F.2c-positive-control-live-target-detected");
+      const ctrlMarker = `stardust-f-ctrl-${randomUUID().slice(0, 8)}`;
+      const ctrlPidFile = "/home/agent/f_ctrl.pid";
+      const spawnCtrlPy = [
+        "import os, subprocess, sys, time",
+        "pid_file, marker = sys.argv[1], sys.argv[2]",
+        "try:",
+        "    os.unlink(pid_file)",
+        "except OSError:",
+        "    pass",
+        "subprocess.Popen(",
+        "    ['/usr/bin/python3', '/home/agent/sleeper_child.py', pid_file, marker],",
+        "    start_new_session=True,",
+        "    close_fds=True,",
+        "    stdin=subprocess.DEVNULL,",
+        "    stdout=subprocess.DEVNULL,",
+        "    stderr=subprocess.DEVNULL,",
+        ")",
+        "deadline = time.monotonic() + 5.0",
+        "while time.monotonic() < deadline:",
+        "    if os.path.isfile(pid_file) and os.path.getsize(pid_file) > 0:",
+        "        with open(pid_file, 'r', encoding='utf-8') as fh:",
+        "            print(fh.read().strip())",
+        "        sys.exit(0)",
+        "    time.sleep(0.02)",
+        "sys.exit(1)",
+      ].join("\n");
+
+      const ctrlSpawnRes = await ctx.execOk(
+        "F.2c-spawn-positive-control-target",
+        id,
+        {
+          argv: ["python3", "-c", spawnCtrlPy, ctrlPidFile, ctrlMarker],
+          allowDegradedForAdminVerify: true,
+        },
+        "启动进程审计阳性对照目标进程失败",
+      );
+      const ctrlTargetRecord = JSON.parse(ctrlSpawnRes.stdout.trim());
+      assert.equal(typeof ctrlTargetRecord.pid, "number");
+      assert.ok(ctrlTargetRecord.pid > 1);
+
+      const posCtrlRes = ctx.recordExec(
+        "F.2c-positive-control-live-target-detected",
+        await runtime.execute(id, {
+          argv: ["python3", "/home/agent/proc_audit.py", ctrlPidFile, ctrlMarker],
+          allowDegradedForAdminVerify: true,
+        }),
+      );
+      assert.equal(
+        posCtrlRes.exitCode,
+        1,
+        `阳性对照失败：真实目标进程存活时 proc_audit.py 必须返回 exitCode=1，实际=${String(posCtrlRes.exitCode)} stdout=${posCtrlRes.stdout}`,
+      );
+      const posCtrlReport = JSON.parse(posCtrlRes.stdout.trim());
+      assert.equal(posCtrlReport.clean, false);
+      assert.ok(
+        Array.isArray(posCtrlReport.auditChain) &&
+          posCtrlReport.auditChain.some((/** @type {{ role?: string }} */ item) => item.role === "audit_exec_wrapper"),
+        `阳性对照必须精确识别当前审计 Wrapper 执行链: ${posCtrlRes.stdout}`,
+      );
+      assert.equal(
+        posCtrlReport.survivors.length,
+        1,
+        `阳性对照必须仅命中真实存活目标进程且不误报审计 Wrapper: ${posCtrlRes.stdout}`,
+      );
+      assert.equal(posCtrlReport.survivors[0].pid, ctrlTargetRecord.pid);
+      assert.equal(posCtrlReport.survivors[0].starttime, ctrlTargetRecord.starttime);
+      assert.ok(posCtrlReport.survivors[0].matches.includes("target_identity"));
+      assert.ok(posCtrlReport.survivors[0].matches.includes("target_exe_and_argv"));
+
+      // F.2d Negative control: terminate ONLY the target process (keeping `ctrlPidFile` on disk),
+      //      then execute `proc_audit.py` while its parent `IN_CONTAINER_EXEC_WRAPPER_SCRIPT` `/bin/sh`
+      //      is actively alive with `ctrlMarker` in its `argv` -> MUST pass (`exitCode === 0`, `clean === true`)!
+      ctx.step("F.2d-negative-control-exited-target-with-wrapper-present");
+      const killCtrlPy = [
+        "import json, os, signal, sys, time",
+        "pid_file = sys.argv[1]",
+        "rec = json.loads(open(pid_file, 'r', encoding='utf-8').read())",
+        "target_pid = int(rec['pid'])",
+        "target_start = str(rec['starttime'])",
+        "def is_same_live_target():",
+        "    try:",
+        "        raw = open(f'/proc/{target_pid}/stat', 'r', encoding='utf-8').read()",
+        "        fields = raw[raw.rfind(')') + 1:].split()",
+        "        return len(fields) >= 20 and fields[0] != 'Z' and fields[19] == target_start",
+        "    except OSError:",
+        "        return False",
+        "if is_same_live_target():",
+        "    os.kill(target_pid, signal.SIGKILL)",
+        "deadline = time.monotonic() + 5.0",
+        "while time.monotonic() < deadline:",
+        "    if not is_same_live_target():",
+        "        sys.exit(0)",
+        "    time.sleep(0.02)",
+        "sys.exit(1)",
+      ].join("\n");
+      await ctx.execOk(
+        "F.2d-terminate-control-target",
+        id,
+        {
+          argv: ["python3", "-c", killCtrlPy, ctrlPidFile],
+          allowDegradedForAdminVerify: true,
+        },
+        "终止进程审计对照目标进程失败",
+      );
+
+      const negCtrlRes = await ctx.execOk(
+        "F.2d-negative-control-exited-target-with-wrapper-present",
+        id,
+        {
+          argv: ["python3", "/home/agent/proc_audit.py", ctrlPidFile, ctrlMarker],
+          allowDegradedForAdminVerify: true,
+        },
+        "阴性对照失败：目标进程已退出而审计 Wrapper 仍存在时 proc_audit.py 必须通过",
+      );
+      const negCtrlReport = JSON.parse(negCtrlRes.stdout.trim());
+      assert.equal(negCtrlReport.clean, true);
+      assert.ok(
+        Array.isArray(negCtrlReport.auditChain) &&
+          negCtrlReport.auditChain.some((/** @type {{ role?: string }} */ item) => item.role === "audit_exec_wrapper"),
+        `阴性对照必须确认父级审计 Wrapper 在执行期间实际存在且被精确识别: ${negCtrlRes.stdout}`,
+      );
+      ctx.setExtraDetail("procAuditControls", {
+        positiveSurvivorMatches: posCtrlReport.survivors[0].matches,
+        negativeAuditChainRoles: negCtrlReport.auditChain.map((/** @type {{ role?: string }} */ item) => item.role),
+      });
+      await ctx.execOk(
+        "F.2e-clean-control-pidfile",
+        id,
+        {
+          argv: ["rm", "-f", ctrlPidFile],
+          allowDegradedForAdminVerify: true,
+        },
+        "清理进程审计对照 pid 文件失败",
       );
 
       // F.3 Normal stdin + stdout/stderr + non-zero exit code
@@ -1766,7 +2061,7 @@ async function runLiveSelfCheckCli() {
             "-c",
             `rm -f ${timeoutPidFile}; (python3 /home/agent/sleeper_child.py ${timeoutPidFile} ${timeoutMarker} >/dev/null 2>&1 &) ; while [ ! -s ${timeoutPidFile} ]; do sleep 0.02; done; sleep 120`,
           ],
-          timeoutMs: 1_500,
+          timeoutMs: 2_000,
           allowDegradedForAdminVerify: true,
         }),
       );

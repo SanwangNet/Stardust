@@ -1834,6 +1834,18 @@ export class PodmanRuntime implements SandboxRuntime {
     };
   }
 
+  private parseRawRunPauseFlags(stateObj: {
+    Status?: string;
+    Running?: boolean;
+    Paused?: boolean;
+  }): { rawStatus: string; running: boolean; paused: boolean } {
+    const rawStatus = (stateObj.Status ?? "").toLowerCase();
+    // In Podman (libpod), `Running` and `Paused` are mutually exclusive enum projections (`Running=false, Paused=true` when frozen).
+    const paused = Boolean(stateObj.Paused || rawStatus === "paused");
+    const running = Boolean(!paused && (stateObj.Running || rawStatus === "running"));
+    return { rawStatus, running, paused };
+  }
+
   private mapRawInspectToState(
     raw: Record<string, unknown>,
     mountStatus: SandboxMountStatus,
@@ -1859,11 +1871,11 @@ export class PodmanRuntime implements SandboxRuntime {
       } | undefined) ?? {};
     const hostConfig = (raw.HostConfig as { NetworkMode?: string } | undefined) ?? {};
 
-    const rawStatus = (stateObj.Status ?? "").toLowerCase();
+    const { rawStatus, running, paused } = this.parseRawRunPauseFlags(stateObj);
     let state: SandboxState = "unknown";
-    if (stateObj.Paused || rawStatus === "paused") {
+    if (paused) {
       state = "frozen";
-    } else if (stateObj.Running || rawStatus === "running") {
+    } else if (running) {
       state = "running";
     } else if (rawStatus === "created" || rawStatus === "configured") {
       state = "created";
@@ -1898,8 +1910,8 @@ export class PodmanRuntime implements SandboxRuntime {
       resources,
       mountStatus,
       pid: typeof stateObj.Pid === "number" && stateObj.Pid > 0 ? stateObj.Pid : null,
-      running: Boolean(stateObj.Running && !stateObj.Paused),
-      paused: Boolean(stateObj.Paused),
+      running,
+      paused,
       oomKilled: Boolean(stateObj.OOMKilled),
       exitCode: typeof stateObj.ExitCode === "number" ? stateObj.ExitCode : null,
       memoryUsageBytes: extra.memoryUsageBytes ?? (state === "stopped" || state === "created" ? 0 : null),
@@ -1913,11 +1925,13 @@ export class PodmanRuntime implements SandboxRuntime {
     memoryUsageBytes: number | null;
     effectiveCgroupLimits: SandboxRuntimeState["effectiveCgroupLimits"];
   }> {
-    const stateObj = (raw.State as { CgroupPath?: string; Running?: boolean; Paused?: boolean } | undefined) ?? {};
+    const stateObj =
+      (raw.State as { Status?: string; CgroupPath?: string; Running?: boolean; Paused?: boolean } | undefined) ?? {};
+    const { running, paused } = this.parseRawRunPauseFlags(stateObj);
     const cgRel = stateObj.CgroupPath;
-    if (!cgRel || typeof cgRel !== "string" || (!stateObj.Running && !stateObj.Paused)) {
+    if (!cgRel || typeof cgRel !== "string" || (!running && !paused)) {
       return {
-        memoryUsageBytes: stateObj.Running || stateObj.Paused ? null : 0,
+        memoryUsageBytes: running || paused ? null : 0,
         effectiveCgroupLimits: null,
       };
     }
@@ -3048,8 +3062,9 @@ export class PodmanRuntime implements SandboxRuntime {
           continue;
         }
 
-        const stObj = (raw.State as { Running?: boolean; Paused?: boolean } | undefined) ?? {};
-        if (!stObj.Running && !stObj.Paused) {
+        const stObj = (raw.State as { Status?: string; Running?: boolean; Paused?: boolean } | undefined) ?? {};
+        const { running: isRunning, paused: isPaused } = this.parseRawRunPauseFlags(stObj);
+        if (!isRunning && !isPaused) {
           continue;
         }
 
@@ -3062,7 +3077,7 @@ export class PodmanRuntime implements SandboxRuntime {
           }
         }
 
-        if (stObj.Paused) {
+        if (isPaused) {
           await this.execPodman(["container", "unpause", "--", cName], { timeoutMs: 8_000 }).catch(() => {});
         }
         const stopRes = await this.execPodman(["container", "stop", "-t", "3", "--", cName], { timeoutMs: 15_000 });
@@ -3113,8 +3128,9 @@ export class PodmanRuntime implements SandboxRuntime {
       if (!inspectRes || inspectRes.exitCode !== 0) continue;
       try {
         const arr = JSON.parse(inspectRes.stdout.toString("utf8")) as Record<string, unknown>[];
-        const stObj = (arr[0]?.State as { Running?: boolean; Paused?: boolean } | undefined) ?? {};
-        if (stObj.Running || stObj.Paused) return true;
+        const stObj = (arr[0]?.State as { Status?: string; Running?: boolean; Paused?: boolean } | undefined) ?? {};
+        const { running: isRunning, paused: isPaused } = this.parseRawRunPauseFlags(stObj);
+        if (isRunning || isPaused) return true;
       } catch {
         continue;
       }

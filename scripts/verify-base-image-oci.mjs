@@ -121,6 +121,75 @@ function runPodman(args, opts = {}) {
 }
 
 /**
+ * @typedef {{
+ *   name: string;
+ *   id: string;
+ *   status: string;
+ *   running: boolean;
+ *   paused: boolean;
+ *   pid: number;
+ *   startedAt: string;
+ *   restartCount: number;
+ *   procStarttime: string | null;
+ * }} InspectedContainerSnapshot
+ */
+
+/**
+ * Read kernel `/proc/<pid>/stat` field 20 after `)` (`starttime` in clock ticks since boot).
+ *
+ * @param {number} pid
+ * @returns {string | null}
+ */
+function readHostPidStarttime(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  try {
+    const raw = readFileSync(`/proc/${pid}/stat`, "utf8");
+    const closeIdx = raw.lastIndexOf(")");
+    if (closeIdx === -1) return null;
+    const fields = raw.slice(closeIdx + 1).trim().split(/\s+/);
+    return fields[19] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Capture complete, real Podman container state snapshot (without assuming Docker's Running+Paused=true mapping;
+ * Podman's libpod projects `Running` and `Paused` from a mutually exclusive state enum).
+ *
+ * @param {string} cName
+ * @returns {InspectedContainerSnapshot}
+ */
+function captureContainerSnapshot(cName) {
+  const res = runPodman(["container", "inspect", "--format", "json", "--", cName]);
+  const arr = /** @type {Array<{
+    Id?: string;
+    RestartCount?: number;
+    State?: {
+      Status?: string;
+      Running?: boolean;
+      Paused?: boolean;
+      Pid?: number;
+      StartedAt?: string;
+    };
+  }>} */ (JSON.parse(res.stdout));
+  const raw = arr[0];
+  assert.ok(raw, `podman container inspect returned empty result for ${cName}`);
+  const pid = typeof raw.State?.Pid === "number" ? raw.State.Pid : 0;
+  return {
+    name: cName,
+    id: String(raw.Id ?? ""),
+    status: String(raw.State?.Status ?? ""),
+    running: Boolean(raw.State?.Running),
+    paused: Boolean(raw.State?.Paused),
+    pid,
+    startedAt: String(raw.State?.StartedAt ?? ""),
+    restartCount: typeof raw.RestartCount === "number" ? raw.RestartCount : 0,
+    procStarttime: readHostPidStarttime(pid),
+  };
+}
+
+/**
  * @param {string} dirPath
  * @returns {Set<string>}
  */
@@ -416,6 +485,48 @@ try {
   ]);
   runPodman(["container", "pause", "--", preProdFrozenContainer]);
 
+  // Capture real baseline snapshots of all 3 pre-existing containers BEFORE running self-check,
+  // and verify initial running vs paused invariants strictly.
+  const preExistingNames = /** @type {const} */ ([
+    preExternalContainer,
+    preProdRunningContainer,
+    preProdFrozenContainer,
+  ]);
+  /** @type {Record<string, InspectedContainerSnapshot>} */
+  const beforeContainerSnapshots = {};
+  for (const cName of preExistingNames) {
+    beforeContainerSnapshots[cName] = captureContainerSnapshot(cName);
+  }
+  console.log(
+    `[Stardust OCI Verify] 自检开始前预置容器基线状态：\n${JSON.stringify(beforeContainerSnapshots, null, 2)}`,
+  );
+
+  for (const activeName of [preExternalContainer, preProdRunningContainer]) {
+    const snap = beforeContainerSnapshots[activeName];
+    assert.ok(snap && snap.id.length > 0, `Missing container ID for ${activeName}`);
+    assert.equal(snap.status.toLowerCase(), "running", `${activeName} initial State.Status must be 'running'`);
+    assert.equal(snap.running, true, `${activeName} initial State.Running must be true`);
+    assert.equal(snap.paused, false, `${activeName} initial State.Paused must be false`);
+    assert.ok(snap.pid > 0, `${activeName} initial State.Pid must be > 0`);
+    assert.ok(snap.procStarttime !== null, `${activeName} initial /proc/<pid>/stat starttime must be readable`);
+  }
+  {
+    const frozenSnap = beforeContainerSnapshots[preProdFrozenContainer];
+    assert.ok(frozenSnap && frozenSnap.id.length > 0, `Missing container ID for ${preProdFrozenContainer}`);
+    assert.equal(
+      frozenSnap.status.toLowerCase(),
+      "paused",
+      `${preProdFrozenContainer} initial State.Status must be 'paused'`,
+    );
+    assert.equal(frozenSnap.paused, true, `${preProdFrozenContainer} initial State.Paused must be true`);
+    assert.equal(typeof frozenSnap.running, "boolean");
+    assert.ok(frozenSnap.pid > 0, `${preProdFrozenContainer} initial State.Pid must be > 0 while frozen`);
+    assert.ok(
+      frozenSnap.procStarttime !== null,
+      `${preProdFrozenContainer} initial /proc/<pid>/stat starttime must be readable while frozen`,
+    );
+  }
+
   const preTmpEntries = listSelfCheckTempEntries(baseTmp);
   const preVarTmpEntries = listSelfCheckTempEntries("/var/tmp");
   const preRtTmpEntries = listSelfCheckTempEntries(join(runtimeRoot, "tmp"));
@@ -481,44 +592,58 @@ try {
     }
   }
 
-  // 6a. Verify test resource cleanup, production container non-interference, and Core data integrity
-  //     BEFORE asserting selfCheckRes.status === 0 so cleanup correctness is verified even on failure!
+  // 6a. Collect ALL post-self-check resource cleanup, pre/post container state comparisons, Core data checks,
+  //     and A–H report checks BEFORE failing any assertion, and always print pre/post container snapshots first!
+  /** @type {Record<string, InspectedContainerSnapshot | { name: string; inspectError: string }>} */
+  const afterContainerSnapshots = {};
+  for (const cName of preExistingNames) {
+    try {
+      afterContainerSnapshots[cName] = captureContainerSnapshot(cName);
+    } catch (err) {
+      afterContainerSnapshots[cName] = {
+        name: cName,
+        inspectError: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+  console.log(
+    `[Stardust OCI Verify] 自检完成后预置容器实际状态：\n${JSON.stringify(afterContainerSnapshots, null, 2)}`,
+  );
+
+  /** @type {string[]} */
+  const verificationErrors = [];
+
   const postPs = runPodman(["container", "ls", "--all", "--format", "{{.Names}}"]);
   const remainingContainers = postPs.stdout
     .split(/\r?\n/)
     .map((s) => s.trim())
     .filter(Boolean)
     .sort();
-  assert.deepEqual(
-    remainingContainers,
-    [preExternalContainer, preProdFrozenContainer, preProdRunningContainer].sort(),
-    `Self-check leaked test containers or deleted pre-existing containers: ${JSON.stringify(remainingContainers)}`,
-  );
+  const expectedRemaining = [...preExistingNames].sort();
+  if (JSON.stringify(remainingContainers) !== JSON.stringify(expectedRemaining)) {
+    verificationErrors.push(
+      `Self-check leaked test containers or deleted pre-existing containers: actual=${JSON.stringify(remainingContainers)}, expected=${JSON.stringify(expectedRemaining)}`,
+    );
+  }
 
   const postVolumes = runPodman(["volume", "ls", "--format", "{{.Name}}"])
     .stdout.split(/\r?\n/)
     .map((s) => s.trim())
     .filter(Boolean);
-  assert.equal(
-    postVolumes.some((v) => v.includes("sbx-chk-")),
-    false,
-    `Self-check leaked test volumes: ${JSON.stringify(postVolumes)}`,
-  );
+  if (postVolumes.some((v) => v.includes("sbx-chk-"))) {
+    verificationErrors.push(`Self-check leaked test volumes: ${JSON.stringify(postVolumes)}`);
+  }
 
   const postImages = runPodman(["image", "ls", "--format", "{{.Repository}}:{{.Tag}}"])
     .stdout.split(/\r?\n/)
     .map((s) => s.trim())
     .filter(Boolean);
-  assert.equal(
-    postImages.some((im) => im.includes("sbx-chk-")),
-    false,
-    `Self-check leaked committed rootfs snapshot images: ${JSON.stringify(postImages)}`,
-  );
-  assert.equal(
-    postImages.includes(imageTag),
-    true,
-    `Official base image ${imageTag} must remain intact after self-check`,
-  );
+  if (postImages.some((im) => im.includes("sbx-chk-"))) {
+    verificationErrors.push(`Self-check leaked committed rootfs snapshot images: ${JSON.stringify(postImages)}`);
+  }
+  if (!postImages.includes(imageTag)) {
+    verificationErrors.push(`Official base image ${imageTag} missing after self-check`);
+  }
 
   for (const [dirLabel, dirPath, beforeSet] of /** @type {const} */ ([
     [baseTmp, baseTmp, preTmpEntries],
@@ -527,38 +652,84 @@ try {
   ])) {
     const afterSet = listSelfCheckTempEntries(dirPath);
     const leaked = [...afterSet].filter((name) => !beforeSet.has(name));
-    assert.deepEqual(leaked, [], `Self-check leaked temporary workdir in ${dirLabel}: ${JSON.stringify(leaked)}`);
+    if (leaked.length > 0) {
+      verificationErrors.push(`Self-check leaked temporary workdir in ${dirLabel}: ${JSON.stringify(leaked)}`);
+    }
   }
 
-  // 6b. Confirm pre-existing external, running production, and frozen production containers kept their exact states!
-  for (const [cName, expectedRunning, expectedPaused] of /** @type {const} */ ([
-    [preExternalContainer, true, false],
-    [preProdRunningContainer, true, false],
-    [preProdFrozenContainer, true, true],
-  ])) {
-    const stInspect = runPodman(["container", "inspect", "--format", "json", "--", cName]);
-    const stObj = /** @type {Array<{ State?: { Running?: boolean; Paused?: boolean } }>} */ (
-      JSON.parse(stInspect.stdout)
-    )[0];
-    assert.equal(
-      stObj?.State?.Running,
-      expectedRunning,
-      `Pre-existing container ${cName} Running state changed during self-check`,
-    );
-    assert.equal(
-      stObj?.State?.Paused,
-      expectedPaused,
-      `Pre-existing container ${cName} Paused state changed during self-check`,
-    );
+  // 6b. Field-by-field comparison of pre-existing external, running production, and frozen production containers!
+  for (const cName of preExistingNames) {
+    const beforeSnap = beforeContainerSnapshots[cName];
+    const afterSnap = afterContainerSnapshots[cName];
+    if (!beforeSnap || !afterSnap || "inspectError" in afterSnap) {
+      verificationErrors.push(
+        `Pre-existing container ${cName} could not be inspected after self-check: ${JSON.stringify(afterSnap)}`,
+      );
+      continue;
+    }
+    for (const field of /** @type {const} */ ([
+      "id",
+      "status",
+      "running",
+      "paused",
+      "pid",
+      "startedAt",
+      "restartCount",
+      "procStarttime",
+    ])) {
+      if (afterSnap[field] !== beforeSnap[field]) {
+        verificationErrors.push(
+          `Pre-existing container ${cName} field '${field}' changed during self-check: before=${JSON.stringify(beforeSnap[field])}, after=${JSON.stringify(afterSnap[field])}`,
+        );
+      }
+    }
   }
 
   // 6c. Confirm simulated Core data, Storage, and production Worker state were not modified
-  assert.equal(readFileSync(coreSentinelPath, "utf8"), coreSentinelContent);
-  assert.deepEqual(readdirSync(simCoreDataDir), ["core-sentinel.json"]);
-  assert.equal(readFileSync(storageSentinelPath, "utf8"), storageSentinelContent);
-  assert.deepEqual(readdirSync(simCoreStorageDir), ["user-note.txt"]);
-  assert.equal(readFileSync(workerSentinelPath, "utf8"), workerSentinelContent);
-  assert.deepEqual(readdirSync(prodWorkerStateDir), ["prod-worker-sentinel.json"]);
+  if (readFileSync(coreSentinelPath, "utf8") !== coreSentinelContent) {
+    verificationErrors.push("Core sentinel file content changed during self-check");
+  }
+  if (JSON.stringify(readdirSync(simCoreDataDir)) !== JSON.stringify(["core-sentinel.json"])) {
+    verificationErrors.push(`Core data directory entries changed: ${JSON.stringify(readdirSync(simCoreDataDir))}`);
+  }
+  if (readFileSync(storageSentinelPath, "utf8") !== storageSentinelContent) {
+    verificationErrors.push("Storage sentinel file content changed during self-check");
+  }
+  if (JSON.stringify(readdirSync(simCoreStorageDir)) !== JSON.stringify(["user-note.txt"])) {
+    verificationErrors.push(
+      `Storage directory entries changed: ${JSON.stringify(readdirSync(simCoreStorageDir))}`,
+    );
+  }
+  if (readFileSync(workerSentinelPath, "utf8") !== workerSentinelContent) {
+    verificationErrors.push("Production worker-state sentinel file content changed during self-check");
+  }
+  if (JSON.stringify(readdirSync(prodWorkerStateDir)) !== JSON.stringify(["prod-worker-sentinel.json"])) {
+    verificationErrors.push(
+      `Production worker-state entries changed: ${JSON.stringify(readdirSync(prodWorkerStateDir))}`,
+    );
+  }
+
+  // 6d. Evaluate A–H exit code and report completeness
+  if (selfCheckRes.status !== 0) {
+    verificationErrors.push(
+      `verify-linux-runtime.mjs A–H live self-check exited with code ${String(selfCheckRes.status)} (preserved report at ${preservedReportPath})`,
+    );
+  }
+  const actualScenarioIds = reportJson.scenarios.map((s) => s.id);
+  const expectedScenarioIds = ["A", "B", "C", "D", "E", "F", "G", "H"];
+  if (JSON.stringify(actualScenarioIds) !== JSON.stringify(expectedScenarioIds)) {
+    verificationErrors.push(
+      `Report scenarios did not match complete A–H list: actual=${JSON.stringify(actualScenarioIds)}`,
+    );
+  }
+  for (const sc of reportJson.scenarios) {
+    if (!sc.passed) {
+      verificationErrors.push(`Scenario ${sc.id} (${sc.name}) failed: ${sc.error ?? sc.summary}`);
+    }
+  }
+  if (reportJson.overallPassed !== true) {
+    verificationErrors.push(`Report overallPassed was ${String(reportJson.overallPassed)}`);
+  }
 
   const passedCount = reportJson.scenarios.filter((s) => s.passed).length;
   if (process.env.GITHUB_STEP_SUMMARY) {
@@ -570,32 +741,28 @@ try {
       "- **Default User / Workdir**: `1000:1000` (`agent:agent`) / `/home/agent`",
       "- **Verified Toolchains**: Bash, Python 3, pip, venv, Node.js, npm, Git, Tini + `stardust-sandbox-hold`",
       "- **Network Isolation**: `--network=none` verified (`echo hello` passed, external egress blocked)",
-      `- **Live A–H Self-Check (\`TMPDIR=$runtime_root/tmp\`)**: **${passedCount}/${reportJson.scenarios.length} scenarios passed** (\`${selfCheckDurationSec}s\`), zero leaked containers/volumes/tempdirs, running & frozen production containers untouched`,
+      `- **Live A–H Self-Check (\`TMPDIR=$runtime_root/tmp\`)**: **${passedCount}/${reportJson.scenarios.length} scenarios passed** (\`${selfCheckDurationSec}s\`)`,
+      `- **Production & External Container Preservation**: \`${verificationErrors.some((e) => e.includes("Pre-existing container")) ? "CHANGED" : "100% preserved (ID, Status, Running, Paused, Pid, StartedAt, RestartCount, procStarttime)"}\``,
     ];
     for (const fs of failedScenarios) {
       summaryLines.push(
         `  - **FAIL Scenario ${fs.id} (${fs.name})**: \`${fs.error ?? fs.summary}\` — \`${JSON.stringify(fs.details ?? {})}\``,
       );
     }
+    for (const ve of verificationErrors) {
+      summaryLines.push(`  - **Verification Error**: \`${ve}\``);
+    }
     summaryLines.push("");
     appendFileSync(process.env.GITHUB_STEP_SUMMARY, summaryLines.join("\n"), "utf8");
   }
 
-  // 6d. Strictly enforce exit code 0 and complete A–H pass
-  assert.equal(
-    selfCheckRes.status,
-    0,
-    `verify-linux-runtime.mjs A–H live self-check failed (exit=${selfCheckRes.status}); preserved report at ${preservedReportPath}`,
-  );
-  assert.deepEqual(
-    reportJson.scenarios.map((s) => s.id),
-    ["A", "B", "C", "D", "E", "F", "G", "H"],
-    "Report scenarios must contain exact complete A–H list",
-  );
-  for (const sc of reportJson.scenarios) {
-    assert.equal(sc.passed, true, `Scenario ${sc.id} (${sc.name}) did not pass: ${sc.error ?? sc.summary}`);
+  if (verificationErrors.length > 0) {
+    console.error("[Stardust OCI Verify] 实机验收存在未通过检查项：");
+    for (const errLine of verificationErrors) {
+      console.error(`  * ${errLine}`);
+    }
+    assert.fail(`Stardust OCI & A–H live verification failed (${verificationErrors.length} error(s)):\n${verificationErrors.join("\n")}`);
   }
-  assert.equal(reportJson.overallPassed, true, "Report overallPassed must be true");
 
   console.log(
     `[Stardust OCI Verify] 全部真实 Rootless Podman OCI 基础镜像与 A–H 实机自检验收通过（镜像大小：${sizeBytes} bytes / ${sizeMiB} MiB，A–H 耗时：${selfCheckDurationSec}s）。`,

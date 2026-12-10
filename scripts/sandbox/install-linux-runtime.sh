@@ -991,7 +991,7 @@ stop_and_verify_zero_active_containers() {
       XDG_DATA_HOME="$runtime_root/xdg-data" \
       XDG_CONFIG_HOME="$runtime_root/xdg-config" \
       TMPDIR="$runtime_root/tmp" \
-      podman --events-backend=file --syslog=false --root "$runtime_root/graphroot" --runroot "$podman_runroot" ps --filter label=io.stardust.sandbox.managed=true -q 2>/dev/null || :)
+      podman --events-backend=file --syslog=false --root "$runtime_root/graphroot" --runroot "$podman_runroot" ps --all --filter label=io.stardust.managed=true --filter status=running --filter status=paused -q 2>/dev/null || :)
     if [[ -n ${remaining//[[:space:]]/} && $require_clean == true ]]; then
       fail_code SANDBOX_CONTAINERS_ACTIVE "检测到仍有受管沙盒容器处于运行或冻结状态（${remaining//$'\n'/, }），拒绝继续卸载。"
     fi
@@ -1670,7 +1670,7 @@ if [[ -r $user_cg_ctrls ]] && ! grep -qw cpu "$user_cg_ctrls"; then
     XDG_DATA_HOME="$runtime_root/xdg-data" \
     XDG_CONFIG_HOME="$runtime_root/xdg-config" \
     TMPDIR="$runtime_root/tmp" \
-    podman --events-backend=file --syslog=false --root "$runtime_root/graphroot" --runroot "$podman_runroot" ps -q 2>/dev/null || :)
+    podman --events-backend=file --syslog=false --root "$runtime_root/graphroot" --runroot "$podman_runroot" ps --all --filter status=running --filter status=paused -q 2>/dev/null || :)
   if [[ -z ${active_sbx//[[:space:]]/} ]]; then
     systemctl restart "user@${sb_uid}.service" >/dev/null 2>&1 || true
   fi
