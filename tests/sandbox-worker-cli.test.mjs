@@ -4057,8 +4057,13 @@ test("8. Low-power LXC keep-id container creation timeout budgets, slow create s
   );
   assert.equal(
     /if\s+enrich_and_install_verification_report\b/.test(installScriptText),
+    true,
+    "install-linux-runtime.sh must capture enrich_and_install_verification_report exit status via explicit if/else without toggling set -e",
+  );
+  assert.equal(
+    /^[ \t]*set[ \t]+[+-]e\b/m.test(installScriptText),
     false,
-    "install-linux-runtime.sh must not suppress set -e inside enrich_and_install_verification_report via `if func; then`",
+    "install-linux-runtime.sh must not toggle global `set +e` / `set -e` inside functions",
   );
 
   const buildScriptText = readFileSync(join(process.cwd(), "scripts", "sandbox", "build-base-image.sh"), "utf8");
@@ -4230,12 +4235,13 @@ test("9. Real Linux fs.protected_regular=2 / sticky-dir safe verification report
 
   const sentinelReportBytes = readFileSync(finalReportPath, "utf8");
 
-  // 9.2 Corrupt JSON -> rejected with REPORT_INSTALL_FAILED, no false success message, pre-existing report preserved, temp cleaned
+  // 9.2 Corrupt JSON -> rejected with REPORT_INSTALL_FAILED, specific Python diagnostic preserved, no false success message, pre-existing report preserved, temp cleaned
   const badJsonRes = runHandoffCase(
     "corrupt-json",
     ['raw_out="$1"', 'printf "{invalid-json\\n" > "$raw_out"', 'chmod 0600 "$raw_out"'].join("\n"),
   );
   assert.notEqual(badJsonRes.status, 0, "Corrupt JSON report must fail closed");
+  assert.match(badJsonRes.stderr, /RAW_REPORT_INVALID_JSON/);
   assert.match(badJsonRes.stderr, /@@STARDUST_ERROR:REPORT_INSTALL_FAILED@@/);
   assert.doesNotMatch(badJsonRes.stdout, /已将实机自检报告写入/);
   assert.equal(readFileSync(finalReportPath, "utf8"), sentinelReportBytes, "Existing report must not be overwritten");
@@ -4249,7 +4255,9 @@ test("9. Real Linux fs.protected_regular=2 / sticky-dir safe verification report
   assert.notEqual(badModeRes.status, 0);
   assert.match(badModeRes.stderr, /RAW_REPORT_MODE_UNSAFE/);
   assert.match(badModeRes.stderr, /@@STARDUST_ERROR:REPORT_INSTALL_FAILED@@/);
+  assert.doesNotMatch(badModeRes.stdout, /已将实机自检报告写入/);
   assert.equal(readFileSync(finalReportPath, "utf8"), sentinelReportBytes);
+  assert.equal(readdirSync(stickyHandoffParent).length, 0);
 
   // 9.4 Wrong owner UID -> rejected, existing report preserved
   const wrongUidRes = runHandoffCase(
@@ -4260,7 +4268,9 @@ test("9. Real Linux fs.protected_regular=2 / sticky-dir safe verification report
   assert.notEqual(wrongUidRes.status, 0);
   assert.match(wrongUidRes.stderr, /UID_MISMATCH/);
   assert.match(wrongUidRes.stderr, /@@STARDUST_ERROR:REPORT_INSTALL_FAILED@@/);
+  assert.doesNotMatch(wrongUidRes.stdout, /已将实机自检报告写入/);
   assert.equal(readFileSync(finalReportPath, "utf8"), sentinelReportBytes);
+  assert.equal(readdirSync(stickyHandoffParent).length, 0);
 
   // 9.5 Symlink replacement -> rejected, existing report preserved
   const symlinkRes = runHandoffCase(
@@ -4270,7 +4280,9 @@ test("9. Real Linux fs.protected_regular=2 / sticky-dir safe verification report
   assert.notEqual(symlinkRes.status, 0);
   assert.match(symlinkRes.stderr, /RAW_REPORT_NOT_REGULAR/);
   assert.match(symlinkRes.stderr, /@@STARDUST_ERROR:REPORT_INSTALL_FAILED@@/);
+  assert.doesNotMatch(symlinkRes.stdout, /已将实机自检报告写入/);
   assert.equal(readFileSync(finalReportPath, "utf8"), sentinelReportBytes);
+  assert.equal(readdirSync(stickyHandoffParent).length, 0);
 
   // 9.6 Hardlink replacement (nlink > 1) -> rejected, existing report preserved
   const hardlinkRes = runHandoffCase(
@@ -4280,7 +4292,9 @@ test("9. Real Linux fs.protected_regular=2 / sticky-dir safe verification report
   assert.notEqual(hardlinkRes.status, 0);
   assert.match(hardlinkRes.stderr, /RAW_REPORT_HARDLINK/);
   assert.match(hardlinkRes.stderr, /@@STARDUST_ERROR:REPORT_INSTALL_FAILED@@/);
+  assert.doesNotMatch(hardlinkRes.stdout, /已将实机自检报告写入/);
   assert.equal(readFileSync(finalReportPath, "utf8"), sentinelReportBytes);
+  assert.equal(readdirSync(stickyHandoffParent).length, 0);
 
   // 9.7 Sticky / world-writable unprivileged output directory -> rejected, existing report preserved
   const stickyOutDirRes = runHandoffCase(
@@ -4293,7 +4307,9 @@ test("9. Real Linux fs.protected_regular=2 / sticky-dir safe verification report
   assert.notEqual(stickyOutDirRes.status, 0);
   assert.match(stickyOutDirRes.stderr, /RAW_PARENT_MODE_UNSAFE/);
   assert.match(stickyOutDirRes.stderr, /@@STARDUST_ERROR:REPORT_INSTALL_FAILED@@/);
+  assert.doesNotMatch(stickyOutDirRes.stdout, /已将实机自检报告写入/);
   assert.equal(readFileSync(finalReportPath, "utf8"), sentinelReportBytes);
+  assert.equal(readdirSync(stickyHandoffParent).length, 0);
 
   // 9.8 Producer exits 0 without producing a report file -> rejected with REPORT_INSTALL_FAILED
   const missingOutRes = runHandoffCase("missing-report", "true");
@@ -4301,6 +4317,52 @@ test("9. Real Linux fs.protected_regular=2 / sticky-dir safe verification report
   assert.match(missingOutRes.stderr, /@@STARDUST_ERROR:REPORT_INSTALL_FAILED@@/);
   assert.doesNotMatch(missingOutRes.stdout, /已验证通过/);
   assert.equal(readFileSync(finalReportPath, "utf8"), sentinelReportBytes);
+  assert.equal(readdirSync(stickyHandoffParent).length, 0);
+
+  // 9.8b Coexisting self-check failure (exit 1) AND report handoff failure (corrupt JSON):
+  //      must preserve existing report, clean up temp dirs, retain Python diagnostic + REPORT_INSTALL_FAILED note, and emit SELF_CHECK_FAILED!
+  const dualFailRes = runHandoffCase(
+    "dual-selfcheck-and-handoff-fail",
+    ['raw_out="$1"', 'printf "{broken-dual-fail\\n" > "$raw_out"', 'chmod 0600 "$raw_out"', "exit 1"].join("\n"),
+  );
+  assert.notEqual(dualFailRes.status, 0);
+  assert.match(dualFailRes.stderr, /RAW_REPORT_INVALID_JSON/);
+  assert.match(dualFailRes.stderr, /REPORT_INSTALL_FAILED/);
+  assert.match(dualFailRes.stderr, /@@STARDUST_ERROR:SELF_CHECK_FAILED@@/);
+  assert.doesNotMatch(dualFailRes.stdout, /已将实机自检报告写入/);
+  assert.doesNotMatch(dualFailRes.stdout, /已验证通过/);
+  assert.equal(readFileSync(finalReportPath, "utf8"), sentinelReportBytes, "Dual failure must preserve previous valid report");
+  assert.equal(readdirSync(stickyHandoffParent).length, 0);
+
+  // 9.8c Coexisting self-check failure (exit 1) WITHOUT report file (e.g. early crash):
+  //      must preserve existing report, clean up temp dirs, and emit SELF_CHECK_FAILED!
+  const crashNoReportRes = runHandoffCase("selfcheck-crash-no-report", "exit 2");
+  assert.notEqual(crashNoReportRes.status, 0);
+  assert.match(crashNoReportRes.stderr, /@@STARDUST_ERROR:SELF_CHECK_FAILED@@/);
+  assert.doesNotMatch(crashNoReportRes.stdout, /已将实机自检报告写入/);
+  assert.equal(readFileSync(finalReportPath, "utf8"), sentinelReportBytes);
+  assert.equal(readdirSync(stickyHandoffParent).length, 0);
+
+  // 9.8d Self-check failure (exit 1) WITH valid structured failure report (overallPassed=false):
+  //      must install enriched failure report for WebUI inspection AND still exit non-zero with SELF_CHECK_FAILED!
+  const failedReportFixture = join(baseDir, "failed-raw-report-fixture.json");
+  writeFileSync(
+    failedReportFixture,
+    `${JSON.stringify({ ...validRawReportObj, overallPassed: false }, null, 2)}\n`,
+    { mode: 0o600 },
+  );
+  const validFailReportRes = runHandoffCase(
+    "selfcheck-fail-valid-report",
+    [`install -m 0600 ${JSON.stringify(failedReportFixture)} "$1"`, "exit 1"].join("\n"),
+  );
+  assert.notEqual(validFailReportRes.status, 0);
+  assert.match(validFailReportRes.stderr, /@@STARDUST_ERROR:SELF_CHECK_FAILED@@/);
+  assert.match(validFailReportRes.stdout, /已将实机自检报告写入/);
+  assert.doesNotMatch(validFailReportRes.stdout, /已验证通过/);
+  const installedFailReport = /** @type {SandboxVerificationReport} */ (JSON.parse(readFileSync(finalReportPath, "utf8")));
+  assert.equal(installedFailReport.overallPassed, false);
+  assert.equal(installedFailReport.environmentIdentity?.installationId, installMetaId);
+  assert.equal(readdirSync(stickyHandoffParent).length, 0);
 
   // 9.9 Execute build-base-image.sh against fake Podman & Pasta: verify post-build keep-id mapping warmup & cleanup
   const buildRtRoot = join(baseDir, "warmup-rt-root");
@@ -4312,6 +4374,7 @@ test("9. Real Linux fs.protected_regular=2 / sticky-dir safe verification report
   writeFileSync(fakePasta, "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'pasta 2025_02_17'; exit 0; fi\nexit 0\n", {
     mode: 0o755,
   });
+  chmodSync(fakePasta, 0o755);
 
   const buildOkRes = spawnSync("bash", [buildScriptPath, "--tag", "localhost/stardust-sandbox-base:warmup-test"], {
     env: {

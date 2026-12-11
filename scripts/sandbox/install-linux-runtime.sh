@@ -216,7 +216,7 @@ remove_active_temp_dir() {
   local kept=()
   local d
   if [[ -n $target && ( -e $target || -L $target ) ]]; then
-    rm -rf -- "$target"
+    rm -rf -- "$target" || return $?
   fi
   if ((${#active_temp_dirs[@]} > 0)); then
     for d in "${active_temp_dirs[@]}"; do
@@ -230,6 +230,7 @@ remove_active_temp_dir() {
   else
     active_temp_dirs=()
   fi
+  return 0
 }
 trap cleanup_active_temp_dirs EXIT INT TERM
 
@@ -1084,7 +1085,7 @@ stop_and_verify_zero_active_containers() {
 
 run_build_base_image() {
   getent passwd "$sandbox_user" >/dev/null || fail_code RUNTIME_NOT_INSTALLED "未找到运行账户 $sandbox_user，请先完成 Runtime 安装。"
-  local sb_uid xdg_runtime_dir podman_runroot build_script handoff_parent build_tmp_dir build_log build_rc=0 build_detail=""
+  local sb_uid xdg_runtime_dir podman_runroot build_script handoff_parent build_tmp_dir build_log build_rc=0 tee_rc=0 build_detail=""
   sb_uid=$(id -u "$sandbox_user")
   [[ $sb_uid != 0 ]] || fail_code ROOT_EXECUTION_FORBIDDEN '禁止以 root 构建沙盒基础镜像。'
   xdg_runtime_dir="/run/user/$sb_uid"
@@ -1093,13 +1094,19 @@ run_build_base_image() {
   [[ -n $build_script ]] || fail_code SCRIPT_MISSING '未找到 build-base-image.sh（请检查发布包 apps/server/dist/sandbox/scripts/）。'
   emit_stage BUILD_IMAGE
   info "正在以非特权 $sandbox_user (UID=$sb_uid) 账户构建官方基础镜像…"
-  handoff_parent=$(resolve_private_handoff_parent)
-  build_tmp_dir=$(mktemp -d "${handoff_parent}/stardust-s1-build.XXXXXXXXXX")
+  if ! handoff_parent=$(resolve_private_handoff_parent) || [[ -z $handoff_parent ]]; then
+    fail_code REPORT_HANDOFF_UNSAFE '无法解析受控构建日志临时父目录。'
+  fi
+  if ! build_tmp_dir=$(mktemp -d "${handoff_parent}/stardust-s1-build.XXXXXXXXXX") || [[ -z $build_tmp_dir || ! -d $build_tmp_dir ]]; then
+    fail_code REPORT_HANDOFF_UNSAFE '无法创建受控构建日志临时目录。'
+  fi
   active_temp_dirs+=("$build_tmp_dir")
-  chmod 0700 "$build_tmp_dir"
+  if ! chmod 0700 "$build_tmp_dir"; then
+    remove_active_temp_dir "$build_tmp_dir" || true
+    fail_code REPORT_HANDOFF_UNSAFE '无法设置受控构建日志临时目录权限（0700）。'
+  fi
   build_log="$build_tmp_dir/build.log"
-  set +e
-  runuser -u "$sandbox_user" -- env \
+  if runuser -u "$sandbox_user" -- env \
     PATH="/usr/local/bin:/usr/bin:/bin" \
     HOME="$runtime_root/home" \
     XDG_RUNTIME_DIR="$xdg_runtime_dir" \
@@ -1110,17 +1117,24 @@ run_build_base_image() {
     STARDUST_SANDBOX_RUNTIME_ROOT="$runtime_root" \
     STARDUST_SANDBOX_RUNROOT="$podman_runroot" \
     bash "$build_script" 2>&1 | tee "$build_log"
-  build_rc=${PIPESTATUS[0]}
-  set -e
+  then
+    build_rc=0
+  else
+    build_rc=${PIPESTATUS[0]}
+    tee_rc=${PIPESTATUS[1]:-0}
+    if ((build_rc == 0)); then
+      build_rc=$tee_rc
+    fi
+  fi
   if ((build_rc != 0)); then
     build_detail=$(extract_build_failure_detail "$build_log" "$token_file" || :)
-    remove_active_temp_dir "$build_tmp_dir"
+    remove_active_temp_dir "$build_tmp_dir" || true
     if [[ -n $build_detail ]]; then
       fail_code BASE_IMAGE_BUILD_FAILED "$build_detail"
     fi
     fail_code BASE_IMAGE_BUILD_FAILED "以 $sandbox_user 构建官方基础镜像未完成（退出码 ${build_rc}），请展开详细执行日志排查。"
   fi
-  remove_active_temp_dir "$build_tmp_dir"
+  remove_active_temp_dir "$build_tmp_dir" || fail_code REPORT_HANDOFF_CLEANUP_FAILED '清理镜像构建日志临时目录失败。'
 }
 
 prepare_self_check_handoff_dirs() {
@@ -1129,18 +1143,30 @@ prepare_self_check_handoff_dirs() {
   local traverse_gid=$3
   local sb_uid=$4
   local sb_gid=$5
-  local handoff_parent handoff_root unpriv_out_dir root_stage_dir
-  handoff_parent=$(resolve_private_handoff_parent)
-  handoff_root=$(mktemp -d "${handoff_parent}/stardust-s1-handoff.XXXXXXXXXX")
-  chown "${owner_uid}:${traverse_gid}" "$handoff_root"
+  local handoff_parent handoff_root="" unpriv_out_dir root_stage_dir
+  if ! handoff_parent=$(resolve_private_handoff_parent) || [[ -z $handoff_parent ]]; then
+    return 1
+  fi
+  if ! handoff_root=$(mktemp -d "${handoff_parent}/stardust-s1-handoff.XXXXXXXXXX") || [[ -z $handoff_root || ! -d $handoff_root ]]; then
+    return 1
+  fi
   # 0710 (no sticky bit, no world access, traverse-only for sandbox runtime group)
-  chmod 0710 "$handoff_root"
+  if ! chown "${owner_uid}:${traverse_gid}" "$handoff_root" || ! chmod 0710 "$handoff_root"; then
+    rm -rf -- "$handoff_root" 2>/dev/null || true
+    return 1
+  fi
 
   unpriv_out_dir="$handoff_root/unprivileged-out"
-  install -d -o "$sb_uid" -g "$sb_gid" -m 0700 "$unpriv_out_dir"
+  if ! install -d -o "$sb_uid" -g "$sb_gid" -m 0700 "$unpriv_out_dir"; then
+    rm -rf -- "$handoff_root" 2>/dev/null || true
+    return 1
+  fi
 
   root_stage_dir="$handoff_root/root-staged"
-  install -d -o "$owner_uid" -g "$owner_gid" -m 0700 "$root_stage_dir"
+  if ! install -d -o "$owner_uid" -g "$owner_gid" -m 0700 "$root_stage_dir"; then
+    rm -rf -- "$handoff_root" 2>/dev/null || true
+    return 1
+  fi
 
   printf '%s\n' "$handoff_root"
 }
@@ -1154,9 +1180,10 @@ enrich_and_install_verification_report() {
   local subuid_rng=${6:-}
   local subgid_rng=${7:-}
 
+  [[ -n $raw_report && -n $staged_report && -n $stardust_root && -n $runtime_root ]] || return 2
+
   local py_rc=0
-  set +e
-  python3 - \
+  if python3 - \
     "$raw_report" \
     "$staged_report" \
     "$stardust_root/shared/data/sandbox-installation.json" \
@@ -1437,9 +1464,12 @@ except Exception as exc:
             pass
     fail_handoff("ATOMIC_INSTALL_FAILED", f"原子安装实机自检报告失败：{exc}")
 PYREPORT
-  py_rc=$?
-  set -e
-  return "$py_rc"
+  then
+    return 0
+  else
+    py_rc=$?
+    return "$py_rc"
+  fi
 }
 
 finalize_self_check_report_handoff() {
@@ -1454,11 +1484,11 @@ finalize_self_check_report_handoff() {
   local subuid_rng=${9:-}
   local subgid_rng=${10:-}
   local report_rc=0
+  local cleanup_rc=0
 
   if [[ $write_report == true ]]; then
     if [[ -e $raw_report || -L $raw_report ]]; then
-      set +e
-      enrich_and_install_verification_report \
+      if enrich_and_install_verification_report \
         "$raw_report" \
         "$staged_report" \
         "$sb_uid" \
@@ -1466,24 +1496,49 @@ finalize_self_check_report_handoff() {
         "$target_core_gid" \
         "$subuid_rng" \
         "$subgid_rng"
-      report_rc=$?
-      set -e
-      remove_active_temp_dir "$handoff_root"
+      then
+        report_rc=0
+      else
+        report_rc=$?
+      fi
+
+      if remove_active_temp_dir "$handoff_root"; then
+        cleanup_rc=0
+      else
+        cleanup_rc=$?
+      fi
+
       if ((report_rc != 0)); then
         if ((check_rc != 0)); then
-          fail_code SELF_CHECK_FAILED "Linux A–H 实机容器自检未通过，且自检报告安全校验或身份写入失败（退出码 ${report_rc}），已拒绝替换现有报告。"
+          fail_code SELF_CHECK_FAILED "Linux A–H 实机容器自检未通过（退出码 ${check_rc}），且自检报告安全校验或身份写入失败（退出码 ${report_rc}，REPORT_INSTALL_FAILED），已拒绝替换现有报告。"
         fi
         fail_code REPORT_INSTALL_FAILED "实机自检报告安全校验或环境身份写入失败（退出码 ${report_rc}），已拒绝安装未通过校验的报告。"
       fi
+
+      if ((cleanup_rc != 0)); then
+        if ((check_rc != 0)); then
+          fail_code SELF_CHECK_FAILED "Linux A–H 实机容器自检未通过（退出码 ${check_rc}），且清理自检临时交接目录失败（退出码 ${cleanup_rc}）。"
+        fi
+        fail_code REPORT_HANDOFF_CLEANUP_FAILED "自检报告已安装，但清理临时交接目录失败（退出码 ${cleanup_rc}）。"
+      fi
+
       info "已将实机自检报告写入：$stardust_root/shared/data/sandbox-verification-report.json"
     else
-      remove_active_temp_dir "$handoff_root"
+      if ! remove_active_temp_dir "$handoff_root"; then
+        cleanup_rc=$?
+      fi
       if ((check_rc == 0)); then
         fail_code REPORT_INSTALL_FAILED '实机自检进程未生成结构化报告文件，已拒绝宣称自检通过。'
       fi
+      fail_code SELF_CHECK_FAILED "Linux A–H 实机容器自检未通过（退出码 ${check_rc}，未生成结构化自检报告），已保留原有报告，请查看安装日志。"
     fi
   else
-    remove_active_temp_dir "$handoff_root"
+    if ! remove_active_temp_dir "$handoff_root"; then
+      cleanup_rc=$?
+      if ((check_rc == 0)); then
+        fail_code REPORT_HANDOFF_CLEANUP_FAILED "清理自检临时交接目录失败（退出码 ${cleanup_rc}）。"
+      fi
+    fi
   fi
 
   if ((check_rc != 0)); then
@@ -1497,7 +1552,7 @@ run_live_self_check() {
   getent passwd "$sandbox_user" >/dev/null || fail_code RUNTIME_NOT_INSTALLED "未找到运行账户 $sandbox_user，请先完成 Runtime 安装。"
   getent passwd "$core_user" >/dev/null || fail_code CORE_USER_MISSING "未找到 Core 运行账户 $core_user。"
   local node_bin verify_script sb_uid sb_gid target_core_uid target_core_gid subuid_rng subgid_rng
-  local xdg_runtime_dir podman_runroot handoff_root raw_report staged_report check_rc=0
+  local xdg_runtime_dir podman_runroot handoff_root="" raw_report staged_report check_rc=0
   node_bin=$(resolve_node24 || :)
   [[ -n $node_bin ]] || fail_code NODE24_NOT_FOUND '未找到 Stardust 所用的 Node.js 24 可执行文件。'
   verify_script=$(resolve_bundled_tool "verify-linux-runtime.mjs" || :)
@@ -1512,15 +1567,16 @@ run_live_self_check() {
   xdg_runtime_dir="/run/user/$sb_uid"
   podman_runroot="$xdg_runtime_dir/stardust-podman-runroot"
 
-  handoff_root=$(prepare_self_check_handoff_dirs 0 0 "$sb_gid" "$sb_uid" "$sb_gid")
+  if ! handoff_root=$(prepare_self_check_handoff_dirs 0 0 "$sb_gid" "$sb_uid" "$sb_gid") || [[ -z $handoff_root || ! -d $handoff_root ]]; then
+    fail_code REPORT_HANDOFF_UNSAFE '无法创建受控实机自检报告临时交接目录。'
+  fi
   active_temp_dirs+=("$handoff_root")
   raw_report="$handoff_root/unprivileged-out/raw-report.json"
   staged_report="$handoff_root/root-staged/enriched-report.json"
 
   emit_stage SELF_CHECK
   info "正在以非特权 $sandbox_user (UID=$sb_uid) 账户经由受控 Worker Unix Socket 运行 A–H 实机自检…"
-  set +e
-  runuser -u "$sandbox_user" -- env \
+  if runuser -u "$sandbox_user" -- env \
     HOME="$runtime_root/home" \
     XDG_RUNTIME_DIR="$xdg_runtime_dir" \
     DBUS_SESSION_BUS_ADDRESS="unix:path=$xdg_runtime_dir/bus" \
@@ -1536,8 +1592,11 @@ run_live_self_check() {
     --runtime-root "$runtime_root" \
     --runroot "$podman_runroot" \
     --report-out "$raw_report"
-  check_rc=$?
-  set -e
+  then
+    check_rc=0
+  else
+    check_rc=$?
+  fi
 
   finalize_self_check_report_handoff \
     "$write_report" \
@@ -1558,15 +1617,18 @@ if [[ $is_internal_report_handoff_test == true ]]; then
   test_gid=$(id -g)
   expected_sb_uid=${internal_test_sb_uid:-$test_uid}
   deployment_meta_file="${STARDUST_SANDBOX_TEST_DEPLOYMENT_META:-$stardust_root/deployment.json}"
-  handoff_root=$(prepare_self_check_handoff_dirs "$test_uid" "$test_gid" "$test_gid" "$test_uid" "$test_gid")
+  if ! handoff_root=$(prepare_self_check_handoff_dirs "$test_uid" "$test_gid" "$test_gid" "$test_uid" "$test_gid") || [[ -z $handoff_root || ! -d $handoff_root ]]; then
+    fail_code REPORT_HANDOFF_UNSAFE '无法创建测试报告临时交接目录。'
+  fi
   active_temp_dirs+=("$handoff_root")
   raw_report="$handoff_root/unprivileged-out/raw-report.json"
   staged_report="$handoff_root/root-staged/enriched-report.json"
   test_check_rc=0
-  set +e
-  bash "$internal_test_producer" "$raw_report" "$handoff_root"
-  test_check_rc=$?
-  set -e
+  if bash "$internal_test_producer" "$raw_report" "$handoff_root"; then
+    test_check_rc=0
+  else
+    test_check_rc=$?
+  fi
   finalize_self_check_report_handoff \
     true \
     "$test_check_rc" \

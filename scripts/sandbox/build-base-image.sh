@@ -169,13 +169,37 @@ WARMUP_CREATE_CMD=(
   --security-opt no-new-privileges
   -- "${IMAGE_TAG}"
 )
+WARMUP_RC=0
 if command -v timeout >/dev/null 2>&1; then
-  timeout --kill-after=15s 300s "${WARMUP_CREATE_CMD[@]}" >/dev/null
+  if timeout --kill-after=15s 300s "${WARMUP_CREATE_CMD[@]}" >/dev/null; then
+    WARMUP_RC=0
+  else
+    WARMUP_RC=$?
+  fi
 else
-  "${WARMUP_CREATE_CMD[@]}" >/dev/null
+  if "${WARMUP_CREATE_CMD[@]}" >/dev/null; then
+    WARMUP_RC=0
+  else
+    WARMUP_RC=$?
+  fi
 fi
 
-"$PODMAN_BIN" "${PODMAN_GLOBAL_ARGS[@]}" container rm -f -- "$WARMUP_CONTAINER" >/dev/null
+if ((WARMUP_RC != 0)); then
+  "$PODMAN_BIN" "${PODMAN_GLOBAL_ARGS[@]}" container rm -f -- "$WARMUP_CONTAINER" >/dev/null 2>&1 || true
+  WARMUP_CONTAINER=""
+  trap - EXIT INT TERM
+  if ((WARMUP_RC == 124 || WARMUP_RC == 137)); then
+    echo "错误：初始化镜像用户命名空间映射（keep-id:uid=1000,gid=1000）超过 300 秒超时上限，预热临时容器已清理。" >&2
+  else
+    echo "错误：初始化镜像用户命名空间映射失败（退出码 ${WARMUP_RC}），预热临时容器已清理。" >&2
+  fi
+  exit "$WARMUP_RC"
+fi
+
+if ! "$PODMAN_BIN" "${PODMAN_GLOBAL_ARGS[@]}" container rm -f -- "$WARMUP_CONTAINER" >/dev/null; then
+  echo "错误：删除镜像映射预热临时容器 ${WARMUP_CONTAINER} 失败。" >&2
+  exit 1
+fi
 if "$PODMAN_BIN" "${PODMAN_GLOBAL_ARGS[@]}" container exists -- "$WARMUP_CONTAINER" >/dev/null 2>&1; then
   echo "错误：镜像映射预热临时容器 ${WARMUP_CONTAINER} 清理未完成。" >&2
   exit 1
