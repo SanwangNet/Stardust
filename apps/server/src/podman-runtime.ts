@@ -28,6 +28,16 @@ import {
   MAX_EXEC_OUTPUT_BYTES_CEILING,
   MAX_EXEC_TIMEOUT_MS,
   normalizeSandboxResourceLimits,
+  PODMAN_CONTAINER_CREATE_TIMEOUT_MS,
+  PODMAN_CONTAINER_EXISTS_TIMEOUT_MS,
+  PODMAN_CONTAINER_INSPECT_TIMEOUT_MS,
+  PODMAN_CONTAINER_REMOVE_TIMEOUT_MS,
+  PODMAN_CONTAINER_RENAME_TIMEOUT_MS,
+  PODMAN_ROOTFS_COMMIT_TIMEOUT_MS,
+  PODMAN_SNAPSHOT_IMAGE_REMOVE_TIMEOUT_MS,
+  PODMAN_VOLUME_CREATE_TIMEOUT_MS,
+  PODMAN_VOLUME_INSPECT_TIMEOUT_MS,
+  PODMAN_VOLUME_REMOVE_TIMEOUT_MS,
   SANDBOX_CONTRACT_VERSION,
   SandboxRuntimeError,
   validateSandboxEnvMap,
@@ -289,6 +299,8 @@ export interface CommandRunResult {
   timedOut: boolean;
   cancelled: boolean;
   spawnErrorCode?: string;
+  timeoutMs?: number;
+  durationMs?: number;
 }
 
 export type PodmanCommandRunner = (
@@ -368,11 +380,74 @@ function isInsideOrSamePath(parentPath: string, candidatePath: string): boolean 
 function sanitizeDiagnosticLine(raw: string, maxChars = 320): string {
   const cleaned = raw
     .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, " ")
+    .replace(
+      /\b([A-Za-z0-9_]*(?:TOKEN|API_KEY|APIKEY|SECRET|PASSWORD|PASSWD|CREDENTIAL|PRIVATE_KEY|AUTH)[A-Za-z0-9_]*)\s*([=:])\s*([^\s,;"'`]+|"[^"]*"|'[^']*')/gi,
+      "$1$2[REDACTED]",
+    )
+    .replace(
+      /("(?:authToken|ipcToken|apiKey|api_key|secret|password|token|accessToken|refreshToken)"\s*:\s*)"[^"]*"/gi,
+      '$1"[REDACTED]"',
+    )
     .replace(/\b(?:sk|token|secret|api[-_]?key)[-_][A-Za-z0-9_-]{4,}\b/gi, "[REDACTED]")
     .replace(/\b(?:Bearer|Basic|QQBot)\s+[^\s,;"']+/gi, "[REDACTED]")
+    .replace(/(?<!sha256:)(?<!releases\/)\b[a-fA-F0-9]{64}\b/g, "[REDACTED_HEX]")
     .replace(/\s+/g, " ")
     .trim();
   return cleaned.length > maxChars ? `${cleaned.slice(0, maxChars - 1)}…` : cleaned;
+}
+
+/**
+ * Formats a bounded, credential-redacted diagnostic string for any failed Podman command,
+ * always recording operation name, `timedOut`, `cancelled`, `timeoutMs`, `durationMs`,
+ * `exitCode`, `signalName`, `spawnErrorCode`, and bounded `stdout`/`stderr` so timeouts or
+ * empty-stderr exits never produce a blank error message.
+ */
+export function formatPodmanFailureDiagnostic(
+  operation: string,
+  res: CommandRunResult,
+  fallbackTimeoutMs?: number,
+): string {
+  const cleanOp = sanitizeDiagnosticLine(operation, 64) || "podman";
+  const effectiveTimeoutMs =
+    typeof res.timeoutMs === "number" && Number.isFinite(res.timeoutMs)
+      ? Math.trunc(res.timeoutMs)
+      : typeof fallbackTimeoutMs === "number" && Number.isFinite(fallbackTimeoutMs)
+        ? Math.trunc(fallbackTimeoutMs)
+        : 0;
+  const durationMs =
+    typeof res.durationMs === "number" && Number.isFinite(res.durationMs) ? Math.max(0, Math.trunc(res.durationMs)) : 0;
+  const cleanStderr = sanitizeDiagnosticLine(res.stderr.toString("utf8"), 200);
+  const cleanStdout = sanitizeDiagnosticLine(res.stdout.toString("utf8"), 120);
+
+  let lead: string;
+  if (res.timedOut) {
+    lead = `Podman 操作 (${cleanOp}) 执行超时（耗时 ${durationMs}ms，预算 ${effectiveTimeoutMs}ms）${cleanStderr ? `：${cleanStderr}` : ""}`;
+  } else if (res.cancelled) {
+    lead = `Podman 操作 (${cleanOp}) 已取消（耗时 ${durationMs}ms）${cleanStderr ? `：${cleanStderr}` : ""}`;
+  } else if (res.spawnErrorCode) {
+    lead = `无法启动 Podman 进程 (${cleanOp}, spawnError=${sanitizeDiagnosticLine(res.spawnErrorCode, 40)})`;
+  } else if (cleanStderr) {
+    lead = cleanStderr;
+  } else if (cleanStdout) {
+    lead = cleanStdout;
+  } else {
+    lead = `Podman 操作 (${cleanOp}) 异常退出且未输出错误文本`;
+  }
+
+  const metaParts = [
+    `op=${cleanOp}`,
+    `timedOut=${String(Boolean(res.timedOut))}`,
+    `cancelled=${String(Boolean(res.cancelled))}`,
+    `timeoutMs=${effectiveTimeoutMs}`,
+    `durationMs=${durationMs}`,
+    `exitCode=${res.exitCode === null ? "null" : String(res.exitCode)}`,
+    `signal=${res.signalName ?? "none"}`,
+    `spawnError=${res.spawnErrorCode ? sanitizeDiagnosticLine(res.spawnErrorCode, 40) : "none"}`,
+    `stderr=${cleanStderr ? JSON.stringify(cleanStderr) : "<empty>"}`,
+    `stdout=${cleanStdout ? JSON.stringify(cleanStdout) : "<empty>"}`,
+  ];
+
+  return `${lead} [${metaParts.join(", ")}]`;
 }
 
 async function atomicWriteJson0600(filePath: string, payload: unknown): Promise<void> {
@@ -395,6 +470,8 @@ async function atomicWriteJson0600(filePath: string, payload: unknown): Promise<
 
 export const defaultPodmanCommandRunner: PodmanCommandRunner = (executable, argv, options) => {
   return new Promise<CommandRunResult>((resolvePromise) => {
+    const startedMs = Date.now();
+    const effectiveTimeoutMs = Math.max(100, Math.trunc(options.timeoutMs));
     if (options.signal?.aborted) {
       resolvePromise({
         exitCode: null,
@@ -405,6 +482,8 @@ export const defaultPodmanCommandRunner: PodmanCommandRunner = (executable, argv
         stderrTruncated: false,
         timedOut: false,
         cancelled: true,
+        timeoutMs: effectiveTimeoutMs,
+        durationMs: 0,
       });
       return;
     }
@@ -429,6 +508,8 @@ export const defaultPodmanCommandRunner: PodmanCommandRunner = (executable, argv
         timedOut: false,
         cancelled: false,
         spawnErrorCode: code,
+        timeoutMs: effectiveTimeoutMs,
+        durationMs: Math.max(0, Date.now() - startedMs),
       });
       return;
     }
@@ -461,7 +542,7 @@ export const defaultPodmanCommandRunner: PodmanCommandRunner = (executable, argv
       if (settled) return;
       timedOut = true;
       terminateChild();
-    }, Math.max(100, options.timeoutMs));
+    }, effectiveTimeoutMs);
     timeoutTimer.unref?.();
 
     const onAbort = () => {
@@ -525,6 +606,8 @@ export const defaultPodmanCommandRunner: PodmanCommandRunner = (executable, argv
         stderrTruncated,
         timedOut,
         cancelled,
+        timeoutMs: effectiveTimeoutMs,
+        durationMs: Math.max(0, Date.now() - startedMs),
         ...(spawnErrorCode ? { spawnErrorCode } : {}),
       });
     };
@@ -1260,15 +1343,48 @@ export class PodmanRuntime implements SandboxRuntime {
       }
     }
     const argv = [...this.buildGlobalPodmanArgs(), ...subArgs];
-    return await this.runner(bin, argv, {
+    const effectiveTimeoutMs = options.timeoutMs ?? 15_000;
+    const callStartedMs = Date.now();
+    const res = await this.runner(bin, argv, {
       env: this.buildCleanPodmanEnv(),
-      timeoutMs: options.timeoutMs ?? 15_000,
+      timeoutMs: effectiveTimeoutMs,
       maxOutputBytes: options.maxOutputBytes ?? 256 * 1024,
       ...(options.stdin !== undefined ? { stdin: options.stdin } : {}),
       ...(options.signal ? { signal: options.signal } : {}),
       ...(options.onStdoutChunk ? { onStdoutChunk: options.onStdoutChunk } : {}),
       ...(options.onStderrChunk ? { onStderrChunk: options.onStderrChunk } : {}),
     });
+    const elapsedMs = Math.max(0, Date.now() - callStartedMs);
+    return {
+      ...res,
+      timeoutMs: res.timeoutMs ?? effectiveTimeoutMs,
+      durationMs: res.durationMs ?? elapsedMs,
+    };
+  }
+
+  private logAndBuildPodmanFailureError(
+    operation: string,
+    userPrefix: string,
+    res: CommandRunResult,
+    fallbackTimeoutMs: number,
+    scope: string,
+    overrideCode?: "SANDBOX_FREEZE_FAILED" | "SANDBOX_RESUME_FAILED",
+  ): SandboxRuntimeError {
+    const diag = formatPodmanFailureDiagnostic(operation, res, fallbackTimeoutMs);
+    const errorCode = res.cancelled ? "SANDBOX_EXEC_CANCELLED" : (overrideCode ?? "SANDBOX_COMMAND_FAILED");
+    const status = res.cancelled ? 499 : res.timedOut ? 504 : 503;
+    this.logs.write(
+      res.cancelled ? "WARN" : "ERROR",
+      "sandbox",
+      `${userPrefix}（${operation}）`,
+      {
+        code: res.timedOut ? "SANDBOX_LIFECYCLE_TIMEOUT" : errorCode,
+        scope,
+        ...(typeof res.durationMs === "number" ? { durationMs: res.durationMs } : {}),
+        message: diag,
+      },
+    );
+    return new SandboxRuntimeError(errorCode, status, `${userPrefix}：${diag}`);
   }
 
   async probe(options: RuntimeProbeOptions = {}): Promise<RuntimeCapabilities> {
@@ -1859,20 +1975,22 @@ export class PodmanRuntime implements SandboxRuntime {
 
     // First verify whether any container with cName exists and strictly check Stardust ownership labels!
     const res = await this.execPodman(["container", "inspect", "--format", "json", "--", cName], {
-      timeoutMs: 10_000,
+      timeoutMs: PODMAN_CONTAINER_INSPECT_TIMEOUT_MS,
       maxOutputBytes: 512 * 1024,
       ...(signal ? { signal } : {}),
     });
 
     if (res.exitCode !== 0) {
       const errText = res.stderr.toString("utf8");
-      if (/no such container|does not exist|not found/i.test(errText)) {
+      if (!res.timedOut && !res.cancelled && /no such container|does not exist|not found/i.test(errText)) {
         throw new SandboxRuntimeError("SANDBOX_NOT_FOUND", 404, `沙盒环境 ${validId} 不存在。`);
       }
-      throw new SandboxRuntimeError(
-        "SANDBOX_COMMAND_FAILED",
-        503,
-        `查询沙盒状态失败：${sanitizeDiagnosticLine(errText)}`,
+      throw this.logAndBuildPodmanFailureError(
+        "container inspect",
+        "查询沙盒状态失败",
+        res,
+        PODMAN_CONTAINER_INSPECT_TIMEOUT_MS,
+        validId,
       );
     }
 
@@ -2146,9 +2264,15 @@ export class PodmanRuntime implements SandboxRuntime {
     };
   }
 
-  private async ensurePersistentVolume(volName: string, id: string, installationId: string, role: "home" | "output", signal?: AbortSignal): Promise<void> {
+  private async ensurePersistentVolume(
+    volName: string,
+    id: string,
+    installationId: string,
+    role: "home" | "output",
+    signal?: AbortSignal,
+  ): Promise<{ createdNew: boolean }> {
     const inspectRes = await this.execPodman(["volume", "inspect", "--format", "json", "--", volName], {
-      timeoutMs: 8_000,
+      timeoutMs: PODMAN_VOLUME_INSPECT_TIMEOUT_MS,
       ...(signal ? { signal } : {}),
     });
     if (inspectRes.exitCode === 0) {
@@ -2161,7 +2285,16 @@ export class PodmanRuntime implements SandboxRuntime {
       ) {
         throw new SandboxRuntimeError("SANDBOX_OWNERSHIP_MISMATCH", 403, `持久卷 ${volName} 不归属当前 Stardust 沙盒实例。`);
       }
-      return;
+      return { createdNew: false };
+    }
+    if (inspectRes.cancelled || inspectRes.timedOut) {
+      throw this.logAndBuildPodmanFailureError(
+        "volume inspect",
+        "检查沙盒持久卷状态失败",
+        inspectRes,
+        PODMAN_VOLUME_INSPECT_TIMEOUT_MS,
+        id,
+      );
     }
 
     const createRes = await this.execPodman(
@@ -2181,14 +2314,88 @@ export class PodmanRuntime implements SandboxRuntime {
         "--",
         volName,
       ],
-      { timeoutMs: 10_000, ...(signal ? { signal } : {}) },
+      { timeoutMs: PODMAN_VOLUME_CREATE_TIMEOUT_MS, ...(signal ? { signal } : {}) },
     );
     if (createRes.exitCode !== 0) {
-      throw new SandboxRuntimeError(
-        "SANDBOX_COMMAND_FAILED",
-        503,
-        `创建沙盒持久卷失败：${sanitizeDiagnosticLine(createRes.stderr.toString("utf8"))}`,
+      throw this.logAndBuildPodmanFailureError(
+        "volume create",
+        "创建沙盒持久卷失败",
+        createRes,
+        PODMAN_VOLUME_CREATE_TIMEOUT_MS,
+        id,
       );
+    }
+    return { createdNew: true };
+  }
+
+  /**
+   * Safely cleans up ONLY resources verified to belong to `(installationId, id)` after a failed, timed-out,
+   * or cancelled container creation. Runs without the caller's aborted signal so cleanup completes reliably,
+   * and NEVER touches pre-existing persistent volumes or foreign containers.
+   */
+  private async cleanupPartialCreateResources(params: {
+    id: string;
+    containerName: string;
+    installationId: string;
+    removeHomeVolume: boolean;
+    removeOutputVolume: boolean;
+  }): Promise<void> {
+    await this.removeOwnedContainerByNameIfPresent(params.containerName, params.id, params.installationId);
+
+    const candidateVolumes: string[] = [];
+    if (params.removeHomeVolume) candidateVolumes.push(this.homeVolumeNameFor(params.id));
+    if (params.removeOutputVolume) candidateVolumes.push(this.outputVolumeNameFor(params.id));
+
+    for (const volName of candidateVolumes) {
+      const vInspect = await this.execPodman(["volume", "inspect", "--format", "json", "--", volName], {
+        timeoutMs: PODMAN_VOLUME_INSPECT_TIMEOUT_MS,
+      }).catch(() => null);
+      if (!vInspect || vInspect.exitCode !== 0) continue;
+      try {
+        const arr = JSON.parse(vInspect.stdout.toString("utf8")) as { Labels?: Record<string, string> }[];
+        const labels = arr[0]?.Labels ?? {};
+        if (
+          labels[LABEL_MANAGED] === "true" &&
+          labels[LABEL_INSTALLATION_ID] === params.installationId &&
+          labels[LABEL_SANDBOX_ID] === params.id
+        ) {
+          await this.execPodman(["volume", "rm", "--", volName], {
+            timeoutMs: PODMAN_VOLUME_REMOVE_TIMEOUT_MS,
+          }).catch(() => {});
+        }
+      } catch {
+        // Never remove unverified volumes.
+      }
+    }
+  }
+
+  private async removeOwnedContainerByNameIfPresent(
+    containerName: string,
+    sandboxId: string,
+    installationId: string,
+  ): Promise<void> {
+    const cInspect = await this.execPodman(["container", "inspect", "--format", "json", "--", containerName], {
+      timeoutMs: PODMAN_CONTAINER_INSPECT_TIMEOUT_MS,
+      maxOutputBytes: 512 * 1024,
+    }).catch(() => null);
+    if (!cInspect || cInspect.exitCode !== 0) return;
+    try {
+      const arr = JSON.parse(cInspect.stdout.toString("utf8")) as {
+        Config?: { Labels?: Record<string, string> };
+      }[];
+      const labels = arr[0]?.Config?.Labels ?? {};
+      if (
+        labels[LABEL_MANAGED] === "true" &&
+        labels[LABEL_INSTALLATION_ID] === installationId &&
+        labels[LABEL_SANDBOX_ID] === sandboxId &&
+        labels[LABEL_CONTRACT_VERSION] === SANDBOX_CONTRACT_VERSION
+      ) {
+        await this.execPodman(["container", "rm", "-f", "--", containerName], {
+          timeoutMs: PODMAN_CONTAINER_REMOVE_TIMEOUT_MS,
+        }).catch(() => {});
+      }
+    } catch {
+      // Never delete a container whose ownership labels cannot be verified.
     }
   }
 
@@ -2203,99 +2410,120 @@ export class PodmanRuntime implements SandboxRuntime {
     resources: SandboxResourceLimits;
     mounts: readonly VerifiedReadonlyMount[];
     fingerprint: string;
+    cleanupCreatedVolumesOnFailure: boolean;
     signal?: AbortSignal;
-  }): Promise<void> {
+  }): Promise<{ createdHomeVolume: boolean; createdOutputVolume: boolean }> {
     const cName = params.containerNameOverride ?? this.containerNameFor(params.id);
     const targetImage = params.imageOverride ?? this.baseImage;
     const homeVol = this.homeVolumeNameFor(params.id);
     const outVol = this.outputVolumeNameFor(params.id);
 
-    await this.ensurePersistentVolume(homeVol, params.id, params.installationId, "home", params.signal);
-    await this.ensurePersistentVolume(outVol, params.id, params.installationId, "output", params.signal);
+    let createdHomeVolume = false;
+    let createdOutputVolume = false;
 
-    const storedMounts: StoredMountSummaryItem[] = params.mounts.map((m) => ({
-      directory: m.directory,
-      directoryId: m.directoryId,
-      mountPath: m.mountPath,
-      sourceRealPath: m.sourceRealPath,
-      dev: m.dev,
-      ino: m.ino,
-    }));
+    try {
+      const homeRes = await this.ensurePersistentVolume(homeVol, params.id, params.installationId, "home", params.signal);
+      createdHomeVolume = homeRes.createdNew;
+      const outRes = await this.ensurePersistentVolume(outVol, params.id, params.installationId, "output", params.signal);
+      createdOutputVolume = outRes.createdNew;
 
-    const labels: [string, string][] = [
-      [LABEL_MANAGED, "true"],
-      [LABEL_INSTALLATION_ID, params.installationId],
-      [LABEL_SANDBOX_ID, params.id],
-      [LABEL_CONTRACT_VERSION, SANDBOX_CONTRACT_VERSION],
-      [LABEL_STARCORE_ID, params.starcoreId ?? ""],
-      [LABEL_MOUNT_FINGERPRINT, params.fingerprint],
-      [LABEL_MOUNTS_B64, encodeLabelJson(storedMounts)],
-      [LABEL_RESOURCES_B64, encodeLabelJson(params.resources)],
-      [LABEL_ROOTFS_MODE, params.rootfsMode ?? "base_image"],
-    ];
-    if (params.displayName) {
-      labels.push([LABEL_DISPLAY_NAME_B64, encodeLabelJson({ name: params.displayName })]);
-    }
+      const storedMounts: StoredMountSummaryItem[] = params.mounts.map((m) => ({
+        directory: m.directory,
+        directoryId: m.directoryId,
+        mountPath: m.mountPath,
+        sourceRealPath: m.sourceRealPath,
+        dev: m.dev,
+        ino: m.ino,
+      }));
 
-    const createArgs: string[] = [
-      "container",
-      "create",
-      "--name",
-      cName,
-      "--hostname",
-      "sandbox",
-      "--network",
-      "none",
-      "--userns",
-      "keep-id:uid=1000,gid=1000",
-      "--user",
-      "1000:1000",
-      "--workdir",
-      "/home/agent",
-      "--cap-drop",
-      "ALL",
-      "--security-opt",
-      "no-new-privileges",
-      "--cpus",
-      String(params.resources.cpus),
-      "--memory",
-      `${params.resources.memoryBytes}b`,
-      "--memory-swap",
-      `${params.resources.memorySwapBytes}b`,
-      "--pids-limit",
-      String(params.resources.pidsLimit),
-      "--shm-size",
-      `${params.resources.shmBytes}b`,
-      "--mount",
-      `type=volume,src=${homeVol},dst=/home/agent`,
-      "--mount",
-      `type=volume,src=${outVol},dst=/output`,
-    ];
+      const labels: [string, string][] = [
+        [LABEL_MANAGED, "true"],
+        [LABEL_INSTALLATION_ID, params.installationId],
+        [LABEL_SANDBOX_ID, params.id],
+        [LABEL_CONTRACT_VERSION, SANDBOX_CONTRACT_VERSION],
+        [LABEL_STARCORE_ID, params.starcoreId ?? ""],
+        [LABEL_MOUNT_FINGERPRINT, params.fingerprint],
+        [LABEL_MOUNTS_B64, encodeLabelJson(storedMounts)],
+        [LABEL_RESOURCES_B64, encodeLabelJson(params.resources)],
+        [LABEL_ROOTFS_MODE, params.rootfsMode ?? "base_image"],
+      ];
+      if (params.displayName) {
+        labels.push([LABEL_DISPLAY_NAME_B64, encodeLabelJson({ name: params.displayName })]);
+      }
 
-    for (const m of params.mounts) {
-      createArgs.push(
+      const createArgs: string[] = [
+        "container",
+        "create",
+        "--name",
+        cName,
+        "--hostname",
+        "sandbox",
+        "--network",
+        "none",
+        "--userns",
+        "keep-id:uid=1000,gid=1000",
+        "--user",
+        "1000:1000",
+        "--workdir",
+        "/home/agent",
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges",
+        "--cpus",
+        String(params.resources.cpus),
+        "--memory",
+        `${params.resources.memoryBytes}b`,
+        "--memory-swap",
+        `${params.resources.memorySwapBytes}b`,
+        "--pids-limit",
+        String(params.resources.pidsLimit),
+        "--shm-size",
+        `${params.resources.shmBytes}b`,
         "--mount",
-        `type=bind,src=${m.sourceRealPath},dst=${m.mountPath},ro=true`,
-      );
-    }
+        `type=volume,src=${homeVol},dst=/home/agent`,
+        "--mount",
+        `type=volume,src=${outVol},dst=/output`,
+      ];
 
-    for (const [k, v] of labels) {
-      createArgs.push("--label", `${k}=${v}`);
-    }
+      for (const m of params.mounts) {
+        createArgs.push(
+          "--mount",
+          `type=bind,src=${m.sourceRealPath},dst=${m.mountPath},ro=true`,
+        );
+      }
 
-    createArgs.push("--", targetImage);
+      for (const [k, v] of labels) {
+        createArgs.push("--label", `${k}=${v}`);
+      }
 
-    const res = await this.execPodman(createArgs, {
-      timeoutMs: 30_000,
-      ...(params.signal ? { signal: params.signal } : {}),
-    });
+      createArgs.push("--", targetImage);
 
-    if (res.exitCode !== 0) {
-      throw new SandboxRuntimeError(
-        "SANDBOX_COMMAND_FAILED",
-        503,
-        `创建沙盒容器失败：${sanitizeDiagnosticLine(res.stderr.toString("utf8"))}`,
-      );
+      const res = await this.execPodman(createArgs, {
+        timeoutMs: PODMAN_CONTAINER_CREATE_TIMEOUT_MS,
+        ...(params.signal ? { signal: params.signal } : {}),
+      });
+
+      if (res.exitCode !== 0) {
+        throw this.logAndBuildPodmanFailureError(
+          "container create",
+          "创建沙盒容器失败",
+          res,
+          PODMAN_CONTAINER_CREATE_TIMEOUT_MS,
+          params.id,
+        );
+      }
+
+      return { createdHomeVolume, createdOutputVolume };
+    } catch (err) {
+      await this.cleanupPartialCreateResources({
+        id: params.id,
+        containerName: cName,
+        installationId: params.installationId,
+        removeHomeVolume: params.cleanupCreatedVolumesOnFailure && createdHomeVolume,
+        removeOutputVolume: params.cleanupCreatedVolumesOnFailure && createdOutputVolume,
+      });
+      throw err;
     }
   }
 
@@ -2323,15 +2551,24 @@ export class PodmanRuntime implements SandboxRuntime {
     // Reject duplicate creation without clobbering existing sandbox
     const checkExisting = await this.execPodman(
       ["container", "exists", "--", this.containerNameFor(id)],
-      { timeoutMs: 8_000, ...(request.signal ? { signal: request.signal } : {}) },
+      { timeoutMs: PODMAN_CONTAINER_EXISTS_TIMEOUT_MS, ...(request.signal ? { signal: request.signal } : {}) },
     );
+    if (checkExisting.cancelled || checkExisting.timedOut) {
+      throw this.logAndBuildPodmanFailureError(
+        "container exists",
+        "检查沙盒容器是否已存在失败",
+        checkExisting,
+        PODMAN_CONTAINER_EXISTS_TIMEOUT_MS,
+        id,
+      );
+    }
     if (checkExisting.exitCode === 0) {
       throw new SandboxRuntimeError("SANDBOX_ALREADY_EXISTS", 409, `沙盒 ${id} 已存在，不会覆盖现有持久环境。`);
     }
 
     const { mounts, fingerprint } = await this.resolveDesiredMounts(starcoreId, request.explicitVerifiedMounts);
 
-    await this.createContainerInternal({
+    const createdVols = await this.createContainerInternal({
       id,
       installationId,
       displayName,
@@ -2339,16 +2576,28 @@ export class PodmanRuntime implements SandboxRuntime {
       resources,
       mounts,
       fingerprint,
+      cleanupCreatedVolumesOnFailure: true,
       ...(request.signal ? { signal: request.signal } : {}),
     });
 
-    this.logs.write("INFO", "sandbox", "已创建 Linux 沙盒实例。", {
-      code: "SANDBOX_CREATED",
-      scope: id,
-      ...(starcoreId ? { channel: starcoreId } : {}),
-    });
-
-    return await this.inspect(id, { ...(request.signal ? { signal: request.signal } : {}) });
+    try {
+      const inspected = await this.inspect(id, { ...(request.signal ? { signal: request.signal } : {}) });
+      this.logs.write("INFO", "sandbox", "已创建 Linux 沙盒实例。", {
+        code: "SANDBOX_CREATED",
+        scope: id,
+        ...(starcoreId ? { channel: starcoreId } : {}),
+      });
+      return inspected;
+    } catch (postInspectErr) {
+      await this.cleanupPartialCreateResources({
+        id,
+        containerName: this.containerNameFor(id),
+        installationId,
+        removeHomeVolume: createdVols.createdHomeVolume,
+        removeOutputVolume: createdVols.createdOutputVolume,
+      });
+      throw postInspectErr;
+    }
   }
 
   private async assertNotLockedByFailedRevocation(id: string): Promise<void> {
@@ -2434,11 +2683,7 @@ export class PodmanRuntime implements SandboxRuntime {
       ...(options.signal ? { signal: options.signal } : {}),
     });
     if (res.exitCode !== 0) {
-      throw new SandboxRuntimeError(
-        "SANDBOX_COMMAND_FAILED",
-        503,
-        `启动沙盒失败：${sanitizeDiagnosticLine(res.stderr.toString("utf8"))}`,
-      );
+      throw this.logAndBuildPodmanFailureError("container start", "启动沙盒失败", res, 20_000, validId);
     }
 
     const post = await this.inspect(validId, { signal: options.signal });
@@ -2466,10 +2711,13 @@ export class PodmanRuntime implements SandboxRuntime {
       ...(options.signal ? { signal: options.signal } : {}),
     });
     if (res.exitCode !== 0) {
-      throw new SandboxRuntimeError(
+      throw this.logAndBuildPodmanFailureError(
+        "container pause",
+        "沙盒冻结（pause）失败",
+        res,
+        12_000,
+        validId,
         "SANDBOX_FREEZE_FAILED",
-        503,
-        `沙盒冻结（pause）失败：${sanitizeDiagnosticLine(res.stderr.toString("utf8"))}`,
       );
     }
 
@@ -2513,10 +2761,13 @@ export class PodmanRuntime implements SandboxRuntime {
       ...(options.signal ? { signal: options.signal } : {}),
     });
     if (res.exitCode !== 0) {
-      throw new SandboxRuntimeError(
+      throw this.logAndBuildPodmanFailureError(
+        "container unpause",
+        "恢复冻结沙盒失败",
+        res,
+        12_000,
+        validId,
         "SANDBOX_RESUME_FAILED",
-        503,
-        `恢复冻结沙盒失败：${sanitizeDiagnosticLine(res.stderr.toString("utf8"))}`,
       );
     }
 
@@ -2642,18 +2893,20 @@ export class PodmanRuntime implements SandboxRuntime {
         ? options.timeoutSeconds
         : 5;
 
+    const stopCmdTimeoutMs = (stopTimeout + 10) * 1000;
     const res = await this.execPodman(["container", "stop", "-t", String(stopTimeout), "--", cName], {
-      timeoutMs: (stopTimeout + 10) * 1000,
+      timeoutMs: stopCmdTimeoutMs,
       ...(options.signal ? { signal: options.signal } : {}),
     });
-    const postStopEval = await this.verifyOwnedContainerPhysicallyStopped(validId, pre.containerId, options.signal);
+    const postStopEval = await this.verifyOwnedContainerPhysicallyStopped(validId, pre.containerId);
     if (!postStopEval.physicallyStopped) {
+      if (res.exitCode !== 0 || res.timedOut || res.cancelled) {
+        throw this.logAndBuildPodmanFailureError("container stop", "停止沙盒失败", res, stopCmdTimeoutMs, validId);
+      }
       throw new SandboxRuntimeError(
         "SANDBOX_COMMAND_FAILED",
         503,
-        res.exitCode !== 0
-          ? `停止沙盒失败：${sanitizeDiagnosticLine(res.stderr.toString("utf8"))}`
-          : `停止沙盒后容器未进入物理停机状态（${postStopEval.reason}）。`,
+        `停止沙盒后容器未进入物理停机状态（${postStopEval.reason}）。`,
       );
     }
     await this.quarantineStore.clear(validId);
@@ -3014,7 +3267,9 @@ export class PodmanRuntime implements SandboxRuntime {
         labels[LABEL_SANDBOX_ID] === sandboxId &&
         labels[LABEL_IMAGE_ROLE] === "rootfs_snapshot"
       ) {
-        await this.execPodman(["image", "rm", "--", imageName], { timeoutMs: 12_000 }).catch(() => {});
+        await this.execPodman(["image", "rm", "--", imageName], {
+          timeoutMs: PODMAN_SNAPSHOT_IMAGE_REMOVE_TIMEOUT_MS,
+        }).catch(() => {});
       }
     } catch {
       // Never delete unverified images.
@@ -3073,13 +3328,16 @@ export class PodmanRuntime implements SandboxRuntime {
         cName,
         snapshotImage,
       ],
-      { timeoutMs: 60_000, ...(options.signal ? { signal: options.signal } : {}) },
+      { timeoutMs: PODMAN_ROOTFS_COMMIT_TIMEOUT_MS, ...(options.signal ? { signal: options.signal } : {}) },
     );
     if (commitRes.exitCode !== 0) {
-      throw new SandboxRuntimeError(
-        "SANDBOX_COMMAND_FAILED",
-        503,
-        `提交沙盒根文件系统快照失败（原有沙盒环境完整保留未删除）：${sanitizeDiagnosticLine(commitRes.stderr.toString("utf8"))}`,
+      await this.removeOwnedSnapshotImageIfPresent(snapshotImage, validId, installationId);
+      throw this.logAndBuildPodmanFailureError(
+        "container commit",
+        "提交沙盒根文件系统快照失败（原有沙盒环境完整保留未删除）",
+        commitRes,
+        PODMAN_ROOTFS_COMMIT_TIMEOUT_MS,
+        validId,
       );
     }
 
@@ -3096,45 +3354,54 @@ export class PodmanRuntime implements SandboxRuntime {
         resources,
         mounts,
         fingerprint,
+        cleanupCreatedVolumesOnFailure: false,
         ...(options.signal ? { signal: options.signal } : {}),
       });
     } catch (createErr) {
-      await this.execPodman(["container", "rm", "-f", "--", stagingName], { timeoutMs: 10_000 }).catch(() => {});
+      await this.removeOwnedContainerByNameIfPresent(stagingName, validId, installationId);
       await this.removeOwnedSnapshotImageIfPresent(snapshotImage, validId, installationId);
       throw createErr;
     }
 
     // 5. Safe two-step rename swap (`cName -> backupName`, `stagingName -> cName`), rolling back if swap fails!
     const renameOldRes = await this.execPodman(["container", "rename", "--", cName, backupName], {
-      timeoutMs: 10_000,
+      timeoutMs: PODMAN_CONTAINER_RENAME_TIMEOUT_MS,
     });
     if (renameOldRes.exitCode !== 0) {
-      await this.execPodman(["container", "rm", "-f", "--", stagingName], { timeoutMs: 10_000 }).catch(() => {});
+      await this.removeOwnedContainerByNameIfPresent(stagingName, validId, installationId);
       await this.removeOwnedSnapshotImageIfPresent(snapshotImage, validId, installationId);
-      throw new SandboxRuntimeError(
-        "SANDBOX_COMMAND_FAILED",
-        503,
-        `重命名旧沙盒容器失败（原有环境未删除）：${sanitizeDiagnosticLine(renameOldRes.stderr.toString("utf8"))}`,
+      throw this.logAndBuildPodmanFailureError(
+        "container rename",
+        "重命名旧沙盒容器失败（原有环境未删除）",
+        renameOldRes,
+        PODMAN_CONTAINER_RENAME_TIMEOUT_MS,
+        validId,
       );
     }
 
     const renameNewRes = await this.execPodman(["container", "rename", "--", stagingName, cName], {
-      timeoutMs: 10_000,
+      timeoutMs: PODMAN_CONTAINER_RENAME_TIMEOUT_MS,
     });
     if (renameNewRes.exitCode !== 0) {
       // Roll back old container back to canonical name!
-      await this.execPodman(["container", "rename", "--", backupName, cName], { timeoutMs: 10_000 }).catch(() => {});
-      await this.execPodman(["container", "rm", "-f", "--", stagingName], { timeoutMs: 10_000 }).catch(() => {});
+      await this.execPodman(["container", "rename", "--", backupName, cName], {
+        timeoutMs: PODMAN_CONTAINER_RENAME_TIMEOUT_MS,
+      }).catch(() => {});
+      await this.removeOwnedContainerByNameIfPresent(stagingName, validId, installationId);
       await this.removeOwnedSnapshotImageIfPresent(snapshotImage, validId, installationId);
-      throw new SandboxRuntimeError(
-        "SANDBOX_COMMAND_FAILED",
-        503,
-        `切换新挂载沙盒容器失败，已自动回滚保留原有沙盒环境：${sanitizeDiagnosticLine(renameNewRes.stderr.toString("utf8"))}`,
+      throw this.logAndBuildPodmanFailureError(
+        "container rename",
+        "切换新挂载沙盒容器失败，已自动回滚保留原有沙盒环境",
+        renameNewRes,
+        PODMAN_CONTAINER_RENAME_TIMEOUT_MS,
+        validId,
       );
     }
 
     // 6. Replacement container is now active under `cName`! Clean up `backupName` and superseded snapshot image.
-    await this.execPodman(["container", "rm", "--", backupName], { timeoutMs: 15_000 }).catch(() => {});
+    await this.execPodman(["container", "rm", "--", backupName], {
+      timeoutMs: PODMAN_CONTAINER_REMOVE_TIMEOUT_MS,
+    }).catch(() => {});
     if (prevImage !== snapshotImage) {
       await this.removeOwnedSnapshotImageIfPresent(prevImage, validId, installationId);
     }
@@ -3470,14 +3737,16 @@ export class PodmanRuntime implements SandboxRuntime {
     }
 
     const rmContainer = await this.execPodman(["container", "rm", "-f", "--", cName], {
-      timeoutMs: 15_000,
+      timeoutMs: PODMAN_CONTAINER_REMOVE_TIMEOUT_MS,
       ...(options.signal ? { signal: options.signal } : {}),
     });
     if (rmContainer.exitCode !== 0) {
-      throw new SandboxRuntimeError(
-        "SANDBOX_COMMAND_FAILED",
-        503,
-        `销毁沙盒容器失败：${sanitizeDiagnosticLine(rmContainer.stderr.toString("utf8"))}`,
+      throw this.logAndBuildPodmanFailureError(
+        "container rm",
+        "销毁沙盒容器失败",
+        rmContainer,
+        PODMAN_CONTAINER_REMOVE_TIMEOUT_MS,
+        validId,
       );
     }
 

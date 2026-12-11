@@ -231,6 +231,32 @@ try {
     0,
     `Official base image build failed (exit=${buildRes.status}):\n${buildRes.stderr || buildRes.stdout}`,
   );
+  assert.match(
+    buildRes.stdout ?? "",
+    /正在初始化镜像用户命名空间映射/,
+    "build-base-image.sh must explicitly log keep-id userns mapping warmup progress",
+  );
+  assert.match(
+    buildRes.stdout ?? "",
+    /镜像用户命名空间映射初始化完成/,
+    "build-base-image.sh must complete keep-id userns mapping warmup",
+  );
+  const postBuildContainers = /** @type {Array<{ Names?: string[] | string }>} */ (
+    JSON.parse(runPodman(["ps", "-a", "--format", "json"]).stdout || "[]")
+  );
+  assert.equal(
+    postBuildContainers.length,
+    0,
+    `build-base-image.sh warmup must not leave any temporary containers behind: ${JSON.stringify(postBuildContainers)}`,
+  );
+  const postBuildVolumes = /** @type {Array<{ Name?: string }>} */ (
+    JSON.parse(runPodman(["volume", "ls", "--format", "json"]).stdout || "[]")
+  );
+  assert.equal(
+    postBuildVolumes.length,
+    0,
+    `build-base-image.sh warmup must not create or retain temporary persistent volumes: ${JSON.stringify(postBuildVolumes)}`,
+  );
   const buildDurationSec = ((Date.now() - buildStart) / 1000).toFixed(1);
 
   // 3. Inspect built image metadata & report real image size

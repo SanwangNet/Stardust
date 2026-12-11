@@ -17,6 +17,8 @@ import {
   SANDBOX_WORKER_PROTOCOL_VERSION,
   SandboxRuntimeError,
   validateSandboxId,
+  WORKER_CREATE_RPC_TIMEOUT_MS,
+  WORKER_RECONFIGURE_MOUNTS_RPC_TIMEOUT_MS,
   type RuntimeCapabilities,
   type RuntimeProbeOptions,
   type SandboxCreateRequest,
@@ -492,7 +494,27 @@ export class WorkerSandboxRuntimeClient implements SandboxRuntime {
       };
 
       const timer = setTimeout(() => {
-        finish(new SandboxRuntimeError("SANDBOX_RUNTIME_UNAVAILABLE", 504, `等待 Sandbox Worker 响应超时（${method}）。`));
+        if (socket && !socket.destroyed && socket.writable) {
+          try {
+            socket.write(
+              encodeWorkerFrame({
+                type: "cancel",
+                protocolVersion: SANDBOX_WORKER_PROTOCOL_VERSION,
+                authToken,
+                targetRequestId: requestId,
+              }),
+            );
+          } catch {
+            // Socket close also triggers Worker-side AbortController cancellation.
+          }
+        }
+        finish(
+          new SandboxRuntimeError(
+            "SANDBOX_RUNTIME_UNAVAILABLE",
+            504,
+            `等待 Sandbox Worker 响应超时（method=${method}, timeoutMs=${timeoutMs}）。`,
+          ),
+        );
       }, timeoutMs);
       timer.unref?.();
 
@@ -865,7 +887,7 @@ export class WorkerSandboxRuntimeClient implements SandboxRuntime {
         networkMode: "none",
         allowDegradedForAdminVerify: Boolean(request.allowDegradedForAdminVerify),
       },
-      { timeoutMs: 45_000, ...(request.signal ? { signal: request.signal } : {}) },
+      { timeoutMs: WORKER_CREATE_RPC_TIMEOUT_MS, ...(request.signal ? { signal: request.signal } : {}) },
     );
 
     return await this.enrichInstanceMountAndQuarantine(result);
@@ -1025,7 +1047,7 @@ export class WorkerSandboxRuntimeClient implements SandboxRuntime {
         explicitVerifiedMounts: mounts,
         allowDegradedForAdminVerify: Boolean(options.allowDegradedForAdminVerify),
       },
-      { timeoutMs: 120_000, ...(options.signal ? { signal: options.signal } : {}) },
+      { timeoutMs: WORKER_RECONFIGURE_MOUNTS_RPC_TIMEOUT_MS, ...(options.signal ? { signal: options.signal } : {}) },
     );
     await this.quarantineStore.clear(validId);
     return await this.enrichInstanceMountAndQuarantine(result);

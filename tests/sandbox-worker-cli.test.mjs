@@ -25,6 +25,7 @@ import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 
 /**
+ * @typedef {typeof import("../apps/server/src/sandbox-runtime.js")} SandboxRuntimeModule
  * @typedef {typeof import("../apps/server/src/podman-runtime.js")} PodmanRuntimeModule
  * @typedef {typeof import("../apps/server/src/sandbox-worker.js")} SandboxWorkerModule
  * @typedef {typeof import("../apps/server/src/sandbox-worker-client.js")} SandboxWorkerClientModule
@@ -34,13 +35,15 @@ import { pathToFileURL } from "node:url";
  * @typedef {import("../apps/server/src/podman-runtime.js").HostProbeInspector} HostProbeInspector
  * @typedef {import("../apps/server/src/podman-runtime.js").PodmanCommandRunner} PodmanCommandRunner
  * @typedef {import("../apps/server/src/sandbox-runtime.js").SandboxErrorCode} SandboxErrorCode
+ * @typedef {import("../apps/server/src/sandbox-runtime.js").SandboxVerificationReport} SandboxVerificationReport
  */
 
 /**
  * @typedef {{
  *   calls: string[][];
- *   containers: Record<string, { running: boolean; paused: boolean; everStarted: boolean; labels: Record<string, string> }>;
+ *   containers: Record<string, { running: boolean; paused: boolean; everStarted: boolean; labels: Record<string, string>; image?: string }>;
  *   volumes: Record<string, Record<string, string>>;
+ *   images?: Record<string, Record<string, string>>;
  * }} FakePodmanState
  */
 
@@ -174,6 +177,7 @@ function stageReleaseLayoutWithCurrentSymlink(baseDir, sha = TEST_RELEASE_SHA) {
     currentLink,
     workerViaCurrent,
     workerViaReal,
+    runtimeViaCurrent: join(currentLink, "apps", "server", "dist", "sandbox-runtime.js"),
     clientViaCurrent: join(currentLink, "apps", "server", "dist", "sandbox-worker-client.js"),
     podmanViaCurrent: join(currentLink, "apps", "server", "dist", "podman-runtime.js"),
     storageViaCurrent: join(currentLink, "apps", "server", "dist", "storage-service.js"),
@@ -195,7 +199,7 @@ function createFakePodmanExecutable(workDir, runtimeRoot) {
   const controlPath = join(workDir, "fake-podman-control.json");
   writeFileSync(
     statePath,
-    JSON.stringify({ calls: [], containers: {}, volumes: {} }, null, 2),
+    JSON.stringify({ calls: [], containers: {}, volumes: {}, images: {} }, null, 2),
     { mode: 0o600 },
   );
   writeFileSync(
@@ -262,6 +266,16 @@ if (sub[0] === "info") {
   process.exit(0);
 }
 
+if (sub[0] === "build") {
+  state.images = state.images ?? {};
+  const tagIdx = sub.indexOf("--tag");
+  const tag = tagIdx !== -1 && sub[tagIdx + 1] ? sub[tagIdx + 1] : "localhost/stardust-sandbox-base:debian13-s1";
+  state.images[tag] = {};
+  save();
+  console.log("STEP 1/1: COMMIT " + tag);
+  process.exit(0);
+}
+
 if (sub[0] === "image" && sub[1] === "exists") {
   save();
   process.exit(0);
@@ -269,7 +283,31 @@ if (sub[0] === "image" && sub[1] === "exists") {
 
 if (sub[0] === "image" && sub[1] === "inspect") {
   save();
-  console.log(JSON.stringify([{ Id: "sha256:1111222233334444555566667777888899990000aaaabbbbccccddddeeeeffff", Size: 182000000 }]));
+  const imgName = sub[sub.length - 1];
+  const snapLabels = state.images?.[imgName];
+  if (imgName.includes("-rootfs-snap-") && !snapLabels) {
+    console.error("Error: image not known: " + imgName);
+    process.exit(125);
+  }
+  const fmtIdx = sub.indexOf("--format");
+  const fmt = fmtIdx !== -1 ? sub[fmtIdx + 1] : "json";
+  if (fmt && fmt !== "json") {
+    console.log("sha256:1111222233334444555566667777888899990000aaaabbbbccccddddeeeeffff size=182000000");
+    process.exit(0);
+  }
+  console.log(JSON.stringify([{
+    Id: "sha256:1111222233334444555566667777888899990000aaaabbbbccccddddeeeeffff",
+    Size: 182000000,
+    ...(snapLabels ? { Labels: snapLabels, Config: { Labels: snapLabels } } : {}),
+  }]));
+  process.exit(0);
+}
+
+if (sub[0] === "image" && sub[1] === "rm") {
+  const imgName = sub[sub.length - 1];
+  if (state.images) delete state.images[imgName];
+  save();
+  console.log(imgName);
   process.exit(0);
 }
 
@@ -363,7 +401,14 @@ if (sub[0] === "container" && sub[1] === "create") {
       k++;
     }
   }
-  state.containers[cName] = { running: false, paused: false, everStarted: false, labels };
+  const targetImage = sub[sub.length - 1];
+  if (ctl.failWarmupCreate && cName.startsWith("stardust-image-warmup-")) {
+    state.containers[cName] = { running: false, paused: false, everStarted: false, labels, image: targetImage };
+    save();
+    console.error("Error: simulated keep-id warmup failure");
+    process.exit(125);
+  }
+  state.containers[cName] = { running: false, paused: false, everStarted: false, labels, image: targetImage };
   save();
   console.log("cid-" + cName);
   process.exit(0);
@@ -397,7 +442,7 @@ if (sub[0] === "container" && sub[1] === "inspect") {
       OOMKilled: false,
     },
     Config: {
-      Image: "localhost/stardust-sandbox-base:debian13-s1",
+      Image: entry.image || "localhost/stardust-sandbox-base:debian13-s1",
       Labels: entry.labels,
     },
     HostConfig: {
@@ -463,6 +508,44 @@ if (sub[0] === "container" && (sub[1] === "stop" || sub[1] === "kill")) {
   }
   save();
   console.log(cName);
+  process.exit(0);
+}
+
+if (sub[0] === "container" && sub[1] === "commit") {
+  const cName = sub[sub.length - 2];
+  const snapImg = sub[sub.length - 1];
+  if (!state.containers[cName]) {
+    save();
+    console.error("Error: no such container " + cName);
+    process.exit(125);
+  }
+  const imgLabels = {};
+  for (let k = 0; k < sub.length; k++) {
+    if (sub[k] === "--change" && sub[k + 1]?.startsWith("LABEL ")) {
+      const expr = sub[k + 1].slice("LABEL ".length);
+      const eq = expr.indexOf("=");
+      if (eq !== -1) imgLabels[expr.slice(0, eq)] = expr.slice(eq + 1);
+      k++;
+    }
+  }
+  state.images = state.images ?? {};
+  state.images[snapImg] = imgLabels;
+  save();
+  console.log("sha256:snap-" + snapImg);
+  process.exit(0);
+}
+
+if (sub[0] === "container" && sub[1] === "rename") {
+  const oldName = sub[sub.length - 2];
+  const newName = sub[sub.length - 1];
+  if (!state.containers[oldName] || state.containers[newName]) {
+    save();
+    console.error("Error: cannot rename " + oldName + " -> " + newName);
+    process.exit(125);
+  }
+  state.containers[newName] = state.containers[oldName];
+  delete state.containers[oldName];
+  save();
   process.exit(0);
 }
 
@@ -3425,4 +3508,889 @@ test("7. Scenario C controlled host-side read-only volume observation, ownership
       /SELFCHECK_COUNTER_FILE_NOT_REGULAR/,
     );
   }
+});
+
+test("8. Low-power LXC keep-id container creation timeout budgets, slow create success, partial resource cleanup, empty-stderr diagnostics, and reconfigureMounts rollback preservation", async (t) => {
+  const baseDir = makeTempDir("stardust-create-budget-");
+  t.after(() => safeRm(baseDir));
+
+  const staged = stageReleaseLayoutWithCurrentSymlink(baseDir);
+  const runtimeMod = /** @type {SandboxRuntimeModule} */ (
+    await import(pathToFileURL(staged.runtimeViaCurrent).href)
+  );
+  const { PodmanRuntime, formatPodmanFailureDiagnostic } = /** @type {PodmanRuntimeModule} */ (
+    await import(pathToFileURL(staged.podmanViaCurrent).href)
+  );
+  const { SandboxWorkerServer } = await importStagedWorkerModule(staged.workerViaCurrent);
+  const { WorkerSandboxRuntimeClient } = await importStagedWorkerClientModule(staged.clientViaCurrent);
+  const { StorageService } = /** @type {StorageServiceModule} */ (
+    await import(pathToFileURL(staged.storageViaCurrent).href)
+  );
+  const { LogService } = /** @type {LoggerModule} */ (await import(pathToFileURL(staged.loggerViaCurrent).href));
+
+  // 8.1 Shared lifecycle timeout constants & outer-vs-inner RPC budget consistency
+  assert.equal(runtimeMod.PODMAN_CONTAINER_CREATE_TIMEOUT_MS, 300_000);
+  assert.equal(
+    runtimeMod.DEFAULT_EXEC_TIMEOUT_MS,
+    30_000,
+    "Normal Agent command execution timeout must NOT be globally inflated",
+  );
+  assert.equal(runtimeMod.PODMAN_ROOTFS_COMMIT_TIMEOUT_MS, 180_000);
+  assert.ok(
+    runtimeMod.WORKER_CREATE_RPC_TIMEOUT_MS >=
+      runtimeMod.PODMAN_CONTAINER_CREATE_TIMEOUT_MS +
+        runtimeMod.PODMAN_CREATE_CLEANUP_BUDGET_MS +
+        runtimeMod.WORKER_IPC_LIFECYCLE_HEADROOM_MS,
+    `WORKER_CREATE_RPC_TIMEOUT_MS (${runtimeMod.WORKER_CREATE_RPC_TIMEOUT_MS}) must cover 300s create + pre/post ops + cleanup + IPC headroom`,
+  );
+  assert.ok(
+    runtimeMod.WORKER_RECONFIGURE_MOUNTS_RPC_TIMEOUT_MS >=
+      runtimeMod.PODMAN_ROOTFS_COMMIT_TIMEOUT_MS +
+        runtimeMod.PODMAN_CONTAINER_CREATE_TIMEOUT_MS +
+        runtimeMod.PODMAN_RECONFIGURE_STOP_BUDGET_MS +
+        runtimeMod.PODMAN_RECONFIGURE_SWAP_AND_CLEANUP_BUDGET_MS +
+        runtimeMod.WORKER_IPC_LIFECYCLE_HEADROOM_MS,
+    `WORKER_RECONFIGURE_MOUNTS_RPC_TIMEOUT_MS (${runtimeMod.WORKER_RECONFIGURE_MOUNTS_RPC_TIMEOUT_MS}) must cover stop + commit + 300s create + swap/cleanup + IPC headroom`,
+  );
+
+  // 8.2 Bounded, redacted Podman failure diagnostics (never blank on empty-stderr timeout/cancellation)
+  const emptyTimeoutDiag = formatPodmanFailureDiagnostic(
+    "container create",
+    {
+      exitCode: null,
+      signalName: "SIGTERM",
+      stdout: Buffer.alloc(0),
+      stderr: Buffer.alloc(0),
+      stdoutTruncated: false,
+      stderrTruncated: false,
+      timedOut: true,
+      cancelled: false,
+      timeoutMs: 300_000,
+      durationMs: 300_042,
+    },
+    300_000,
+  );
+  assert.match(emptyTimeoutDiag, /Podman 操作 \(container create\) 执行超时（耗时 300042ms，预算 300000ms）/);
+  assert.match(
+    emptyTimeoutDiag,
+    /\[op=container create, timedOut=true, cancelled=false, timeoutMs=300000, durationMs=300042, exitCode=null, signal=SIGTERM, spawnError=none, stderr=<empty>, stdout=<empty>\]/,
+  );
+
+  const emptyCancelDiag = formatPodmanFailureDiagnostic(
+    "container create",
+    {
+      exitCode: null,
+      signalName: "SIGTERM",
+      stdout: Buffer.alloc(0),
+      stderr: Buffer.alloc(0),
+      stdoutTruncated: false,
+      stderrTruncated: false,
+      timedOut: false,
+      cancelled: true,
+      timeoutMs: 300_000,
+      durationMs: 4_120,
+    },
+    300_000,
+  );
+  assert.match(emptyCancelDiag, /Podman 操作 \(container create\) 已取消/);
+  assert.match(emptyCancelDiag, /cancelled=true/);
+
+  const spawnErrDiag = formatPodmanFailureDiagnostic(
+    "container create",
+    {
+      exitCode: null,
+      signalName: null,
+      stdout: Buffer.alloc(0),
+      stderr: Buffer.alloc(0),
+      stdoutTruncated: false,
+      stderrTruncated: false,
+      timedOut: false,
+      cancelled: false,
+      spawnErrorCode: "ENOENT",
+      timeoutMs: 300_000,
+      durationMs: 5,
+    },
+    300_000,
+  );
+  assert.match(spawnErrDiag, /spawnError=ENOENT/);
+
+  const secretToken64 = "a1b2c3d4e5f60718".repeat(4);
+  const redactedDiag = formatPodmanFailureDiagnostic(
+    "container create",
+    {
+      exitCode: 125,
+      signalName: null,
+      stdout: Buffer.from(`Authorization: Bearer super-secret-jwt-value\nipc=${secretToken64}\n`, "utf8"),
+      stderr: Buffer.from(`Error: OPENAI_API_KEY=sk-live-secret-99999 failed\n${"x".repeat(900)}`, "utf8"),
+      stdoutTruncated: false,
+      stderrTruncated: false,
+      timedOut: false,
+      cancelled: false,
+      timeoutMs: 300_000,
+      durationMs: 912,
+    },
+    300_000,
+  );
+  assert.equal(redactedDiag.includes("sk-live-secret-99999"), false, "API key value must be redacted");
+  assert.equal(redactedDiag.includes("super-secret-jwt-value"), false, "Bearer credential must be redacted");
+  assert.equal(redactedDiag.includes(secretToken64), false, "64-hex IPC token must be redacted");
+  assert.ok(redactedDiag.length <= 700, `Diagnostic must stay bounded in length (got ${redactedDiag.length})`);
+
+  // 8.3 End-to-end WorkerSandboxRuntimeClient -> SandboxWorkerServer -> PodmanRuntime slow creation,
+  //     timeout partial-resource cleanup, client cancellation convergence, and reconfigureMounts rollback
+  const runtimeRoot = join(baseDir, "runtime-root");
+  const runRoot = join(baseDir, "runroot");
+  const coreShared = join(baseDir, "shared");
+  const workerStateDir = join(runtimeRoot, "worker-state");
+  for (const d of [runtimeRoot, runRoot, coreShared, workerStateDir]) {
+    mkdirSync(d, { recursive: true, mode: 0o700 });
+  }
+
+  const fakePodman = createFakePodmanExecutable(baseDir, runtimeRoot);
+  const hostInspector = createSimulatedLinuxHostInspector(fakePodman.implPath, runtimeRoot);
+  const baseRunner = createRealProcessFakePodmanRunner();
+  const logs = new LogService(300, () => {});
+
+  // Seed foreign container & volume to verify partial-create cleanup NEVER deletes resources from another installation!
+  const foreignInstallId = "ffffffff-eeee-4ddd-8ccc-bbbbbbbbbbbb";
+  /** @type {FakePodmanState} */
+  const initialPodmanState = {
+    calls: [],
+    images: {},
+    volumes: {
+      "stardust-sbx-sbx-foreign01-home": {
+        "io.stardust.managed": "true",
+        "io.stardust.installation_id": foreignInstallId,
+        "io.stardust.sandbox_id": "sbx-foreign01",
+      },
+    },
+    containers: {
+      "stardust-sbx-sbx-foreign01": {
+        running: false,
+        paused: false,
+        everStarted: false,
+        labels: {
+          "io.stardust.managed": "true",
+          "io.stardust.installation_id": foreignInstallId,
+          "io.stardust.sandbox_id": "sbx-foreign01",
+          "io.stardust.contract_version": "s1.v1",
+        },
+      },
+    },
+  };
+  writeFileSync(fakePodman.statePath, JSON.stringify(initialPodmanState, null, 2), { mode: 0o600 });
+
+  /** @type {Array<{ sub: string[]; timeoutMs: number }>} */
+  const recordedTimeouts = [];
+  /** @type {"slow_ok" | "timeout_partial" | "hang_until_abort" | "timeout_reconf_stage" | "normal"} */
+  let createBehavior = "slow_ok";
+  /** @type {(() => void) | null} */
+  let notifyCancelEntered = null;
+  let cancelSignalObservedAborted = false;
+
+  /**
+   * @param {readonly string[]} args
+   * @returns {string[]}
+   */
+  const extractPodmanSub = (args) => {
+    let idx = 0;
+    while (idx < args.length) {
+      const token = args[idx];
+      if (!token || !token.startsWith("--") || token === "--version") break;
+      if (token === "--root" || token === "--runroot" || token === "--cgroup-manager") idx += 2;
+      else idx += 1;
+    }
+    return args.slice(idx);
+  };
+
+  /**
+   * @param {readonly string[]} sub
+   */
+  const writePartialContainerFromCreateSub = (sub) => {
+    const nameIdx = sub.indexOf("--name");
+    const maybeName = nameIdx !== -1 ? sub[nameIdx + 1] : undefined;
+    const cName = maybeName ? maybeName : "stardust-sbx-partial";
+    /** @type {Record<string, string>} */
+    const labels = {};
+    for (let k = 0; k < sub.length; k++) {
+      const labelExpr = sub[k + 1];
+      if (sub[k] === "--label" && labelExpr) {
+        const eq = labelExpr.indexOf("=");
+        if (eq !== -1) labels[labelExpr.slice(0, eq)] = labelExpr.slice(eq + 1);
+        k++;
+      }
+    }
+    const st = /** @type {FakePodmanState} */ (JSON.parse(readFileSync(fakePodman.statePath, "utf8")));
+    const imgArg = sub[sub.length - 1];
+    st.containers[cName] = {
+      running: false,
+      paused: false,
+      everStarted: false,
+      labels,
+      ...(imgArg ? { image: imgArg } : {}),
+    };
+    writeFileSync(fakePodman.statePath, JSON.stringify(st, null, 2), { mode: 0o600 });
+  };
+
+  /** @type {PodmanCommandRunner} */
+  const instrumentedRunner = async (binary, args, options) => {
+    const sub = extractPodmanSub(args);
+    recordedTimeouts.push({ sub, timeoutMs: options.timeoutMs });
+
+    if (sub[0] === "container" && sub[1] === "create") {
+      assert.equal(
+        options.timeoutMs,
+        300_000,
+        `container create must use 300s PODMAN_CONTAINER_CREATE_TIMEOUT_MS (got ${options.timeoutMs})`,
+      );
+      const nameIdx = sub.indexOf("--name");
+      const maybeName = nameIdx !== -1 ? sub[nameIdx + 1] : undefined;
+      const cName = maybeName ?? "";
+
+      if (createBehavior === "slow_ok") {
+        await new Promise((r) => setTimeout(r, 180));
+        return await baseRunner(binary, args, options);
+      }
+
+      if (createBehavior === "timeout_partial") {
+        // Simulate Podman writing partial container state just before hitting the 300s timeout with empty stderr!
+        writePartialContainerFromCreateSub(sub);
+        return {
+          exitCode: null,
+          signalName: "SIGTERM",
+          stdout: Buffer.alloc(0),
+          stderr: Buffer.alloc(0),
+          stdoutTruncated: false,
+          stderrTruncated: false,
+          timedOut: true,
+          cancelled: false,
+          timeoutMs: options.timeoutMs,
+          durationMs: 300_018,
+        };
+      }
+
+      if (createBehavior === "hang_until_abort") {
+        writePartialContainerFromCreateSub(sub);
+        if (notifyCancelEntered) notifyCancelEntered();
+        await new Promise((resolveWait) => {
+          if (options.signal?.aborted) {
+            cancelSignalObservedAborted = true;
+            resolveWait(undefined);
+            return;
+          }
+          options.signal?.addEventListener(
+            "abort",
+            () => {
+              cancelSignalObservedAborted = true;
+              resolveWait(undefined);
+            },
+            { once: true },
+          );
+        });
+        return {
+          exitCode: null,
+          signalName: "SIGTERM",
+          stdout: Buffer.alloc(0),
+          stderr: Buffer.alloc(0),
+          stdoutTruncated: false,
+          stderrTruncated: false,
+          timedOut: false,
+          cancelled: true,
+          timeoutMs: options.timeoutMs,
+          durationMs: 215,
+        };
+      }
+
+      if (createBehavior === "timeout_reconf_stage" && cName.startsWith("stardust-sbx-stage-")) {
+        writePartialContainerFromCreateSub(sub);
+        return {
+          exitCode: null,
+          signalName: "SIGTERM",
+          stdout: Buffer.alloc(0),
+          stderr: Buffer.alloc(0),
+          stdoutTruncated: false,
+          stderrTruncated: false,
+          timedOut: true,
+          cancelled: false,
+          timeoutMs: options.timeoutMs,
+          durationMs: 300_009,
+        };
+      }
+    }
+
+    return await baseRunner(binary, args, options);
+  };
+
+  const storage = new StorageService({
+    durableRuntimeRoot: coreShared,
+    sandboxAcl: { sandboxRuntimeUid: null },
+    logs,
+    isStarcoreActive: () => true,
+    listStarcores: () => [{ id: "budget-star", name: "预算测试星核", installed: true, enabled: true, declaredStorage: [] }],
+  });
+  await storage.initialize();
+  await storage.createDirectory("pack-a");
+  await storage.createDirectory("pack-b");
+  await storage.uploadStream("pack-a", "a.txt", Readable.from([Buffer.from("A")]));
+  await storage.uploadStream("pack-b", "b.txt", Readable.from([Buffer.from("B")]));
+  await storage.updateStarcorePermissions("budget-star", { sandboxDirectories: ["pack-a"] });
+
+  const ipc = makeCrossPlatformTestIpcEndpoint(baseDir);
+  const ipcTokenPath = join(baseDir, "ipc.token");
+  const ipcToken = "1234567890abcdef".repeat(4);
+  writeFileSync(ipcTokenPath, `${ipcToken}\n`, { mode: 0o600 });
+
+  const worker = new SandboxWorkerServer({
+    socketPath: ipc.socketPath,
+    allowWindowsNamedPipeForTest: ipc.allowWindowsNamedPipeForTest,
+    authToken: ipcToken,
+    sandboxRuntimeRoot: runtimeRoot,
+    workerStateDir,
+    allowedMountParent: join(coreShared, "storage"),
+    forbiddenCoreRoot: coreShared,
+    podmanOptions: {
+      sandboxRunRoot: runRoot,
+      podmanBinary: fakePodman.implPath,
+      hostInspector,
+      runner: instrumentedRunner,
+    },
+    logs,
+  });
+  await worker.start();
+  t.after(async () => {
+    await worker.stop({ stopManagedContainers: false });
+  });
+
+  const client = new WorkerSandboxRuntimeClient({
+    durableRuntimeRoot: coreShared,
+    socketPath: ipc.socketPath,
+    allowWindowsNamedPipeForTest: ipc.allowWindowsNamedPipeForTest,
+    tokenFilePath: ipcTokenPath,
+    skipDisplacedInstallationSweep: true,
+    storageService: storage,
+    logs,
+  });
+  await client.probe({ mode: "lightweight" });
+
+  // (a) Slow keep-id container creation succeeds end-to-end with 300_000ms budget
+  createBehavior = "slow_ok";
+  const slowCreated = await client.create({
+    id: "sbx-slow-keepid",
+    displayName: "Slow Keep-ID",
+    starcoreId: "budget-star",
+    allowDegradedForAdminVerify: true,
+  });
+  assert.equal(slowCreated.state, "created");
+  const createCallRecord = recordedTimeouts.find((c) => c.sub[0] === "container" && c.sub[1] === "create");
+  assert.ok(createCallRecord, "Expected container create invocation");
+  assert.equal(createCallRecord.timeoutMs, 300_000);
+  assert.equal(createCallRecord.sub.includes("keep-id:uid=1000,gid=1000"), true);
+
+  // (b) Container create timeout with empty stderr produces explicit diagnostic AND cleans up partial owned container + volumes
+  createBehavior = "timeout_partial";
+  await assert.rejects(
+    () =>
+      client.create({
+        id: "sbx-timeout01",
+        displayName: "Timeout Cleanup",
+        allowDegradedForAdminVerify: true,
+      }),
+    (err) => {
+      assert.equal(isSandboxErrorWithCode(err, "SANDBOX_COMMAND_FAILED", 504), true);
+      const msg = err instanceof Error ? err.message : String(err);
+      assert.notEqual(msg.trim(), "创建沙盒容器失败：", "Timeout diagnostic must NEVER be blank when stderr is empty");
+      assert.match(msg, /Podman 操作 \(container create\) 执行超时/);
+      assert.match(msg, /op=container create/);
+      assert.match(msg, /timedOut=true/);
+      assert.match(msg, /timeoutMs=300000/);
+      assert.match(msg, /durationMs=300018/);
+      assert.match(msg, /stderr=<empty>/);
+      return true;
+    },
+  );
+
+  const afterTimeoutState = /** @type {FakePodmanState} */ (JSON.parse(readFileSync(fakePodman.statePath, "utf8")));
+  assert.equal(
+    recordedTimeouts.some((c) => c.sub[0] === "volume" && c.sub[1] === "create" && c.sub.includes("stardust-sbx-sbx-timeout01-home")),
+    true,
+    "Test must observe newly created home volume before container create times out",
+  );
+  assert.equal(
+    recordedTimeouts.some((c) => c.sub[0] === "volume" && c.sub[1] === "rm" && c.sub.includes("stardust-sbx-sbx-timeout01-home")),
+    true,
+    "Cleanup must issue volume rm for newly created home volume after create timeout",
+  );
+  assert.equal(
+    Boolean(afterTimeoutState.containers["stardust-sbx-sbx-timeout01"]),
+    false,
+    "Partial container from timed-out create() must be cleaned up",
+  );
+  assert.equal(
+    Boolean(afterTimeoutState.volumes["stardust-sbx-sbx-timeout01-home"]),
+    false,
+    "Newly created home volume from timed-out create() must be cleaned up",
+  );
+  assert.equal(
+    Boolean(afterTimeoutState.volumes["stardust-sbx-sbx-timeout01-output"]),
+    false,
+    "Newly created output volume from timed-out create() must be cleaned up",
+  );
+  // Foreign resources & previously created valid sandbox (and its volumes!) must remain untouched!
+  assert.equal(Boolean(afterTimeoutState.containers["stardust-sbx-sbx-foreign01"]), true);
+  assert.equal(Boolean(afterTimeoutState.volumes["stardust-sbx-sbx-foreign01-home"]), true);
+  assert.equal(Boolean(afterTimeoutState.containers["stardust-sbx-sbx-slow-keepid"]), true);
+  assert.equal(Boolean(afterTimeoutState.volumes["stardust-sbx-sbx-slow-keepid-home"]), true);
+  assert.equal(Boolean(afterTimeoutState.volumes["stardust-sbx-sbx-slow-keepid-output"]), true);
+
+  // (c) Client abort / cancellation during in-flight Worker create() aborts inner Podman create and cleans up partial resources
+  createBehavior = "hang_until_abort";
+  cancelSignalObservedAborted = false;
+  const abortCtrl = new AbortController();
+  const enteredPromise = new Promise((resolveEntered) => {
+    notifyCancelEntered = () => resolveEntered(undefined);
+  });
+
+  const cancelCreatePromise = client.create({
+    id: "sbx-cancel01",
+    allowDegradedForAdminVerify: true,
+    signal: abortCtrl.signal,
+  });
+  await enteredPromise;
+  abortCtrl.abort();
+
+  await assert.rejects(
+    () => cancelCreatePromise,
+    (err) => isSandboxErrorWithCode(err, "SANDBOX_EXEC_CANCELLED", 499),
+  );
+
+  // Wait deterministically for Worker's asynchronous post-abort cleanup to finish
+  const cancelCleanupDeadline = Date.now() + 5_000;
+  while (Date.now() < cancelCleanupDeadline) {
+    const cur = /** @type {FakePodmanState} */ (JSON.parse(readFileSync(fakePodman.statePath, "utf8")));
+    if (
+      cancelSignalObservedAborted &&
+      !cur.containers["stardust-sbx-sbx-cancel01"] &&
+      !cur.volumes["stardust-sbx-sbx-cancel01-home"] &&
+      !cur.volumes["stardust-sbx-sbx-cancel01-output"]
+    ) {
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  const afterCancelState = /** @type {FakePodmanState} */ (JSON.parse(readFileSync(fakePodman.statePath, "utf8")));
+  assert.equal(cancelSignalObservedAborted, true, "Worker must propagate client cancellation to in-flight Podman create");
+  assert.equal(Boolean(afterCancelState.containers["stardust-sbx-sbx-cancel01"]), false);
+  assert.equal(Boolean(afterCancelState.volumes["stardust-sbx-sbx-cancel01-home"]), false);
+  assert.equal(Boolean(afterCancelState.volumes["stardust-sbx-sbx-cancel01-output"]), false);
+
+  // (d) reconfigureMounts cumulative timeout budgets (commit=180s, create=300s) & rollback preservation on staging timeout
+  await storage.updateStarcorePermissions("budget-star", { sandboxDirectories: ["pack-a", "pack-b"] });
+  recordedTimeouts.length = 0;
+  createBehavior = "timeout_reconf_stage";
+
+  await assert.rejects(
+    () => client.reconfigureMounts("sbx-slow-keepid", { allowDegradedForAdminVerify: true }),
+    (err) => {
+      assert.equal(isSandboxErrorWithCode(err, "SANDBOX_COMMAND_FAILED", 504), true);
+      const msg = err instanceof Error ? err.message : String(err);
+      assert.match(msg, /op=container create/);
+      assert.match(msg, /timedOut=true/);
+      return true;
+    },
+  );
+
+  const commitCallRecord = recordedTimeouts.find((c) => c.sub[0] === "container" && c.sub[1] === "commit");
+  const stageCreateRecord = recordedTimeouts.find((c) => c.sub[0] === "container" && c.sub[1] === "create");
+  assert.ok(commitCallRecord, "reconfigureMounts must execute container commit");
+  assert.equal(commitCallRecord.timeoutMs, 180_000);
+  assert.ok(stageCreateRecord, "reconfigureMounts must execute staging container create");
+  assert.equal(stageCreateRecord.timeoutMs, 300_000);
+
+  const afterFailedReconf = /** @type {FakePodmanState} */ (JSON.parse(readFileSync(fakePodman.statePath, "utf8")));
+  assert.equal(
+    Boolean(afterFailedReconf.containers["stardust-sbx-sbx-slow-keepid"]),
+    true,
+    "Original sandbox container MUST be preserved when staging create times out during reconfigureMounts",
+  );
+  assert.equal(
+    Object.keys(afterFailedReconf.containers).some((k) => k.startsWith("stardust-sbx-stage-")),
+    false,
+    "Partial staging container must be cleaned up on reconfigureMounts failure",
+  );
+  assert.equal(
+    Object.keys(afterFailedReconf.images ?? {}).some((k) => k.includes("-rootfs-snap-")),
+    false,
+    "Temporary committed rootfs snapshot image must be cleaned up when staging create fails",
+  );
+  assert.equal(
+    Boolean(afterFailedReconf.volumes["stardust-sbx-sbx-slow-keepid-home"]),
+    true,
+    "Pre-existing persistent home volume MUST NOT be deleted when reconfigureMounts fails!",
+  );
+  assert.equal(
+    Boolean(afterFailedReconf.volumes["stardust-sbx-sbx-slow-keepid-output"]),
+    true,
+    "Pre-existing persistent output volume MUST NOT be deleted when reconfigureMounts fails!",
+  );
+
+  // Subsequent reconfigureMounts succeeds cleanly once create finishes within budget
+  createBehavior = "normal";
+  const reconfigured = await client.reconfigureMounts("sbx-slow-keepid", { allowDegradedForAdminVerify: true });
+  assert.equal(reconfigured.mountStatus.reconfigurationRequired, false);
+  assert.deepEqual(
+    reconfigured.mountStatus.mounts.map((m) => m.mountPath),
+    ["/mnt/pack-a", "/mnt/pack-b"],
+  );
+
+  // (e) Cross-platform static verification of directPodmanRuntime & shell script invariants
+  assert.equal(typeof PodmanRuntime, "function");
+  const installScriptText = readFileSync(join(process.cwd(), "scripts", "sandbox", "install-linux-runtime.sh"), "utf8");
+  assert.equal(
+    /mktemp\s+\/tmp\//.test(installScriptText),
+    false,
+    "install-linux-runtime.sh must not create temp files in world-writable sticky /tmp",
+  );
+  assert.equal(
+    /open\(report_path,\s*"w"/.test(installScriptText),
+    false,
+    "install-linux-runtime.sh must never open the unprivileged raw report for in-place root writing (breaks under fs.protected_regular=2)",
+  );
+  assert.equal(
+    /if\s+enrich_and_install_verification_report\b/.test(installScriptText),
+    false,
+    "install-linux-runtime.sh must not suppress set -e inside enrich_and_install_verification_report via `if func; then`",
+  );
+
+  const buildScriptText = readFileSync(join(process.cwd(), "scripts", "sandbox", "build-base-image.sh"), "utf8");
+  assert.match(buildScriptText, /--userns\s+keep-id:uid=1000,gid=1000/);
+  assert.match(buildScriptText, /正在初始化镜像用户命名空间映射/);
+  assert.equal(
+    /\bcontainer\s+(start|run|exec)\b/.test(buildScriptText),
+    false,
+    "build-base-image.sh mapping warmup must NEVER start a container or execute code",
+  );
+  assert.equal(
+    /type=volume/.test(buildScriptText),
+    false,
+    "build-base-image.sh mapping warmup must NEVER create persistent named volumes",
+  );
+});
+
+test("9. Real Linux fs.protected_regular=2 / sticky-dir safe verification report handoff, failure propagation, and build-base-image.sh keep-id warmup execution", async (t) => {
+  if (process.platform !== "linux") {
+    t.skip("Linux 实机脚本报告交接与镜像映射预热子进程测试仅在 Linux 运行（Linux CI 强制 0 skip）");
+    return;
+  }
+  assert.notEqual(process.getuid?.(), 0, "Test must run as an unprivileged non-root Linux user");
+
+  const baseDir = makeTempDir("stardust-handoff-");
+  t.after(() => safeRm(baseDir));
+
+  const installScriptPath = resolve(process.cwd(), "scripts", "sandbox", "install-linux-runtime.sh");
+  const buildScriptPath = resolve(process.cwd(), "scripts", "sandbox", "build-base-image.sh");
+
+  // Create a sticky (01777) parent directory to prove handoff works even when parent has S_ISVTX under fs.protected_regular=2
+  const stickyHandoffParent = join(baseDir, "sticky-parent");
+  const stardustRoot = join(baseDir, "opt-stardust");
+  const sharedDir = join(stardustRoot, "shared");
+  const dataDir = join(sharedDir, "data");
+  const runtimeRoot = join(baseDir, "var-lib-stardust-sandbox");
+  for (const d of [stickyHandoffParent, stardustRoot, sharedDir, dataDir, runtimeRoot]) {
+    mkdirSync(d, { recursive: true, mode: 0o700 });
+  }
+  chmodSync(stickyHandoffParent, 0o1777);
+  assert.equal(
+    lstatSync(stickyHandoffParent).mode & 0o1777,
+    0o1777,
+    "stickyHandoffParent must carry sticky bit 01777 to mirror /tmp / fs.protected_regular=2 semantics",
+  );
+
+  const installMetaId = "12345678-1234-4123-8123-123456789abc";
+  writeFileSync(
+    join(dataDir, "sandbox-installation.json"),
+    `${JSON.stringify({ installationId: installMetaId }, null, 2)}\n`,
+    { mode: 0o600 },
+  );
+  const deployMetaPath = join(stardustRoot, "deployment.json");
+  writeFileSync(deployMetaPath, `${JSON.stringify({ storageMode: "existing_mount" }, null, 2)}\n`, { mode: 0o600 });
+
+  const validRawReportObj = {
+    format: 1,
+    verifiedAt: "2026-12-11T02:00:00.000Z",
+    bootId: "11111111-2222-4333-8444-555555555555",
+    platform: "linux",
+    arch: "x64",
+    podmanVersion: "5.4.2",
+    baseImage: "localhost/stardust-sandbox-base:debian13-s1",
+    baseImageId: "sha256:1111222233334444555566667777888899990000aaaabbbbccccddddeeeeffff",
+    baseImageSizeBytes: 182000000,
+    overallPassed: true,
+    capabilities: {
+      status: "available",
+      probeMode: "verified",
+      podmanVersion: "5.4.2",
+      baseImageId: "sha256:1111222233334444555566667777888899990000aaaabbbbccccddddeeeeffff",
+      storageDriver: "overlay",
+      cgroupVersion: "v2",
+      diskHardQuotaAvailable: false,
+      diskProtection: {
+        dedicatedVolumeMounted: true,
+        volumeBackingType: "dedicated_mount",
+        volumeProtectionVerified: true,
+        runtimeTotalLimitBytes: 8589934592,
+        effectiveProtectionLevel: "runtime_volume_isolation",
+      },
+    },
+    scenarios: ["A", "B", "C", "D", "E", "F", "G", "H"].map((id) => ({
+      id,
+      name: `Scenario ${id}`,
+      passed: true,
+      durationMs: 25,
+      summary: "ok",
+    })),
+  };
+
+  const validReportFixture = join(baseDir, "valid-raw-report-fixture.json");
+  writeFileSync(validReportFixture, `${JSON.stringify(validRawReportObj, null, 2)}\n`, { mode: 0o600 });
+
+  /**
+   * @param {string} name
+   * @param {string} body
+   * @param {{ expectedSbUid?: number }} [opts]
+   */
+  const runHandoffCase = (name, body, opts = {}) => {
+    const producerScript = join(baseDir, `producer-${name}.sh`);
+    writeFileSync(producerScript, `#!/usr/bin/env bash\nset -Eeuo pipefail\n${body}\n`, { mode: 0o700 });
+    const extraArgs = opts.expectedSbUid !== undefined ? ["--expected-sb-uid", String(opts.expectedSbUid)] : [];
+    return spawnSync(
+      "bash",
+      [
+        installScriptPath,
+        "__test-report-handoff",
+        "--stardust-root",
+        stardustRoot,
+        "--runtime-root",
+        runtimeRoot,
+        "--producer-script",
+        producerScript,
+        ...extraArgs,
+      ],
+      {
+        env: {
+          PATH: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+          LANG: "C.UTF-8",
+          LC_ALL: "C.UTF-8",
+          STARDUST_SANDBOX_INTERNAL_TEST: "1",
+          STARDUST_SANDBOX_HANDOFF_PARENT: stickyHandoffParent,
+          STARDUST_SANDBOX_TEST_DEPLOYMENT_META: deployMetaPath,
+        },
+        encoding: "utf8",
+        timeout: 20_000,
+      },
+    );
+  };
+
+  const finalReportPath = join(dataDir, "sandbox-verification-report.json");
+
+  // 9.1 Happy path: private 0710/0700 non-sticky handoff -> read-only provenance check -> root staging -> atomic 0600 install
+  const okRes = runHandoffCase(
+    "valid",
+    [
+      'raw_out="$1"',
+      'handoff_root="$2"',
+      // Verify handoff directory modes inside producer: 0710 root (no sticky bit) & 0700 unprivileged-out (no sticky bit)
+      '[[ $(stat -c "%a" "$handoff_root") == "710" ]]',
+      '[[ $(stat -c "%a" "$(dirname "$raw_out")") == "700" ]]',
+      `install -m 0600 ${JSON.stringify(validReportFixture)} "$raw_out"`,
+    ].join("\n"),
+  );
+  assert.equal(okRes.status, 0, `Valid report handoff failed:\nSTDOUT:${okRes.stdout}\nSTDERR:${okRes.stderr}`);
+  assert.match(okRes.stdout, /已将实机自检报告写入/);
+  assert.equal(existsSync(finalReportPath), true);
+  assert.equal(lstatSync(finalReportPath).mode & 0o7777, 0o600);
+  assert.equal(
+    readdirSync(stickyHandoffParent).filter((n) => n.startsWith("stardust-s1-handoff.")).length,
+    0,
+    "Temporary handoff directory must be cleaned up after success",
+  );
+  assert.equal(
+    readdirSync(dataDir).filter((n) => n.startsWith(".sandbox-verification-report.")).length,
+    0,
+    "Atomic install temporary files must not leak in shared/data",
+  );
+
+  const installedReport = /** @type {SandboxVerificationReport} */ (JSON.parse(readFileSync(finalReportPath, "utf8")));
+  assert.equal(installedReport.overallPassed, true);
+  assert.ok(installedReport.environmentIdentity, "Enriched report must contain environmentIdentity");
+  assert.equal(installedReport.environmentIdentity.installationId, installMetaId);
+  assert.equal(installedReport.environmentIdentity.runtimeUid, process.getuid?.());
+  assert.equal(installedReport.environmentIdentity.subuidRange, "100000:65536");
+  assert.equal(installedReport.environmentIdentity.subgidRange, "100000:65536");
+  assert.equal(installedReport.environmentIdentity.storageMode, "existing_mount");
+
+  const sentinelReportBytes = readFileSync(finalReportPath, "utf8");
+
+  // 9.2 Corrupt JSON -> rejected with REPORT_INSTALL_FAILED, no false success message, pre-existing report preserved, temp cleaned
+  const badJsonRes = runHandoffCase(
+    "corrupt-json",
+    ['raw_out="$1"', 'printf "{invalid-json\\n" > "$raw_out"', 'chmod 0600 "$raw_out"'].join("\n"),
+  );
+  assert.notEqual(badJsonRes.status, 0, "Corrupt JSON report must fail closed");
+  assert.match(badJsonRes.stderr, /@@STARDUST_ERROR:REPORT_INSTALL_FAILED@@/);
+  assert.doesNotMatch(badJsonRes.stdout, /已将实机自检报告写入/);
+  assert.equal(readFileSync(finalReportPath, "utf8"), sentinelReportBytes, "Existing report must not be overwritten");
+  assert.equal(readdirSync(stickyHandoffParent).length, 0, "Failed handoff must clean up temporary handoff directory");
+
+  // 9.3 Loose permissions (0644) -> rejected, existing report preserved
+  const badModeRes = runHandoffCase(
+    "loose-mode",
+    [`install -m 0644 ${JSON.stringify(validReportFixture)} "$1"`].join("\n"),
+  );
+  assert.notEqual(badModeRes.status, 0);
+  assert.match(badModeRes.stderr, /RAW_REPORT_MODE_UNSAFE/);
+  assert.match(badModeRes.stderr, /@@STARDUST_ERROR:REPORT_INSTALL_FAILED@@/);
+  assert.equal(readFileSync(finalReportPath, "utf8"), sentinelReportBytes);
+
+  // 9.4 Wrong owner UID -> rejected, existing report preserved
+  const wrongUidRes = runHandoffCase(
+    "wrong-uid",
+    [`install -m 0600 ${JSON.stringify(validReportFixture)} "$1"`].join("\n"),
+    { expectedSbUid: (process.getuid?.() ?? 1000) + 1 },
+  );
+  assert.notEqual(wrongUidRes.status, 0);
+  assert.match(wrongUidRes.stderr, /UID_MISMATCH/);
+  assert.match(wrongUidRes.stderr, /@@STARDUST_ERROR:REPORT_INSTALL_FAILED@@/);
+  assert.equal(readFileSync(finalReportPath, "utf8"), sentinelReportBytes);
+
+  // 9.5 Symlink replacement -> rejected, existing report preserved
+  const symlinkRes = runHandoffCase(
+    "symlink-attack",
+    [`ln -s ${JSON.stringify(validReportFixture)} "$1"`].join("\n"),
+  );
+  assert.notEqual(symlinkRes.status, 0);
+  assert.match(symlinkRes.stderr, /RAW_REPORT_NOT_REGULAR/);
+  assert.match(symlinkRes.stderr, /@@STARDUST_ERROR:REPORT_INSTALL_FAILED@@/);
+  assert.equal(readFileSync(finalReportPath, "utf8"), sentinelReportBytes);
+
+  // 9.6 Hardlink replacement (nlink > 1) -> rejected, existing report preserved
+  const hardlinkRes = runHandoffCase(
+    "hardlink-attack",
+    [`ln ${JSON.stringify(validReportFixture)} "$1"`].join("\n"),
+  );
+  assert.notEqual(hardlinkRes.status, 0);
+  assert.match(hardlinkRes.stderr, /RAW_REPORT_HARDLINK/);
+  assert.match(hardlinkRes.stderr, /@@STARDUST_ERROR:REPORT_INSTALL_FAILED@@/);
+  assert.equal(readFileSync(finalReportPath, "utf8"), sentinelReportBytes);
+
+  // 9.7 Sticky / world-writable unprivileged output directory -> rejected, existing report preserved
+  const stickyOutDirRes = runHandoffCase(
+    "sticky-unpriv-dir",
+    [
+      `install -m 0600 ${JSON.stringify(validReportFixture)} "$1"`,
+      'chmod 1777 "$(dirname "$1")"',
+    ].join("\n"),
+  );
+  assert.notEqual(stickyOutDirRes.status, 0);
+  assert.match(stickyOutDirRes.stderr, /RAW_PARENT_MODE_UNSAFE/);
+  assert.match(stickyOutDirRes.stderr, /@@STARDUST_ERROR:REPORT_INSTALL_FAILED@@/);
+  assert.equal(readFileSync(finalReportPath, "utf8"), sentinelReportBytes);
+
+  // 9.8 Producer exits 0 without producing a report file -> rejected with REPORT_INSTALL_FAILED
+  const missingOutRes = runHandoffCase("missing-report", "true");
+  assert.notEqual(missingOutRes.status, 0);
+  assert.match(missingOutRes.stderr, /@@STARDUST_ERROR:REPORT_INSTALL_FAILED@@/);
+  assert.doesNotMatch(missingOutRes.stdout, /已验证通过/);
+  assert.equal(readFileSync(finalReportPath, "utf8"), sentinelReportBytes);
+
+  // 9.9 Execute build-base-image.sh against fake Podman & Pasta: verify post-build keep-id mapping warmup & cleanup
+  const buildRtRoot = join(baseDir, "warmup-rt-root");
+  const buildRunRoot = join(baseDir, "warmup-runroot");
+  mkdirSync(buildRtRoot, { recursive: true, mode: 0o700 });
+  mkdirSync(buildRunRoot, { recursive: true, mode: 0o700 });
+  const fakePodman = createFakePodmanExecutable(baseDir, buildRtRoot);
+  const fakePasta = join(baseDir, "fake-pasta");
+  writeFileSync(fakePasta, "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'pasta 2025_02_17'; exit 0; fi\nexit 0\n", {
+    mode: 0o755,
+  });
+
+  const buildOkRes = spawnSync("bash", [buildScriptPath, "--tag", "localhost/stardust-sandbox-base:warmup-test"], {
+    env: {
+      PATH: "/usr/local/bin:/usr/bin:/bin",
+      LANG: "C.UTF-8",
+      LC_ALL: "C.UTF-8",
+      STARDUST_SANDBOX_RUNTIME_ROOT: buildRtRoot,
+      STARDUST_SANDBOX_RUNROOT: buildRunRoot,
+      STARDUST_SANDBOX_INTERNAL_TEST: "1",
+      STARDUST_SANDBOX_TEST_PODMAN_BIN: fakePodman.scriptPath,
+      STARDUST_SANDBOX_TEST_PASTA_BIN: fakePasta,
+      STARDUST_SANDBOX_TEST_SKIP_TUN_CHECK: "1",
+    },
+    encoding: "utf8",
+    timeout: 20_000,
+  });
+  assert.equal(buildOkRes.status, 0, `build-base-image.sh failed:\nSTDOUT:${buildOkRes.stdout}\nSTDERR:${buildOkRes.stderr}`);
+  assert.match(buildOkRes.stdout, /正在初始化镜像用户命名空间映射/);
+  assert.match(buildOkRes.stdout, /镜像用户命名空间映射初始化完成/);
+
+  const buildState = /** @type {FakePodmanState} */ (JSON.parse(readFileSync(fakePodman.statePath, "utf8")));
+  const subCalls = buildState.calls.map((argv) => {
+    let idx = 0;
+    while (idx < argv.length) {
+      const token = argv[idx];
+      if (!token || !token.startsWith("--") || token === "--version") break;
+      if (token === "--root" || token === "--runroot" || token === "--cgroup-manager") idx += 2;
+      else idx += 1;
+    }
+    return argv.slice(idx);
+  });
+  assert.equal(subCalls[0]?.[0], "build");
+  assert.deepEqual(subCalls[1]?.slice(0, 2), ["image", "inspect"]);
+  assert.deepEqual(subCalls[2]?.slice(0, 2), ["container", "create"]);
+  assert.equal(subCalls[2]?.includes("keep-id:uid=1000,gid=1000"), true);
+  assert.equal(subCalls[2]?.includes("1000:1000"), true);
+  assert.equal(subCalls[2]?.includes("none"), true);
+  assert.equal(
+    subCalls[2]?.some((arg) => arg.includes("io.stardust.managed")),
+    false,
+    "Warmup container must NOT carry io.stardust.managed label",
+  );
+  assert.equal(
+    subCalls[2]?.some((arg) => arg.includes("type=volume")),
+    false,
+    "Warmup container must NOT mount persistent volumes",
+  );
+  assert.deepEqual(subCalls[3]?.slice(0, 3), ["container", "rm", "-f"]);
+  assert.deepEqual(subCalls[4]?.slice(0, 2), ["container", "exists"]);
+  assert.equal(
+    subCalls.some((c) => c[0] === "container" && (c[1] === "start" || c[1] === "run" || c[1] === "exec")),
+    false,
+    "Warmup must NEVER start or execute inside the container",
+  );
+  assert.deepEqual(Object.keys(buildState.containers), [], "Zero warmup containers may remain after build");
+  assert.deepEqual(Object.keys(buildState.volumes), [], "Zero volumes may be created during build warmup");
+
+  // 9.10 Warmup failure cleanup path: EXIT trap removes partial warmup container and exits non-zero
+  writeFileSync(fakePodman.controlPath, JSON.stringify({ failLs: false, failStop: false, failWarmupCreate: true }, null, 2));
+  const buildFailRes = spawnSync("bash", [buildScriptPath, "--tag", "localhost/stardust-sandbox-base:warmup-fail"], {
+    env: {
+      PATH: "/usr/local/bin:/usr/bin:/bin",
+      LANG: "C.UTF-8",
+      LC_ALL: "C.UTF-8",
+      STARDUST_SANDBOX_RUNTIME_ROOT: buildRtRoot,
+      STARDUST_SANDBOX_RUNROOT: buildRunRoot,
+      STARDUST_SANDBOX_INTERNAL_TEST: "1",
+      STARDUST_SANDBOX_TEST_PODMAN_BIN: fakePodman.scriptPath,
+      STARDUST_SANDBOX_TEST_PASTA_BIN: fakePasta,
+      STARDUST_SANDBOX_TEST_SKIP_TUN_CHECK: "1",
+    },
+    encoding: "utf8",
+    timeout: 20_000,
+  });
+  assert.notEqual(buildFailRes.status, 0, "Warmup failure must propagate non-zero exit code");
+  const afterFailBuildState = /** @type {FakePodmanState} */ (JSON.parse(readFileSync(fakePodman.statePath, "utf8")));
+  assert.deepEqual(
+    Object.keys(afterFailBuildState.containers),
+    [],
+    "EXIT trap must clean up partial warmup container even when warmup create fails",
+  );
 });

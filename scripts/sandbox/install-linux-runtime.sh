@@ -34,6 +34,8 @@ build_base_image=false
 run_self_check=false
 install_report=false
 purge_data=false
+internal_test_producer=""
+internal_test_sb_uid=""
 
 sandbox_user=stardust-sandbox
 ipc_group=stardust-sandbox-ipc
@@ -145,6 +147,18 @@ while (($#)); do
     --purge-data)
       purge_data=true
       ;;
+    --producer-script)
+      [[ ${STARDUST_SANDBOX_INTERNAL_TEST:-} == 1 ]] || fail "未知参数：$1（使用 --help 查看用法）"
+      shift
+      (($#)) || fail '--producer-script 需要脚本路径参数。'
+      internal_test_producer=$1
+      ;;
+    --expected-sb-uid)
+      [[ ${STARDUST_SANDBOX_INTERNAL_TEST:-} == 1 ]] || fail "未知参数：$1（使用 --help 查看用法）"
+      shift
+      (($#)) || fail '--expected-sb-uid 需要 UID 参数。'
+      internal_test_sb_uid=$1
+      ;;
     -h|--help)
       usage
       ;;
@@ -155,9 +169,16 @@ while (($#)); do
   shift
 done
 
-[[ $action == preflight || $action == install || $action == repair || $action == status || $action == build-image || $action == self-check || $action == uninstall ]] || usage
+is_internal_report_handoff_test=false
+if [[ ${STARDUST_SANDBOX_INTERNAL_TEST:-} == 1 && $action == __test-report-handoff ]]; then
+  is_internal_report_handoff_test=true
+fi
+
+[[ $is_internal_report_handoff_test == true || $action == preflight || $action == install || $action == repair || $action == status || $action == build-image || $action == self-check || $action == uninstall ]] || usage
 [[ $(uname -s) == Linux ]] || fail_code UNSUPPORTED_PLATFORM 'Sandbox Runtime 仅支持在 Linux 宿主机上部署。'
-[[ $(id -u) == 0 ]] || fail_code ROOT_REQUIRED '请以 root（sudo）执行此管理脚本。'
+if [[ $is_internal_report_handoff_test != true ]]; then
+  [[ $(id -u) == 0 ]] || fail_code ROOT_REQUIRED '请以 root（sudo）执行此管理脚本。'
+fi
 
 [[ $stardust_root =~ ^/[a-zA-Z0-9_./-]+$ ]] || fail_code INVALID_PATH "不安全的 --stardust-root 路径：$stardust_root"
 [[ $runtime_root =~ ^/[a-zA-Z0-9_./-]+$ ]] || fail_code INVALID_PATH "不安全的 --runtime-root 路径：$runtime_root"
@@ -178,6 +199,69 @@ PYPATH
 
 loop_image="${runtime_root}-volume.ext4"
 script_self_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+
+active_temp_dirs=()
+cleanup_active_temp_dirs() {
+  local d
+  if ((${#active_temp_dirs[@]} > 0)); then
+    for d in "${active_temp_dirs[@]}"; do
+      if [[ -n $d && ( -e $d || -L $d ) ]]; then
+        rm -rf -- "$d" 2>/dev/null || true
+      fi
+    done
+  fi
+}
+remove_active_temp_dir() {
+  local target=$1
+  local kept=()
+  local d
+  if [[ -n $target && ( -e $target || -L $target ) ]]; then
+    rm -rf -- "$target"
+  fi
+  if ((${#active_temp_dirs[@]} > 0)); then
+    for d in "${active_temp_dirs[@]}"; do
+      if [[ -n $d && $d != "$target" ]]; then
+        kept+=("$d")
+      fi
+    done
+  fi
+  if ((${#kept[@]} > 0)); then
+    active_temp_dirs=("${kept[@]}")
+  else
+    active_temp_dirs=()
+  fi
+}
+trap cleanup_active_temp_dirs EXIT INT TERM
+
+resolve_private_handoff_parent() {
+  local candidate="${STARDUST_SANDBOX_HANDOFF_PARENT:-/run}"
+  candidate=${candidate%/}
+  [[ -n $candidate ]] || fail_code REPORT_HANDOFF_UNSAFE '临时交接父目录路径为空。'
+  if ! python3 - "$candidate" "$is_internal_report_handoff_test" <<'PYHANDOFFPARENT'
+import os, stat, sys
+
+cand, is_test_s = sys.argv[1], sys.argv[2]
+is_test = is_test_s == "true"
+if not os.path.isabs(cand):
+    sys.exit(1)
+try:
+    st = os.lstat(cand)
+except OSError:
+    sys.exit(1)
+if not stat.S_ISDIR(st.st_mode):
+    sys.exit(1)
+if not is_test:
+    # Production handoff parent (/run) must be root-owned, non-sticky, and never group/world-writable.
+    if st.st_uid != 0:
+        sys.exit(1)
+    if (st.st_mode & 0o022) != 0 or (st.st_mode & stat.S_ISVTX) != 0:
+        sys.exit(1)
+PYHANDOFFPARENT
+  then
+    fail_code REPORT_HANDOFF_UNSAFE "受控临时交接父目录无效、存在符号链接或权限不安全：$candidate"
+  fi
+  printf '%s\n' "$candidate"
+}
 
 resolve_node24() {
   local svc_exec svc_bin candidate_path candidate
@@ -1000,7 +1084,7 @@ stop_and_verify_zero_active_containers() {
 
 run_build_base_image() {
   getent passwd "$sandbox_user" >/dev/null || fail_code RUNTIME_NOT_INSTALLED "未找到运行账户 $sandbox_user，请先完成 Runtime 安装。"
-  local sb_uid xdg_runtime_dir podman_runroot build_script build_log build_rc=0 build_detail=""
+  local sb_uid xdg_runtime_dir podman_runroot build_script handoff_parent build_tmp_dir build_log build_rc=0 build_detail=""
   sb_uid=$(id -u "$sandbox_user")
   [[ $sb_uid != 0 ]] || fail_code ROOT_EXECUTION_FORBIDDEN '禁止以 root 构建沙盒基础镜像。'
   xdg_runtime_dir="/run/user/$sb_uid"
@@ -1009,8 +1093,11 @@ run_build_base_image() {
   [[ -n $build_script ]] || fail_code SCRIPT_MISSING '未找到 build-base-image.sh（请检查发布包 apps/server/dist/sandbox/scripts/）。'
   emit_stage BUILD_IMAGE
   info "正在以非特权 $sandbox_user (UID=$sb_uid) 账户构建官方基础镜像…"
-  build_log=$(mktemp /tmp/stardust-s1-build-log-XXXXXXXX.txt)
-  chmod 0600 "$build_log"
+  handoff_parent=$(resolve_private_handoff_parent)
+  build_tmp_dir=$(mktemp -d "${handoff_parent}/stardust-s1-build.XXXXXXXXXX")
+  active_temp_dirs+=("$build_tmp_dir")
+  chmod 0700 "$build_tmp_dir"
+  build_log="$build_tmp_dir/build.log"
   set +e
   runuser -u "$sandbox_user" -- env \
     PATH="/usr/local/bin:/usr/bin:/bin" \
@@ -1027,42 +1114,190 @@ run_build_base_image() {
   set -e
   if ((build_rc != 0)); then
     build_detail=$(extract_build_failure_detail "$build_log" "$token_file" || :)
-    rm -f -- "$build_log"
+    remove_active_temp_dir "$build_tmp_dir"
     if [[ -n $build_detail ]]; then
       fail_code BASE_IMAGE_BUILD_FAILED "$build_detail"
     fi
     fail_code BASE_IMAGE_BUILD_FAILED "以 $sandbox_user 构建官方基础镜像未完成（退出码 ${build_rc}），请展开详细执行日志排查。"
   fi
-  rm -f -- "$build_log"
+  remove_active_temp_dir "$build_tmp_dir"
+}
+
+prepare_self_check_handoff_dirs() {
+  local owner_uid=$1
+  local owner_gid=$2
+  local traverse_gid=$3
+  local sb_uid=$4
+  local sb_gid=$5
+  local handoff_parent handoff_root unpriv_out_dir root_stage_dir
+  handoff_parent=$(resolve_private_handoff_parent)
+  handoff_root=$(mktemp -d "${handoff_parent}/stardust-s1-handoff.XXXXXXXXXX")
+  chown "${owner_uid}:${traverse_gid}" "$handoff_root"
+  # 0710 (no sticky bit, no world access, traverse-only for sandbox runtime group)
+  chmod 0710 "$handoff_root"
+
+  unpriv_out_dir="$handoff_root/unprivileged-out"
+  install -d -o "$sb_uid" -g "$sb_gid" -m 0700 "$unpriv_out_dir"
+
+  root_stage_dir="$handoff_root/root-staged"
+  install -d -o "$owner_uid" -g "$owner_gid" -m 0700 "$root_stage_dir"
+
+  printf '%s\n' "$handoff_root"
 }
 
 enrich_and_install_verification_report() {
-  local tmp_report=$1
-  local sb_uid=$2
-  [[ -f $tmp_report && ! -L $tmp_report ]] || return 1
+  local raw_report=$1
+  local staged_report=$2
+  local sb_uid=$3
+  local target_core_uid=$4
+  local target_core_gid=$5
+  local subuid_rng=${6:-}
+  local subgid_rng=${7:-}
 
-  local subuid_rng subgid_rng
-  subuid_rng=$(evaluate_or_apply_subid /etc/subuid /proc/self/uid_map check "$sb_uid" 2>/dev/null || :)
-  subgid_rng=$(evaluate_or_apply_subid /etc/subgid /proc/self/gid_map check "$(id -g "$sandbox_user")" 2>/dev/null || :)
+  local py_rc=0
+  set +e
+  python3 - \
+    "$raw_report" \
+    "$staged_report" \
+    "$stardust_root/shared/data/sandbox-installation.json" \
+    "$deployment_meta_file" \
+    "$runtime_root" \
+    "$sb_uid" \
+    "$target_core_uid" \
+    "$target_core_gid" \
+    "$subuid_rng" \
+    "$subgid_rng" \
+    "$stardust_root/shared" <<'PYREPORT'
+import errno, json, os, secrets, stat, sys
 
-  python3 - "$tmp_report" "$stardust_root/shared/data/sandbox-installation.json" "$deployment_meta_file" "$runtime_root" "$sb_uid" "$subuid_rng" "$subgid_rng" "$stardust_root/shared" <<'PYREPORT'
-import json, os, sys
+(
+    raw_report_path,
+    staged_report_path,
+    install_meta_path,
+    deploy_meta_path,
+    rt_root,
+    sb_uid_s,
+    core_uid_s,
+    core_gid_s,
+    subu,
+    subg,
+    shared_dir,
+) = sys.argv[1:12]
 
-report_path, install_meta_path, deploy_meta_path, rt_root, uid_s, subu, subg, shared_dir = sys.argv[1:9]
-with open(report_path, "r", encoding="utf-8") as fh:
-    rep = json.load(fh)
+MAX_REPORT_BYTES = 512 * 1024
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 
+def fail_handoff(code, msg):
+    sys.stderr.write(f"[report-handoff:{code}] {msg}\n")
+    sys.exit(1)
+
+if not sb_uid_s.isdigit() or not core_uid_s.isdigit() or not core_gid_s.isdigit():
+    fail_handoff("INVALID_UID_GID", "UID/GID 参数必须为十进制非负整数。")
+
+expected_sb_uid = int(sb_uid_s)
+target_core_uid = int(core_uid_s)
+target_core_gid = int(core_gid_s)
+euid = os.geteuid()
+
+# 1. Verify raw report parent directory is a real, non-sticky 0700 directory owned by stardust-sandbox.
+raw_abs = os.path.abspath(raw_report_path)
+raw_parent = os.path.dirname(raw_abs)
+try:
+    raw_parent_st = os.lstat(raw_parent)
+except OSError as exc:
+    fail_handoff("RAW_PARENT_STAT_FAILED", f"无法检查自检输出目录：{exc}")
+
+if not stat.S_ISDIR(raw_parent_st.st_mode):
+    fail_handoff("RAW_PARENT_NOT_DIR", "自检输出父路径不是真实目录（拒绝符号链接）。")
+if raw_parent_st.st_uid != expected_sb_uid:
+    fail_handoff("RAW_PARENT_UID_MISMATCH", f"自检输出目录所有者异常（实际 {raw_parent_st.st_uid}，预期 {expected_sb_uid}）。")
+if (raw_parent_st.st_mode & 0o7777) != 0o700:
+    fail_handoff("RAW_PARENT_MODE_UNSAFE", f"自检输出目录权限不安全（{oct(raw_parent_st.st_mode & 0o7777)}，要求 0o700 且无粘滞位）。")
+
+# 2. Pre-stat with lstat (blocks FIFOs/devices/symlinks before open) and open strictly read-only with O_NOFOLLOW.
+# Never open the unprivileged file for writing (avoids sticky-dir O_CREAT / fs.protected_regular=2 and TOCTOU mutation).
+try:
+    pre_st = os.lstat(raw_abs)
+except OSError as exc:
+    fail_handoff("RAW_REPORT_MISSING", f"未找到原始自检报告文件：{exc}")
+
+if not stat.S_ISREG(pre_st.st_mode):
+    fail_handoff("RAW_REPORT_NOT_REGULAR", "原始自检报告不是普通文件（拒绝符号链接、命名管道或设备节点）。")
+if pre_st.st_nlink != 1:
+    fail_handoff("RAW_REPORT_HARDLINK", f"原始自检报告链接数异常（nlink={pre_st.st_nlink}），拒绝硬链接替换。")
+if pre_st.st_uid != expected_sb_uid:
+    fail_handoff("RAW_REPORT_UID_MISMATCH", f"原始自检报告所有者异常（实际 {pre_st.st_uid}，预期 {expected_sb_uid}）。")
+if (pre_st.st_mode & 0o7777) != 0o600:
+    fail_handoff("RAW_REPORT_MODE_UNSAFE", f"原始自检报告权限异常（{oct(pre_st.st_mode & 0o7777)}，要求 0o600）。")
+if pre_st.st_size <= 0 or pre_st.st_size > MAX_REPORT_BYTES:
+    fail_handoff("RAW_REPORT_SIZE_INVALID", f"原始自检报告大小异常（{pre_st.st_size} 字节）。")
+
+try:
+    raw_fd = os.open(raw_abs, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+except OSError as exc:
+    fail_handoff("RAW_REPORT_OPEN_FAILED", f"只读打开原始自检报告失败：{exc}")
+
+try:
+    fd_st = os.fstat(raw_fd)
+    if not stat.S_ISREG(fd_st.st_mode):
+        fail_handoff("RAW_REPORT_FD_NOT_REGULAR", "打开后的描述符不是普通文件。")
+    if (fd_st.st_dev, fd_st.st_ino) != (pre_st.st_dev, pre_st.st_ino):
+        fail_handoff("RAW_REPORT_INODE_RACE", "检测到原始自检报告在打开过程中发生 inode 变更。")
+    if fd_st.st_nlink != 1 or fd_st.st_uid != expected_sb_uid or (fd_st.st_mode & 0o7777) != 0o600:
+        fail_handoff("RAW_REPORT_PROVENANCE_FAILED", "打开后的自检报告所有权、链接数或 0600 权限校验未通过。")
+    if fd_st.st_size <= 0 or fd_st.st_size > MAX_REPORT_BYTES:
+        fail_handoff("RAW_REPORT_FD_SIZE_INVALID", f"打开后的自检报告大小超出边界（{fd_st.st_size} 字节）。")
+
+    chunks = []
+    total = 0
+    while True:
+        chunk = os.read(raw_fd, 65536)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > MAX_REPORT_BYTES:
+            fail_handoff("RAW_REPORT_TOO_LARGE", "读取原始自检报告时超出最大字节上限。")
+        chunks.append(chunk)
+    raw_bytes = b"".join(chunks)
+finally:
+    os.close(raw_fd)
+
+if not raw_bytes:
+    fail_handoff("RAW_REPORT_EMPTY", "原始自检报告内容为空。")
+
+# 3. Parse and validate structured verification report contract.
+try:
+    rep = json.loads(raw_bytes.decode("utf-8"))
+except Exception as exc:
+    fail_handoff("RAW_REPORT_INVALID_JSON", f"原始自检报告 JSON 解析失败：{exc}")
+
+if not isinstance(rep, dict) or rep.get("format") != 1:
+    fail_handoff("RAW_REPORT_INVALID_FORMAT", "自检报告缺少有效的 format=1 版本标识。")
+if not isinstance(rep.get("overallPassed"), bool):
+    fail_handoff("RAW_REPORT_INVALID_SCHEMA", "自检报告缺少布尔型 overallPassed 字段。")
+if not isinstance(rep.get("verifiedAt"), str) or not rep["verifiedAt"].strip():
+    fail_handoff("RAW_REPORT_INVALID_SCHEMA", "自检报告缺少有效的 verifiedAt 时间戳。")
+if not isinstance(rep.get("scenarios"), list) or len(rep["scenarios"]) == 0:
+    fail_handoff("RAW_REPORT_INVALID_SCENARIOS", "自检报告缺少有效 scenarios 列表。")
+if not isinstance(rep.get("capabilities"), dict):
+    fail_handoff("RAW_REPORT_INVALID_CAPS", "自检报告缺少有效 capabilities 对象。")
+
+# 4. Enrich host disk-protection boundary and Runtime environment identity in root-controlled memory.
 install_id = None
 if os.path.isfile(install_meta_path) and not os.path.islink(install_meta_path):
     try:
-        install_id = json.load(open(install_meta_path, "r", encoding="utf-8")).get("installationId")
+        with open(install_meta_path, "r", encoding="utf-8") as fh:
+            install_id = json.load(fh).get("installationId")
     except Exception:
         pass
 
 s_mode = "unknown"
 if os.path.isfile(deploy_meta_path) and not os.path.islink(deploy_meta_path):
     try:
-        s_mode = json.load(open(deploy_meta_path, "r", encoding="utf-8")).get("storageMode") or "unknown"
+        with open(deploy_meta_path, "r", encoding="utf-8") as fh:
+            s_mode = json.load(fh).get("storageMode") or "unknown"
     except Exception:
         pass
 
@@ -1070,11 +1305,20 @@ rt_dev = None
 if os.path.isdir(rt_root) and not os.path.islink(rt_root):
     rt_dev = os.lstat(rt_root).st_dev
 
-shared_dev = None
-if os.path.isdir(shared_dir) and not os.path.islink(shared_dir):
-    shared_dev = os.lstat(shared_dir).st_dev
+shared_abs = os.path.abspath(shared_dir)
+stardust_root_abs = os.path.dirname(shared_abs)
+try:
+    sr_st = os.lstat(stardust_root_abs)
+    sh_st = os.lstat(shared_abs)
+except OSError as exc:
+    fail_handoff("SHARED_DIR_MISSING", f"无法校验 Stardust shared 数据目录：{exc}")
 
-caps = rep.get("capabilities") or {}
+if not stat.S_ISDIR(sr_st.st_mode) or not stat.S_ISDIR(sh_st.st_mode):
+    fail_handoff("SHARED_DIR_SYMLINK", "Stardust 根目录或 shared 目录不得为符号链接。")
+
+shared_dev = sh_st.st_dev
+
+caps = rep.get("capabilities")
 disk_prot = caps.get("diskProtection") if isinstance(caps.get("diskProtection"), dict) else None
 if disk_prot is not None and rt_dev is not None and shared_dev is not None:
     real_dedicated = rt_dev != shared_dev
@@ -1091,7 +1335,7 @@ rep["environmentIdentity"] = {
     "installationId": install_id if isinstance(install_id, str) else None,
     "baseImageId": rep.get("baseImageId") or caps.get("baseImageId") or None,
     "podmanVersion": rep.get("podmanVersion") or caps.get("podmanVersion") or None,
-    "runtimeUid": int(uid_s) if uid_s.isdigit() else None,
+    "runtimeUid": expected_sb_uid,
     "subuidRange": subu or None,
     "subgidRange": subg or None,
     "storageDriver": caps.get("storageDriver") or None,
@@ -1100,33 +1344,182 @@ rep["environmentIdentity"] = {
     "graphRootDev": rt_dev,
 }
 
-with open(report_path, "w", encoding="utf-8") as out:
-    json.dump(rep, out, ensure_ascii=False, indent=2)
-    out.write("\n")
-PYREPORT
+enriched_bytes = (json.dumps(rep, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
-  install -d -o "$core_user" -g "$core_user" -m 0700 "$stardust_root/shared/data"
-  install -o "$core_user" -g "$core_user" -m 0600 "$tmp_report" "$stardust_root/shared/data/sandbox-verification-report.json"
+def write_all(fd, data):
+    view = memoryview(data)
+    offset = 0
+    while offset < len(view):
+        written = os.write(fd, view[offset:])
+        if written <= 0:
+            raise OSError(errno.EIO, "short write")
+        offset += written
+
+# 5. Generate enriched report inside root's own 0700 staging directory first.
+staged_abs = os.path.abspath(staged_report_path)
+staged_parent = os.path.dirname(staged_abs)
+try:
+    sp_st = os.lstat(staged_parent)
+except OSError as exc:
+    fail_handoff("STAGE_PARENT_MISSING", f"root 暂存目录不存在：{exc}")
+
+if not stat.S_ISDIR(sp_st.st_mode) or sp_st.st_uid != euid or (sp_st.st_mode & 0o7777) != 0o700:
+    fail_handoff("STAGE_PARENT_UNSAFE", "root 报告暂存目录所有权或权限校验未通过（要求当前管理账户所有且 0700）。")
+
+try:
+    sfd = os.open(staged_abs, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW, 0o600)
+except OSError as exc:
+    fail_handoff("STAGE_OPEN_FAILED", f"创建 root 暂存报告失败：{exc}")
+
+try:
+    os.fchmod(sfd, 0o600)
+    write_all(sfd, enriched_bytes)
+    os.fsync(sfd)
+finally:
+    os.close(sfd)
+
+# 6. Atomically install final 0600 Core-owned report into shared/data/sandbox-verification-report.json.
+data_dir = os.path.join(shared_abs, "data")
+if not os.path.lexists(data_dir):
+    os.mkdir(data_dir, 0o700)
+    os.chown(data_dir, target_core_uid, target_core_gid)
+    os.chmod(data_dir, 0o700)
+
+try:
+    dd_st = os.lstat(data_dir)
+except OSError as exc:
+    fail_handoff("DATA_DIR_STAT_FAILED", f"无法检查 shared/data 目录：{exc}")
+
+if not stat.S_ISDIR(dd_st.st_mode):
+    fail_handoff("DATA_DIR_NOT_DIR", "shared/data 不是真实目录（拒绝符号链接）。")
+
+final_dest = os.path.join(data_dir, "sandbox-verification-report.json")
+if os.path.lexists(final_dest):
+    dst_st = os.lstat(final_dest)
+    if not stat.S_ISREG(dst_st.st_mode):
+        fail_handoff("DEST_NOT_REGULAR", "目标报告路径已存在且不是普通文件（拒绝符号链接或目录覆盖）。")
+
+tmp_dest = os.path.join(
+    data_dir,
+    f".sandbox-verification-report.{os.getpid()}.{secrets.token_hex(8)}.tmp",
+)
+dfd = None
+tmp_created = False
+try:
+    dfd = os.open(tmp_dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW, 0o600)
+    tmp_created = True
+    os.fchmod(dfd, 0o600)
+    os.fchown(dfd, target_core_uid, target_core_gid)
+    write_all(dfd, enriched_bytes)
+    os.fsync(dfd)
+    os.close(dfd)
+    dfd = None
+
+    os.replace(tmp_dest, final_dest)
+    tmp_created = False
+
+    if O_DIRECTORY:
+        dir_fd = os.open(data_dir, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+except Exception as exc:
+    if dfd is not None:
+        try:
+            os.close(dfd)
+        except OSError:
+            pass
+    if tmp_created:
+        try:
+            os.unlink(tmp_dest)
+        except OSError:
+            pass
+    fail_handoff("ATOMIC_INSTALL_FAILED", f"原子安装实机自检报告失败：{exc}")
+PYREPORT
+  py_rc=$?
+  set -e
+  return "$py_rc"
+}
+
+finalize_self_check_report_handoff() {
+  local write_report=$1
+  local check_rc=$2
+  local handoff_root=$3
+  local raw_report=$4
+  local staged_report=$5
+  local sb_uid=$6
+  local target_core_uid=$7
+  local target_core_gid=$8
+  local subuid_rng=${9:-}
+  local subgid_rng=${10:-}
+  local report_rc=0
+
+  if [[ $write_report == true ]]; then
+    if [[ -e $raw_report || -L $raw_report ]]; then
+      set +e
+      enrich_and_install_verification_report \
+        "$raw_report" \
+        "$staged_report" \
+        "$sb_uid" \
+        "$target_core_uid" \
+        "$target_core_gid" \
+        "$subuid_rng" \
+        "$subgid_rng"
+      report_rc=$?
+      set -e
+      remove_active_temp_dir "$handoff_root"
+      if ((report_rc != 0)); then
+        if ((check_rc != 0)); then
+          fail_code SELF_CHECK_FAILED "Linux A–H 实机容器自检未通过，且自检报告安全校验或身份写入失败（退出码 ${report_rc}），已拒绝替换现有报告。"
+        fi
+        fail_code REPORT_INSTALL_FAILED "实机自检报告安全校验或环境身份写入失败（退出码 ${report_rc}），已拒绝安装未通过校验的报告。"
+      fi
+      info "已将实机自检报告写入：$stardust_root/shared/data/sandbox-verification-report.json"
+    else
+      remove_active_temp_dir "$handoff_root"
+      if ((check_rc == 0)); then
+        fail_code REPORT_INSTALL_FAILED '实机自检进程未生成结构化报告文件，已拒绝宣称自检通过。'
+      fi
+    fi
+  else
+    remove_active_temp_dir "$handoff_root"
+  fi
+
+  if ((check_rc != 0)); then
+    fail_code SELF_CHECK_FAILED 'Linux A–H 实机容器自检未全部通过，请查看报告详情与安装日志。'
+  fi
+  info 'Linux A–H 全部 8 项实机自检已验证通过。'
 }
 
 run_live_self_check() {
   local write_report=$1
   getent passwd "$sandbox_user" >/dev/null || fail_code RUNTIME_NOT_INSTALLED "未找到运行账户 $sandbox_user，请先完成 Runtime 安装。"
-  local node_bin verify_script sb_uid xdg_runtime_dir podman_runroot tmp_report check_rc=0
+  getent passwd "$core_user" >/dev/null || fail_code CORE_USER_MISSING "未找到 Core 运行账户 $core_user。"
+  local node_bin verify_script sb_uid sb_gid target_core_uid target_core_gid subuid_rng subgid_rng
+  local xdg_runtime_dir podman_runroot handoff_root raw_report staged_report check_rc=0
   node_bin=$(resolve_node24 || :)
   [[ -n $node_bin ]] || fail_code NODE24_NOT_FOUND '未找到 Stardust 所用的 Node.js 24 可执行文件。'
   verify_script=$(resolve_bundled_tool "verify-linux-runtime.mjs" || :)
   [[ -n $verify_script ]] || fail_code SCRIPT_MISSING '未找到 verify-linux-runtime.mjs（请检查发布包 apps/server/dist/sandbox/scripts/）。'
   sb_uid=$(id -u "$sandbox_user")
+  sb_gid=$(id -g "$sandbox_user")
   [[ $sb_uid != 0 ]] || fail_code ROOT_EXECUTION_FORBIDDEN '禁止以 root 运行沙盒容器自检。'
+  target_core_uid=$(id -u "$core_user")
+  target_core_gid=$(id -g "$core_user")
+  subuid_rng=$(evaluate_or_apply_subid /etc/subuid /proc/self/uid_map check "$sb_uid" 2>/dev/null || :)
+  subgid_rng=$(evaluate_or_apply_subid /etc/subgid /proc/self/gid_map check "$sb_gid" 2>/dev/null || :)
   xdg_runtime_dir="/run/user/$sb_uid"
   podman_runroot="$xdg_runtime_dir/stardust-podman-runroot"
-  tmp_report=$(mktemp /tmp/stardust-s1-selfcheck-report-XXXXXXXX.json)
-  chown "$sandbox_user:$sandbox_user" "$tmp_report"
-  chmod 0600 "$tmp_report"
+
+  handoff_root=$(prepare_self_check_handoff_dirs 0 0 "$sb_gid" "$sb_uid" "$sb_gid")
+  active_temp_dirs+=("$handoff_root")
+  raw_report="$handoff_root/unprivileged-out/raw-report.json"
+  staged_report="$handoff_root/root-staged/enriched-report.json"
 
   emit_stage SELF_CHECK
   info "正在以非特权 $sandbox_user (UID=$sb_uid) 账户经由受控 Worker Unix Socket 运行 A–H 实机自检…"
+  set +e
   runuser -u "$sandbox_user" -- env \
     HOME="$runtime_root/home" \
     XDG_RUNTIME_DIR="$xdg_runtime_dir" \
@@ -1142,20 +1535,51 @@ run_live_self_check() {
     --via-worker \
     --runtime-root "$runtime_root" \
     --runroot "$podman_runroot" \
-    --report-out "$tmp_report" || check_rc=$?
+    --report-out "$raw_report"
+  check_rc=$?
+  set -e
 
-  if [[ $write_report == true && -s $tmp_report ]]; then
-    if enrich_and_install_verification_report "$tmp_report" "$sb_uid"; then
-      info "已将实机自检报告写入：$stardust_root/shared/data/sandbox-verification-report.json"
-    fi
-  fi
-  rm -f -- "$tmp_report"
-
-  if ((check_rc != 0)); then
-    fail_code SELF_CHECK_FAILED 'Linux A–H 实机容器自检未全部通过，请查看报告详情与安装日志。'
-  fi
-  info 'Linux A–H 全部 8 项实机自检已验证通过。'
+  finalize_self_check_report_handoff \
+    "$write_report" \
+    "$check_rc" \
+    "$handoff_root" \
+    "$raw_report" \
+    "$staged_report" \
+    "$sb_uid" \
+    "$target_core_uid" \
+    "$target_core_gid" \
+    "$subuid_rng" \
+    "$subgid_rng"
 }
+
+if [[ $is_internal_report_handoff_test == true ]]; then
+  [[ -n $internal_test_producer && -f $internal_test_producer ]] || fail '--producer-script 无效。'
+  test_uid=$(id -u)
+  test_gid=$(id -g)
+  expected_sb_uid=${internal_test_sb_uid:-$test_uid}
+  deployment_meta_file="${STARDUST_SANDBOX_TEST_DEPLOYMENT_META:-$stardust_root/deployment.json}"
+  handoff_root=$(prepare_self_check_handoff_dirs "$test_uid" "$test_gid" "$test_gid" "$test_uid" "$test_gid")
+  active_temp_dirs+=("$handoff_root")
+  raw_report="$handoff_root/unprivileged-out/raw-report.json"
+  staged_report="$handoff_root/root-staged/enriched-report.json"
+  test_check_rc=0
+  set +e
+  bash "$internal_test_producer" "$raw_report" "$handoff_root"
+  test_check_rc=$?
+  set -e
+  finalize_self_check_report_handoff \
+    true \
+    "$test_check_rc" \
+    "$handoff_root" \
+    "$raw_report" \
+    "$staged_report" \
+    "$expected_sb_uid" \
+    "$test_uid" \
+    "$test_gid" \
+    "100000:65536" \
+    "100000:65536"
+  exit 0
+fi
 
 if [[ $action == status ]]; then
   show_status
