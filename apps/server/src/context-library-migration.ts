@@ -3,6 +3,7 @@ import { installContextLibraryTables, installContextLibraryTriggers } from "./co
 import { ensureMemoryDiagnosticColumns, hasMemoryDiagnosticColumns, hasMemoryTables, installMemoryTables } from "./memory-store.js";
 import { ensureMemoryIndexDiagnosticColumns, hasMemoryIndexDiagnosticColumns, hasMemoryIndexTables, installMemoryIndexTables } from "./memory-index-schema.js";
 import { hasLifecycleTables, installLifecycleTables } from "./lifecycle-store.js";
+import { hasSandboxSchedulerTables, installSandboxSchedulerTables } from "./sandbox-scheduler-store.js";
 import { ensureDynamicContextScope } from "./context-library-bindings.js";
 import { contextScopeId } from "./context-scope.js";
 import {
@@ -552,6 +553,7 @@ export function migrateContextLibrary(db: DatabaseSync): void {
     hasMemoryTables(db) &&
     hasMemoryIndexTables(db) &&
     hasLifecycleTables(db) &&
+    hasSandboxSchedulerTables(db) &&
     hasMemoryDiagnosticColumns(db) &&
     hasMemoryIndexDiagnosticColumns(db) &&
     hasAllSchema16Columns(db) &&
@@ -580,6 +582,7 @@ export function migrateContextLibrary(db: DatabaseSync): void {
       ensureMemoryDiagnosticColumns(db);
       ensureMemoryIndexDiagnosticColumns(db);
       installLifecycleTables(db);
+      installSandboxSchedulerTables(db);
       db.exec("COMMIT");
       return;
     }
@@ -590,6 +593,7 @@ export function migrateContextLibrary(db: DatabaseSync): void {
       ensureMemoryDiagnosticColumns(db);
       ensureMemoryIndexDiagnosticColumns(db);
       installLifecycleTables(db);
+      installSandboxSchedulerTables(db);
       db.exec(`PRAGMA user_version=${CONTEXT_LIBRARY_SCHEMA}; COMMIT`);
       return;
     }
@@ -600,6 +604,7 @@ export function migrateContextLibrary(db: DatabaseSync): void {
       ensureMemoryDiagnosticColumns(db);
       ensureMemoryIndexDiagnosticColumns(db);
       installLifecycleTables(db);
+      installSandboxSchedulerTables(db);
       db.exec(`PRAGMA user_version=${CONTEXT_LIBRARY_SCHEMA}; COMMIT`);
       return;
     }
@@ -684,6 +689,7 @@ export function migrateContextLibrary(db: DatabaseSync): void {
       installMemoryTables(db);
       installMemoryIndexTables(db);
       installLifecycleTables(db);
+      installSandboxSchedulerTables(db);
 
       db.exec(`PRAGMA user_version=${CONTEXT_LIBRARY_SCHEMA}; COMMIT`);
       return;
@@ -726,6 +732,7 @@ export function migrateContextLibrary(db: DatabaseSync): void {
     installMemoryTables(db);
     installMemoryIndexTables(db);
     installLifecycleTables(db);
+    installSandboxSchedulerTables(db);
     db.exec(`PRAGMA user_version=${CONTEXT_LIBRARY_SCHEMA}; COMMIT`);
   } catch (error) {
     db.exec("ROLLBACK");
