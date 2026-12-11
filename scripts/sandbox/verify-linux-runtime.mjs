@@ -16,11 +16,14 @@ import { randomUUID } from "node:crypto";
 import {
   accessSync,
   chmodSync,
+  closeSync,
   constants as fsConstants,
   existsSync,
+  fstatSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -30,6 +33,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { performance } from "node:perf_hooks";
 import { Readable } from "node:stream";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -585,6 +589,455 @@ export const SCENARIO_F_PROC_AUDIT_PY = [
 ].join("\n");
 
 /**
+ * Parse Linux cgroup v2 `cgroup.events` text (`populated 0|1`, `frozen 0|1`).
+ *
+ * @param {string} rawEventsText
+ * @returns {{ populated: number | null; frozen: number | null }}
+ */
+export function parseCgroupEventsText(rawEventsText) {
+  /** @type {number | null} */
+  let populated = null;
+  /** @type {number | null} */
+  let frozen = null;
+  for (const rawLine of rawEventsText.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const [key, valStr, ...extra] = line.split(/\s+/);
+    if (extra.length > 0 || !valStr || (valStr !== "0" && valStr !== "1")) {
+      continue;
+    }
+    if (key === "populated") populated = Number(valStr);
+    else if (key === "frozen") frozen = Number(valStr);
+  }
+  return { populated, frozen };
+}
+
+/**
+ * @typedef {{
+ *   cgroupDir: string;
+ *   eventsPopulated: number;
+ *   eventsFrozen: number;
+ *   cgroupFreeze: number | null;
+ *   initPidInProcs: boolean;
+ * }} VerifiedCgroupFreezerSnapshot
+ */
+
+/**
+ * Resolve the exact leaf cgroup v2 directory containing the verified owned container's init PID
+ * (`hostInitPid` in `cgroup.procs`), and read real kernel `cgroup.events` (`frozen 0|1`) + `cgroup.freeze`.
+ *
+ * @param {{
+ *   cgroupRoot?: string;
+ *   expectedContainerId: string;
+ *   hostInitPid: number;
+ *   inspectCgroupPath?: string | null;
+ *   procPidCgroupText?: string | null;
+ *   procSelfCgroupText?: string | null;
+ * }} params
+ * @returns {VerifiedCgroupFreezerSnapshot}
+ */
+export function resolveVerifiedContainerFreezerCgroup(params) {
+  const {
+    cgroupRoot = "/sys/fs/cgroup",
+    expectedContainerId,
+    hostInitPid,
+    inspectCgroupPath = null,
+    procPidCgroupText = null,
+    procSelfCgroupText = null,
+  } = params;
+
+  if (typeof expectedContainerId !== "string" || !expectedContainerId.trim()) {
+    throw new Error("SELFCHECK_FREEZER_CONTAINER_ID_INVALID: 缺少受管容器 ID。");
+  }
+  if (!Number.isInteger(hostInitPid) || hostInitPid <= 1) {
+    throw new Error(`SELFCHECK_FREEZER_INIT_PID_INVALID: 容器宿主机主进程 PID 无效 (${String(hostInitPid)})。`);
+  }
+  if (!cgroupRoot || !isAbsolute(cgroupRoot) || !existsSync(cgroupRoot)) {
+    throw new Error(`SELFCHECK_FREEZER_CGROUP_ROOT_MISSING: cgroup v2 根目录不存在 (${String(cgroupRoot)})。`);
+  }
+  const canonicalCgRoot = realpathSync(cgroupRoot);
+
+  /**
+   * @param {string | null | undefined} txt
+   * @returns {string | null}
+   */
+  const extractUnifiedRelPath = (txt) => {
+    if (typeof txt !== "string") return null;
+    for (const rawLine of txt.split(/\r?\n/)) {
+      if (rawLine.startsWith("0::")) {
+        const rel = rawLine.slice(3).trim();
+        if (rel.startsWith("/") && !rel.split("/").includes("..")) {
+          return rel;
+        }
+      }
+    }
+    return null;
+  };
+
+  /** @type {string[]} */
+  const candidates = [];
+  /** @type {Set<string>} */
+  const seenCandidates = new Set();
+  /** @param {string} candPath */
+  const pushCandidate = (candPath) => {
+    const key = normalizeForComparison(candPath);
+    if (!seenCandidates.has(key)) {
+      seenCandidates.add(key);
+      candidates.push(candPath);
+    }
+  };
+
+  const pidRel = extractUnifiedRelPath(procPidCgroupText);
+  if (pidRel && pidRel !== "/") {
+    pushCandidate(join(canonicalCgRoot, pidRel.replace(/^\/+/, "")));
+    const selfRel = extractUnifiedRelPath(procSelfCgroupText);
+    if (selfRel && selfRel !== "/" && pidRel.startsWith(`${selfRel}/`)) {
+      const stripped = pidRel.slice(selfRel.length).replace(/^\/+/, "");
+      if (stripped) {
+        pushCandidate(join(canonicalCgRoot, stripped));
+      }
+    }
+  }
+
+  if (
+    typeof inspectCgroupPath === "string" &&
+    inspectCgroupPath.trim() &&
+    !inspectCgroupPath.split("/").includes("..")
+  ) {
+    const cleanInspect = inspectCgroupPath.trim().replace(/^\/+/, "");
+    if (cleanInspect) {
+      pushCandidate(join(canonicalCgRoot, cleanInspect, "container"));
+      pushCandidate(join(canonicalCgRoot, cleanInspect));
+    }
+  }
+
+  /** @type {string[]} */
+  const candidateNotes = [];
+  for (const cand of candidates) {
+    if (!existsSync(cand)) {
+      candidateNotes.push(`${cand}:missing`);
+      continue;
+    }
+    const st = lstatSync(cand);
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      candidateNotes.push(`${cand}:not_dir`);
+      continue;
+    }
+    const candReal = realpathSync(cand);
+    if (
+      !isInsideOrSamePath(canonicalCgRoot, candReal) ||
+      normalizeForComparison(candReal) === normalizeForComparison(canonicalCgRoot)
+    ) {
+      candidateNotes.push(`${cand}:outside_cgroup_root`);
+      continue;
+    }
+    const procsPath = join(candReal, "cgroup.procs");
+    const eventsPath = join(candReal, "cgroup.events");
+    if (!existsSync(procsPath) || !existsSync(eventsPath)) {
+      candidateNotes.push(`${candReal}:missing_procs_or_events`);
+      continue;
+    }
+    const procsLines = readFileSync(procsPath, "utf8")
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (!procsLines.includes(String(hostInitPid))) {
+      candidateNotes.push(`${candReal}:init_pid_not_in_procs`);
+      continue;
+    }
+
+    const parsedEvents = parseCgroupEventsText(readFileSync(eventsPath, "utf8"));
+    if (parsedEvents.populated === null || parsedEvents.frozen === null) {
+      throw new Error(`SELFCHECK_CGROUP_EVENTS_INVALID: 无法解析 ${eventsPath} 中的 populated/frozen 字段。`);
+    }
+
+    /** @type {number | null} */
+    let cgroupFreeze = null;
+    const freezeCtrlPath = join(candReal, "cgroup.freeze");
+    if (existsSync(freezeCtrlPath)) {
+      const rawFreeze = readFileSync(freezeCtrlPath, "utf8").trim();
+      if (rawFreeze !== "0" && rawFreeze !== "1") {
+        throw new Error(`SELFCHECK_CGROUP_FREEZE_CTRL_INVALID: ${freezeCtrlPath} 值异常 (${rawFreeze})。`);
+      }
+      cgroupFreeze = Number(rawFreeze);
+    }
+
+    return {
+      cgroupDir: candReal,
+      eventsPopulated: parsedEvents.populated,
+      eventsFrozen: parsedEvents.frozen,
+      cgroupFreeze,
+      initPidInProcs: true,
+    };
+  }
+
+  throw new Error(
+    `SELFCHECK_CGROUP_FREEZER_UNRESOLVED: 未能定位包含容器主进程 PID ${hostInitPid} 的受控 cgroup v2 叶子节点 (${sanitizeSelfCheckDiagnostic(candidateNotes.join(", "), [], 240)})。`,
+  );
+}
+
+/**
+ * @typedef {{
+ *   volumeName: string;
+ *   mountpointCanonical: string;
+ *   containerId: string;
+ * }} VerifiedHomeVolumeMount
+ */
+
+/**
+ * Strictly validates container & named volume ownership labels, `/home/agent` mount source/mountpoint identity,
+ * non-symlink real directory type, UID ownership, and containment inside `<expectedGraphRoot>/volumes/<volName>`
+ * (disjoint from all Core/Storage/application roots). For administrator self-check ONLY — never exposed to Agent.
+ *
+ * @param {{
+ *   rawContainer: Record<string, unknown> | null | undefined;
+ *   rawVolume: Record<string, unknown> | null | undefined;
+ *   expectedSandboxId: string;
+ *   expectedInstallationId: string;
+ *   expectedContainerId: string;
+ *   expectedGraphRoot: string;
+ *   protectedRoots: readonly (string | null | undefined)[];
+ *   expectedUid?: number | null;
+ * }} params
+ * @returns {VerifiedHomeVolumeMount}
+ */
+export function resolveVerifiedHomeVolumeMount(params) {
+  const {
+    rawContainer,
+    rawVolume,
+    expectedSandboxId,
+    expectedInstallationId,
+    expectedContainerId,
+    expectedGraphRoot,
+    protectedRoots,
+    expectedUid = typeof process.getuid === "function" ? process.getuid() : null,
+  } = params;
+
+  if (!rawContainer || typeof rawContainer !== "object") {
+    throw new Error("SELFCHECK_VOLUME_CONTAINER_MISSING: 缺少受管容器 inspect 数据。");
+  }
+  const cId = typeof rawContainer.Id === "string" ? rawContainer.Id.trim() : "";
+  if (!cId || cId !== expectedContainerId) {
+    throw new Error(`SELFCHECK_VOLUME_CONTAINER_ID_MISMATCH: 容器 ID 不匹配 (${cId || "empty"})。`);
+  }
+  const cConfig = /** @type {{ Labels?: Record<string, string> } | undefined} */ (rawContainer.Config);
+  const cLabels = cConfig?.Labels ?? {};
+  if (
+    cLabels["io.stardust.managed"] !== "true" ||
+    cLabels["io.stardust.installation_id"] !== expectedInstallationId ||
+    cLabels["io.stardust.sandbox_id"] !== expectedSandboxId ||
+    cLabels["io.stardust.contract_version"] !== "s1.v1"
+  ) {
+    throw new Error("SELFCHECK_VOLUME_CONTAINER_OWNERSHIP_MISMATCH: 容器所有权标签校验未通过。");
+  }
+
+  const expectedVolumeName = `stardust-sbx-${expectedSandboxId}-home`;
+  const rawMounts = Array.isArray(rawContainer.Mounts) ? rawContainer.Mounts : [];
+  const homeMounts = rawMounts.filter(
+    (m) => m && typeof m === "object" && /** @type {{ Destination?: unknown }} */ (m).Destination === "/home/agent",
+  );
+  if (homeMounts.length !== 1) {
+    throw new Error(`SELFCHECK_HOME_MOUNT_COUNT_INVALID: /home/agent 挂载条目数量异常 (${homeMounts.length})。`);
+  }
+  const homeMount = /** @type {{ Type?: unknown; Name?: unknown; Source?: unknown; Destination?: unknown; RW?: unknown }} */ (
+    homeMounts[0]
+  );
+  if (homeMount.Type !== "volume" || homeMount.RW !== true || homeMount.Name !== expectedVolumeName) {
+    throw new Error(
+      `SELFCHECK_HOME_MOUNT_SPEC_INVALID: /home/agent 挂载类型或卷名不匹配 (type=${String(homeMount.Type)}, name=${String(homeMount.Name)}, rw=${String(homeMount.RW)})。`,
+    );
+  }
+  if (typeof homeMount.Source !== "string" || !homeMount.Source.trim() || !isAbsolute(homeMount.Source)) {
+    throw new Error("SELFCHECK_HOME_MOUNT_SOURCE_INVALID: 容器 /home/agent 挂载源路径无效。");
+  }
+
+  if (!rawVolume || typeof rawVolume !== "object") {
+    throw new Error("SELFCHECK_VOLUME_INSPECT_MISSING: 缺少持久卷 inspect 数据。");
+  }
+  if (rawVolume.Name !== expectedVolumeName) {
+    throw new Error(`SELFCHECK_VOLUME_NAME_MISMATCH: 持久卷名称不匹配 (${String(rawVolume.Name)})。`);
+  }
+  const vLabels = /** @type {Record<string, string> | undefined} */ (rawVolume.Labels) ?? {};
+  if (
+    vLabels["io.stardust.managed"] !== "true" ||
+    vLabels["io.stardust.installation_id"] !== expectedInstallationId ||
+    vLabels["io.stardust.sandbox_id"] !== expectedSandboxId ||
+    vLabels["io.stardust.contract_version"] !== "s1.v1" ||
+    vLabels["io.stardust.volume_role"] !== "home"
+  ) {
+    throw new Error("SELFCHECK_VOLUME_OWNERSHIP_MISMATCH: 持久卷所有权或角色标签校验未通过。");
+  }
+  const rawMountpoint = typeof rawVolume.Mountpoint === "string" ? rawVolume.Mountpoint.trim() : "";
+  if (!rawMountpoint || !isAbsolute(rawMountpoint)) {
+    throw new Error("SELFCHECK_VOLUME_MOUNTPOINT_INVALID: 持久卷 Mountpoint 不是有效绝对路径。");
+  }
+
+  if (!expectedGraphRoot || !isAbsolute(expectedGraphRoot) || !existsSync(expectedGraphRoot)) {
+    throw new Error("SELFCHECK_GRAPHROOT_INVALID: 无法核实受控 Podman graphroot 路径。");
+  }
+  const graphRootCanonical = realpathSync(expectedGraphRoot);
+  for (const rootItem of protectedRoots) {
+    if (typeof rootItem !== "string" || !rootItem.trim()) continue;
+    const canonicalProtected = resolveCanonicalPathSync(rootItem.trim());
+    if (!arePathsNonOverlapping(graphRootCanonical, canonicalProtected)) {
+      throw new Error(`SELFCHECK_GRAPHROOT_OVERLAPS_PROTECTED: graphroot 与受保护目录重叠 (${canonicalProtected})。`);
+    }
+  }
+
+  const mountpointStat = lstatSync(rawMountpoint);
+  const sourceStat = lstatSync(homeMount.Source);
+  if (mountpointStat.isSymbolicLink() || !mountpointStat.isDirectory()) {
+    throw new Error("SELFCHECK_VOLUME_MOUNTPOINT_NOT_DIR: 持久卷 Mountpoint 不是真实非符号链接目录。");
+  }
+  if (sourceStat.isSymbolicLink() || !sourceStat.isDirectory()) {
+    throw new Error("SELFCHECK_MOUNT_SOURCE_NOT_DIR: 容器挂载 Source 不是真实非符号链接目录。");
+  }
+  const mountpointCanonical = realpathSync(rawMountpoint);
+  const sourceCanonical = realpathSync(homeMount.Source);
+  if (normalizeForComparison(mountpointCanonical) !== normalizeForComparison(sourceCanonical)) {
+    throw new Error("SELFCHECK_VOLUME_SOURCE_MISMATCH: 容器 /home/agent 挂载源与命名卷 Mountpoint 不一致。");
+  }
+
+  const expectedVolumeParent = join(graphRootCanonical, "volumes", expectedVolumeName);
+  if (
+    !isInsideOrSamePath(expectedVolumeParent, mountpointCanonical) ||
+    normalizeForComparison(mountpointCanonical) === normalizeForComparison(graphRootCanonical)
+  ) {
+    throw new Error(`SELFCHECK_VOLUME_PATH_OUTSIDE_BOUNDARY: 持久卷路径超出受控卷目录边界 (${mountpointCanonical})。`);
+  }
+
+  for (const rootItem of protectedRoots) {
+    if (typeof rootItem !== "string" || !rootItem.trim()) continue;
+    const canonicalProtected = resolveCanonicalPathSync(rootItem.trim());
+    if (!arePathsNonOverlapping(mountpointCanonical, canonicalProtected)) {
+      throw new Error("SELFCHECK_VOLUME_OVERLAPS_PROTECTED: 持久卷路径与受保护目录存在重叠。");
+    }
+  }
+
+  if (process.platform !== "win32" && expectedUid !== null && mountpointStat.uid !== expectedUid) {
+    throw new Error(
+      `SELFCHECK_VOLUME_UID_MISMATCH: 持久卷目录所有者 UID (${mountpointStat.uid}) 与自检账户 (${expectedUid}) 不一致。`,
+    );
+  }
+
+  return {
+    volumeName: expectedVolumeName,
+    mountpointCanonical,
+    containerId: cId,
+  };
+}
+
+/**
+ * @typedef {{
+ *   pid: number;
+ *   starttime: string;
+ *   count: number;
+ *   ino: number;
+ * }} HostObservedCounterSample
+ */
+
+/**
+ * Strictly read-only (`O_RDONLY | O_NOFOLLOW`), fd-verified host observation of Scenario C's counter file
+ * inside the verified `/home/agent` named volume (`mountpointCanonical`). For administrator self-check ONLY.
+ *
+ * @param {string} mountpointCanonical
+ * @param {string} counterFileName
+ * @param {number | null} [expectedUid]
+ * @returns {HostObservedCounterSample}
+ */
+export function readVerifiedHostCounterSample(
+  mountpointCanonical,
+  counterFileName,
+  expectedUid = typeof process.getuid === "function" ? process.getuid() : null,
+) {
+  if (
+    typeof counterFileName !== "string" ||
+    !/^[A-Za-z0-9._-]{1,64}$/.test(counterFileName) ||
+    counterFileName === "." ||
+    counterFileName === ".."
+  ) {
+    throw new Error("SELFCHECK_COUNTER_FILENAME_INVALID: 计数文件名不合法。");
+  }
+  const dirStat = lstatSync(mountpointCanonical);
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+    throw new Error("SELFCHECK_COUNTER_DIR_UNSAFE: 持久卷目录状态异常或被替换为符号链接。");
+  }
+  if (process.platform !== "win32" && expectedUid !== null && dirStat.uid !== expectedUid) {
+    throw new Error("SELFCHECK_COUNTER_DIR_UID_MISMATCH: 持久卷目录所有者异常。");
+  }
+  const dirReal = realpathSync(mountpointCanonical);
+  const candidateFile = join(dirReal, counterFileName);
+
+  const leafStat = lstatSync(candidateFile);
+  if (leafStat.isSymbolicLink() || !leafStat.isFile()) {
+    throw new Error("SELFCHECK_COUNTER_FILE_NOT_REGULAR: 计数文件不是普通非符号链接文件。");
+  }
+  const realFile = realpathSync(candidateFile);
+  if (normalizeForComparison(realFile) !== normalizeForComparison(join(dirReal, counterFileName))) {
+    throw new Error("SELFCHECK_COUNTER_PATH_ESCAPED: 计数文件真实路径越出持久卷边界。");
+  }
+
+  const openFlags = fsConstants.O_RDONLY | (typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0);
+  const fd = openSync(candidateFile, openFlags);
+  let rawContent = "";
+  let fileIno = 0;
+  try {
+    const fdStat = fstatSync(fd);
+    if (!fdStat.isFile() || fdStat.isSymbolicLink()) {
+      throw new Error("SELFCHECK_COUNTER_FD_NOT_REGULAR: 打开的计数文件描述符不是普通文件。");
+    }
+    if (fdStat.nlink !== 1) {
+      throw new Error(`SELFCHECK_COUNTER_HARDLINK_REJECTED: 拒绝读取多硬链接计数文件 (nlink=${fdStat.nlink})。`);
+    }
+    if (fdStat.size <= 0 || fdStat.size > 4096) {
+      throw new Error(`SELFCHECK_COUNTER_SIZE_INVALID: 计数文件大小超出预期范围 (${fdStat.size} bytes)。`);
+    }
+    if (process.platform !== "win32" && expectedUid !== null && fdStat.uid !== expectedUid) {
+      throw new Error(
+        `SELFCHECK_COUNTER_UID_MISMATCH: 计数文件所有者 UID (${fdStat.uid}) 与自检账户 (${expectedUid}) 不一致。`,
+      );
+    }
+    fileIno = Number(fdStat.ino ?? 0);
+    rawContent = readFileSync(fd, "utf8");
+  } finally {
+    closeSync(fd);
+  }
+
+  /** @type {unknown} */
+  let parsed;
+  try {
+    parsed = JSON.parse(rawContent.trim());
+  } catch {
+    throw new Error(
+      `SELFCHECK_COUNTER_JSON_INVALID: 无法解析计数文件内容: ${sanitizeSelfCheckDiagnostic(rawContent, [], 120)}`,
+    );
+  }
+  const obj = /** @type {{ pid?: unknown; starttime?: unknown; count?: unknown } | null} */ (
+    parsed && typeof parsed === "object" ? parsed : null
+  );
+  if (
+    !obj ||
+    typeof obj.pid !== "number" ||
+    !Number.isInteger(obj.pid) ||
+    obj.pid <= 1 ||
+    typeof obj.starttime !== "string" ||
+    !/^\d+$/.test(obj.starttime) ||
+    typeof obj.count !== "number" ||
+    !Number.isInteger(obj.count) ||
+    obj.count < 1
+  ) {
+    throw new Error("SELFCHECK_COUNTER_SCHEMA_INVALID: 计数文件字段不符合 { pid, starttime, count } 契约。");
+  }
+
+  return {
+    pid: obj.pid,
+    starttime: obj.starttime,
+    count: obj.count,
+    ino: fileIno,
+  };
+}
+
+/**
  * @typedef {{
  *   confirmed: boolean;
  *   viaWorker: boolean;
@@ -912,8 +1365,8 @@ async function runLiveSelfCheckCli() {
         }
         if (!destroyedCleanly && existsSync(podmanBin)) {
           const cName = `stardust-sbx-${id}`;
-          const homeVol = `stardust-vol-${id}-home`;
-          const outVol = `stardust-vol-${id}-output`;
+          const homeVol = `stardust-sbx-${id}-home`;
+          const outVol = `stardust-sbx-${id}-output`;
           try {
             spawnSync(podmanBin, [...buildPodmanCliPrefix(), "container", "unpause", "--", cName], {
               stdio: "ignore",
@@ -1360,36 +1813,154 @@ async function runLiveSelfCheckCli() {
       };
     });
 
-    // Scenario C: True cgroup freeze & resume (same PID pauses advancing while frozen, then continues counting)
+    // Scenario C: True cgroup v2 freeze & resume verified via controlled host-side read-only volume observation
+    //             and kernel `cgroup.events` (`frozen 1` -> `frozen 0`), independent of IPC / exec scheduling latency.
     await runScenario("C", "真实进程冻结（cgroup freezer）与原进程恢复验证", async (ctx) => {
       ctx.step("C.1-create-and-start");
       const id = ctx.makeSandbox("freeze");
+      const podmanBin = initialCaps.podmanBinary;
+      assert.ok(podmanBin, "缺少可用的 Podman 可执行文件路径");
+      assert.ok(initialCaps.graphRoot, "缺少受控 Podman graphRoot 路径");
+
       await runtime.create({ id, allowDegradedForAdminVerify: true });
       await runtime.start(id, { allowDegradedForAdminVerify: true });
+      const runningSnap = await runtime.inspect(id);
+      assert.equal(runningSnap.state, "running");
+      assert.ok(runningSnap.containerId, "运行态沙盒缺少 containerId");
+      const expectedContainerId = runningSnap.containerId;
+      const expectedInstallationId = runningSnap.installationId;
 
+      /**
+       * @returns {Record<string, unknown>}
+       */
+      const inspectRawOwnedContainer = () => {
+        const res = spawnSync(
+          podmanBin,
+          [...buildPodmanCliPrefix(), "container", "inspect", "--format", "json", "--", `stardust-sbx-${id}`],
+          { encoding: "utf8", env: buildPodmanCliEnv() },
+        );
+        assert.equal(res.status, 0, `podman container inspect 失败: ${redactDiag(res.stderr, 240)}`);
+        const arr = /** @type {Record<string, unknown>[]} */ (JSON.parse(res.stdout));
+        assert.ok(arr[0], "podman container inspect 返回空数组");
+        return arr[0];
+      };
+
+      /**
+       * @param {Record<string, unknown>} rawContainer
+       * @returns {VerifiedCgroupFreezerSnapshot}
+       */
+      const readLiveFreezerSnapshot = (rawContainer) => {
+        const stObj =
+          /** @type {{ Pid?: unknown; CgroupPath?: unknown } | undefined} */ (rawContainer.State) ?? {};
+        const hostInitPid = typeof stObj.Pid === "number" ? stObj.Pid : 0;
+        const inspectCgroupPath = typeof stObj.CgroupPath === "string" ? stObj.CgroupPath : null;
+        const procPidCgPath = `/proc/${hostInitPid}/cgroup`;
+        const procPidCgroupText = existsSync(procPidCgPath) ? readFileSync(procPidCgPath, "utf8") : null;
+        const procSelfCgroupText = existsSync("/proc/self/cgroup") ? readFileSync("/proc/self/cgroup", "utf8") : null;
+        return resolveVerifiedContainerFreezerCgroup({
+          expectedContainerId,
+          hostInitPid,
+          inspectCgroupPath,
+          procPidCgroupText,
+          procSelfCgroupText,
+        });
+      };
+
+      /**
+       * @param {0 | 1} expectedFrozen
+       * @param {number} [timeoutMs]
+       * @returns {Promise<{ rawContainer: Record<string, unknown>; freezer: VerifiedCgroupFreezerSnapshot }>}
+       */
+      const waitForKernelFreezerState = async (expectedFrozen, timeoutMs = 2_000) => {
+        const deadline = performance.now() + timeoutMs;
+        /** @type {VerifiedCgroupFreezerSnapshot | null} */
+        let lastFreezer = null;
+        /** @type {Record<string, unknown> | null} */
+        let lastRaw = null;
+        while (performance.now() < deadline) {
+          lastRaw = inspectRawOwnedContainer();
+          lastFreezer = readLiveFreezerSnapshot(lastRaw);
+          if (
+            lastFreezer.eventsFrozen === expectedFrozen &&
+            (lastFreezer.cgroupFreeze === null || lastFreezer.cgroupFreeze === expectedFrozen)
+          ) {
+            return { rawContainer: lastRaw, freezer: lastFreezer };
+          }
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        throw new Error(
+          `cgroup v2 freezer 状态未达到预期 frozen=${expectedFrozen} (实际=${JSON.stringify(lastFreezer)})`,
+        );
+      };
+
+      // 1 & 2. Locate `/home/agent` named volume from the managed container's actual `Mounts` and strictly verify ownership & path boundaries
+      ctx.step("C.2-locate-and-verify-home-volume");
+      const rawInitialContainer = inspectRawOwnedContainer();
+      const rawMounts = Array.isArray(rawInitialContainer.Mounts) ? rawInitialContainer.Mounts : [];
+      const homeMountEntry = /** @type {{ Name?: unknown } | undefined} */ (
+        rawMounts.find(
+          (m) => m && typeof m === "object" && /** @type {{ Destination?: unknown }} */ (m).Destination === "/home/agent",
+        )
+      );
+      assert.ok(
+        homeMountEntry && typeof homeMountEntry.Name === "string" && homeMountEntry.Name.length > 0,
+        "容器 inspect Mounts 中未找到 /home/agent 持久卷挂载",
+      );
+      const volInspectRes = spawnSync(
+        podmanBin,
+        [...buildPodmanCliPrefix(), "volume", "inspect", "--format", "json", "--", homeMountEntry.Name],
+        { encoding: "utf8", env: buildPodmanCliEnv() },
+      );
+      assert.equal(volInspectRes.status, 0, `podman volume inspect 失败: ${redactDiag(volInspectRes.stderr, 240)}`);
+      const rawVolArr = /** @type {Record<string, unknown>[]} */ (JSON.parse(volInspectRes.stdout));
+      const protectedRootsForC = [mockDurableRoot, detectedAppRoot, ...extraProtectedRoots];
+      const verifiedHomeVol = resolveVerifiedHomeVolumeMount({
+        rawContainer: rawInitialContainer,
+        rawVolume: rawVolArr[0],
+        expectedSandboxId: id,
+        expectedInstallationId,
+        expectedContainerId,
+        expectedGraphRoot: initialCaps.graphRoot,
+        protectedRoots: protectedRootsForC,
+      });
+      const preFreezeCg = readLiveFreezerSnapshot(rawInitialContainer);
+      assert.equal(preFreezeCg.eventsPopulated, 1);
+      assert.equal(preFreezeCg.eventsFrozen, 0, "冻结前 cgroup.events 中 frozen 必须为 0");
+      if (preFreezeCg.cgroupFreeze !== null) {
+        assert.equal(preFreezeCg.cgroupFreeze, 0, "冻结前 cgroup.freeze 必须为 0");
+      }
+      const initialHostInitPid =
+        typeof (/** @type {{ Pid?: unknown }} */ (rawInitialContainer.State))?.Pid === "number"
+          ? /** @type {{ Pid: number }} */ (rawInitialContainer.State).Pid
+          : 0;
+      assert.ok(initialHostInitPid > 1);
+      ctx.setExtraDetail("homeVolumeVerification", {
+        volumeName: verifiedHomeVol.volumeName,
+        containerId: verifiedHomeVol.containerId,
+        boundaryVerified: true,
+      });
+
+      // Stage & launch counter writing atomic `{ pid, starttime, count }` JSON to `/home/agent/cnt`
+      ctx.step("C.3-stage-and-launch-counter");
       const counterPySource = [
-        "import os, time",
+        "import json, os, time",
         "pid = os.getpid()",
-        "prev = time.monotonic()",
-        "max_gap = 0.0",
-        "for i in range(1, 6000):",
-        "    tmp_path = '/home/agent/cnt.tmp'",
+        "raw_stat = open(f'/proc/{pid}/stat', 'r', encoding='utf-8', errors='replace').read()",
+        "starttime = raw_stat[raw_stat.rfind(')') + 1:].split()[19]",
+        "target_path = '/home/agent/cnt'",
+        "tmp_path = '/home/agent/cnt.tmp'",
+        "for count in range(1, 12000):",
+        "    payload = json.dumps({'pid': pid, 'starttime': starttime, 'count': count}) + '\\n'",
         "    with open(tmp_path, 'w', encoding='utf-8') as fh:",
-        "        fh.write(f'{pid}:{i}:{max_gap:.3f}\\n')",
+        "        fh.write(payload)",
         "        fh.flush()",
-        "    os.replace(tmp_path, '/home/agent/cnt')",
+        "    os.replace(tmp_path, target_path)",
         "    time.sleep(0.04)",
-        "    now = time.monotonic()",
-        "    gap = now - prev",
-        "    if gap > max_gap:",
-        "        max_gap = gap",
-        "    prev = now",
         "",
       ].join("\n");
 
-      // Write Python script via structured argv + stdin (zero shell string escaping!)
       await ctx.execOk(
-        "C.2-stage-counter-script",
+        "C.3a-stage-counter-script",
         id,
         {
           argv: ["/bin/sh", "-c", "cat > /home/agent/freeze_counter.py"],
@@ -1404,26 +1975,26 @@ async function runLiveSelfCheckCli() {
         "nohup python3 -u /home/agent/freeze_counter.py >/home/agent/freeze_counter.out 2>/home/agent/freeze_counter.err </dev/null &",
         "bg_pid=$!",
         "attempt=0",
-        "while [ \"$attempt\" -lt 80 ]; do",
-        "  if [ -s /home/agent/cnt ] && kill -0 \"$bg_pid\" 2>/dev/null; then",
+        'while [ "$attempt" -lt 100 ]; do',
+        '  if [ -s /home/agent/cnt ] && kill -0 "$bg_pid" 2>/dev/null; then',
         "    cat /home/agent/cnt",
         "    exit 0",
         "  fi",
-        "  if ! kill -0 \"$bg_pid\" 2>/dev/null; then",
-        "    echo \"COUNTER_EXITED_EARLY pid=$bg_pid\" >&2",
+        '  if ! kill -0 "$bg_pid" 2>/dev/null; then',
+        '    echo "COUNTER_EXITED_EARLY pid=$bg_pid" >&2',
         "    cat /home/agent/freeze_counter.err >&2 2>/dev/null || true",
         "    exit 11",
         "  fi",
-        "  sleep 0.05",
+        "  sleep 0.04",
         "  attempt=$((attempt + 1))",
         "done",
-        "echo \"COUNTER_READY_TIMEOUT pid=$bg_pid\" >&2",
+        'echo "COUNTER_READY_TIMEOUT pid=$bg_pid" >&2',
         "cat /home/agent/freeze_counter.err >&2 2>/dev/null || true",
         "exit 12",
       ].join("\n");
 
-      const startCounter = await ctx.execOk(
-        "C.3-launch-counter-and-await-ready",
+      await ctx.execOk(
+        "C.3b-launch-counter-and-await-ready",
         id,
         {
           argv: ["/bin/sh", "-c", launchShell],
@@ -1433,125 +2004,231 @@ async function runLiveSelfCheckCli() {
         "启动持续计数后台进程失败",
       );
 
-      /**
-       * @param {string} rawLine
-       * @param {string} stageLabel
-       * @returns {{ pid: string; count: number; maxGap: number }}
-       */
-      const parseCounterSample = (rawLine, stageLabel) => {
-        const [pidPart = "", countPart = "", gapPart = ""] = rawLine.trim().split(":");
-        const countNum = Number(countPart);
-        const gapNum = Number(gapPart);
-        assert.ok(
-          /^\d+$/.test(pidPart) && Number.isFinite(countNum) && countNum >= 1 && Number.isFinite(gapNum),
-          `[${stageLabel}] 无效的计数样本输出: ${JSON.stringify(rawLine)}`,
-        );
-        return { pid: pidPart, count: countNum, maxGap: gapNum };
-      };
-
-      const sample1 = parseCounterSample(startCounter.stdout, "C.3-initial");
-
-      // Confirm counter is actively advancing before freeze
-      await new Promise((r) => setTimeout(r, 180));
-      const preFreezeRead = await ctx.execOk(
-        "C.4-verify-advancing-before-freeze",
-        id,
-        {
-          argv: ["cat", "/home/agent/cnt"],
-          allowDegradedForAdminVerify: true,
-        },
-        "冻结前读取计数状态失败",
-      );
-      const sampleBeforeFreeze = parseCounterSample(preFreezeRead.stdout, "C.4-pre-freeze");
-      assert.equal(sampleBeforeFreeze.pid, sample1.pid, "冻结前计数进程 PID 意外变化");
+      // 3. Verify via host-side read-only observation that the counter is actively advancing BEFORE freeze
+      ctx.step("C.4-verify-advancing-before-freeze");
+      const initialSample = readVerifiedHostCounterSample(verifiedHomeVol.mountpointCanonical, "cnt");
+      let preFreezeSample = initialSample;
+      const preAdvDeadline = performance.now() + 3_000;
+      while (performance.now() < preAdvDeadline) {
+        await new Promise((r) => setTimeout(r, 45));
+        preFreezeSample = readVerifiedHostCounterSample(verifiedHomeVol.mountpointCanonical, "cnt");
+        if (preFreezeSample.count >= initialSample.count + 2) {
+          break;
+        }
+      }
+      assert.equal(preFreezeSample.pid, initialSample.pid, "冻结前计数进程 PID 意外变化");
+      assert.equal(preFreezeSample.starttime, initialSample.starttime, "冻结前计数进程 starttime 意外变化");
       assert.ok(
-        sampleBeforeFreeze.count > sample1.count,
-        `冻结前计数进程未正常推进 (${sample1.count} -> ${sampleBeforeFreeze.count})`,
+        preFreezeSample.count >= initialSample.count + 2,
+        `冻结前计数进程未正常推进 (${initialSample.count} -> ${preFreezeSample.count})`,
       );
 
-      // Freeze sandbox via real cgroup freezer (`podman container pause`)
-      ctx.step("C.5-freeze-and-verify-paused-state");
+      // 4 & 5. Freeze sandbox via real `runtime.freeze()` and verify kernel cgroup v2 freezer (`cgroup.events` `frozen 1`)
+      ctx.step("C.5-freeze-and-verify-cgroup-events-frozen");
       await runtime.freeze(id);
       const frozenSnap1 = await runtime.inspect(id);
       assert.equal(frozenSnap1.state, "frozen");
       assert.equal(frozenSnap1.paused, true);
+      assert.equal(frozenSnap1.running, false);
 
-      // Hold frozen for 700ms (~17.5 ticks at 40ms/tick if unfrozen!)
-      await new Promise((r) => setTimeout(r, 700));
+      const { rawContainer: rawFrozenStart, freezer: frozenCgStart } = await waitForKernelFreezerState(1, 2_500);
+      assert.equal(rawFrozenStart.Id, expectedContainerId);
+      assert.equal(
+        /** @type {{ Pid?: unknown }} */ (rawFrozenStart.State)?.Pid,
+        initialHostInitPid,
+        "冻结后容器宿主机主进程 PID 不得变化",
+      );
+      assert.equal(frozenCgStart.initPidInProcs, true);
+      assert.equal(frozenCgStart.eventsPopulated, 1);
+      assert.equal(frozenCgStart.eventsFrozen, 1, "冻结后 cgroup.events 中必须出现 frozen 1");
+      if (frozenCgStart.cgroupFreeze !== null) {
+        assert.equal(frozenCgStart.cgroupFreeze, 1, "冻结后 cgroup.freeze 必须为 1");
+      }
+
+      // 6. Host-side read-only observation across >= 700ms while frozen: count MUST remain strictly unchanged (`delta === 0`)!
+      ctx.step("C.6-verify-host-counter-unchanged-during-freeze");
+      const frozenSampleStart = readVerifiedHostCounterSample(verifiedHomeVol.mountpointCanonical, "cnt");
+      assert.equal(frozenSampleStart.pid, initialSample.pid);
+      assert.equal(frozenSampleStart.starttime, initialSample.starttime);
+      assert.ok(frozenSampleStart.count >= preFreezeSample.count);
+
+      const minFreezeWindowMs = 750;
+      const freezeWindowT0 = performance.now();
+      while (performance.now() - freezeWindowT0 < minFreezeWindowMs) {
+        const remainingMs = Math.ceil(minFreezeWindowMs - (performance.now() - freezeWindowT0));
+        await new Promise((r) => setTimeout(r, Math.max(15, remainingMs)));
+      }
+      const observedFreezeWindowMs = Math.round(performance.now() - freezeWindowT0);
+      assert.ok(observedFreezeWindowMs >= 700, `冻结观测窗口不足 700ms (${observedFreezeWindowMs}ms)`);
+
+      const frozenSampleEnd = readVerifiedHostCounterSample(verifiedHomeVol.mountpointCanonical, "cnt");
+      const frozenCgEnd = readLiveFreezerSnapshot(inspectRawOwnedContainer());
       const frozenSnap2 = await runtime.inspect(id);
       assert.equal(frozenSnap2.state, "frozen");
       assert.equal(frozenSnap2.paused, true);
+      assert.equal(frozenCgEnd.eventsFrozen, 1, "冻结观测窗口结束时 cgroup.events 仍须保持 frozen 1");
 
-      // Executing while frozen must be rejected with SANDBOX_INVALID_STATE
-      ctx.step("C.6-reject-exec-while-frozen");
+      ctx.setExtraDetail("cgroupFreezer", {
+        preFreeze: {
+          eventsPopulated: preFreezeCg.eventsPopulated,
+          eventsFrozen: preFreezeCg.eventsFrozen,
+          cgroupFreeze: preFreezeCg.cgroupFreeze,
+        },
+        frozenStart: {
+          eventsPopulated: frozenCgStart.eventsPopulated,
+          eventsFrozen: frozenCgStart.eventsFrozen,
+          cgroupFreeze: frozenCgStart.cgroupFreeze,
+        },
+        frozenEnd: {
+          eventsPopulated: frozenCgEnd.eventsPopulated,
+          eventsFrozen: frozenCgEnd.eventsFrozen,
+          cgroupFreeze: frozenCgEnd.cgroupFreeze,
+        },
+      });
+      ctx.setExtraDetail("counterSamples", {
+        initial: initialSample,
+        beforeFreeze: preFreezeSample,
+        frozenStart: frozenSampleStart,
+        frozenEnd: frozenSampleEnd,
+        observedFreezeWindowMs,
+      });
+
+      assert.equal(frozenSampleEnd.pid, frozenSampleStart.pid, "冻结期间计数文件记录的 PID 异常变化");
+      assert.equal(frozenSampleEnd.starttime, frozenSampleStart.starttime, "冻结期间计数文件记录的 starttime 异常变化");
+      assert.equal(
+        frozenSampleEnd.count,
+        frozenSampleStart.count,
+        `冻结 ${observedFreezeWindowMs}ms 期间计数发生推进 (${frozenSampleStart.count} -> ${frozenSampleEnd.count})，进程未被真实冻结`,
+      );
+      if (frozenSampleStart.ino > 0 && frozenSampleEnd.ino > 0) {
+        assert.equal(frozenSampleEnd.ino, frozenSampleStart.ino, "冻结期间计数文件 inode 不得发生替换写入");
+      }
+
+      // 7. Executing commands while frozen MUST be rejected with SANDBOX_INVALID_STATE
+      ctx.step("C.7-reject-exec-while-frozen");
       await assert.rejects(
         runtime.execute(id, { argv: ["cat", "/home/agent/cnt"], allowDegradedForAdminVerify: true }),
         { code: "SANDBOX_INVALID_STATE" },
       );
+      const frozenAfterReject = readVerifiedHostCounterSample(verifiedHomeVol.mountpointCanonical, "cnt");
+      assert.equal(frozenAfterReject.count, frozenSampleStart.count, "拒绝冻结态 execute 后计数不得变化");
 
-      // Resume sandbox (`podman container unpause`), immediately read counter, then wait 320ms and read again
-      ctx.step("C.7-resume-and-verify-halt-and-continuation");
+      // 8 & 9. Resume sandbox via `runtime.resume()` and verify kernel cgroup v2 freezer restored (`frozen 0`)
+      ctx.step("C.8-resume-and-verify-freezer-restored");
       await runtime.resume(id, { allowDegradedForAdminVerify: true });
       const resumedSnap = await runtime.inspect(id);
       assert.equal(resumedSnap.state, "running");
+      assert.equal(resumedSnap.running, true);
       assert.equal(resumedSnap.paused, false);
 
-      const immediateRead = await ctx.execOk(
-        "C.8-read-counter-immediately-after-resume",
+      const { rawContainer: rawResumed, freezer: resumedCg } = await waitForKernelFreezerState(0, 2_500);
+      assert.equal(rawResumed.Id, expectedContainerId);
+      assert.equal(
+        /** @type {{ Pid?: unknown }} */ (rawResumed.State)?.Pid,
+        initialHostInitPid,
+        "恢复后容器宿主机主进程 PID 不得变化",
+      );
+      assert.equal(resumedCg.eventsPopulated, 1);
+      assert.equal(resumedCg.eventsFrozen, 0, "恢复后 cgroup.events 中 frozen 必须恢复为 0");
+      if (resumedCg.cgroupFreeze !== null) {
+        assert.equal(resumedCg.cgroupFreeze, 0, "恢复后 cgroup.freeze 必须恢复为 0");
+      }
+
+      // 10. Verify the EXACT SAME process (`pid` + `starttime`) resumes advancing count!
+      ctx.step("C.9-verify-same-pid-and-starttime-resumed-advancing");
+      let resumedHostSample = frozenSampleEnd;
+      const postAdvDeadline = performance.now() + 4_000;
+      while (performance.now() < postAdvDeadline) {
+        await new Promise((r) => setTimeout(r, 45));
+        resumedHostSample = readVerifiedHostCounterSample(verifiedHomeVol.mountpointCanonical, "cnt");
+        if (resumedHostSample.count >= frozenSampleEnd.count + 3) {
+          break;
+        }
+      }
+      assert.equal(resumedHostSample.pid, initialSample.pid, "恢复后进程 PID 变化，并非真实原进程恢复");
+      assert.equal(resumedHostSample.starttime, initialSample.starttime, "恢复后进程 starttime 变化，并非同一进程");
+      assert.ok(
+        resumedHostSample.count >= frozenSampleEnd.count + 3,
+        `恢复后原进程未能继续推进计数 (${frozenSampleEnd.count} -> ${resumedHostSample.count})`,
+      );
+
+      // Confirm live `/proc/<pid>/stat` inside the container still belongs to the exact `(pid, starttime)` process
+      const verifyLiveInContainerPy = [
+        "import json, sys",
+        "expected_pid = int(sys.argv[1])",
+        "expected_start = sys.argv[2]",
+        "raw_stat = open(f'/proc/{expected_pid}/stat', 'r', encoding='utf-8', errors='replace').read()",
+        "fields = raw_stat[raw_stat.rfind(')') + 1:].split()",
+        "state = fields[0]",
+        "starttime = fields[19]",
+        "cnt_obj = json.loads(open('/home/agent/cnt', 'r', encoding='utf-8').read().strip())",
+        "out = {'pid': expected_pid, 'state': state, 'starttime': starttime, 'count': cnt_obj['count']}",
+        "print(json.dumps(out))",
+        "if state == 'Z' or starttime != expected_start or cnt_obj['pid'] != expected_pid or cnt_obj['starttime'] != expected_start:",
+        "    sys.exit(1)",
+      ].join("\n");
+      const inContainerLiveRes = await ctx.execOk(
+        "C.9b-verify-in-container-live-pid-and-starttime",
         id,
         {
-          argv: ["cat", "/home/agent/cnt"],
+          argv: ["python3", "-c", verifyLiveInContainerPy, String(initialSample.pid), initialSample.starttime],
           allowDegradedForAdminVerify: true,
         },
-        "恢复后立即读取计数状态失败",
+        "容器内原计数进程 PID / starttime 核验失败",
       );
-      const sampleImmediate = parseCounterSample(immediateRead.stdout, "C.8-immediate-post-resume");
+      const inContainerLive = /** @type {{ pid: number; state: string; starttime: string; count: number }} */ (
+        JSON.parse(inContainerLiveRes.stdout.trim())
+      );
+      assert.equal(inContainerLive.pid, initialSample.pid);
+      assert.equal(inContainerLive.starttime, initialSample.starttime);
+      assert.ok(inContainerLive.count >= resumedHostSample.count);
 
-      await new Promise((r) => setTimeout(r, 320));
-      const laterRead = await ctx.execOk(
-        "C.9-read-counter-after-resumed-run",
-        id,
-        {
-          argv: ["cat", "/home/agent/cnt"],
-          allowDegradedForAdminVerify: true,
+      ctx.setExtraDetail("cgroupFreezer", {
+        preFreeze: {
+          eventsPopulated: preFreezeCg.eventsPopulated,
+          eventsFrozen: preFreezeCg.eventsFrozen,
+          cgroupFreeze: preFreezeCg.cgroupFreeze,
         },
-        "恢复运行后再次读取计数状态失败",
-      );
-      const sampleLater = parseCounterSample(laterRead.stdout, "C.9-later-post-resume");
-
-      ctx.setExtraDetail("counterSamples", {
-        initial: sample1,
-        beforeFreeze: sampleBeforeFreeze,
-        immediateAfterResume: sampleImmediate,
-        laterAfterResume: sampleLater,
+        frozenStart: {
+          eventsPopulated: frozenCgStart.eventsPopulated,
+          eventsFrozen: frozenCgStart.eventsFrozen,
+          cgroupFreeze: frozenCgStart.cgroupFreeze,
+        },
+        frozenEnd: {
+          eventsPopulated: frozenCgEnd.eventsPopulated,
+          eventsFrozen: frozenCgEnd.eventsFrozen,
+          cgroupFreeze: frozenCgEnd.cgroupFreeze,
+        },
+        postResume: {
+          eventsPopulated: resumedCg.eventsPopulated,
+          eventsFrozen: resumedCg.eventsFrozen,
+          cgroupFreeze: resumedCg.cgroupFreeze,
+        },
       });
-
-      assert.equal(sampleImmediate.pid, sample1.pid, "恢复后进程 PID 变化，并非真实原进程恢复");
-      assert.equal(sampleLater.pid, sample1.pid, "恢复持续运行后进程 PID 变化，并非同一进程");
-      assert.ok(
-        sampleImmediate.count - sampleBeforeFreeze.count < 12,
-        `冻结 700ms 期间计数仍大幅推进 (${sampleBeforeFreeze.count} -> ${sampleImmediate.count})，进程未被真实冻结`,
-      );
-      assert.ok(
-        sampleLater.maxGap >= 0.45,
-        `冻结期间未观测到预期的单步挂钟暂停间隔（maxGap=${sampleLater.maxGap}s < 0.45s）`,
-      );
-      assert.ok(
-        sampleLater.count > sampleImmediate.count,
-        `恢复后原进程未能继续推进计数 (${sampleImmediate.count} -> ${sampleLater.count})`,
-      );
+      ctx.setExtraDetail("counterSamples", {
+        initial: initialSample,
+        beforeFreeze: preFreezeSample,
+        frozenStart: frozenSampleStart,
+        frozenEnd: frozenSampleEnd,
+        observedFreezeWindowMs,
+        afterResumeHost: resumedHostSample,
+        afterResumeInContainer: inContainerLive,
+      });
 
       ctx.step("C.10-destroy");
       await ctx.releaseSandbox(id);
       return {
-        summary: `成功冻结并恢复同一进程（PID ${sample1.pid}），冻结期间停止推进（maxGap=${sampleLater.maxGap}s）且恢复后继续计数。`,
+        summary: `成功冻结并恢复同一进程（PID ${initialSample.pid}, starttime=${initialSample.starttime}）：cgroup.events 实测 frozen 1 -> 0，冻结 ${observedFreezeWindowMs}ms 期间计数严格保持 ${frozenSampleStart.count} 不变，恢复后推进至 ${inContainerLive.count}。`,
         details: {
           frozenMemoryBytes: frozenSnap1.memoryUsageBytes,
-          pid: Number(sample1.pid),
-          countBeforeFreeze: sampleBeforeFreeze.count,
-          countImmediateAfterResume: sampleImmediate.count,
-          countAfterResumedRun: sampleLater.count,
-          observedFreezeGapSec: sampleLater.maxGap,
+          pid: initialSample.pid,
+          starttime: initialSample.starttime,
+          countBeforeFreeze: preFreezeSample.count,
+          countFrozenStart: frozenSampleStart.count,
+          countFrozenEnd: frozenSampleEnd.count,
+          observedFreezeWindowMs,
+          countAfterResumedRun: inContainerLive.count,
+          cgroupEventsFrozenVerified: true,
         },
       };
     });

@@ -6,12 +6,14 @@ import {
   chmodSync,
   cpSync,
   existsSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -3104,4 +3106,323 @@ test("6. Physical container stop convergence decoupled from business error state
   assert.equal(dual2Res.processConverged, true);
   assert.equal(dual2Res.convergenceAction, "container_stopped");
   assert.equal(behavior.killCallsOnStoppedContainer, 0);
+});
+
+test("7. Scenario C controlled host-side read-only volume observation, ownership/path boundaries, and cgroup v2 freezer (`cgroup.events` frozen 1 -> 0) verification", async (t) => {
+  const baseDir = makeTempDir("stardust-scenc-unit-");
+  t.after(() => safeRm(baseDir));
+
+  const staged = stageReleaseLayoutWithCurrentSymlink(baseDir);
+  const verifyMod = /** @type {VerifyLinuxRuntimeModule} */ (
+    await import(pathToFileURL(staged.verifyViaCurrent).href)
+  );
+  const { PodmanRuntime } = /** @type {PodmanRuntimeModule} */ (
+    await import(pathToFileURL(staged.podmanViaCurrent).href)
+  );
+  const { WorkerSandboxRuntimeClient } = await importStagedWorkerClientModule(staged.clientViaCurrent);
+
+  // 7.1 Host-side observation helpers exist ONLY in the standalone admin self-check module, NEVER on Runtime / Client!
+  assert.equal("resolveVerifiedHomeVolumeMount" in PodmanRuntime.prototype, false);
+  assert.equal("readVerifiedHostCounterSample" in PodmanRuntime.prototype, false);
+  assert.equal("resolveVerifiedHomeVolumeMount" in WorkerSandboxRuntimeClient.prototype, false);
+  assert.equal("readVerifiedHostCounterSample" in WorkerSandboxRuntimeClient.prototype, false);
+
+  // 7.2 `parseCgroupEventsText` & `resolveVerifiedContainerFreezerCgroup` across systemd+crun (`scope/container`),
+  //     parent conmon scope (`frozen 0` while `container` is `frozen 1`), LXC cgroupns prefix, and negative guardrails.
+  assert.deepEqual(verifyMod.parseCgroupEventsText("populated 1\nfrozen 1\n"), { populated: 1, frozen: 1 });
+  assert.deepEqual(verifyMod.parseCgroupEventsText("populated 1\nfrozen 0\n"), { populated: 1, frozen: 0 });
+  assert.deepEqual(verifyMod.parseCgroupEventsText("populated 1\nfrozen invalid\n"), { populated: 1, frozen: null });
+
+  const simCgRoot = join(baseDir, "sim-cgroup");
+  const cid = "a".repeat(64);
+  const scopeRel = `user.slice/user-1001.slice/user@1001.service/user.slice/libpod-${cid}.scope`;
+  const scopeDir = join(simCgRoot, ...scopeRel.split("/"));
+  const conmonDir = join(scopeDir, "conmon");
+  const containerCgDir = join(scopeDir, "container");
+  mkdirSync(conmonDir, { recursive: true, mode: 0o700 });
+  mkdirSync(containerCgDir, { recursive: true, mode: 0o700 });
+
+  // Parent scope has NO direct PIDs (cgroup v2 leaf constraint) and `frozen 0` because `conmon` is unfrozen!
+  writeFileSync(join(scopeDir, "cgroup.procs"), "", "utf8");
+  writeFileSync(join(scopeDir, "cgroup.events"), "populated 1\nfrozen 0\n", "utf8");
+  writeFileSync(join(scopeDir, "cgroup.freeze"), "0\n", "utf8");
+  writeFileSync(join(conmonDir, "cgroup.procs"), "5310\n", "utf8");
+  writeFileSync(join(conmonDir, "cgroup.events"), "populated 1\nfrozen 0\n", "utf8");
+  // Container sub-cgroup holds container PID 1 (`5312`) and counter (`5345`), frozen by `crun pause`!
+  writeFileSync(join(containerCgDir, "cgroup.procs"), "5312\n5345\n", "utf8");
+  writeFileSync(join(containerCgDir, "cgroup.events"), "populated 1\nfrozen 1\n", "utf8");
+  writeFileSync(join(containerCgDir, "cgroup.freeze"), "1\n", "utf8");
+
+  const frozenViaProc = verifyMod.resolveVerifiedContainerFreezerCgroup({
+    cgroupRoot: simCgRoot,
+    expectedContainerId: cid,
+    hostInitPid: 5312,
+    inspectCgroupPath: `/${scopeRel}`,
+    procPidCgroupText: `0::/${scopeRel}/container\n`,
+    procSelfCgroupText: "0::/user.slice/user-1001.slice\n",
+  });
+  assert.equal(frozenViaProc.cgroupDir, realpathSync(containerCgDir));
+  assert.equal(frozenViaProc.initPidInProcs, true);
+  assert.equal(frozenViaProc.eventsPopulated, 1);
+  assert.equal(frozenViaProc.eventsFrozen, 1);
+  assert.equal(frozenViaProc.cgroupFreeze, 1);
+
+  // Also resolves `<inspectCgroupPath>/container` when `/proc/<pid>/cgroup` has an LXC namespace prefix!
+  const frozenViaLxcOffset = verifyMod.resolveVerifiedContainerFreezerCgroup({
+    cgroupRoot: simCgRoot,
+    expectedContainerId: cid,
+    hostInitPid: 5312,
+    inspectCgroupPath: `/${scopeRel}`,
+    procPidCgroupText: `0::/lxc.payload.pve1/${scopeRel}/container\n`,
+    procSelfCgroupText: "0::/lxc.payload.pve1\n",
+  });
+  assert.equal(frozenViaLxcOffset.cgroupDir, realpathSync(containerCgDir));
+  assert.equal(frozenViaLxcOffset.eventsFrozen, 1);
+
+  // Simulate `runtime.resume()` clearing kernel freezer (`frozen 0`)
+  writeFileSync(join(containerCgDir, "cgroup.events"), "populated 1\nfrozen 0\n", "utf8");
+  writeFileSync(join(containerCgDir, "cgroup.freeze"), "0\n", "utf8");
+  const resumedCg = verifyMod.resolveVerifiedContainerFreezerCgroup({
+    cgroupRoot: simCgRoot,
+    expectedContainerId: cid,
+    hostInitPid: 5312,
+    inspectCgroupPath: `/${scopeRel}`,
+    procPidCgroupText: `0::/${scopeRel}/container\n`,
+  });
+  assert.equal(resumedCg.eventsFrozen, 0);
+  assert.equal(resumedCg.cgroupFreeze, 0);
+
+  // Negative cgroup checks: wrong PID not in `cgroup.procs`, root cgroup `0::/`, or path traversal `..`
+  assert.throws(
+    () =>
+      verifyMod.resolveVerifiedContainerFreezerCgroup({
+        cgroupRoot: simCgRoot,
+        expectedContainerId: cid,
+        hostInitPid: 99999,
+        inspectCgroupPath: `/${scopeRel}`,
+        procPidCgroupText: `0::/${scopeRel}/container\n`,
+      }),
+    /SELFCHECK_CGROUP_FREEZER_UNRESOLVED/,
+  );
+  assert.throws(
+    () =>
+      verifyMod.resolveVerifiedContainerFreezerCgroup({
+        cgroupRoot: simCgRoot,
+        expectedContainerId: cid,
+        hostInitPid: 5312,
+        inspectCgroupPath: "/../../etc",
+        procPidCgroupText: "0::/\n",
+      }),
+    /SELFCHECK_CGROUP_FREEZER_UNRESOLVED/,
+  );
+
+  // 7.3 `resolveVerifiedHomeVolumeMount` ownership, mount matching, and path-boundary enforcement
+  const sandboxId = "sbx-chk-freeze-unit01";
+  const installId = "12345678-1234-4123-8123-123456789abc";
+  const volName = `stardust-sbx-${sandboxId}-home`;
+  const simRuntimeRoot = join(baseDir, "runtime-root");
+  const simGraphRoot = join(simRuntimeRoot, "graphroot");
+  const simVolDataDir = join(simGraphRoot, "volumes", volName, "_data");
+  const simProtectedCore = join(baseDir, "core-shared");
+  const simOutsideDir = join(baseDir, "outside-vol");
+  mkdirSync(simVolDataDir, { recursive: true, mode: 0o700 });
+  mkdirSync(simProtectedCore, { recursive: true, mode: 0o700 });
+  mkdirSync(simOutsideDir, { recursive: true, mode: 0o700 });
+
+  const validRawContainer = {
+    Id: cid,
+    Config: {
+      Labels: {
+        "io.stardust.managed": "true",
+        "io.stardust.installation_id": installId,
+        "io.stardust.sandbox_id": sandboxId,
+        "io.stardust.contract_version": "s1.v1",
+      },
+    },
+    Mounts: [
+      {
+        Type: "volume",
+        Name: volName,
+        Source: simVolDataDir,
+        Destination: "/home/agent",
+        RW: true,
+      },
+      {
+        Type: "volume",
+        Name: `stardust-sbx-${sandboxId}-output`,
+        Source: join(simGraphRoot, "volumes", `stardust-sbx-${sandboxId}-output`, "_data"),
+        Destination: "/output",
+        RW: true,
+      },
+    ],
+  };
+  const validRawVolume = {
+    Name: volName,
+    Mountpoint: simVolDataDir,
+    Labels: {
+      "io.stardust.managed": "true",
+      "io.stardust.installation_id": installId,
+      "io.stardust.sandbox_id": sandboxId,
+      "io.stardust.contract_version": "s1.v1",
+      "io.stardust.volume_role": "home",
+    },
+  };
+
+  const verifiedVol = verifyMod.resolveVerifiedHomeVolumeMount({
+    rawContainer: validRawContainer,
+    rawVolume: validRawVolume,
+    expectedSandboxId: sandboxId,
+    expectedInstallationId: installId,
+    expectedContainerId: cid,
+    expectedGraphRoot: simGraphRoot,
+    protectedRoots: [simProtectedCore],
+  });
+  assert.equal(verifiedVol.volumeName, volName);
+  assert.equal(verifiedVol.mountpointCanonical, realpathSync(simVolDataDir));
+
+  // Container ownership / ID mismatch rejected
+  assert.throws(
+    () =>
+      verifyMod.resolveVerifiedHomeVolumeMount({
+        rawContainer: {
+          ...validRawContainer,
+          Config: { Labels: { ...validRawContainer.Config.Labels, "io.stardust.installation_id": "foreign" } },
+        },
+        rawVolume: validRawVolume,
+        expectedSandboxId: sandboxId,
+        expectedInstallationId: installId,
+        expectedContainerId: cid,
+        expectedGraphRoot: simGraphRoot,
+        protectedRoots: [simProtectedCore],
+      }),
+    /SELFCHECK_VOLUME_CONTAINER_OWNERSHIP_MISMATCH/,
+  );
+  // Volume role / ownership mismatch rejected
+  assert.throws(
+    () =>
+      verifyMod.resolveVerifiedHomeVolumeMount({
+        rawContainer: validRawContainer,
+        rawVolume: {
+          ...validRawVolume,
+          Labels: { ...validRawVolume.Labels, "io.stardust.volume_role": "output" },
+        },
+        expectedSandboxId: sandboxId,
+        expectedInstallationId: installId,
+        expectedContainerId: cid,
+        expectedGraphRoot: simGraphRoot,
+        protectedRoots: [simProtectedCore],
+      }),
+    /SELFCHECK_VOLUME_OWNERSHIP_MISMATCH/,
+  );
+  // Volume path outside `<graphRoot>/volumes/<volName>` rejected
+  assert.throws(
+    () =>
+      verifyMod.resolveVerifiedHomeVolumeMount({
+        rawContainer: {
+          ...validRawContainer,
+          Mounts: [{ Type: "volume", Name: volName, Source: simOutsideDir, Destination: "/home/agent", RW: true }],
+        },
+        rawVolume: { ...validRawVolume, Mountpoint: simOutsideDir },
+        expectedSandboxId: sandboxId,
+        expectedInstallationId: installId,
+        expectedContainerId: cid,
+        expectedGraphRoot: simGraphRoot,
+        protectedRoots: [simProtectedCore],
+      }),
+    /SELFCHECK_VOLUME_PATH_OUTSIDE_BOUNDARY/,
+  );
+  // `graphRoot` overlapping protected Core root rejected
+  assert.throws(
+    () =>
+      verifyMod.resolveVerifiedHomeVolumeMount({
+        rawContainer: validRawContainer,
+        rawVolume: validRawVolume,
+        expectedSandboxId: sandboxId,
+        expectedInstallationId: installId,
+        expectedContainerId: cid,
+        expectedGraphRoot: simGraphRoot,
+        protectedRoots: [simRuntimeRoot],
+      }),
+    /SELFCHECK_GRAPHROOT_OVERLAPS_PROTECTED/,
+  );
+
+  // 7.4 `readVerifiedHostCounterSample` read-only atomic observation & symlink/hardlink/traversal rejections
+  const cntTmp = join(verifiedVol.mountpointCanonical, "cnt.tmp");
+  const cntFile = join(verifiedVol.mountpointCanonical, "cnt");
+  writeFileSync(cntTmp, '{"pid":53,"starttime":"41820","count":13}\n', { mode: 0o600 });
+  renameSync(cntTmp, cntFile);
+
+  const sampleA = verifyMod.readVerifiedHostCounterSample(verifiedVol.mountpointCanonical, "cnt");
+  const sampleB = verifyMod.readVerifiedHostCounterSample(verifiedVol.mountpointCanonical, "cnt");
+  assert.equal(sampleA.pid, 53);
+  assert.equal(sampleA.starttime, "41820");
+  assert.equal(sampleA.count, 13);
+  assert.equal(sampleB.count, sampleA.count);
+  assert.equal(sampleB.ino, sampleA.ino);
+
+  // Invalid filenames / path traversal rejected
+  for (const badName of ["../cnt", "sub/cnt", "..", ".", ""]) {
+    assert.throws(
+      () => verifyMod.readVerifiedHostCounterSample(verifiedVol.mountpointCanonical, badName),
+      /SELFCHECK_COUNTER_FILENAME_INVALID/,
+    );
+  }
+
+  // Corrupt JSON / invalid schema rejected cross-platform
+  writeFileSync(join(verifiedVol.mountpointCanonical, "cnt_bad_json"), "not-json\n", { mode: 0o600 });
+  assert.throws(
+    () => verifyMod.readVerifiedHostCounterSample(verifiedVol.mountpointCanonical, "cnt_bad_json"),
+    /SELFCHECK_COUNTER_JSON_INVALID/,
+  );
+  writeFileSync(join(verifiedVol.mountpointCanonical, "cnt_bad_schema"), '{"pid":1,"starttime":"abc","count":0}\n', {
+    mode: 0o600,
+  });
+  assert.throws(
+    () => verifyMod.readVerifiedHostCounterSample(verifiedVol.mountpointCanonical, "cnt_bad_schema"),
+    /SELFCHECK_COUNTER_SCHEMA_INVALID/,
+  );
+
+  // Hardlinked counter file (`nlink > 1`) MUST be rejected!
+  const outsideTarget = join(simOutsideDir, "secret.json");
+  writeFileSync(outsideTarget, '{"pid":53,"starttime":"41820","count":99}\n', { mode: 0o600 });
+  const hardlinkCnt = join(verifiedVol.mountpointCanonical, "cnt_hard");
+  let createdHardlink = false;
+  if (process.platform === "linux") {
+    linkSync(outsideTarget, hardlinkCnt);
+    createdHardlink = true;
+  } else {
+    try {
+      linkSync(outsideTarget, hardlinkCnt);
+      createdHardlink = true;
+    } catch {
+      // Restricted Windows sandbox environments may disallow linkSync in %TEMP%; Linux CI enforces this strictly.
+    }
+  }
+  if (createdHardlink) {
+    assert.throws(
+      () => verifyMod.readVerifiedHostCounterSample(verifiedVol.mountpointCanonical, "cnt_hard"),
+      /SELFCHECK_COUNTER_HARDLINK_REJECTED/,
+    );
+  }
+
+  // Symlinked counter file MUST be rejected!
+  const symCnt = join(verifiedVol.mountpointCanonical, "cnt_sym");
+  let createdSym = false;
+  if (process.platform === "linux") {
+    symlinkSync(outsideTarget, symCnt);
+    createdSym = true;
+  } else {
+    try {
+      symlinkSync(outsideTarget, symCnt);
+      createdSym = true;
+    } catch {
+      // Unprivileged Windows without Developer Mode may disallow file symlinks; Linux CI strictly runs this check.
+    }
+  }
+  if (createdSym) {
+    assert.throws(
+      () => verifyMod.readVerifiedHostCounterSample(verifiedVol.mountpointCanonical, "cnt_sym"),
+      /SELFCHECK_COUNTER_FILE_NOT_REGULAR/,
+    );
+  }
 });
