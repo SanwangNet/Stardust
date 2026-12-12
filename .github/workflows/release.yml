@@ -47,7 +47,27 @@ jobs:
           grep -qx '# skipped 0' "$RUNNER_TEMP/sandbox-s1-2-test.tap"
           node --experimental-sqlite --test --test-reporter=tap tests/sandbox-worker-cli.test.mjs | tee "$RUNNER_TEMP/sandbox-worker-cli-test.tap"
           grep -qx '# skipped 0' "$RUNNER_TEMP/sandbox-worker-cli-test.tap"
-      - name: Build official Sandbox OCI base image and run full A-H live self-check (Rootless Podman)
+      - name: Package production files
+        run: |
+          stage="$RUNNER_TEMP/stardust-package"
+          mkdir -p "$stage/apps/server" "$stage/apps/web"
+          cp -a apps/server/dist "$stage/apps/server/"
+          cp -a apps/web/dist "$stage/apps/web/"
+          cp package.json package-lock.json "$stage/"
+          npm ci --prefix "$stage" --omit=dev
+          node scripts/package-release.mjs "$stage" "$RUNNER_TEMP/stardust-publish"
+      - name: Extract and check the package
+        run: |
+          output="$RUNNER_TEMP/stardust-publish"
+          (cd "$output" && sha256sum -c SHA256SUMS && bash -n install.sh)
+          unpacked="$RUNNER_TEMP/stardust-unpacked"
+          mkdir -- "$unpacked"
+          python3 -I scripts/lifecycle/archive.py extract "$output/stardust-linux-x64.tar.gz" "$unpacked" package
+          bash -n "$unpacked/apps/server/dist/sandbox/scripts/install-linux-runtime.sh"
+          bash -n "$unpacked/apps/server/dist/sandbox/scripts/build-base-image.sh"
+          node --check "$unpacked/apps/server/dist/sandbox/scripts/verify-linux-runtime.mjs"
+          node --check "$unpacked/apps/server/dist/verify-linux-scheduler.mjs"
+      - name: Run live Sandbox A-H and packaged S2.2 checks (Rootless Podman)
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends podman uidmap passt slirp4netns fuse-overlayfs acl dbus-user-session
@@ -64,7 +84,8 @@ jobs:
           sudo systemctl restart "user@$(id -u).service"
           XDG_RUNTIME_DIR="/run/user/$(id -u)" \
           DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u)/bus" \
-          node --experimental-sqlite scripts/verify-base-image-oci.mjs
+          node --experimental-sqlite scripts/verify-base-image-oci.mjs \
+            "$RUNNER_TEMP/stardust-unpacked/apps/server/dist/verify-linux-scheduler.mjs"
       - name: Archive structured Sandbox A-H self-check report
         if: always()
         uses: actions/upload-artifact@v4
@@ -72,25 +93,8 @@ jobs:
           name: sandbox-selfcheck-report
           path: ${{ runner.temp }}/stardust-s1-selfcheck-report.json
           if-no-files-found: ignore
-      - name: Package production files
-        run: |
-          stage="$RUNNER_TEMP/stardust-package"
-          mkdir -p "$stage/apps/server" "$stage/apps/web"
-          cp -a apps/server/dist "$stage/apps/server/"
-          cp -a apps/web/dist "$stage/apps/web/"
-          cp package.json package-lock.json "$stage/"
-          npm ci --prefix "$stage" --omit=dev
-          node scripts/package-release.mjs "$stage" "$RUNNER_TEMP/stardust-publish"
-      - name: Verify the unpacked package
-        run: |
-          output="$RUNNER_TEMP/stardust-publish"
-          (cd "$output" && sha256sum -c SHA256SUMS && bash -n install.sh)
-          unpacked=$(mktemp -d)
-          python3 -I scripts/lifecycle/archive.py extract "$output/stardust-linux-x64.tar.gz" "$unpacked" package
-          bash -n "$unpacked/apps/server/dist/sandbox/scripts/install-linux-runtime.sh"
-          bash -n "$unpacked/apps/server/dist/sandbox/scripts/build-base-image.sh"
-          node --check "$unpacked/apps/server/dist/sandbox/scripts/verify-linux-runtime.mjs"
-          node --experimental-sqlite scripts/smoke-release.mjs "$unpacked"
+      - name: Smoke-test the unpacked package
+        run: node --experimental-sqlite scripts/smoke-release.mjs "$RUNNER_TEMP/stardust-unpacked"
       - uses: actions/upload-artifact@v4
         with:
           name: linux-x64

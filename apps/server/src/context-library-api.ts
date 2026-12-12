@@ -85,12 +85,16 @@ export async function routeContextLibrary(input: Input): Promise<Result | null> 
       if (raw !== null && (!/^\d{1,9}$/.test(raw) || !Number.isSafeInteger(version) || version! < 1)) return bad();
       return { status: 200, body: { sources: library.entrySources(entry[1]!, version) } };
     }
-    const jobDetail = /^\/api\/v1\/context\/jobs\/([a-f0-9-]{36})(?:\/(retry))?$/.exec(pathname);
+    const jobDetail = /^\/api\/v1\/context\/jobs\/([a-f0-9-]{36})(?:\/(retry|cancel))?$/.exec(pathname);
     if (jobDetail) {
       if (!jobDetail[2] && method === "GET") return { status: 200, body: { job: library.jobDetail(jobDetail[1]!) } };
       if (jobDetail[2] === "retry" && method === "POST") {
         library.retry(jobDetail[1]!);
         return { status: 200, body: { ok: true } };
+      }
+      if (jobDetail[2] === "cancel" && method === "POST") {
+        const cancelled = library.cancelJob(jobDetail[1]!);
+        return { status: 200, body: { ok: true, cancelled } };
       }
     }
     return null;
@@ -107,7 +111,7 @@ export async function routeContextLibrary(input: Input): Promise<Result | null> 
         },
       };
     }
-    if (["CONTEXT_SCOPE_CONFLICT", "SCOPE_SUBDIVIDED"].includes(code)) return { status: 409, body: { error: code } };
+    if (["CONTEXT_SCOPE_CONFLICT", "SCOPE_SUBDIVIDED", "CONTEXT_JOB_NOT_CANCELLABLE"].includes(code)) return { status: 409, body: { error: code } };
     return { status: 500, body: { error: "CONTEXT_UNAVAILABLE" } };
   }
 }

@@ -1,5 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
-import { installContextLibraryTables, installContextLibraryTriggers } from "./context-library.js";
+import { ensureContextAttemptDiagnosticColumns, installContextLibraryTables, installContextLibraryTriggers } from "./context-library.js";
 import { ensureMemoryDiagnosticColumns, hasMemoryDiagnosticColumns, hasMemoryTables, installMemoryTables } from "./memory-store.js";
 import { ensureMemoryIndexDiagnosticColumns, hasMemoryIndexDiagnosticColumns, hasMemoryIndexTables, installMemoryIndexTables } from "./memory-index-schema.js";
 import { hasLifecycleTables, installLifecycleTables } from "./lifecycle-store.js";
@@ -223,22 +223,7 @@ function convergeArchivedAndWindowRecords(db: DatabaseSync): void {
 }
 
 function ensureAttemptDiagnosticColumns(db: DatabaseSync): void {
-  const existing = new Set(db.prepare("PRAGMA table_info(context_library_attempts)").all().map(r => String(r.name)));
-  const additions: [string, string][] = [
-    ["model_id", "TEXT"],
-    ["prompt_text", "TEXT"],
-    ["input_xml", "TEXT"],
-    ["raw_output", "TEXT"],
-    ["raw_output_clipped", "INTEGER NOT NULL DEFAULT 0"],
-    ["finish_reason", "TEXT"],
-    ["output_truncated", "INTEGER"],
-    ["validation_error", "TEXT"],
-  ];
-  for (const [col, def] of additions) {
-    if (!existing.has(col)) {
-      db.exec(`ALTER TABLE context_library_attempts ADD COLUMN ${col} ${def};`);
-    }
-  }
+  ensureContextAttemptDiagnosticColumns(db);
 }
 
 function ensureScopeSchema16Columns(db: DatabaseSync): void {
@@ -271,6 +256,9 @@ function hasAllSchema16Columns(db: DatabaseSync): boolean {
   const scopeCols = new Set(db.prepare("PRAGMA table_info(context_scopes)").all().map(r => String(r.name)));
   const requiredAttempt = [
     "model_id",
+    "request_stream",
+    "timeout_ms",
+    "duration_ms",
     "prompt_text",
     "input_xml",
     "raw_output",
@@ -278,6 +266,8 @@ function hasAllSchema16Columns(db: DatabaseSync): boolean {
     "finish_reason",
     "output_truncated",
     "validation_error",
+    "error_diagnostic",
+    "cancel_source",
   ];
   const requiredScope = [
     "scope_key",
@@ -535,8 +525,16 @@ function ensureAssemblyBudgetSetting(db: DatabaseSync): void {
   if (!settingsRow || typeof settingsRow.value !== "string") return;
   try {
     const parsed = JSON.parse(settingsRow.value) as Record<string, unknown>;
+    let changed = false;
     if (typeof parsed.assemblyBudgetBytes !== "number") {
       parsed.assemblyBudgetBytes = 48000;
+      changed = true;
+    }
+    if (typeof parsed.timeoutMs !== "number") {
+      parsed.timeoutMs = 180000;
+      changed = true;
+    }
+    if (changed) {
       db.prepare("UPDATE agent_settings SET value=? WHERE key=?").run(JSON.stringify(parsed), CONTEXT_LIBRARY_SETTINGS_KEY);
     }
   } catch {
@@ -718,6 +716,7 @@ export function migrateContextLibrary(db: DatabaseSync): void {
       synthesisPrompt: typeof prior.prompt === "string" ? prior.prompt : "",
       organizePrompt: "",
       stream: prior.stream === true,
+      timeoutMs: 180000,
       capacity: 50,
       triggerRatio: 80,
       organizeThreshold: 16000,

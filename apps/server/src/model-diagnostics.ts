@@ -1,3 +1,84 @@
+export type ModelCancelSource =
+  | "timeout"
+  | "manual_cancel"
+  | "service_shutdown"
+  | "service_restart"
+  | "config_changed"
+  | "context_cleared";
+
+const VALID_CANCEL_SOURCES = new Set<string>([
+  "timeout",
+  "manual_cancel",
+  "service_shutdown",
+  "service_restart",
+  "config_changed",
+  "context_cleared",
+]);
+
+export function isValidCancelSource(value: unknown): value is ModelCancelSource {
+  return typeof value === "string" && VALID_CANCEL_SOURCES.has(value);
+}
+
+export function isTimeoutReason(reason: unknown): boolean {
+  return Boolean(
+    reason &&
+      typeof reason === "object" &&
+      (reason as { name?: unknown }).name === "TimeoutError",
+  );
+}
+
+export function createTimeoutReason(timeoutMs: number): Error {
+  const message = `The operation was aborted due to timeout (${timeoutMs}ms)`;
+  if (typeof DOMException === "function") {
+    return new DOMException(message, "TimeoutError");
+  }
+  const err = new Error(message);
+  err.name = "TimeoutError";
+  return err;
+}
+
+export function createTimeoutSignal(timeoutMs: number): {
+  readonly signal: AbortSignal;
+  readonly aborted: boolean;
+  cleanup: () => void;
+} {
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort(createTimeoutReason(timeoutMs));
+  }, timeoutMs);
+  timer.unref?.();
+  return {
+    signal: controller.signal,
+    get aborted() {
+      return controller.signal.aborted;
+    },
+    cleanup: () => clearTimeout(timer),
+  };
+}
+
+export function createCancelReason(source: Exclude<ModelCancelSource, "timeout">, message?: string): Error {
+  const text = message ?? `Request cancelled (${source})`;
+  const err =
+    typeof DOMException === "function"
+      ? new DOMException(text, "AbortError")
+      : Object.assign(new Error(text), { name: "AbortError" });
+  Object.defineProperty(err, "stardustCancelSource", {
+    value: source,
+    enumerable: false,
+    configurable: true,
+  });
+  return err;
+}
+
+export function extractCancelSource(reason: unknown): ModelCancelSource | undefined {
+  if (isTimeoutReason(reason)) return "timeout";
+  if (reason && typeof reason === "object") {
+    const tagged = (reason as { stardustCancelSource?: unknown }).stardustCancelSource;
+    if (isValidCancelSource(tagged)) return tagged;
+  }
+  return undefined;
+}
+
 export interface ModelDiagnostic {
   source: "stardust" | "upstream";
   category: string;
@@ -8,6 +89,8 @@ export interface ModelDiagnostic {
   requestId?: string;
   target?: string;
   durationMs?: number;
+  timeoutMs?: number;
+  cancelSource?: ModelCancelSource;
   modelId?: string;
   retryAfterMs?: number;
 }
@@ -96,6 +179,11 @@ export function compressionDiagnostic(diagnostic: ModelDiagnostic, secrets: stri
       ? safeIdentifier(diagnostic.modelId, secrets, "") : undefined,
     status: Number.isInteger(diagnostic.status) && diagnostic.status! >= 100 && diagnostic.status! <= 599 ? diagnostic.status : undefined,
     durationMs: typeof diagnostic.durationMs === "number" && Number.isFinite(diagnostic.durationMs) && diagnostic.durationMs >= 0 ? diagnostic.durationMs : undefined,
+    timeoutMs:
+      typeof diagnostic.timeoutMs === "number" && Number.isFinite(diagnostic.timeoutMs) && diagnostic.timeoutMs > 0
+        ? Math.round(diagnostic.timeoutMs)
+        : undefined,
+    cancelSource: isValidCancelSource(diagnostic.cancelSource) ? diagnostic.cancelSource : undefined,
     retryAfterMs: typeof diagnostic.retryAfterMs === "number" && Number.isFinite(diagnostic.retryAfterMs) && diagnostic.retryAfterMs >= 0 ? diagnostic.retryAfterMs : undefined,
   };
 }

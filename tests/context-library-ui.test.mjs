@@ -588,6 +588,10 @@ test("restored global context UI shares channel capacity for QQ and Web, keeps c
   const qqThresholdInput = fixture.ids.get("context-channel-threshold-qq-bot");
   assert.ok(qqCapInput && webCapInput && qqRatioInput && qqThresholdInput);
 
+  const timeoutInput = fixture.ids.get("context-timeout");
+  assert.equal(timeoutInput.value, "180");
+
+  timeoutInput.value = "240";
   fixture.ids.get("context-capacity").value = "60";
   fixture.ids.get("context-trigger-ratio").value = "75";
   qqCapInput.value = "80";
@@ -603,6 +607,7 @@ test("restored global context UI shares channel capacity for QQ and Web, keeps c
       qqCard.querySelector(".context-capacity-max").textContent === "320" &&
       webCard.querySelector(".context-capacity-max").textContent === "35",
   );
+  assert.equal(store.library.settings().timeoutMs, 240_000);
   assert.equal(store.library.settings().capacity, 60);
   assert.equal(store.library.settings().triggerRatio, 75);
   assert.equal(store.library.settings().organizeThreshold, 12000);
@@ -650,6 +655,7 @@ test("restored global context UI shares channel capacity for QQ and Web, keeps c
   assert.match(detailBody.textContent, /Task ID/);
   assert.match(detailBody.textContent, /#1/);
   assert.match(detailBody.textContent, /模型test-model/);
+  assert.match(detailBody.textContent, /有效超时/);
   assert.match(detailBody.textContent, /输出大小/);
   assert.match(detailBody.textContent, /服务退避状态/);
   // Detail tab does NOT mount giant <pre> payloads simultaneously; switching tabs mounts one payload at a time

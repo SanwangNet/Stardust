@@ -6,6 +6,9 @@ import { contextConversationId, escapeContextXml } from "./context-xml.js";
 
 export const MEMORY_SETTINGS_KEY = "memory.v1";
 export const DEFAULT_MEMORY_INTERVAL_HOURS = 72;
+export const DEFAULT_MEMORY_TIMEOUT_MS = 300_000;
+export const MIN_MEMORY_TIMEOUT_MS = 10_000;
+export const MAX_MEMORY_TIMEOUT_MS = 1_800_000;
 export const DEFAULT_MEMORY_INPUT_BUDGET_BYTES = 32_000;
 export const DEFAULT_MEMORY_MAX_OUTPUT_TOKENS = 3_000;
 export const DEFAULT_MEMORY_LOAD_BUDGET_BYTES = 12_000;
@@ -16,6 +19,7 @@ export type MemorySettings = {
   modelId: string;
   prompt: string;
   stream: boolean;
+  timeoutMs: number;
   inputBudgetBytes: number;
   maxOutputTokens: number;
   loadBudgetBytes: number;
@@ -32,6 +36,7 @@ export const defaultMemorySettings: MemorySettings = {
   modelId: "",
   prompt: "",
   stream: false,
+  timeoutMs: DEFAULT_MEMORY_TIMEOUT_MS,
   inputBudgetBytes: DEFAULT_MEMORY_INPUT_BUDGET_BYTES,
   maxOutputTokens: DEFAULT_MEMORY_MAX_OUTPUT_TOKENS,
   loadBudgetBytes: DEFAULT_MEMORY_LOAD_BUDGET_BYTES,
@@ -91,7 +96,7 @@ export function hasMemoryTables(db: DatabaseSync): boolean {
 export function hasMemoryDiagnosticColumns(db: DatabaseSync): boolean {
   if (!hasMemoryTables(db)) return false;
   const cols = new Set(db.prepare("PRAGMA table_info(memory_attempts)").all().map(r => String(r.name)));
-  return ["request_stream", "duration_ms", "error_diagnostic"].every(col => cols.has(col));
+  return ["request_stream", "duration_ms", "error_diagnostic", "timeout_ms", "cancel_source"].every(col => cols.has(col));
 }
 
 export function ensureMemoryDiagnosticColumns(db: DatabaseSync): void {
@@ -100,6 +105,8 @@ export function ensureMemoryDiagnosticColumns(db: DatabaseSync): void {
     ["request_stream", "INTEGER CHECK(request_stream IN (0, 1))"],
     ["duration_ms", "INTEGER CHECK(duration_ms >= 0)"],
     ["error_diagnostic", "TEXT"],
+    ["timeout_ms", "INTEGER CHECK(timeout_ms > 0)"],
+    ["cancel_source", "TEXT"],
   ];
   for (const [col, def] of additions) {
     if (!cols.has(col)) {
@@ -363,6 +370,7 @@ export function installMemoryTables(db: DatabaseSync, nowMs = Date.now()): void 
       target_person_id TEXT REFERENCES people(id) ON DELETE SET NULL,
       model_id TEXT,
       request_stream INTEGER CHECK(request_stream IN (0, 1)),
+      timeout_ms INTEGER CHECK(timeout_ms > 0),
       duration_ms INTEGER CHECK(duration_ms >= 0),
       status TEXT NOT NULL CHECK(status IN ('processing', 'done', 'failed', 'cancelled')),
       input_bytes INTEGER,
@@ -375,6 +383,7 @@ export function installMemoryTables(db: DatabaseSync, nowMs = Date.now()): void 
       output_truncated INTEGER,
       validation_error TEXT,
       error_diagnostic TEXT,
+      cancel_source TEXT,
       error TEXT,
       started_at TEXT NOT NULL,
       finished_at TEXT,
@@ -410,6 +419,13 @@ export function readMemorySettingsFromDb(db: DatabaseSync): MemorySettings {
         modelId: typeof raw.modelId === "string" ? raw.modelId : defaultMemorySettings.modelId,
         prompt: typeof raw.prompt === "string" ? raw.prompt : defaultMemorySettings.prompt,
         stream: typeof raw.stream === "boolean" ? raw.stream : defaultMemorySettings.stream,
+        timeoutMs:
+          typeof raw.timeoutMs === "number" &&
+          Number.isSafeInteger(raw.timeoutMs) &&
+          raw.timeoutMs >= MIN_MEMORY_TIMEOUT_MS &&
+          raw.timeoutMs <= MAX_MEMORY_TIMEOUT_MS
+            ? raw.timeoutMs
+            : defaultMemorySettings.timeoutMs,
         inputBudgetBytes:
           typeof raw.inputBudgetBytes === "number" && Number.isSafeInteger(raw.inputBudgetBytes) && raw.inputBudgetBytes >= 4096 && raw.inputBudgetBytes <= 200_000
             ? raw.inputBudgetBytes
@@ -466,6 +482,7 @@ export function validateMemorySettingsInput(input: unknown, current: MemorySetti
     "modelId",
     "prompt",
     "stream",
+    "timeoutMs",
     "inputBudgetBytes",
     "maxOutputTokens",
     "loadBudgetBytes",
@@ -480,6 +497,7 @@ export function validateMemorySettingsInput(input: unknown, current: MemorySetti
   const modelId = raw.modelId === undefined ? current.modelId : raw.modelId;
   const prompt = raw.prompt === undefined ? current.prompt : raw.prompt;
   const stream = raw.stream === undefined ? current.stream : raw.stream;
+  const timeoutMs = raw.timeoutMs === undefined ? current.timeoutMs : raw.timeoutMs;
   const inputBudgetBytes = raw.inputBudgetBytes === undefined ? current.inputBudgetBytes : raw.inputBudgetBytes;
   const maxOutputTokens = raw.maxOutputTokens === undefined ? current.maxOutputTokens : raw.maxOutputTokens;
   const loadBudgetBytes = raw.loadBudgetBytes === undefined ? current.loadBudgetBytes : raw.loadBudgetBytes;
@@ -497,6 +515,10 @@ export function validateMemorySettingsInput(input: unknown, current: MemorySetti
     typeof prompt !== "string" ||
     Buffer.byteLength(prompt, "utf8") > 8000 ||
     typeof stream !== "boolean" ||
+    typeof timeoutMs !== "number" ||
+    !Number.isSafeInteger(timeoutMs) ||
+    timeoutMs < MIN_MEMORY_TIMEOUT_MS ||
+    timeoutMs > MAX_MEMORY_TIMEOUT_MS ||
     typeof inputBudgetBytes !== "number" ||
     !Number.isSafeInteger(inputBudgetBytes) ||
     inputBudgetBytes < 4096 ||
@@ -519,6 +541,7 @@ export function validateMemorySettingsInput(input: unknown, current: MemorySetti
     modelId: modelId.trim(),
     prompt: prompt.trim(),
     stream,
+    timeoutMs,
     inputBudgetBytes,
     maxOutputTokens,
     loadBudgetBytes,

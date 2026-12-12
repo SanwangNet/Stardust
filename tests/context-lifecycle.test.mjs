@@ -62,17 +62,28 @@ test("compression streaming is independent of the main model and joins SSE chunk
   assert.deepEqual(requests.map(r=>r.accept),["application/json","text/event-stream","application/json","text/event-stream"]);
 });
 
-test("streamed compression diagnoses incomplete streams, timeouts, and SSE provider errors",async ()=>{
+test("streamed compression diagnoses incomplete streams, timeouts, and SSE provider errors",async t=>{
   let mode="incomplete";const logs=new LogService(20,()=>{});
   const model=new ModelService({loadConfig:()=>({model:{baseUrl:"https://example.test/v1",modelId:"main",timeoutMs:40,stream:false}})},
     {getKey:()=>({key:"",fileKey:""})},async()=>{
       const body=mode==="incomplete" ? sseFrame('{"decision":') : mode==="error" ? 'event: error\ndata: {"error":{"code":"stream_problem","message":"Upstream failed."}}\n\n' : new ReadableStream({start(c){c.enqueue(Buffer.from(sseFrame('{"decision":')));}});
       return new Response(body,{headers:{"content-type":"text/event-stream"}});
     },logs);
-  const run=()=>model.compressContext("compress","指令","输入",new AbortController().signal,{taskId:"stream-task",stream:true});
+  const run=(timeoutMs)=>model.compressContext("compress","指令","输入",new AbortController().signal,{taskId:"stream-task",stream:true,timeoutMs});
   await assert.rejects(run(),error=>error.code==="STREAM_INCOMPLETE" && error.diagnostic.category==="STREAM_INCOMPLETE");
   mode="error";await assert.rejects(run(),error=>error.diagnostic.code==="stream_problem" && error.diagnostic.status===200);
-  mode="timeout";await assert.rejects(run(),error=>error.code==="TIMEOUT" && error.diagnostic.category==="TIMEOUT");
+  t.mock.timers.enable({apis:["setTimeout"]});
+  mode="timeout";
+  let timedOutErr=null;
+  const pending=run(180_000).catch(err=>{timedOutErr=err;});
+  for(let i=0;i<6;i++) await new Promise(r=>setImmediate(r));
+  t.mock.timers.tick(40);
+  for(let i=0;i<6;i++) await new Promise(r=>setImmediate(r));
+  assert.equal(timedOutErr,null,"Main model 40ms timeout must not truncate background compression");
+  t.mock.timers.tick(180_000);
+  await pending;
+  assert.equal(timedOutErr?.code,"TIMEOUT");
+  assert.equal(timedOutErr?.diagnostic?.category,"TIMEOUT");
   const entries=logs.read().entries;assert.equal(entries.length,3);assert.ok(entries.every(e=>e.details.taskId==="stream-task"));
 });
 

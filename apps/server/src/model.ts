@@ -1,6 +1,17 @@
 import { createConfigStore, ConfigValidationError, type EmbeddingSettings, type StardustConfig } from "./config.js";
 import { createSecretStore } from "./model-secret.js";
-import { compressionDiagnostic, ModelError, networkDiagnostic, safeTarget, upstreamDiagnostic, type ModelDiagnostic } from "./model-diagnostics.js";
+import {
+  compressionDiagnostic,
+  createTimeoutSignal,
+  extractCancelSource,
+  isTimeoutReason,
+  ModelError,
+  networkDiagnostic,
+  safeTarget,
+  upstreamDiagnostic,
+  type ModelCancelSource,
+  type ModelDiagnostic,
+} from "./model-diagnostics.js";
 import { canonicalEmbeddingBaseUrl, embeddingTarget, redactEmbeddingText, requestEmbeddings, type EmbeddingProfile, type EmbeddingResult } from "./model-embedding.js";
 import { collectModelStream, collectModelTurn } from "./model-stream.js";
 import { randomUUID } from "node:crypto";
@@ -9,7 +20,35 @@ import { classifyModel, type ModelCategory } from "./model-classification.js";
 import type { ConversationContextMessage } from "./conversation-context.js";
 
 export { ModelError } from "./model-diagnostics.js";
+export type { ModelCancelSource, ModelDiagnostic } from "./model-diagnostics.js";
 export type { EmbeddingProfile, EmbeddingResult } from "./model-embedding.js";
+
+export const MIN_BACKGROUND_MODEL_TIMEOUT_MS = 10_000;
+export const MAX_BACKGROUND_MODEL_TIMEOUT_MS = 1_800_000;
+export const DEFAULT_CONTEXT_COMPRESSION_TIMEOUT_MS = 180_000;
+export const DEFAULT_MEMORY_TIMEOUT_MS = 300_000;
+
+export type BackgroundModelCallContext = {
+  taskId: string;
+  timeoutMs?: number;
+  stream?: boolean;
+  privateTexts?: string[];
+  maxOutputTokens?: number;
+  dispatchTracked?: boolean;
+  onDispatch?: () => void;
+  responseMeta?: {
+    finishReason?: string;
+    truncated?: boolean;
+    effectiveTimeoutMs?: number;
+  };
+};
+
+function resolveBackgroundTimeoutMs(requested: number | undefined, fallbackMs: number): number {
+  if (typeof requested === "number" && Number.isSafeInteger(requested) && requested > 0) {
+    return requested;
+  }
+  return fallbackMs;
+}
 const compressionErrors = new WeakSet<ModelError>();
 const validatedCompressionModels = new WeakMap<object,string>();
 export function compressionFailureDiagnostic(error: unknown): ModelDiagnostic | undefined {
@@ -209,12 +248,13 @@ export class ModelService {
     const endpoint = `${baseUrl.replace(/\/+$/, "")}/models`;
     const headers: Record<string, string> = { Accept: "application/json" };
     if (key) headers.Authorization = `Bearer ${key}`;
-    const timeout = AbortSignal.timeout(timeoutMs);
-    const signal = cancellation ? AbortSignal.any([timeout, cancellation]) : timeout;
+    const timeout = createTimeoutSignal(timeoutMs);
+    const signal = cancellation ? AbortSignal.any([timeout.signal, cancellation]) : timeout.signal;
     try {
       const response = await this.request(endpoint, { headers, redirect: "error", signal });
       if (!response.ok) {
-        const diagnostic = await upstreamDiagnostic(response, endpoint, [key, fileKey], "");
+        const diagnostic = await upstreamDiagnostic(response, endpoint, [key, fileKey], "", signal);
+        diagnostic.timeoutMs = timeoutMs;
         throw new ModelError(diagnostic.category, 502, diagnostic);
       }
       const invalid = () => new ModelError("INVALID_RESPONSE", 502);
@@ -248,9 +288,22 @@ export class ModelService {
       return { models: [...new Set(ids as string[])].sort((a, b) => a.localeCompare(b)), categories };
     } catch (error) {
       if (error instanceof ModelError) throw error;
-      if (cancellation?.aborted) throw new ModelError("REQUEST_CANCELLED", 499);
-      const diagnostic = networkDiagnostic(error, timeout.aborted, endpoint, [key, fileKey], "");
+      const timedOut = timeout.aborted || Boolean(cancellation?.aborted && isTimeoutReason(cancellation.reason));
+      if (cancellation?.aborted && !timedOut) {
+        throw new ModelError("REQUEST_CANCELLED", 499, {
+          source: "stardust",
+          category: "REQUEST_CANCELLED",
+          code: "REQUEST_CANCELLED",
+          timeoutMs,
+          cancelSource: extractCancelSource(cancellation.reason) ?? "manual_cancel",
+        });
+      }
+      const diagnostic = networkDiagnostic(error, timedOut, endpoint, [key, fileKey], "");
+      diagnostic.timeoutMs = timeoutMs;
+      if (diagnostic.category === "TIMEOUT") diagnostic.cancelSource = "timeout";
       throw new ModelError(diagnostic.category, diagnostic.category === "TIMEOUT" ? 504 : 502, diagnostic);
+    } finally {
+      timeout.cleanup();
     }
   }
 
@@ -314,34 +367,34 @@ export class ModelService {
     system: string,
     input: string,
     signal: AbortSignal,
-    context?: {
-      taskId: string;
-      stream?: boolean;
-      privateTexts?: string[];
-      maxOutputTokens?: number;
-      dispatchTracked?: boolean;
-      onDispatch?: () => void;
-      responseMeta?: { finishReason?: string; truncated?: boolean };
-    },
+    context?: BackgroundModelCallContext,
   ): Promise<string> {
-    return this.compressContext(modelId, system, input, signal, context);
+    const effectiveTimeoutMs = resolveBackgroundTimeoutMs(context?.timeoutMs, DEFAULT_MEMORY_TIMEOUT_MS);
+    return this.runBackgroundStructuredChat("memory-reflection", modelId, system, input, signal, effectiveTimeoutMs, context);
   }
-  async compressContext(
+  compressContext(
     modelId: string,
     system: string,
     input: string,
     signal: AbortSignal,
-    context?: {
-      taskId: string;
-      stream?: boolean;
-      privateTexts?: string[];
-      maxOutputTokens?: number;
-      dispatchTracked?: boolean;
-      onDispatch?: () => void;
-      responseMeta?: { finishReason?: string; truncated?: boolean };
-    },
+    context?: BackgroundModelCallContext,
   ): Promise<string> {
-    if (context) context.dispatchTracked=true;
+    const effectiveTimeoutMs = resolveBackgroundTimeoutMs(context?.timeoutMs, DEFAULT_CONTEXT_COMPRESSION_TIMEOUT_MS);
+    return this.runBackgroundStructuredChat("context-compression", modelId, system, input, signal, effectiveTimeoutMs, context);
+  }
+  private async runBackgroundStructuredChat(
+    scope: "memory-reflection" | "context-compression",
+    modelId: string,
+    system: string,
+    input: string,
+    signal: AbortSignal,
+    effectiveTimeoutMs: number,
+    context?: BackgroundModelCallContext,
+  ): Promise<string> {
+    if (context) {
+      context.dispatchTracked = true;
+      context.responseMeta = { ...context.responseMeta, effectiveTimeoutMs };
+    }
     const started = Date.now();
     let secrets: string[] = [];
     let keysLoaded = false;
@@ -367,7 +420,7 @@ export class ModelService {
         undefined,
         [{role:"system",content:system},{role:"user",content:input}],
         context?.maxOutputTokens ?? 3000,
-        {...settings,modelId,stream:context?.stream === true},
+        { baseUrl: settings.baseUrl, modelId, timeoutMs: effectiveTimeoutMs, stream: context?.stream === true },
         context?.onDispatch,
         { allowEmptyContent: true, onFinishReason: reason => { rawFinishReason = reason; } },
       );
@@ -382,6 +435,7 @@ export class ModelService {
           cleanReason !== undefined &&
           ["length", "max_tokens", "model_context_window_exceeded", "incomplete"].includes(cleanReason.toLowerCase());
         context.responseMeta = {
+          effectiveTimeoutMs,
           ...(cleanReason !== undefined ? { finishReason: cleanReason } : {}),
           truncated,
         };
@@ -389,12 +443,48 @@ export class ModelService {
       return output;
     } catch (error) {
       const original = error instanceof ModelError ? error : new ModelError("COMPRESSION_FAILED", 502);
-      const diagnostic = compressionDiagnostic({...original.diagnostic, modelId:keysLoaded ? modelId : undefined, durationMs: Date.now()-started}, secrets, privateTexts);
-      this.logs.write("ERROR", "context-compression", "上下文压缩请求失败。", {
-        taskId: context?.taskId, modelId: diagnostic.modelId, status: diagnostic.status, code: diagnostic.code,
-        category: diagnostic.category, message: diagnostic.message, durationMs: diagnostic.durationMs,
-      }, [...secrets, ...privateTexts]);
-      const failure = new ModelError(diagnostic.category === "UPSTREAM_PAYLOAD_TOO_LARGE" ? diagnostic.category : original.code, original.status, diagnostic);
+      const inferredCancelSource: ModelCancelSource | undefined =
+        original.diagnostic.cancelSource ??
+        (original.diagnostic.category === "TIMEOUT"
+          ? "timeout"
+          : original.code === "REQUEST_CANCELLED"
+            ? extractCancelSource(signal.reason) ?? "manual_cancel"
+            : undefined);
+      const diagnostic = compressionDiagnostic(
+        {
+          ...original.diagnostic,
+          modelId: keysLoaded ? modelId : undefined,
+          timeoutMs: original.diagnostic.timeoutMs ?? effectiveTimeoutMs,
+          cancelSource: inferredCancelSource,
+          durationMs: Date.now() - started,
+        },
+        secrets,
+        privateTexts,
+      );
+      const logScope = scope === "memory-reflection" ? "memory" : "context-compression";
+      const logMessage = scope === "memory-reflection" ? "记忆反思模型请求失败。" : "上下文压缩请求失败。";
+      this.logs.write(
+        diagnostic.category === "REQUEST_CANCELLED" ? "WARN" : "ERROR",
+        logScope,
+        logMessage,
+        {
+          taskId: context?.taskId,
+          modelId: diagnostic.modelId,
+          status: diagnostic.status,
+          code: diagnostic.code,
+          category: diagnostic.category,
+          message: diagnostic.message,
+          durationMs: diagnostic.durationMs,
+          timeoutMs: diagnostic.timeoutMs,
+          cancelSource: diagnostic.cancelSource,
+        },
+        [...secrets, ...privateTexts],
+      );
+      const failure = new ModelError(
+        diagnostic.category === "UPSTREAM_PAYLOAD_TOO_LARGE" ? diagnostic.category : original.code,
+        original.status,
+        diagnostic,
+      );
       compressionErrors.add(failure);
       throw failure;
     }
@@ -407,13 +497,13 @@ export class ModelService {
     const privateText = messages.map((entry) => entry.content ?? "").join("\n");
     const headers: Record<string, string> = { "Content-Type": "application/json", Accept: stream ? "text/event-stream" : "application/json" };
     if (key) headers.Authorization = `Bearer ${key}`;
-    const timeout = AbortSignal.timeout(timeoutMs);
-    const signal = cancellation ? AbortSignal.any([timeout, cancellation]) : timeout;
+    const timeout = createTimeoutSignal(timeoutMs);
+    const signal = cancellation ? AbortSignal.any([timeout.signal, cancellation]) : timeout.signal;
     const started = Date.now(); const requestId = randomUUID();
     this.logs.write("DEBUG", "model", "工具对话模型请求开始。", { requestId });
     try {
       const response = await this.request(endpoint, { method: "POST", headers, body: JSON.stringify({ model: modelId, messages, ...(tools.length ? { tools } : {}), stream }), redirect: "error", signal });
-      if (!response.ok) { const diagnostic = await upstreamDiagnostic(response, endpoint, [key, fileKey], privateText); throw new ModelError(diagnostic.category, 502, diagnostic); }
+      if (!response.ok) { const diagnostic = await upstreamDiagnostic(response, endpoint, [key, fileKey], privateText, signal); diagnostic.timeoutMs = timeoutMs; throw new ModelError(diagnostic.category, 502, diagnostic); }
       const invalid = () => new ModelError("INVALID_RESPONSE", 502);
       if (Number(response.headers.get("content-length")) > maxResponse) { await response.body?.cancel(); throw invalid(); }
       let turn: { content: string; toolCalls: ToolCall[] };
@@ -478,9 +568,28 @@ export class ModelService {
       this.logs.write("INFO", "model", "工具对话模型请求完成。", { requestId, durationMs: Date.now() - started });
       return turn;
     } catch (error) {
-      const normalized = error instanceof ModelError ? error : cancellation?.aborted ? new ModelError("REQUEST_CANCELLED", 499) : (() => { const diagnostic = networkDiagnostic(error, timeout.aborted, endpoint, [key, fileKey], privateText); return new ModelError(diagnostic.category, diagnostic.category === "TIMEOUT" ? 504 : 502, diagnostic); })();
+      const timedOut = timeout.aborted || Boolean(cancellation?.aborted && isTimeoutReason(cancellation.reason));
+      const normalized =
+        error instanceof ModelError
+          ? error
+          : cancellation?.aborted && !timedOut
+            ? new ModelError("REQUEST_CANCELLED", 499, {
+                source: "stardust",
+                category: "REQUEST_CANCELLED",
+                code: "REQUEST_CANCELLED",
+                timeoutMs,
+                cancelSource: extractCancelSource(cancellation.reason) ?? "manual_cancel",
+              })
+            : (() => {
+                const diagnostic = networkDiagnostic(error, timedOut, endpoint, [key, fileKey], privateText);
+                diagnostic.timeoutMs = timeoutMs;
+                if (diagnostic.category === "TIMEOUT") diagnostic.cancelSource = "timeout";
+                return new ModelError(diagnostic.category, diagnostic.category === "TIMEOUT" ? 504 : 502, diagnostic);
+              })();
       this.logs.write("ERROR", "model", "工具对话模型请求失败。", { requestId, durationMs: Date.now() - started, status: normalized.diagnostic.status, code: normalized.diagnostic.code, category: normalized.diagnostic.category }, [key, fileKey, privateText]);
       throw normalized;
+    } finally {
+      timeout.cleanup();
     }
   }
   private async performChat(
@@ -501,13 +610,14 @@ export class ModelService {
     const endpoint = `${baseUrl.replace(/\/+$/, "")}/chat/completions`;
     const headers: Record<string, string> = { "Content-Type": "application/json", Accept: stream ? "text/event-stream" : "application/json" };
     if (key) headers.Authorization = `Bearer ${key}`;
-    const timeout = AbortSignal.timeout(timeoutMs);
-    const signal = cancellation ? AbortSignal.any([timeout, cancellation]) : timeout;
+    const timeout = createTimeoutSignal(timeoutMs);
+    const signal = cancellation ? AbortSignal.any([timeout.signal, cancellation]) : timeout.signal;
     try {
       onDispatch?.();
       const response = await this.request(endpoint, { method: "POST", headers, body: JSON.stringify({ model: modelId, messages: messages ?? [{ role: "user", content: message }], stream, ...(maxTokens === undefined ? {} : { max_tokens: maxTokens }) }), redirect: "error", signal });
       if (!response.ok) {
-        const diagnostic = await upstreamDiagnostic(response, endpoint, [key, fileKey], privateText);
+        const diagnostic = await upstreamDiagnostic(response, endpoint, [key, fileKey], privateText, signal);
+        diagnostic.timeoutMs = timeoutMs;
         throw new ModelError(diagnostic.category, 502, diagnostic);
       }
       const invalidResponse = () => new ModelError("INVALID_RESPONSE", 502, { source: "upstream", category: "INVALID_RESPONSE", status: response.status, target: safeTarget(endpoint, [key, fileKey], privateText) });
@@ -646,10 +756,26 @@ export class ModelService {
       responseOptions?.onFinishReason?.(finishReason);
       return [key, fileKey].filter(Boolean).reduce((value, secret) => value.replaceAll(secret, "[REDACTED]"), rawContent);
     } catch (error) {
-      if (error instanceof ModelError) throw error;
-      if (cancellation?.aborted) throw new ModelError("REQUEST_CANCELLED", 499);
-      const diagnostic = networkDiagnostic(error, timeout.aborted, endpoint, [key, fileKey], privateText);
+      if (error instanceof ModelError) {
+        if (error.diagnostic.timeoutMs === undefined) error.diagnostic.timeoutMs = timeoutMs;
+        throw error;
+      }
+      const timedOut = timeout.aborted || Boolean(cancellation?.aborted && isTimeoutReason(cancellation.reason));
+      if (cancellation?.aborted && !timedOut) {
+        throw new ModelError("REQUEST_CANCELLED", 499, {
+          source: "stardust",
+          category: "REQUEST_CANCELLED",
+          code: "REQUEST_CANCELLED",
+          timeoutMs,
+          cancelSource: extractCancelSource(cancellation.reason) ?? "manual_cancel",
+        });
+      }
+      const diagnostic = networkDiagnostic(error, timedOut, endpoint, [key, fileKey], privateText);
+      diagnostic.timeoutMs = timeoutMs;
+      if (diagnostic.category === "TIMEOUT") diagnostic.cancelSource = "timeout";
       throw new ModelError(diagnostic.category, diagnostic.category === "TIMEOUT" ? 504 : 502, diagnostic);
+    } finally {
+      timeout.cleanup();
     }
   }
   async testConnection(cancellation?: AbortSignal): Promise<void> {

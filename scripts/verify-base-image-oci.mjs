@@ -52,6 +52,12 @@ if (typeof process.getuid === "function" && process.getuid() === 0) {
   process.exit(1);
 }
 
+// CI supplies the copy extracted from the production archive. With no
+// argument, this remains the standalone S1 A–H entry point.
+const [schedulerCheckArg, ...extraArgs] = process.argv.slice(2);
+assert.equal(extraArgs.length, 0, "Usage: verify-base-image-oci.mjs [packaged-verify-linux-scheduler.mjs]");
+const schedulerCheckPath = schedulerCheckArg ? realpathSync(schedulerCheckArg) : null;
+
 const repoRoot = process.cwd();
 const buildScriptPath = resolve(repoRoot, "scripts", "sandbox", "build-base-image.sh");
 const verifyScriptPath = resolve(repoRoot, "scripts", "sandbox", "verify-linux-runtime.mjs");
@@ -793,6 +799,29 @@ try {
   console.log(
     `[Stardust OCI Verify] 全部真实 Rootless Podman OCI 基础镜像与 A–H 实机自检验收通过（镜像大小：${sizeBytes} bytes / ${sizeMiB} MiB，A–H 耗时：${selfCheckDurationSec}s）。`,
   );
+  if (schedulerCheckPath) {
+    const result = spawnSync(process.execPath, [
+      "--experimental-sqlite", schedulerCheckPath, "--confirm-linux-scheduler-check",
+    ], {
+      env: {
+        ...process.env,
+        STARDUST_SANDBOX_RUNTIME_ROOT: runtimeRoot,
+        STARDUST_SANDBOX_RUNROOT: runRoot,
+        STARDUST_SANDBOX_BASE_IMAGE: imageTag,
+      },
+      encoding: "utf8",
+      timeout: 6 * 60_000,
+      maxBuffer: 8 * 1024 * 1024,
+    });
+    if (result.stdout) process.stdout.write(result.stdout);
+    if (result.stderr) process.stderr.write(result.stderr);
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, "Packaged S2.2 Rootless Podman scheduler check failed");
+    assert.match(result.stdout, /^S2\.2 Linux scheduler check passed$/m);
+    if (process.env.GITHUB_STEP_SUMMARY) {
+      appendFileSync(process.env.GITHUB_STEP_SUMMARY, "\n### Packaged S2.2 Rootless Podman scheduler check passed\n", "utf8");
+    }
+  }
 } finally {
   runPodman(["container", "unpause", "--", preProdFrozenContainer], { allowFailure: true });
   for (const cName of [containerName, preExternalContainer, preProdRunningContainer, preProdFrozenContainer]) {

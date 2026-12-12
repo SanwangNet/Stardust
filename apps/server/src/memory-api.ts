@@ -108,7 +108,7 @@ export async function routeMemoryApi(input: Input): Promise<Result | null> {
       return { status: 405, body: { error: "METHOD_NOT_ALLOWED" } };
     }
 
-    const cycleMatch = /^\/api\/v1\/memory\/cycles\/([0-9a-f-]{36})(?:\/(retry))?$/i.exec(pathname);
+    const cycleMatch = /^\/api\/v1\/memory\/cycles\/([0-9a-f-]{36})(?:\/(retry|cancel))?$/i.exec(pathname);
     if (cycleMatch) {
       const cycleId = cycleMatch[1]!;
       const action = cycleMatch[2];
@@ -118,6 +118,10 @@ export async function routeMemoryApi(input: Input): Promise<Result | null> {
       if (action === "retry" && method === "POST") {
         memory.retryCycle(cycleId);
         return { status: 200, body: { ok: true } };
+      }
+      if (action === "cancel" && method === "POST") {
+        const cancelled = memory.cancelCycle(cycleId);
+        return { status: 200, body: { ok: true, cancelled } };
       }
       return { status: 405, body: { error: "METHOD_NOT_ALLOWED" } };
     }
@@ -138,7 +142,7 @@ export async function routeMemoryApi(input: Input): Promise<Result | null> {
       return { status: 409, body: { error: code, message: "当前已有正在执行的记忆反思周期，请等待完成后再试。" } };
     }
     if (
-      ["MEMORY_VERSION_CONFLICT", "MEMORY_NOT_ACTIVE", "MEMORY_EVIDENCE_INVALID", "CYCLE_NOT_RETRYABLE"].includes(code)
+      ["MEMORY_VERSION_CONFLICT", "MEMORY_NOT_ACTIVE", "MEMORY_EVIDENCE_INVALID", "CYCLE_NOT_RETRYABLE", "CYCLE_NOT_CANCELLABLE"].includes(code)
     ) {
       return { status: 409, body: { error: code, message: "记忆状态或版本已发生变化，请刷新后重试。" } };
     }

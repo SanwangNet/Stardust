@@ -38,6 +38,7 @@ type Settings = {
   synthesisPrompt: string;
   organizePrompt: string;
   stream: boolean;
+  timeoutMs?: number;
   capacity: number;
   trigger?: TriggerPolicy;
   triggerRatio?: number;
@@ -161,6 +162,22 @@ type PlanValidationDiagnostic = {
   likelyTruncated?: boolean;
 };
 
+type ContextAttemptErrorDiagnostic = {
+  source: "stardust" | "upstream";
+  category: string;
+  status: number | null;
+  code: string | null;
+  type: string | null;
+  message: string | null;
+  networkCategory: string | null;
+  stream: boolean;
+  modelId: string | null;
+  durationMs: number;
+  timeoutMs?: number | null;
+  cancelSource?: string | null;
+  retryAfterMs: number | null;
+};
+
 type AttemptView = {
   id: string;
   attemptNumber: number;
@@ -168,6 +185,11 @@ type AttemptView = {
   conversationTitle: string | null;
   modelId?: string | null;
   status: string;
+  requestStream?: boolean | null;
+  timeoutMs?: number | null;
+  durationMs?: number | null;
+  cancelSource?: string | null;
+  errorDiagnostic?: ContextAttemptErrorDiagnostic | null;
   recordCount: number;
   entryCount: number;
   inputBytes: number | null;
@@ -201,6 +223,7 @@ type JobView = {
   attempts: number;
   error: string | null;
   latestValidationError?: PlanValidationDiagnostic | null;
+  latestErrorDiagnostic?: ContextAttemptErrorDiagnostic | null;
   organizeOutcome?: string | null;
   proposedBytes?: number | null;
   createdAt: string;
@@ -370,6 +393,8 @@ const failureLabels: Record<string, string> = {
   CONNECTION_FAILED: "无法建立模型服务连接",
   TLS_ERROR: "模型服务 TLS 握手失败",
   STREAM_INCOMPLETE: "流式响应未完整结束",
+  REQUEST_CANCELLED: "任务已由用户主动取消",
+  CONTEXT_CLEARED: "会话上下文已清空，关联任务已取消",
   CONFIG_CHANGED: "上下文配置已更新，正在按新设置重试",
   INTERRUPTED: "任务被中断，等待自动恢复",
   CONTEXT_FAILED: "上下文任务执行失败",
@@ -393,6 +418,35 @@ const planErrorCodeLabels: Record<string, string> = {
 
 const bytes = (value: number | null | undefined) =>
   typeof value === "number" && Number.isFinite(value) ? `${value.toLocaleString()} B` : "—";
+
+const fmtTimeout = (ms: number) =>
+  ms % 1000 === 0
+    ? `${(ms / 1000).toLocaleString()} 秒（${ms.toLocaleString()} ms）`
+    : `${(ms / 1000).toFixed(1)} 秒（${ms.toLocaleString()} ms）`;
+
+function cancelSourceLabel(source: string | null | undefined): string {
+  switch (source) {
+    case "timeout":
+      return "请求超时自动中止（timeout）";
+    case "manual_cancel":
+      return "用户主动取消（manual_cancel）";
+    case "service_shutdown":
+      return "服务关闭中止（service_shutdown）";
+    case "service_restart":
+      return "服务重启恢复中止（service_restart）";
+    case "config_changed":
+      return "配置变更中止（config_changed）";
+    case "context_cleared":
+      return "清空上下文中止（context_cleared）";
+    default:
+      return source ?? "未记录";
+  }
+}
+
+function formatCodeAndType(code: string | null | undefined, type: string | null | undefined): string {
+  if (code && type && code !== type) return `${code}（${type}）`;
+  return code || type || "无";
+}
 
 const stamp = (value: string | null | undefined) => {
   if (!value) return "—";
@@ -512,6 +566,7 @@ export function initializeContextLibraryUI(): void {
   const form = el<HTMLFormElement>("context-settings");
   const modelInput = el<HTMLInputElement>("context-model");
   const streamInput = el<HTMLInputElement>("context-stream");
+  const timeoutInput = el<HTMLInputElement>("context-timeout");
   const synthesisPromptInput = el<HTMLTextAreaElement>("context-synthesis-prompt");
   const organizePromptInput = el<HTMLTextAreaElement>("context-organize-prompt");
   const capacityInput = el<HTMLInputElement>("context-capacity");
@@ -1431,11 +1486,22 @@ export function initializeContextLibraryUI(): void {
     const inProgress = att.status === "processing" || att.status === "pending";
     const stageText = job.kind === "organize" ? "长期整理" : "短期综合";
 
-    let durationMs: number | null = null;
-    if (att.startedAt && att.finishedAt) {
+    let durationMs: number | null =
+      typeof att.durationMs === "number" && Number.isFinite(att.durationMs) ? att.durationMs : null;
+    if (durationMs === null && att.startedAt && att.finishedAt) {
       const diff = Date.parse(att.finishedAt) - Date.parse(att.startedAt);
       if (Number.isFinite(diff) && diff >= 0) durationMs = diff;
     }
+
+    const effectiveTimeoutMs =
+      typeof att.timeoutMs === "number" && att.timeoutMs > 0
+        ? att.timeoutMs
+        : typeof att.errorDiagnostic?.timeoutMs === "number" && att.errorDiagnostic.timeoutMs > 0
+          ? att.errorDiagnostic.timeoutMs
+          : null;
+    const effectiveCancelSource = att.cancelSource ?? att.errorDiagnostic?.cancelSource ?? null;
+    const effectiveCategory =
+      att.validationError?.code ?? att.errorDiagnostic?.category ?? (att.status === "failed" || att.status === "cancelled" ? att.error : null);
 
     const listMetaText =
       durationMs !== null
@@ -1444,8 +1510,23 @@ export function initializeContextLibraryUI(): void {
           ? clockStamp(att.startedAt)
           : shortStamp(att.startedAt);
 
+    const streamText =
+      att.requestStream === true
+        ? "流式"
+        : att.requestStream === false
+          ? "非流式"
+          : inProgress
+            ? "正在执行"
+            : "未记录";
+
     const kvItems: KvItem[] = [
       { key: "模型", value: att.modelId ?? "未记录", mono: true },
+      { key: "请求协议", value: streamText },
+      {
+        key: "有效超时",
+        value: effectiveTimeoutMs !== null ? fmtTimeout(effectiveTimeoutMs) : inProgress ? "正在执行" : "未记录",
+        mono: effectiveTimeoutMs !== null,
+      },
       { key: "调用状态", value: statusLabels[att.status] ?? att.status },
       {
         key: "耗时",
@@ -1500,6 +1581,19 @@ export function initializeContextLibraryUI(): void {
         mono: true,
       });
     }
+    if (effectiveCategory) {
+      kvItems.push({
+        key: "失败类别",
+        value: `${failureText(effectiveCategory)}（${effectiveCategory}）`,
+        tone: att.status === "failed" ? "err" : "warn",
+      });
+    }
+    if (effectiveCancelSource) {
+      kvItems.push({
+        key: "取消来源",
+        value: cancelSourceLabel(effectiveCancelSource),
+      });
+    }
     if (att.outcome) {
       kvItems.push({
         key: "执行结果",
@@ -1548,10 +1642,50 @@ export function initializeContextLibraryUI(): void {
         rawMessage: ve.message,
         note: noteParts.length ? noteParts.join(" · ") : null,
       };
+    } else if (att.errorDiagnostic) {
+      const d = att.errorDiagnostic;
+      const errKv: KvItem[] = [
+        { key: "失败类别", value: `${failureText(d.category)}（${d.category}）` },
+        {
+          key: "HTTP 状态",
+          value: d.status !== null ? String(d.status) : "未返回（连接阶段或超时）",
+          mono: d.status !== null,
+        },
+        { key: "Provider 错误", value: formatCodeAndType(d.code, d.type), mono: true },
+      ];
+      if (effectiveTimeoutMs !== null) {
+        errKv.push({ key: "有效超时", value: fmtTimeout(effectiveTimeoutMs), mono: true });
+      }
+      if (effectiveCancelSource) {
+        errKv.push({ key: "取消来源", value: cancelSourceLabel(effectiveCancelSource) });
+      }
+      if (d.networkCategory) {
+        errKv.push({ key: "网络错误类别", value: d.networkCategory, mono: true });
+      }
+      if (d.retryAfterMs !== null) {
+        errKv.push({ key: "建议重试等待", value: `${d.retryAfterMs.toLocaleString()} ms`, mono: true });
+      }
+      errorBlock = {
+        headline: failureText(d.category),
+        code: d.category,
+        kvItems: errKv,
+        rawMessage:
+          d.category === "REQUEST_CANCELLED" && !d.message
+            ? "请求已按取消指令中止，不会自动重新发起请求。"
+            : (d.message ?? "服务商未返回可读错误说明（或因包含敏感上下文已脱敏省略）"),
+      };
     } else if (att.error) {
+      const fallbackKv: KvItem[] = [{ key: "失败类别", value: `${failureText(att.error)}（${att.error}）` }];
+      if (effectiveTimeoutMs !== null) {
+        fallbackKv.push({ key: "有效超时", value: fmtTimeout(effectiveTimeoutMs), mono: true });
+      }
+      if (effectiveCancelSource) {
+        fallbackKv.push({ key: "取消来源", value: cancelSourceLabel(effectiveCancelSource) });
+      }
       errorBlock = {
         headline: failureText(att.error),
         code: att.error,
+        kvItems: fallbackKv,
       };
     }
 
@@ -1649,7 +1783,31 @@ export function initializeContextLibraryUI(): void {
         button("查看渠道长期上下文", () => openChannelLongTerm(ownerChannel), "setup-secondary sd-btn-compact"),
       );
     }
-    if (job.status === "failed") {
+    if (job.status === "processing" || job.status === "pending") {
+      const cancel = button(
+        "取消此任务",
+        () => {
+          const target = detailFeedback(generation);
+          cancel.disabled = true;
+          void request(`/api/v1/context/jobs/${encodeURIComponent(job.id)}/cancel`, "POST")
+            .then(() => {
+              if (target.active()) {
+                cancel.remove();
+                jobDetails(job, generation, true);
+                target.show("已取消此上下文任务。", "ok");
+              }
+              return refresh();
+            })
+            .catch(() => {
+              cancel.disabled = false;
+              target.show("任务取消失败。", "error");
+            });
+        },
+        "sd-btn-danger sd-btn-compact",
+      );
+      actionsRight.append(cancel);
+    }
+    if (job.status === "failed" || (job.status === "cancelled" && job.error === "REQUEST_CANCELLED")) {
       const retry = button(
         "重试此任务",
         () => {
@@ -2546,6 +2704,7 @@ export function initializeContextLibraryUI(): void {
       const gTrig = s.trigger ?? { type: "ratio", value: s.triggerRatio ?? 80 };
       modelInput.value = s.modelId;
       streamInput.checked = s.stream;
+      if (timeoutInput) timeoutInput.value = String(Math.round((s.timeoutMs ?? 180_000) / 1000));
       synthesisPromptInput.value = s.synthesisPrompt;
       organizePromptInput.value = s.organizePrompt;
       capacityInput.value = String(s.capacity);
@@ -2649,6 +2808,12 @@ export function initializeContextLibraryUI(): void {
     }
     const target = settingsNotice?.capture();
     const num = (input: HTMLInputElement) => Number(input.value);
+    const timeoutSeconds = timeoutInput ? num(timeoutInput) : 180;
+    if (!Number.isInteger(timeoutSeconds) || timeoutSeconds < 10 || timeoutSeconds > 1800) {
+      target?.show("请求超时须为 10–1,800 秒之间的整数。", "error");
+      timeoutInput?.focus();
+      return;
+    }
     const channelCapacities: Record<string, number | null> = {};
     const channelOverrides: Record<
       string,
@@ -2693,6 +2858,7 @@ export function initializeContextLibraryUI(): void {
     void request("/api/v1/context/settings", "PUT", {
       modelId: modelInput.value,
       stream: streamInput.checked,
+      timeoutMs: timeoutSeconds * 1000,
       synthesisPrompt: synthesisPromptInput.value,
       organizePrompt: organizePromptInput.value,
       capacity: num(capacityInput),

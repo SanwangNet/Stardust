@@ -27,6 +27,7 @@ type MemorySettings = {
   modelId: string;
   prompt: string;
   stream: boolean;
+  timeoutMs?: number;
   inputBudgetBytes: number;
   maxOutputTokens: number;
   loadBudgetBytes: number;
@@ -247,6 +248,8 @@ type AttemptErrorDiagnostic = {
   stream: boolean;
   modelId: string | null;
   durationMs: number;
+  timeoutMs?: number | null;
+  cancelSource?: string | null;
   retryAfterMs: number | null;
 };
 
@@ -259,7 +262,9 @@ type CycleDetailPayload = {
     targetPerson: { personId: string; displayName: string } | null;
     modelId: string | null;
     requestStream?: boolean | null;
+    timeoutMs?: number | null;
     durationMs?: number | null;
+    cancelSource?: string | null;
     status: string;
     inputBytes: number | null;
     outputBytes: number | null;
@@ -282,6 +287,29 @@ const SOURCE_BATCH_SIZE = 20;
 
 const fmtNum = (n: number) => n.toLocaleString("zh-CN");
 const fmtBytes = (b: number) => `${fmtNum(b)} B`;
+const fmtTimeout = (ms: number) =>
+  ms % 1000 === 0
+    ? `${fmtNum(ms / 1000)} 秒（${fmtNum(ms)} ms）`
+    : `${(ms / 1000).toFixed(1)} 秒（${fmtNum(ms)} ms）`;
+
+function cancelSourceLabel(source: string | null | undefined): string {
+  switch (source) {
+    case "timeout":
+      return "请求超时自动中止（timeout）";
+    case "manual_cancel":
+      return "用户主动取消（manual_cancel）";
+    case "service_shutdown":
+      return "服务关闭中止（service_shutdown）";
+    case "service_restart":
+      return "服务重启恢复中止（service_restart）";
+    case "config_changed":
+      return "配置变更中止（config_changed）";
+    case "context_cleared":
+      return "清空上下文中止（context_cleared）";
+    default:
+      return source ?? "未记录";
+  }
+}
 const fmtTime = (value: string | null | undefined) =>
   typeof value === "string" && Number.isFinite(Date.parse(value))
     ? new Date(value).toLocaleString("zh-CN", { hour12: false })
@@ -413,6 +441,12 @@ function shortFailureLabel(category: string | null | undefined): string {
       return "网络连接异常";
     case "STREAM_INCOMPLETE":
       return "流式响应未完整结束";
+    case "REQUEST_CANCELLED":
+      return "用户主动取消";
+    case "INTERRUPTED":
+      return "服务关闭或重启中断";
+    case "CONFIG_CHANGED":
+      return "反思配置变更中止";
     case "INVALID_MEMORY_PLAN":
       return "协议校验未通过";
     case "EMBEDDING_DIMENSION_MISMATCH":
@@ -482,8 +516,11 @@ function failureCategoryLabel(category: string | null | undefined): string {
     case "NOT_CONFIGURED":
       return "模型服务未配置或未完成授权（NOT_CONFIGURED）";
     case "REQUEST_CANCELLED":
+      return "用户主动取消（REQUEST_CANCELLED）";
     case "INTERRUPTED":
-      return `请求已取消或因服务重启中断（${category}）`;
+      return "服务关闭或重启中断（INTERRUPTED）";
+    case "CONFIG_CHANGED":
+      return "配置变更中止（CONFIG_CHANGED）";
     case "INVALID_MEMORY_PLAN":
       return "模型输出未通过记忆协议校验（INVALID_MEMORY_PLAN）";
     case "MEMORY_VERSION_CONFLICT":
@@ -982,13 +1019,16 @@ export function initializeMemoryUI(): void {
 
   function populateSettingsForm(data: MemoryOverviewPayload): void {
     const s = data.settings;
+    const timeoutSeconds = Math.round((s.timeoutMs ?? 300_000) / 1000);
     settingsNote.textContent = data.configured
-      ? `当前反思模型：${s.modelId} · 默认周期${intervalLabel(s.intervalHours)}`
+      ? `当前反思模型：${s.modelId} · 默认周期${intervalLabel(s.intervalHours)} · 超时 ${fmtNum(timeoutSeconds)} 秒`
       : "尚未配置记忆反思模型，自动与手动反思处于暂停状态。";
     (document.getElementById("memory-auto-reflect") as HTMLInputElement).checked = s.autoReflect;
     syncIntervalControls(s.intervalHours);
     modelInput.value = s.modelId;
     (document.getElementById("memory-stream") as HTMLInputElement).checked = s.stream;
+    const timeoutInput = document.getElementById("memory-timeout") as HTMLInputElement | null;
+    if (timeoutInput) timeoutInput.value = String(timeoutSeconds);
     (document.getElementById("memory-prompt") as HTMLTextAreaElement).value = s.prompt;
     (document.getElementById("memory-input-budget") as HTMLInputElement).value = String(s.inputBudgetBytes);
     (document.getElementById("memory-output-tokens") as HTMLInputElement).value = String(s.maxOutputTokens);
@@ -1437,6 +1477,11 @@ export function initializeMemoryUI(): void {
       createKvGrid(
         [
           { key: "反思模型", value: currentData.settings.modelId || "未配置", mono: true },
+          {
+            key: "请求超时配置",
+            value: fmtTimeout(currentData.settings.timeoutMs ?? 300_000),
+            mono: true,
+          },
           {
             key: "自动定期反思",
             value: currentData.settings.autoReflect ? `开启（${intervalLabel(currentData.settings.intervalHours)}）` : "已关闭",
@@ -1990,9 +2035,27 @@ export function initializeMemoryUI(): void {
           ? "不适用（未完成响应）"
           : "—");
 
+    const effectiveTimeoutMs =
+      typeof a.timeoutMs === "number" && a.timeoutMs > 0
+        ? a.timeoutMs
+        : typeof a.errorDiagnostic?.timeoutMs === "number" && a.errorDiagnostic.timeoutMs > 0
+          ? a.errorDiagnostic.timeoutMs
+          : null;
+    const effectiveCancelSource = a.cancelSource ?? a.errorDiagnostic?.cancelSource ?? null;
+    const effectiveCategory =
+      a.validationError?.code ?? a.errorDiagnostic?.category ?? (a.status === "failed" || a.status === "cancelled" ? a.error : null);
+
+    const timeoutText =
+      effectiveTimeoutMs !== null
+        ? fmtTimeout(effectiveTimeoutMs)
+        : inProgress
+          ? "正在执行"
+          : "未记录";
+
     const kvItems: KvItem[] = [
       { key: "模型", value: a.modelId ?? "未记录", mono: true },
       { key: "请求协议", value: streamText },
+      { key: "有效超时", value: timeoutText, mono: effectiveTimeoutMs !== null },
       { key: "耗时", value: durationText, mono: typeof a.durationMs === "number" },
       { key: "调用状态", value: statusLabel(a.status) },
       { key: "输入大小", value: inputText, mono: a.inputBytes !== null },
@@ -2001,6 +2064,16 @@ export function initializeMemoryUI(): void {
       { key: "结束时间", value: a.finishedAt ? fmtTime(a.finishedAt) : inProgress ? "正在执行（尚未产生）" : "—" },
       { key: "结束原因", value: finishReasonText, mono: Boolean(a.finishReason) },
     ];
+    if (effectiveCategory) {
+      kvItems.push({
+        key: "失败类别",
+        value: failureCategoryLabel(effectiveCategory),
+        tone: a.status === "failed" ? "err" : "warn",
+      });
+    }
+    if (effectiveCancelSource) {
+      kvItems.push({ key: "取消来源", value: cancelSourceLabel(effectiveCancelSource) });
+    }
     if (a.targetPerson) {
       kvItems.push({ key: "目标人物", value: a.targetPerson.displayName });
     }
@@ -2015,6 +2088,7 @@ export function initializeMemoryUI(): void {
     } else if (a.errorDiagnostic) {
       const d = a.errorDiagnostic;
       const errKv: KvItem[] = [
+        { key: "失败类别", value: failureCategoryLabel(d.category) },
         {
           key: "HTTP 状态",
           value: d.status !== null ? String(d.status) : "未返回（连接阶段或超时）",
@@ -2022,6 +2096,12 @@ export function initializeMemoryUI(): void {
         },
         { key: "Provider 错误", value: formatCodeAndType(d.code, d.type), mono: true },
       ];
+      if (effectiveTimeoutMs !== null) {
+        errKv.push({ key: "有效超时", value: fmtTimeout(effectiveTimeoutMs), mono: true });
+      }
+      if (effectiveCancelSource) {
+        errKv.push({ key: "取消来源", value: cancelSourceLabel(effectiveCancelSource) });
+      }
       if (d.networkCategory) {
         errKv.push({ key: "网络错误类别", value: d.networkCategory, mono: true });
       }
@@ -2032,15 +2112,31 @@ export function initializeMemoryUI(): void {
         headline: shortFailureLabel(d.category),
         code: d.category,
         kvItems: errKv,
-        rawMessage: d.message ?? "服务商未返回可读错误说明（或因包含敏感上下文已脱敏省略）",
+        rawMessage:
+          d.category === "REQUEST_CANCELLED" && !d.message
+            ? "请求已按取消指令中止，不会自动重新发起请求。"
+            : (d.message ?? "服务商未返回可读错误说明（或因包含敏感上下文已脱敏省略）"),
       };
-    } else if (a.legacyErrorWithoutDiagnostic || (a.status === "failed" && a.error)) {
+    } else if (a.legacyErrorWithoutDiagnostic || ((a.status === "failed" || a.status === "cancelled") && a.error)) {
+      const fallbackKv: KvItem[] = [];
+      if (a.error) {
+        fallbackKv.push({ key: "失败类别", value: failureCategoryLabel(a.error) });
+      }
+      if (effectiveTimeoutMs !== null) {
+        fallbackKv.push({ key: "有效超时", value: fmtTimeout(effectiveTimeoutMs), mono: true });
+      }
+      if (effectiveCancelSource) {
+        fallbackKv.push({ key: "取消来源", value: cancelSourceLabel(effectiveCancelSource) });
+      }
       errorBlock = {
         headline: shortFailureLabel(a.error),
         code: a.error,
+        ...(fallbackKv.length ? { kvItems: fallbackKv } : {}),
         note: a.legacyErrorWithoutDiagnostic
           ? `历史记录缺少详细诊断信息：该失败记录产生于详细错误诊断启用之前，数据库仅保留了顶层失败类别（${a.error ?? "未知"}），未保存 HTTP 状态码、Provider 错误码与原始信息、网络错误类别、流式协议标记及单次请求耗时。点击上方“重试该反思周期”可恢复执行并采集完整诊断。`
-          : "本次执行未产生上游协议错误详情，将按周期状态重试或等待人工检查。",
+          : a.status === "cancelled"
+            ? "该次模型调用已中止，未提交任何部分记忆或推进游标。"
+            : "本次执行未产生上游协议错误详情，将按周期状态重试或等待人工检查。",
       };
     }
 
@@ -2107,7 +2203,28 @@ export function initializeMemoryUI(): void {
 
       const summaryRight = el("div", "", "sd-diag-summary-actions");
       summaryRight.append(buildCycleStageTrack(cycle));
-      if (cycle.status === "failed") {
+      if (cycle.status === "processing" || cycle.status === "pending") {
+        const cancelBtn = el("button", "取消当前周期", "sd-btn-danger sd-btn-compact");
+        cancelBtn.type = "button";
+        cancelBtn.addEventListener("click", async () => {
+          cancelBtn.disabled = true;
+          try {
+            await api(`/api/v1/memory/cycles/${encodeURIComponent(cycle.id)}/cancel`, "POST");
+            void refresh(true);
+            if (target.active()) {
+              cancelBtn.remove();
+              target.show("已取消当前反思周期。", "ok");
+              await openCycleDetail(cycle.id, target.generation, true);
+            }
+          } catch (err) {
+            target.show(err instanceof Error ? err.message : "取消失败", "error");
+          } finally {
+            cancelBtn.disabled = false;
+          }
+        });
+        summaryRight.append(cancelBtn);
+      }
+      if (cycle.status === "failed" || cycle.status === "cancelled") {
         const retryBtn = el("button", "重试该反思周期", "setup-primary sd-btn-compact");
         retryBtn.type = "button";
         retryBtn.addEventListener("click", async () => {
@@ -2543,11 +2660,19 @@ export function initializeMemoryUI(): void {
     if (savingSettings) return;
     const hours =
       intervalPreset.value === "custom" ? Number(intervalHoursInput.value) : Number(intervalPreset.value);
+    const timeoutInput = document.getElementById("memory-timeout") as HTMLInputElement | null;
+    const timeoutSeconds = timeoutInput ? Number(timeoutInput.value) : 300;
+    if (!Number.isInteger(timeoutSeconds) || timeoutSeconds < 10 || timeoutSeconds > 1800) {
+      settingsFeedback.capture().show("请求超时须为 10–1,800 秒之间的整数。", "error");
+      timeoutInput?.focus();
+      return;
+    }
     const payload = {
       autoReflect: (document.getElementById("memory-auto-reflect") as HTMLInputElement).checked,
       intervalHours: hours,
       modelId: modelInput.value.trim(),
       stream: (document.getElementById("memory-stream") as HTMLInputElement).checked,
+      timeoutMs: timeoutSeconds * 1000,
       prompt: (document.getElementById("memory-prompt") as HTMLTextAreaElement).value.trim(),
       inputBudgetBytes: Number((document.getElementById("memory-input-budget") as HTMLInputElement).value),
       maxOutputTokens: Number((document.getElementById("memory-output-tokens") as HTMLInputElement).value),

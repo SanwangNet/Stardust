@@ -3,7 +3,13 @@ import type { DatabaseSync } from "node:sqlite";
 import type { ContextPolicyDefaults, ContextTriggerPolicy } from "./channel.js";
 import { ContextLibraryAccess, ELIGIBLE_CONTEXT_RECORD, type LibraryAudience } from "./context-library-access.js";
 import { sharedContextRecord } from "./context-assembler.js";
-import { captureLibraryRecord, commitContextLibraryPlan, type LibraryAttemptSnapshot, type LibraryRecord } from "./context-library.js";
+import {
+  captureLibraryRecord,
+  commitContextLibraryPlan,
+  ensureContextAttemptDiagnosticColumns,
+  type LibraryAttemptSnapshot,
+  type LibraryRecord,
+} from "./context-library.js";
 import { CONTEXT_LIBRARY_SETTINGS_KEY, consolidateChannelScopes } from "./context-library-migration.js";
 import {
   CONTEXT_STARCORE_DEFAULTS_KEY,
@@ -31,7 +37,24 @@ import { qqKeys } from "./history-provenance.js";
 import { ContextPlanValidationError, detectIncompleteJsonOutput, parseRawContextPlanOutput, type ContextPlanDiagnostic } from "./context-plan.js";
 import { serializeLibraryXml, type LibraryXmlEntry, type LibraryXmlRecord } from "./context-library-xml.js";
 import { synthesisPrompt, organizationPrompt } from "./context-library-prompt.js";
-import { compressionFailureDiagnostic, validatedCompressionModel } from "./model.js";
+import {
+  compressionDiagnostic,
+  createCancelReason,
+  createTimeoutSignal,
+  extractCancelSource,
+  isTimeoutReason,
+  isValidCancelSource,
+  type ModelCancelSource,
+  type ModelDiagnostic,
+} from "./model-diagnostics.js";
+import {
+  DEFAULT_CONTEXT_COMPRESSION_TIMEOUT_MS,
+  MAX_BACKGROUND_MODEL_TIMEOUT_MS,
+  MIN_BACKGROUND_MODEL_TIMEOUT_MS,
+  ModelError,
+  compressionFailureDiagnostic,
+  validatedCompressionModel,
+} from "./model.js";
 import { contextAlias, redactContextText } from "./context-common.js";
 import { prepareMemoryForAgent, resolveMessageIdentityAndPerson, resolvePersonNameInfo } from "./memory-store.js";
 
@@ -82,11 +105,16 @@ type Planning = {
   maxGapMs: number;
 };
 
+export const DEFAULT_CONTEXT_TIMEOUT_MS = DEFAULT_CONTEXT_COMPRESSION_TIMEOUT_MS;
+export const MIN_CONTEXT_TIMEOUT_MS = MIN_BACKGROUND_MODEL_TIMEOUT_MS;
+export const MAX_CONTEXT_TIMEOUT_MS = MAX_BACKGROUND_MODEL_TIMEOUT_MS;
+
 type Settings = {
   modelId: string;
   synthesisPrompt: string;
   organizePrompt: string;
   stream: boolean;
+  timeoutMs: number;
   capacity: number;
   trigger: ContextTriggerPolicy;
   triggerRatio: number;
@@ -120,10 +148,11 @@ type Compressor = (
   signal: AbortSignal,
   context?: {
     taskId: string;
+    timeoutMs?: number;
     stream?: boolean;
     privateTexts?: string[];
     maxOutputTokens?: number;
-    responseMeta?: { finishReason?: string; truncated?: boolean };
+    responseMeta?: { finishReason?: string; truncated?: boolean; effectiveTimeoutMs?: number };
   },
 ) => Promise<string>;
 
@@ -132,6 +161,7 @@ const defaults: Settings = {
   synthesisPrompt: "",
   organizePrompt: "",
   stream: false,
+  timeoutMs: DEFAULT_CONTEXT_TIMEOUT_MS,
   capacity: 50,
   trigger: { type: "ratio", value: 80 },
   triggerRatio: 80,
@@ -247,24 +277,106 @@ function parseStoredValidationError(raw: unknown): ContextPlanDiagnostic | null 
   }
 }
 
+export type ContextAttemptErrorDiagnostic = {
+  source: "stardust" | "upstream";
+  category: string;
+  status: number | null;
+  code: string | null;
+  type: string | null;
+  message: string | null;
+  networkCategory: string | null;
+  stream: boolean;
+  modelId: string | null;
+  durationMs: number;
+  timeoutMs: number | null;
+  cancelSource: ModelCancelSource | null;
+  retryAfterMs: number | null;
+};
+
+const CONTEXT_NETWORK_FAILURE_CATEGORIES = new Set([
+  "TIMEOUT",
+  "COMPRESSION_TIMEOUT",
+  "NETWORK_ERROR",
+  "DNS_ERROR",
+  "CONNECTION_REFUSED",
+  "CONNECTION_INTERRUPTED",
+  "CONNECTION_FAILED",
+  "TLS_ERROR",
+  "STREAM_INCOMPLETE",
+]);
+
+function parseStoredErrorDiagnostic(raw: unknown): ContextAttemptErrorDiagnostic | null {
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  try {
+    const parsed = JSON.parse(raw) as Partial<ContextAttemptErrorDiagnostic>;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || typeof parsed.category !== "string") {
+      return null;
+    }
+    return {
+      source: parsed.source === "upstream" ? "upstream" : "stardust",
+      category: parsed.category,
+      status: typeof parsed.status === "number" && Number.isInteger(parsed.status) ? parsed.status : null,
+      code: typeof parsed.code === "string" ? parsed.code : null,
+      type: typeof parsed.type === "string" ? parsed.type : null,
+      message: typeof parsed.message === "string" ? parsed.message : null,
+      networkCategory: typeof parsed.networkCategory === "string" ? parsed.networkCategory : null,
+      stream: parsed.stream === true,
+      modelId: typeof parsed.modelId === "string" ? parsed.modelId : null,
+      durationMs: typeof parsed.durationMs === "number" && Number.isFinite(parsed.durationMs) ? parsed.durationMs : 0,
+      timeoutMs:
+        typeof parsed.timeoutMs === "number" && Number.isFinite(parsed.timeoutMs) && parsed.timeoutMs > 0
+          ? Math.round(parsed.timeoutMs)
+          : null,
+      cancelSource: isValidCancelSource(parsed.cancelSource) ? parsed.cancelSource : null,
+      retryAfterMs: typeof parsed.retryAfterMs === "number" && Number.isFinite(parsed.retryAfterMs) ? parsed.retryAfterMs : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
 function abortable<T>(pending: Promise<T>, signal: AbortSignal): Promise<T> {
   return new Promise((resolve, reject) => {
-    const abort = () => {
+    let settled = false;
+    const rejectAborted = () => {
+      if (settled) return;
+      settled = true;
       cleanup();
-      reject(new Error(signal.reason instanceof Error && signal.reason.name === "TimeoutError" ? "COMPRESSION_TIMEOUT" : "INTERRUPTED"));
+      reject(
+        new Error(
+          isTimeoutReason(signal.reason)
+            ? "COMPRESSION_TIMEOUT"
+            : extractCancelSource(signal.reason) === "manual_cancel"
+              ? "REQUEST_CANCELLED"
+              : "INTERRUPTED",
+        ),
+      );
+    };
+    const abort = () => {
+      let gate = Promise.resolve();
+      for (let i = 0; i < 6; i++) gate = gate.then(() => {});
+      void gate.then(rejectAborted);
     };
     const cleanup = () => signal.removeEventListener("abort", abort);
     if (signal.aborted) {
       abort();
-      return;
+    } else {
+      signal.addEventListener("abort", abort, { once: true });
     }
-    signal.addEventListener("abort", abort, { once: true });
     pending.then(
       value => {
+        if (settled) return;
+        if (signal.aborted) {
+          rejectAborted();
+          return;
+        }
+        settled = true;
         cleanup();
         resolve(value);
       },
       error => {
+        if (settled) return;
+        settled = true;
         cleanup();
         reject(error);
       },
@@ -305,6 +417,8 @@ export class ContextLibraryCoordinator {
   private running = false;
   private timer?: ReturnType<typeof setTimeout>;
   private controller?: AbortController;
+  private runningJobId?: string;
+  private pendingCancelJobId?: string;
   private processingScopeId?: string;
   private replanAfterEntryClear = false;
   private readonly contracts = new Map<string, StarcoreContextContract>();
@@ -314,7 +428,9 @@ export class ContextLibraryCoordinator {
     private readonly db: DatabaseSync,
     private readonly compress?: Compressor,
     private readonly providerReady = () => true,
+    private readonly now: () => number = Date.now,
   ) {
+    ensureContextAttemptDiagnosticColumns(db);
     this.access = new ContextLibraryAccess(db, channelId => this.declaredDefaults(channelId));
     this.registerStarcoreContracts(builtInContracts);
   }
@@ -618,11 +734,19 @@ export class ContextLibraryCoordinator {
       typeof data.assemblyBudgetBytes === "number" && Number.isSafeInteger(data.assemblyBudgetBytes) && data.assemblyBudgetBytes >= 4096
         ? data.assemblyBudgetBytes
         : defaults.assemblyBudgetBytes;
+    const timeoutMs =
+      typeof data.timeoutMs === "number" &&
+      Number.isInteger(data.timeoutMs) &&
+      data.timeoutMs >= MIN_CONTEXT_TIMEOUT_MS &&
+      data.timeoutMs <= MAX_CONTEXT_TIMEOUT_MS
+        ? data.timeoutMs
+        : defaults.timeoutMs;
     return {
       modelId: typeof data.modelId === "string" ? data.modelId : defaults.modelId,
       synthesisPrompt: typeof data.synthesisPrompt === "string" ? data.synthesisPrompt : defaults.synthesisPrompt,
       organizePrompt: typeof data.organizePrompt === "string" ? data.organizePrompt : defaults.organizePrompt,
       stream: typeof data.stream === "boolean" ? data.stream : defaults.stream,
+      timeoutMs,
       capacity: cap,
       trigger,
       triggerRatio: effectiveTriggerRatioEquivalent(cap, trigger),
@@ -670,7 +794,7 @@ export class ContextLibraryCoordinator {
     }
 
     const svcRow = this.db.prepare("SELECT retry_at AS retryAt FROM context_library_service WHERE id=1").get();
-    const serviceBlocked = Boolean(svcRow && (svcRow.retryAt === null || Number(svcRow.retryAt) > Date.now()));
+    const serviceBlocked = Boolean(svcRow && (svcRow.retryAt === null || Number(svcRow.retryAt) > this.now()));
     const scopeRows = channelFilter
       ? this.db.prepare("SELECT id, channel_id AS channelId FROM context_scopes WHERE channel_id=?").all(channelFilter)
       : this.db.prepare("SELECT id, channel_id AS channelId FROM context_scopes").all();
@@ -683,7 +807,9 @@ export class ContextLibraryCoordinator {
       syncScopeSynthesisCycle(this.db, sid, this.declaredDefaults(chId));
       const hasFailedSynth = Boolean(
         this.db
-          .prepare("SELECT 1 FROM context_library_jobs WHERE scope_id=? AND kind='synthesize' AND (status='failed' OR (status='pending' AND attempts>0)) LIMIT 1")
+          .prepare(
+            "SELECT 1 FROM context_library_jobs WHERE scope_id=? AND kind='synthesize' AND (status='failed' OR (status='cancelled' AND error='REQUEST_CANCELLED') OR (status='pending' AND attempts>0)) LIMIT 1",
+          )
           .get(sid),
       );
       if (
@@ -702,6 +828,7 @@ export class ContextLibraryCoordinator {
   configure(input: unknown): Settings {
     if (!input || typeof input !== "object" || Array.isArray(input)) throw new Error("INVALID_INPUT");
     const raw = input as Settings & {
+      timeoutMs?: unknown;
       trigger?: unknown;
       triggerRatio?: unknown;
       assemblyBudgetBytes?: unknown;
@@ -711,6 +838,7 @@ export class ContextLibraryCoordinator {
       globalOverrides?: unknown;
     };
     const optionalKeys = new Set([
+      "timeoutMs",
       "trigger",
       "triggerRatio",
       "assemblyBudgetBytes",
@@ -761,6 +889,10 @@ export class ContextLibraryCoordinator {
       !Number.isSafeInteger(raw.organizeThreshold) ||
       raw.organizeThreshold < 1 ||
       raw.organizeThreshold > 10000000 ||
+      (raw.timeoutMs !== undefined &&
+        (!Number.isInteger(raw.timeoutMs) ||
+          Number(raw.timeoutMs) < MIN_CONTEXT_TIMEOUT_MS ||
+          Number(raw.timeoutMs) > MAX_CONTEXT_TIMEOUT_MS)) ||
       (raw.assemblyBudgetBytes !== undefined &&
         (!Number.isSafeInteger(raw.assemblyBudgetBytes) ||
           Number(raw.assemblyBudgetBytes) < 4096 ||
@@ -877,11 +1009,13 @@ export class ContextLibraryCoordinator {
 
     const nextAssemblyBudgetBytes =
       raw.assemblyBudgetBytes !== undefined ? Number(raw.assemblyBudgetBytes) : current.assemblyBudgetBytes;
+    const nextTimeoutMs = raw.timeoutMs !== undefined ? Number(raw.timeoutMs) : current.timeoutMs;
     const toStore: StoredSettings = {
       modelId: raw.modelId.trim(),
       synthesisPrompt: raw.synthesisPrompt.trim(),
       organizePrompt: raw.organizePrompt.trim(),
       stream: raw.stream,
+      timeoutMs: nextTimeoutMs,
       capacity: storedCapacity,
       trigger: storedTrigger,
       triggerRatio: effectiveTriggerRatioEquivalent(storedCapacity, storedTrigger),
@@ -934,6 +1068,9 @@ export class ContextLibraryCoordinator {
     } catch (error) {
       this.db.exec("ROLLBACK");
       throw error;
+    }
+    if (current.modelId !== toStore.modelId && this.running) {
+      this.controller?.abort(createCancelReason("config_changed"));
     }
     this.wake();
     return this.settings();
@@ -1037,10 +1174,12 @@ export class ContextLibraryCoordinator {
 
       syncScopeSynthesisCycle(this.db, scopeId, this.declaredDefaults(chId));
       const svcRow = this.db.prepare("SELECT retry_at AS retryAt FROM context_library_service WHERE id=1").get();
-      const serviceBlocked = Boolean(svcRow && (svcRow.retryAt === null || Number(svcRow.retryAt) > Date.now()));
+      const serviceBlocked = Boolean(svcRow && (svcRow.retryAt === null || Number(svcRow.retryAt) > this.now()));
       const hasFailedSynth = Boolean(
         this.db
-          .prepare("SELECT 1 FROM context_library_jobs WHERE scope_id=? AND kind='synthesize' AND (status='failed' OR (status='pending' AND attempts>0)) LIMIT 1")
+          .prepare(
+            "SELECT 1 FROM context_library_jobs WHERE scope_id=? AND kind='synthesize' AND (status='failed' OR (status='cancelled' AND error='REQUEST_CANCELLED') OR (status='pending' AND attempts>0)) LIMIT 1",
+          )
           .get(scopeId),
       );
       if (
@@ -1064,7 +1203,11 @@ export class ContextLibraryCoordinator {
   retry(jobId: string): void {
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      const job = this.db.prepare("SELECT scope_id AS scopeId, kind, snapshot FROM context_library_jobs WHERE id=? AND status='failed'").get(jobId);
+      const job = this.db
+        .prepare(
+          "SELECT scope_id AS scopeId, kind, snapshot FROM context_library_jobs WHERE id=? AND (status='failed' OR (status='cancelled' AND error='REQUEST_CANCELLED'))",
+        )
+        .get(jobId);
       if (!job) throw new Error("NOT_FOUND");
       const scopeId = String(job.scopeId);
       if (this.db.prepare("SELECT 1 FROM context_library_jobs WHERE scope_id=? AND status IN ('pending','processing') AND id<>?").get(scopeId, jobId)) {
@@ -1082,7 +1225,9 @@ export class ContextLibraryCoordinator {
       }
       // Keep the exact same Task ID; its next Attempt will replan from current valid short-term/long-term state.
       this.db
-        .prepare("UPDATE context_library_jobs SET status='pending', error=NULL, finished_at=NULL, snapshot=? WHERE id=? AND status='failed'")
+        .prepare(
+          "UPDATE context_library_jobs SET status='pending', error=NULL, finished_at=NULL, snapshot=? WHERE id=? AND (status='failed' OR (status='cancelled' AND error='REQUEST_CANCELLED'))",
+        )
         .run(JSON.stringify(state), jobId);
       this.db.prepare("DELETE FROM context_library_job_failures WHERE job_id=?").run(jobId);
       this.db.exec("COMMIT");
@@ -1091,6 +1236,71 @@ export class ContextLibraryCoordinator {
       throw error;
     }
     this.wake();
+  }
+
+  cancelJob(jobId?: string): boolean {
+    const row = jobId
+      ? this.db.prepare("SELECT id, scope_id AS scopeId, kind, status, snapshot FROM context_library_jobs WHERE id=?").get(jobId)
+      : this.db
+          .prepare(
+            "SELECT id, scope_id AS scopeId, kind, status, snapshot FROM context_library_jobs WHERE status IN ('pending', 'processing') ORDER BY rowid ASC LIMIT 1",
+          )
+          .get();
+    if (!row) {
+      if (jobId) throw new Error("NOT_FOUND");
+      return false;
+    }
+    const targetId = String(row.id);
+    const status = String(row.status);
+    if (status !== "pending" && status !== "processing") {
+      if (jobId) throw new Error("CONTEXT_JOB_NOT_CANCELLABLE");
+      return false;
+    }
+    if (this.running && this.runningJobId === targetId) {
+      this.pendingCancelJobId = targetId;
+      this.controller?.abort(createCancelReason("manual_cancel"));
+      return true;
+    }
+
+    const scopeId = String(row.scopeId);
+    const kind = String(row.kind) === "organize" ? ("organize" as const) : ("synthesize" as const);
+    const nowIso = new Date(this.now()).toISOString();
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const state = parseTaskState(String(row.snapshot ?? "{}"), kind);
+      state.retryAfter = undefined;
+      if (kind === "synthesize") {
+        const convs = this.db
+          .prepare("SELECT conversation_id AS conversationId FROM context_scope_conversations WHERE scope_id=?")
+          .all(scopeId);
+        const failures = { ...(state.conversationFailures ?? {}) };
+        for (const c of convs) {
+          const cid = String(c.conversationId);
+          const maxOrd = this.conversationMaxOrdinal(cid);
+          if (maxOrd > 0) {
+            failures[cid] = { failures: 3, maxOrdinal: maxOrd, error: "REQUEST_CANCELLED" };
+          }
+        }
+        state.conversationFailures = failures;
+      } else {
+        this.db.prepare("UPDATE context_scope_conversations SET organize_requested=0 WHERE scope_id=?").run(scopeId);
+      }
+      this.db
+        .prepare(
+          "UPDATE context_library_attempts SET status='cancelled', error='REQUEST_CANCELLED', cancel_source='manual_cancel', finished_at=? WHERE job_id=? AND status='processing'",
+        )
+        .run(nowIso, targetId);
+      this.db
+        .prepare(
+          "UPDATE context_library_jobs SET status='cancelled', error='REQUEST_CANCELLED', finished_at=?, snapshot=? WHERE id=? AND status IN ('pending', 'processing')",
+        )
+        .run(nowIso, JSON.stringify(state), targetId);
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+    return true;
   }
 
   resumeService(): void {
@@ -1145,7 +1355,7 @@ export class ContextLibraryCoordinator {
       this.db.prepare("DELETE FROM context_archived_records WHERE message_id IN (SELECT message_id FROM context_records WHERE conversation_id=?)").run(conversationId);
       if (scopeId) {
         this.db
-          .prepare(`UPDATE context_library_attempts SET status='cancelled', error='CONTEXT_CLEARED', finished_at=?
+          .prepare(`UPDATE context_library_attempts SET status='cancelled', error='CONTEXT_CLEARED', cancel_source=coalesce(cancel_source, 'context_cleared'), finished_at=?
             WHERE status='processing' AND job_id IN (SELECT id FROM context_library_jobs WHERE scope_id=?)`)
           .run(now, scopeId);
         this.db
@@ -1202,7 +1412,7 @@ export class ContextLibraryCoordinator {
       this.db.exec("ROLLBACK");
       throw error;
     }
-    if (scopeId && this.processingScopeId === scopeId) this.controller?.abort();
+    if (scopeId && this.processingScopeId === scopeId) this.controller?.abort(createCancelReason("context_cleared"));
     this.wake();
   }
 
@@ -1400,6 +1610,8 @@ export class ContextLibraryCoordinator {
       : "";
     const attemptRows = this.db
       .prepare(`SELECT id, attempt_number AS attemptNumber, conversation_id AS conversationId, model_id AS modelId, status,
+        request_stream AS requestStream, timeout_ms AS timeoutMs, duration_ms AS durationMs,
+        cancel_source AS cancelSource, error_diagnostic AS errorDiagnostic,
         record_count AS recordCount, entry_count AS entryCount, input_bytes AS inputBytes, output_bytes AS outputBytes,
         before_bytes AS beforeBytes, after_bytes AS afterBytes, finish_reason AS finishReason,
         output_truncated AS outputTruncated, raw_output_clipped AS rawOutputClipped,
@@ -1409,6 +1621,12 @@ export class ContextLibraryCoordinator {
       .all(jobId, attemptLimit)
       .map(att => {
         const aConvId = typeof att.conversationId === "string" ? att.conversationId : null;
+        const parsedErrorDiag = parseStoredErrorDiagnostic(att.errorDiagnostic);
+        const rowCancelSource = isValidCancelSource(att.cancelSource) ? att.cancelSource : (parsedErrorDiag?.cancelSource ?? null);
+        const rowTimeoutMs =
+          typeof att.timeoutMs === "number" && Number.isFinite(att.timeoutMs) && att.timeoutMs > 0
+            ? Math.round(att.timeoutMs)
+            : (parsedErrorDiag?.timeoutMs ?? null);
         return {
           id: String(att.id),
           attemptNumber: Number(att.attemptNumber),
@@ -1416,6 +1634,14 @@ export class ContextLibraryCoordinator {
           conversationTitle: convTitleFor(aConvId),
           modelId: typeof att.modelId === "string" ? att.modelId : null,
           status: String(att.status),
+          requestStream: typeof att.requestStream === "number" ? att.requestStream === 1 : (parsedErrorDiag?.stream ?? null),
+          timeoutMs: rowTimeoutMs,
+          durationMs:
+            typeof att.durationMs === "number" && Number.isFinite(att.durationMs)
+              ? Math.round(att.durationMs)
+              : (parsedErrorDiag?.durationMs ?? null),
+          cancelSource: rowCancelSource,
+          errorDiagnostic: parsedErrorDiag,
           recordCount: Number(att.recordCount ?? 0),
           entryCount: Number(att.entryCount ?? 0),
           inputBytes: typeof att.inputBytes === "number" ? Number(att.inputBytes) : null,
@@ -1443,6 +1669,8 @@ export class ContextLibraryCoordinator {
 
     const latestValidationError =
       attemptRows.find(a => a.status === "failed" && a.validationError)?.validationError ?? null;
+    const latestErrorDiagnostic =
+      attemptRows.find(a => (a.status === "failed" || a.status === "cancelled") && a.errorDiagnostic)?.errorDiagnostic ?? null;
 
     return {
       id: jobId,
@@ -1457,6 +1685,7 @@ export class ContextLibraryCoordinator {
       attempts: Number(job.attempts ?? 0),
       error: typeof job.error === "string" ? job.error : null,
       latestValidationError,
+      latestErrorDiagnostic,
       organizeOutcome: typeof job.organizeOutcome === "string" ? job.organizeOutcome : null,
       proposedBytes: state.proposedBytes ?? null,
       createdAt: String(job.createdAt),
@@ -2236,7 +2465,7 @@ export class ContextLibraryCoordinator {
       if (fail && fail.failures >= 3 && Number(row.revision) <= fail.maxOrdinal) return false;
       return (
         Number(row.requested) === 1 ||
-        (!state.manual && !!scope.autoOrganize && currentBytes >= scope.threshold && row.lastRevision !== row.revision && (row.retryAt === null || Number(row.retryAt) <= Date.now()))
+        (!state.manual && !!scope.autoOrganize && currentBytes >= scope.threshold && row.lastRevision !== row.revision && (row.retryAt === null || Number(row.retryAt) <= this.now()))
       );
     });
   }
@@ -2307,10 +2536,12 @@ export class ContextLibraryCoordinator {
     try {
       syncScopeSynthesisCycle(this.db, scopeId, inMemory);
       const svcRow = this.db.prepare("SELECT retry_at AS retryAt FROM context_library_service WHERE id=1").get();
-      const serviceBlocked = Boolean(svcRow && (svcRow.retryAt === null || Number(svcRow.retryAt) > Date.now()));
+      const serviceBlocked = Boolean(svcRow && (svcRow.retryAt === null || Number(svcRow.retryAt) > this.now()));
       const hasFailedSynth = Boolean(
         this.db
-          .prepare("SELECT 1 FROM context_library_jobs WHERE scope_id=? AND kind='synthesize' AND (status='failed' OR (status='pending' AND attempts>0)) LIMIT 1")
+          .prepare(
+            "SELECT 1 FROM context_library_jobs WHERE scope_id=? AND kind='synthesize' AND (status='failed' OR (status='cancelled' AND error='REQUEST_CANCELLED') OR (status='pending' AND attempts>0)) LIMIT 1",
+          )
           .get(scopeId),
       );
       if (
@@ -2324,7 +2555,16 @@ export class ContextLibraryCoordinator {
         enforceScopeRollingWindow(this.db, scopeId, policy.capacity);
       }
       if (policy.modelId && policy.autoOrganize) {
-        const openAny = this.db.prepare("SELECT 1 FROM context_library_jobs WHERE scope_id=? AND status IN ('pending','processing','failed') LIMIT 1").get(scopeId);
+        const scopeRev = Number(this.db.prepare("SELECT revision FROM context_scopes WHERE id=?").get(scopeId)?.revision ?? 0);
+        const openAny = this.db
+          .prepare(
+            `SELECT 1 FROM context_library_jobs
+             WHERE scope_id=? AND (
+               status IN ('pending','processing','failed')
+               OR (kind='organize' AND status='cancelled' AND error='REQUEST_CANCELLED' AND CAST(json_extract(snapshot,'$.scopeRevision') AS INTEGER)=?)
+             ) LIMIT 1`,
+          )
+          .get(scopeId, scopeRev);
         if (!openAny) {
           const scopeEntries = this.scopeEntries(scopeId);
           const totalBytes = this.measureXmlBytes(scopeEntries);
@@ -2338,10 +2578,9 @@ export class ContextLibraryCoordinator {
                 r =>
                   eligible.has(String(r.conversationId)) &&
                   r.lastRevision !== r.revision &&
-                  (r.retryAt === null || Number(r.retryAt) <= Date.now()),
+                  (r.retryAt === null || Number(r.retryAt) <= this.now()),
               );
             if (candidate) {
-              const scopeRev = Number(this.db.prepare("SELECT revision FROM context_scopes WHERE id=?").get(scopeId)?.revision ?? 0);
               const initState: TaskCycleState = {
                 kind: "organize",
                 manual: false,
@@ -2355,7 +2594,7 @@ export class ContextLibraryCoordinator {
               };
               this.db
                 .prepare("INSERT INTO context_library_jobs(id,scope_id,kind,status,snapshot,attempts,created_at,before_bytes) VALUES(?,?,'organize','pending',?,0,?,?)")
-                .run(randomUUID(), scopeId, JSON.stringify(initState), new Date().toISOString(), totalBytes);
+                .run(randomUUID(), scopeId, JSON.stringify(initState), new Date(this.now()).toISOString(), totalBytes);
             }
           }
         }
@@ -2405,7 +2644,7 @@ export class ContextLibraryCoordinator {
       id = randomUUID();
       this.db
         .prepare("INSERT INTO context_library_jobs(id,scope_id,kind,status,snapshot,attempts,created_at,before_bytes) VALUES(?,?,'organize','pending',?,0,?,?)")
-        .run(id, scopeId, JSON.stringify(initState), new Date().toISOString(), totalBytes);
+        .run(id, scopeId, JSON.stringify(initState), new Date(this.now()).toISOString(), totalBytes);
       this.db.exec("COMMIT");
     } catch (error) {
       this.db.exec("ROLLBACK");
@@ -2418,9 +2657,38 @@ export class ContextLibraryCoordinator {
   start(): void {
     if (this.active) return;
     this.active = true;
-    const now = new Date().toISOString();
-    this.db.prepare("UPDATE context_library_attempts SET status='failed',error='INTERRUPTED',finished_at=? WHERE status='processing'").run(now);
+    const now = new Date(this.now()).toISOString();
+    this.db
+      .prepare(
+        "UPDATE context_library_attempts SET status='failed',error='INTERRUPTED',cancel_source=coalesce(cancel_source,'service_restart'),finished_at=? WHERE status='processing'",
+      )
+      .run(now);
     this.db.prepare("UPDATE context_library_jobs SET status='pending',error='INTERRUPTED' WHERE status='processing'").run();
+
+    // Guard against infinite billable retries if repeated crashes/restarts interrupt >=3 consecutive attempts on a pending job.
+    const pendingJobs = this.db.prepare("SELECT id FROM context_library_jobs WHERE status='pending'").all();
+    for (const pj of pendingJobs) {
+      const recentAttempts = this.db
+        .prepare("SELECT status, error FROM context_library_attempts WHERE job_id=? ORDER BY attempt_number DESC LIMIT 6")
+        .all(String(pj.id));
+      let trailingInterruptions = 0;
+      for (const att of recentAttempts) {
+        if (att.error === "INTERRUPTED" && (att.status === "failed" || att.status === "cancelled")) {
+          trailingInterruptions++;
+        } else {
+          break;
+        }
+      }
+      if (trailingInterruptions >= 3) {
+        const prior = this.db.prepare("SELECT failures FROM context_library_service WHERE id=1").get();
+        const failures = Math.max(Number(prior?.failures ?? 0), trailingInterruptions);
+        this.db
+          .prepare(`INSERT INTO context_library_service(id,state,category,failures,retry_at,updated_at) VALUES(1,'recovery_paused','INTERRUPTED',?,NULL,?)
+            ON CONFLICT(id) DO UPDATE SET state=excluded.state,category=excluded.category,failures=excluded.failures,retry_at=excluded.retry_at,updated_at=excluded.updated_at`)
+          .run(failures, now);
+        break;
+      }
+    }
     this.wake();
   }
 
@@ -2428,22 +2696,27 @@ export class ContextLibraryCoordinator {
     const wasActive = this.active;
     this.active = false;
     clearTimeout(this.timer);
+    const ctrl = this.controller;
     if (wasActive) {
       // Persist interruption while the database is still open; start() also recovers if locked at shutdown.
       try {
-        const now = new Date().toISOString();
-        this.db.prepare("UPDATE context_library_attempts SET status='failed',error='INTERRUPTED',finished_at=? WHERE status='processing'").run(now);
+        const now = new Date(this.now()).toISOString();
+        this.db
+          .prepare(
+            "UPDATE context_library_attempts SET status='failed',error='INTERRUPTED',cancel_source=coalesce(cancel_source,'service_shutdown'),finished_at=? WHERE status='processing'",
+          )
+          .run(now);
         this.db.prepare("UPDATE context_library_jobs SET status='pending',error='INTERRUPTED' WHERE status='processing'").run();
       } catch {}
     }
-    this.controller?.abort();
+    ctrl?.abort(createCancelReason("service_shutdown"));
   }
 
   wake(delay = 0): void {
     if (!this.active || this.running) return;
     clearTimeout(this.timer);
     this.timer = setTimeout(() => void this.process(), delay);
-    this.timer.unref();
+    this.timer.unref?.();
   }
 
   private prepareNextAttempt(jobId: string):
@@ -2480,7 +2753,8 @@ export class ContextLibraryCoordinator {
       const currentScopeBytes = this.measureXmlBytes(scopeEntries);
       const state = parseTaskState(String(job.snapshot), kind);
       state.cycleBeforeBytes ??= currentScopeBytes;
-      const now = new Date().toISOString();
+      const nowMs = this.now();
+      const now = new Date(nowMs).toISOString();
 
       let conversationId: string | undefined;
       let records: LibraryXmlRecord[] = [];
@@ -2541,7 +2815,7 @@ export class ContextLibraryCoordinator {
               !!scope.autoOrganize &&
               currentScopeBytes >= scope.threshold &&
               row.lastRevision !== row.revision &&
-              (row.retryAt === null || Number(row.retryAt) <= Date.now()))
+              (row.retryAt === null || Number(row.retryAt) <= nowMs))
           );
         });
         if (!picked) {
@@ -2557,7 +2831,7 @@ export class ContextLibraryCoordinator {
             this.db
               .prepare(`UPDATE context_scopes SET last_organized_at=?, last_organized_revision=revision,
                 organize_retry_at=?, last_organize_before=?, last_organize_after=?, last_organize_outcome=? WHERE id=?`)
-              .run(now, Date.now() + 60000, state.cycleBeforeBytes, currentScopeBytes, finalOutcome, scopeId);
+              .run(now, nowMs + 60000, state.cycleBeforeBytes, currentScopeBytes, finalOutcome, scopeId);
             this.db
               .prepare(
                 "UPDATE context_library_jobs SET status='done', error=NULL, finished_at=?, snapshot=?, before_bytes=?, after_bytes=?, organize_outcome=? WHERE id=?",
@@ -2656,14 +2930,16 @@ export class ContextLibraryCoordinator {
       if (!fits(xml)) {
         // Explicit bounded diagnostic when even a minimal batch + authorized long-term entries exceed budget.
         this.db
-          .prepare(`INSERT INTO context_library_attempts(id,job_id,attempt_number,conversation_id,model_id,status,snapshot,record_count,entry_count,input_bytes,before_bytes,prompt_text,input_xml,error,started_at,finished_at)
-            VALUES(?,?,?,?,?,'failed',?,?,?,?,?,?,?,'CONTEXT_INPUT_TOO_LARGE',?,?)`)
+          .prepare(`INSERT INTO context_library_attempts(id,job_id,attempt_number,conversation_id,model_id,request_stream,timeout_ms,duration_ms,status,snapshot,record_count,entry_count,input_bytes,before_bytes,prompt_text,input_xml,error,started_at,finished_at)
+            VALUES(?,?,?,?,?,?,?,0,'failed',?,?,?,?,?,?,?,'CONTEXT_INPUT_TOO_LARGE',?,?)`)
           .run(
             attemptId,
             jobId,
             nextAttemptNo,
             conversationId!,
             safeModel,
+            settings.stream ? 1 : 0,
+            settings.timeoutMs,
             JSON.stringify(attemptSnapshot),
             recordsSnapshot.length,
             entriesSnapshot.length,
@@ -2697,14 +2973,16 @@ export class ContextLibraryCoordinator {
       }
 
       this.db
-        .prepare(`INSERT INTO context_library_attempts(id,job_id,attempt_number,conversation_id,model_id,status,snapshot,record_count,entry_count,input_bytes,before_bytes,prompt_text,input_xml,started_at)
-          VALUES(?,?,?,?,?,'processing',?,?,?,?,?,?,?,?)`)
+        .prepare(`INSERT INTO context_library_attempts(id,job_id,attempt_number,conversation_id,model_id,request_stream,timeout_ms,status,snapshot,record_count,entry_count,input_bytes,before_bytes,prompt_text,input_xml,started_at)
+          VALUES(?,?,?,?,?,?,?,'processing',?,?,?,?,?,?,?,?)`)
         .run(
           attemptId,
           jobId,
           nextAttemptNo,
           conversationId!,
           safeModel,
+          settings.stream ? 1 : 0,
+          settings.timeoutMs,
           JSON.stringify(attemptSnapshot),
           recordsSnapshot.length,
           entriesSnapshot.length,
@@ -2747,6 +3025,12 @@ export class ContextLibraryCoordinator {
     let attemptOrdinalKey = 0;
     let attemptKind: "synthesize" | "organize" = "synthesize";
     let dispatchSettings: string | undefined;
+    let attemptStartedMs: number | undefined;
+    let attemptStartedPerf: number | undefined;
+    let attemptEffectiveTimeoutMs = DEFAULT_CONTEXT_TIMEOUT_MS;
+    let attemptStream = false;
+    let attemptModelId = "";
+    let attemptXml = "";
     try {
       const settings = this.settings();
       for (const row of this.db.prepare("SELECT id FROM context_scopes ORDER BY id").all()) {
@@ -2756,9 +3040,10 @@ export class ContextLibraryCoordinator {
         nextDelay = 60000;
         return;
       }
+      const nowMs = this.now();
       const service = this.db.prepare("SELECT state,retry_at AS retryAt FROM context_library_service WHERE id=1").get();
-      if (service && (service.retryAt === null || Number(service.retryAt) > Date.now())) {
-        nextDelay = service.retryAt === null ? 60000 : Math.max(200, Math.min(60000, Number(service.retryAt) - Date.now()));
+      if (service && (service.retryAt === null || Number(service.retryAt) > nowMs)) {
+        nextDelay = service.retryAt === null ? 60000 : Math.max(200, Math.min(60000, Number(service.retryAt) - nowMs));
         return;
       }
 
@@ -2775,13 +3060,13 @@ export class ContextLibraryCoordinator {
       for (const row of pendingJobs) {
         const rowKind = String(row.kind) === "organize" ? ("organize" as const) : ("synthesize" as const);
         const st = parseTaskState(String(row.snapshot), rowKind);
-        if (typeof st.retryAfter === "number" && st.retryAfter > Date.now()) {
+        if (typeof st.retryAfter === "number" && st.retryAfter > nowMs) {
           const scopeChanged =
             rowKind === "synthesize" &&
             typeof st.lastAttemptMaxOrdinal === "number" &&
             this.scopeMaxOrdinal(String(row.scopeId)) > st.lastAttemptMaxOrdinal;
           if (!scopeChanged) {
-            earliestWait = Math.min(earliestWait, Math.max(50, st.retryAfter - Date.now()));
+            earliestWait = Math.min(earliestWait, Math.max(50, st.retryAfter - nowMs));
             continue;
           }
         }
@@ -2805,29 +3090,60 @@ export class ContextLibraryCoordinator {
       }
 
       jobId = selectedJobId;
+      this.runningJobId = jobId;
       attemptId = prepared.attemptId;
       attemptConvId = prepared.conversationId;
       attemptOrdinalKey = prepared.conversationOrdinalKey;
       attemptKind = prepared.kind;
       this.processingScopeId = prepared.scopeId;
 
+      attemptStartedMs = this.now();
+      attemptStartedPerf = performance.now();
+      attemptEffectiveTimeoutMs = settings.timeoutMs;
+      attemptStream = settings.stream;
+      attemptModelId = settings.modelId;
+      attemptXml = prepared.xml;
+
       this.controller = new AbortController();
-      const signal = AbortSignal.any([this.controller.signal, AbortSignal.timeout(60000)]);
+      const timeout = createTimeoutSignal(settings.timeoutMs);
+      const signal = AbortSignal.any([this.controller.signal, timeout.signal]);
       dispatchSettings = JSON.stringify(settings);
       const compressCtx: {
         taskId: string;
+        timeoutMs?: number;
         stream?: boolean;
         privateTexts?: string[];
         maxOutputTokens?: number;
-        responseMeta?: { finishReason?: string; truncated?: boolean };
+        responseMeta?: { finishReason?: string; truncated?: boolean; effectiveTimeoutMs?: number };
       } = {
         taskId: jobId,
+        timeoutMs: settings.timeoutMs,
         stream: settings.stream,
         privateTexts: [prepared.xml],
         maxOutputTokens: 2048,
       };
-      const response = await abortable(this.compress(settings.modelId, prepared.prompt, prepared.xml, signal, compressCtx), signal);
-      if (!this.active || signal.aborted) throw new Error("INTERRUPTED");
+      let response: string;
+      try {
+        response = await abortable(this.compress(settings.modelId, prepared.prompt, prepared.xml, signal, compressCtx), signal);
+      } finally {
+        timeout.cleanup();
+      }
+      if (typeof compressCtx.responseMeta?.effectiveTimeoutMs === "number" && compressCtx.responseMeta.effectiveTimeoutMs > 0) {
+        attemptEffectiveTimeoutMs = compressCtx.responseMeta.effectiveTimeoutMs;
+      }
+      if (!this.active || signal.aborted) {
+        throw new Error(
+          isTimeoutReason(signal.reason)
+            ? "TIMEOUT"
+            : extractCancelSource(signal.reason) === "manual_cancel"
+              ? "REQUEST_CANCELLED"
+              : "INTERRUPTED",
+        );
+      }
+
+      const doneClockElapsed = Math.max(0, this.now() - attemptStartedMs);
+      const donePerfElapsed = Math.max(0, Math.round(performance.now() - attemptStartedPerf));
+      const doneElapsedMs = doneClockElapsed > 0 ? doneClockElapsed : donePerfElapsed;
 
       // Persist raw model output & response metadata BEFORE JSON parsing and plan validation so diagnostics survive any failure/rollback.
       const rawText = typeof response === "string" ? response : "";
@@ -2848,9 +3164,19 @@ export class ContextLibraryCoordinator {
 
       this.db
         .prepare(`UPDATE context_library_attempts
-          SET model_id=coalesce(?,model_id), output_bytes=?, raw_output=?, raw_output_clipped=?, finish_reason=?, output_truncated=?
+          SET model_id=coalesce(?,model_id), timeout_ms=coalesce(?,timeout_ms), duration_ms=?, output_bytes=?, raw_output=?, raw_output_clipped=?, finish_reason=?, output_truncated=?
           WHERE id=?`)
-        .run(verifiedModel ?? null, actualOutputBytes, sanitizedOut.text, sanitizedOut.clipped ? 1 : 0, finishReason, outputTruncated, attemptId);
+        .run(
+          verifiedModel ?? null,
+          attemptEffectiveTimeoutMs,
+          doneElapsedMs,
+          actualOutputBytes,
+          sanitizedOut.text,
+          sanitizedOut.clipped ? 1 : 0,
+          finishReason,
+          outputTruncated,
+          attemptId,
+        );
       this.db.prepare("UPDATE context_library_jobs SET output_bytes=? WHERE id=?").run(actualOutputBytes, jobId);
 
       if (this.replanAfterEntryClear) throw new Error("CONTEXT_VERSION_CONFLICT");
@@ -2904,27 +3230,169 @@ export class ContextLibraryCoordinator {
     } catch (error) {
       if (!this.active) return;
       if (jobId) {
-        const now = new Date().toISOString();
-        if (dispatchSettings !== undefined && dispatchSettings !== JSON.stringify(this.settings())) {
+        const errNowMs = this.now();
+        const now = new Date(errNowMs).toISOString();
+        const clockElapsed = attemptStartedMs !== undefined ? Math.max(0, errNowMs - attemptStartedMs) : 0;
+        const perfElapsed = attemptStartedPerf !== undefined ? Math.max(0, Math.round(performance.now() - attemptStartedPerf)) : 0;
+        const elapsedMs = clockElapsed > 0 ? clockElapsed : perfElapsed;
+
+        const controllerReason = this.controller?.signal.aborted ? this.controller.signal.reason : undefined;
+        const controllerCancelSource = extractCancelSource(controllerReason);
+
+        if (controllerCancelSource === "context_cleared") {
           if (attemptId) {
-            this.db.prepare("UPDATE context_library_attempts SET status='cancelled', error='CONFIG_CHANGED', finished_at=? WHERE id=? AND status='processing'").run(now, attemptId);
+            this.db
+              .prepare(
+                "UPDATE context_library_attempts SET status='cancelled', error='CONTEXT_CLEARED', cancel_source=coalesce(cancel_source,'context_cleared'), timeout_ms=coalesce(timeout_ms,?), duration_ms=coalesce(duration_ms,?), finished_at=? WHERE id=? AND status='processing'",
+              )
+              .run(attemptEffectiveTimeoutMs, elapsedMs, now, attemptId);
+          }
+          nextDelay = 0;
+          return;
+        }
+
+        if (
+          dispatchSettings !== undefined &&
+          dispatchSettings !== JSON.stringify(this.settings()) &&
+          this.pendingCancelJobId !== jobId
+        ) {
+          if (attemptId) {
+            this.db
+              .prepare(
+                "UPDATE context_library_attempts SET status='cancelled', error='CONFIG_CHANGED', cancel_source='config_changed', timeout_ms=coalesce(timeout_ms,?), duration_ms=coalesce(duration_ms,?), finished_at=? WHERE id=? AND status='processing'",
+              )
+              .run(attemptEffectiveTimeoutMs, elapsedMs, now, attemptId);
           }
           this.db.prepare("UPDATE context_library_jobs SET status='pending', error='CONFIG_CHANGED' WHERE id=? AND status='processing'").run(jobId);
           nextDelay = 0;
           return;
         }
-        const diagnostic = compressionFailureDiagnostic(error);
+
+        const convSecrets = attemptConvId ? this.conversationSecrets(attemptConvId) : [];
+        const trackedDiagnostic = compressionFailureDiagnostic(error);
+        const diagnostic: ModelDiagnostic | undefined =
+          trackedDiagnostic ??
+          (error instanceof ModelError
+            ? compressionDiagnostic(
+                {
+                  ...error.diagnostic,
+                  modelId: attemptModelId,
+                  timeoutMs: error.diagnostic.timeoutMs ?? attemptEffectiveTimeoutMs,
+                  durationMs: error.diagnostic.durationMs ?? elapsedMs,
+                },
+                convSecrets,
+                attemptXml ? [attemptXml] : [],
+              )
+            : undefined);
+
+        const message = error instanceof Error ? error.message : "";
+        const isTimedOut =
+          diagnostic?.category === "TIMEOUT" ||
+          diagnostic?.cancelSource === "timeout" ||
+          message === "TIMEOUT" ||
+          message === "COMPRESSION_TIMEOUT" ||
+          isTimeoutReason(error);
+        const isManualCancel =
+          !isTimedOut &&
+          (this.pendingCancelJobId === jobId ||
+            controllerCancelSource === "manual_cancel" ||
+            diagnostic?.category === "REQUEST_CANCELLED" ||
+            message === "REQUEST_CANCELLED");
+
+        const resolvedTimeoutMs = diagnostic?.timeoutMs ?? attemptEffectiveTimeoutMs;
+        const resolvedCancelSource: ModelCancelSource | null = isTimedOut
+          ? "timeout"
+          : isManualCancel
+            ? "manual_cancel"
+            : (diagnostic?.cancelSource ??
+              controllerCancelSource ??
+              (message === "INTERRUPTED" ? "service_shutdown" : null));
+
+        if (isManualCancel) {
+          const safeModel = sanitizeModelLabel(diagnostic?.modelId ?? attemptModelId, convSecrets);
+          const recordedDuration =
+            typeof diagnostic?.durationMs === "number" && Number.isFinite(diagnostic.durationMs)
+              ? Math.round(diagnostic.durationMs)
+              : elapsedMs;
+          const cancelDiag: ContextAttemptErrorDiagnostic = {
+            source: "stardust",
+            category: "REQUEST_CANCELLED",
+            status: typeof diagnostic?.status === "number" && Number.isInteger(diagnostic.status) ? diagnostic.status : null,
+            code: "REQUEST_CANCELLED",
+            type: null,
+            message: null,
+            networkCategory: null,
+            stream: attemptStream,
+            modelId: safeModel,
+            durationMs: recordedDuration,
+            timeoutMs: resolvedTimeoutMs,
+            cancelSource: "manual_cancel",
+            retryAfterMs: null,
+          };
+          this.db.exec("BEGIN IMMEDIATE");
+          try {
+            if (attemptId) {
+              this.db
+                .prepare(
+                  `UPDATE context_library_attempts
+                   SET status='cancelled', error='REQUEST_CANCELLED', cancel_source='manual_cancel',
+                       timeout_ms=coalesce(?, timeout_ms), duration_ms=coalesce(duration_ms, ?),
+                       error_diagnostic=coalesce(?, error_diagnostic), finished_at=?
+                   WHERE id=? AND status='processing'`,
+                )
+                .run(resolvedTimeoutMs, recordedDuration, JSON.stringify(cancelDiag), now, attemptId);
+            }
+            const jobRow = this.db
+              .prepare("SELECT scope_id AS scopeId, snapshot FROM context_library_jobs WHERE id=? AND status IN ('pending','processing')")
+              .get(jobId);
+            if (jobRow) {
+              const sid = String(jobRow.scopeId);
+              const state = parseTaskState(String(jobRow.snapshot ?? "{}"), attemptKind);
+              state.retryAfter = undefined;
+              if (attemptKind === "synthesize") {
+                const convs = this.db
+                  .prepare("SELECT conversation_id AS conversationId FROM context_scope_conversations WHERE scope_id=?")
+                  .all(sid);
+                const failures = { ...(state.conversationFailures ?? {}) };
+                for (const c of convs) {
+                  const cid = String(c.conversationId);
+                  const maxOrd = this.conversationMaxOrdinal(cid);
+                  if (maxOrd > 0) {
+                    failures[cid] = { failures: 3, maxOrdinal: maxOrd, error: "REQUEST_CANCELLED" };
+                  }
+                }
+                state.conversationFailures = failures;
+              } else {
+                this.db.prepare("UPDATE context_scope_conversations SET organize_requested=0 WHERE scope_id=?").run(sid);
+              }
+              this.db
+                .prepare(
+                  "UPDATE context_library_jobs SET status='cancelled', error='REQUEST_CANCELLED', finished_at=?, snapshot=? WHERE id=? AND status IN ('pending','processing')",
+                )
+                .run(now, JSON.stringify(state), jobId);
+            }
+            this.db.exec("COMMIT");
+          } catch (txErr) {
+            this.db.exec("ROLLBACK");
+            throw txErr;
+          }
+          nextDelay = 5000;
+          return;
+        }
+
         const known = new Set([
           "CONTEXT_VERSION_CONFLICT",
           "CONTEXT_SOURCE_CHANGED",
           "CONTEXT_JOB_CHANGED",
           "INVALID_CONTEXT_PLAN",
+          "TIMEOUT",
           "COMPRESSION_TIMEOUT",
           "INTERRUPTED",
           "CONTEXT_INPUT_TOO_LARGE",
         ]);
-        const message = error instanceof Error ? error.message : "";
-        const category = diagnostic?.category ?? (known.has(message) ? message : "CONTEXT_FAILED");
+        const rawCategory = diagnostic?.category ?? (known.has(message) ? message : "CONTEXT_FAILED");
+        const category =
+          isTimedOut && (rawCategory === "COMPRESSION_TIMEOUT" || !diagnostic?.category) ? "TIMEOUT" : rawCategory;
         const status = diagnostic?.status;
         const denied =
           status === 403 &&
@@ -2937,9 +3405,11 @@ export class ContextLibraryCoordinator {
           );
         const permanentService = status === 401 || denied || status === 404;
         const transient =
+          isTimedOut ||
           message === "COMPRESSION_TIMEOUT" ||
           (!!diagnostic &&
-            (status === 429 ||
+            (status === 408 ||
+              status === 429 ||
               (status !== undefined && status >= 500) ||
               [
                 "TIMEOUT",
@@ -2956,8 +3426,11 @@ export class ContextLibraryCoordinator {
         if (this.replanAfterEntryClear && category === "CONTEXT_VERSION_CONFLICT" && attemptId) {
           this.db.exec("BEGIN IMMEDIATE");
           try {
-            this.db.prepare("UPDATE context_library_attempts SET status='cancelled',error=?,finished_at=? WHERE id=? AND status='processing'")
-              .run(category, now, attemptId);
+            this.db
+              .prepare(
+                "UPDATE context_library_attempts SET status='cancelled',error=?,timeout_ms=coalesce(timeout_ms,?),duration_ms=coalesce(duration_ms,?),finished_at=? WHERE id=? AND status='processing'",
+              )
+              .run(category, resolvedTimeoutMs, elapsedMs, now, attemptId);
             this.db.prepare("UPDATE context_library_jobs SET status='pending',error=NULL WHERE id=? AND status='processing'")
               .run(jobId);
             this.db.exec("COMMIT");
@@ -2970,13 +3443,56 @@ export class ContextLibraryCoordinator {
           return;
         }
         if (attemptId) {
+          const postCommitConflict = [
+            "INVALID_CONTEXT_PLAN",
+            "CONTEXT_VERSION_CONFLICT",
+            "CONTEXT_SOURCE_CHANGED",
+            "CONTEXT_JOB_CHANGED",
+          ].includes(category);
+          const safeModel = sanitizeModelLabel(diagnostic?.modelId ?? attemptModelId, convSecrets);
+          const safeMessage = diagnostic?.message
+            ? sanitizeDiagnosticPayload(diagnostic.message, [...convSecrets, ...(attemptXml ? [attemptXml] : [])], 1024).text.trim() || null
+            : null;
+          const recordedDuration =
+            typeof diagnostic?.durationMs === "number" && Number.isFinite(diagnostic.durationMs)
+              ? Math.round(diagnostic.durationMs)
+              : elapsedMs;
+          const errorDiag: ContextAttemptErrorDiagnostic | null =
+            !planDiagnostic && !postCommitConflict
+              ? {
+                  source: diagnostic?.source === "upstream" ? "upstream" : "stardust",
+                  category,
+                  status: typeof diagnostic?.status === "number" && Number.isInteger(diagnostic.status) ? diagnostic.status : null,
+                  code: typeof diagnostic?.code === "string" ? diagnostic.code : null,
+                  type: typeof diagnostic?.type === "string" ? diagnostic.type : null,
+                  message: safeMessage && !safeMessage.includes("[REDACTED]") ? safeMessage : (diagnostic?.message ?? null),
+                  networkCategory: CONTEXT_NETWORK_FAILURE_CATEGORIES.has(category) ? category : null,
+                  stream: attemptStream,
+                  modelId: safeModel,
+                  durationMs: recordedDuration,
+                  timeoutMs: resolvedTimeoutMs,
+                  cancelSource: resolvedCancelSource,
+                  retryAfterMs:
+                    typeof diagnostic?.retryAfterMs === "number" && Number.isFinite(diagnostic.retryAfterMs)
+                      ? Math.round(diagnostic.retryAfterMs)
+                      : null,
+                }
+              : null;
+
           this.db
             .prepare(`UPDATE context_library_attempts
-              SET status='failed', error=?, validation_error=coalesce(?, validation_error),
+              SET status='failed', error=?, cancel_source=coalesce(?, cancel_source),
+                  timeout_ms=coalesce(?, timeout_ms), duration_ms=coalesce(duration_ms, ?),
+                  error_diagnostic=coalesce(?, error_diagnostic),
+                  validation_error=coalesce(?, validation_error),
                   output_truncated=CASE WHEN ?=1 THEN 1 ELSE output_truncated END, finished_at=?
               WHERE id=? AND status='processing'`)
             .run(
               category,
+              resolvedCancelSource,
+              resolvedTimeoutMs,
+              recordedDuration,
+              errorDiag ? JSON.stringify(errorDiag) : null,
               planDiagnostic ? JSON.stringify(planDiagnostic) : null,
               planDiagnostic?.likelyTruncated ? 1 : 0,
               now,
@@ -2999,13 +3515,13 @@ export class ContextLibraryCoordinator {
           const retryAt =
             permanentService || failures >= 6
               ? null
-              : Date.now() + Math.max(diagnostic?.retryAfterMs ?? 0, Math.min(300000, 5000 * 2 ** Math.min(failures - 1, 6)));
+              : errNowMs + Math.max(diagnostic?.retryAfterMs ?? 0, Math.min(300000, 5000 * 2 ** Math.min(failures - 1, 6)));
           this.db
             .prepare(`INSERT INTO context_library_service(id,state,category,failures,retry_at,updated_at) VALUES(1,?,?,?,?,?)
               ON CONFLICT(id) DO UPDATE SET state=excluded.state,category=excluded.category,failures=excluded.failures,retry_at=excluded.retry_at,updated_at=excluded.updated_at`)
             .run(serviceState, category, failures, retryAt, now);
           this.db.prepare("UPDATE context_library_jobs SET status='pending', error=? WHERE id=? AND status='processing'").run(category, jobId);
-          nextDelay = retryAt === null ? 60000 : Math.max(200, Math.min(60000, retryAt - Date.now()));
+          nextDelay = retryAt === null ? 60000 : Math.max(200, Math.min(60000, retryAt - errNowMs));
         } else {
           this.db.exec("BEGIN IMMEDIATE");
           try {
@@ -3036,7 +3552,7 @@ export class ContextLibraryCoordinator {
 
               if (convFailures < 3) {
                 const waitMs = 1000 * 2 ** Math.max(0, convFailures - 1);
-                state.retryAfter = Date.now() + waitMs;
+                state.retryAfter = errNowMs + waitMs;
                 this.db
                   .prepare("UPDATE context_library_jobs SET status='pending', error=?, snapshot=? WHERE id=? AND status='processing'")
                   .run(category, JSON.stringify(state), jobId);
@@ -3070,6 +3586,8 @@ export class ContextLibraryCoordinator {
       }
     } finally {
       this.controller = undefined;
+      this.runningJobId = undefined;
+      this.pendingCancelJobId = undefined;
       this.processingScopeId = undefined;
       this.replanAfterEntryClear = false;
       this.running = false;

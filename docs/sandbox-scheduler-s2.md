@@ -1,6 +1,6 @@
-# Stardust Sandbox S2 — 持久化沙盒调度架构设计（S2.1 调度核心与 S2.2 资源回收预留）
+# Stardust Sandbox S2 — 持久化沙盒调度架构设计（S2.1 调度核心与 S2.2 自动资源回收）
 
-本文档定义 Stardust Sandbox **S2 阶段（Sandbox Scheduler）** 的总体架构与状态模型，并明确 **S2.1（持久化沙盒调度核心）** 的实现契约以及为 **S2.2（自动冻结、休眠与内存压力回收）** 预留的扩展边界。
+本文档定义 Stardust Sandbox **S2 阶段（Sandbox Scheduler）** 的总体架构与状态模型，并明确 **S2.1（持久化沙盒调度核心）** 的实现契约以及**S2.2（自动冻结、休眠与内存压力回收）** 的实施契约。
 
 > [!IMPORTANT]
 > S1 / S1.1 / S1.2 已完成底层 Rootless Podman 运行时、受控 Unix Socket Worker 桥接、跨账户最小 POSIX ACL 只读挂载、目录授权撤销收敛及 PVE 非特权 LXC 实机 A–H 验收。S2 将 S1 视为稳定的底层执行层：**`SandboxScheduler` 运行在 Stardust Core 内，仅负责调度决策、槽位控制、持久化排队、执行租约与状态对账，绝不直接调用 `podman` CLI，也不持有任何额外宿主机权限**。S2.1 不开放 Agent Sandbox Tool，不引入 Workspace，不新增外部数据库或消息队列，不修改 WebUI，也不启动后台自动回收定时器。
@@ -61,7 +61,7 @@ Sandbox Runtime Worker (User=stardust-sandbox) -> Rootless Podman (cgroup v2 + U
 | `running` | `running` | **是（占用 1 槽位）** | 容器已确认运行，可持有 `0..N` 个并发执行租约。当 `activeLeaseCount === 0` 时开始累计 `idleSince`。 |
 | `freezing` | `running` -> `frozen` | **是（保持占用）** | 正在调用 `runtime.freeze()`；**必须在 `inspect` 确认 `paused === true` 后才释放槽位**。 |
 | `frozen` | `frozen` | **否（0 槽位）** | 真实 cgroup 冻结完成，释放运行槽位，记录 `frozenAt`，保留原进程与内存。 |
-| `stopping` | `running`/`frozen` -> `stopped` | **原持有则保持占用** | 正在停止容器转入休眠；**必须在 `inspect` 确认 `running === false && paused === false` 后才释放槽位**。 |
+| `stopping` | `running`/`frozen` -> `stopped` | **保持原槽位或为临时解冻预留槽位** | 正在停止容器转入休眠；**必须在 `inspect` 确认 `running === false && paused === false` 后才释放槽位**。 |
 | `hibernated` | `created` 或 `stopped` | **否（0 槽位）** | **休眠态**：容器已停止，进程内存已释放，完整持久文件系统与已安装软件保留。不使用 CRIU，不承诺恢复原内存进程。 |
 | `destroying` | `*` -> `absent` | **原持有则保持占用** | 正在销毁沙盒；确认物理不存在后释放槽位。 |
 | `destroyed` | `absent` / `destroyed` | **否（0 槽位）** | 沙盒已销毁。 |
@@ -191,13 +191,53 @@ Sandbox Runtime Worker (User=stardust-sandbox) -> Rootless Podman (cgroup v2 + U
 
 ---
 
-## 五、S2.2 预留扩展接口（本阶段不启动后台回收定时器）
+## 五、S2.2 自动资源回收与唤醒
 
-S2.1 在 `SandboxScheduler` 与 SQLite 存储层中完整提供并维护以下 S2.2 接口契约：
+### 5.1 协调器与时间
 
-1. **实例活跃度与冻结时间戳观测**：`SandboxScheduledInstanceView` 实时暴露由可注入单调/受控时钟维护的 `lastActivityAt`、`idleSince`、`frozenAt`、`hibernatedAt` 与 `activeLeaseCount`。
-2. **S2.2 候选评估只读快照接口（`collectLifecycleCandidates(nowMs?)`）**：
-   - 纯函数式筛选出当前 `running && activeLeaseCount === 0 && idleSince !== null` 且空闲时长达到 `policy.idleFreezeSeconds` 的待冻结候选列表，以及 `frozen && frozenAt !== null` 且冻结时长达到 `policy.freezeHibernateSeconds` 的待休眠候选列表。
-   - S2.1 **不注册也不启动**任何自动周期定时器触发该回收动作。
-3. **内存压力回收策略扩展点（`SandboxMemoryPressureStrategy`）**：
-   - 预留可插拔策略接口 `selectFrozenReclaimTargets(context: SandboxMemoryPressureContext): readonly string[]`（遵循优先回收 `frozen` 态且 `frozenAt` 最早的沙盒、绝不回收持有有效租约沙盒的原则）；S2.1 不设定具体宿主机内存压力阈值，也不执行后台压力轮询。
+Core 在已配置 Runtime 的启动对账返回后启用单一回收协调器。Worker 暂不可达时，协调器按 5–60 秒指数退避重新对账。普通聊天部署仅做 SQLite epoch 恢复。协调器通过现有 Scheduler 选择候选、申请转换和核验状态。每次只运行一个周期，使用一个可取消定时器安排最近的空闲、冻结、认领、观测或重试截止时间。策略变更、队列变更、最后一次租约释放与状态同步会重新计算截止时间。无回收对象时停止内存采样。关闭时撤销定时器和回收信号，异步操作越过等待点后须经关闭检查方可继续访问 SQLite。
+
+默认空闲 180 秒、冻结后 600 秒。生产进程以启动时的墙钟加单调经过时间计算持久时间戳，避免运行中系统校时拉长或提前触发回收。重启以实际 Runtime 状态对账，同态保留有效的 idleSince / frozenAt，异常未来时间戳重置为对账时刻。启动时已到期的候选在对账后重新评估。系统服务停机及维护时仍走 S1 的物理停机流程，由重启对账识别停机结果。
+
+### 5.2 状态转换与公平性
+
+候选查询只给出快照。Scheduler 在原有同沙盒串行转换链内，在 Runtime 前置检查前后核验当前策略、计时起点、活跃租约、待激活请求及授权状态。新的请求排队也能使尚未下发的回收放弃。Runtime 检查确认真实冻结之后立即释放运行槽位并调度 FIFO。冻结保留进程现场；休眠经物理停机确认后释放进程，保留容器可写层、依赖与数据卷。唤醒先申请槽位，再依据实际状态 resume 或 start。
+
+Podman 停止冻结容器前会短暂 unpause。Scheduler 在停止 RPC 前从现有槽位预算预留一个槽位，保持同沙盒转换标记直至停机核验。无空闲槽位时延后回收。若已有可调度的 FIFO 请求，先调度该请求。失败时以物理复查为准并保留诊断，状态未知时保守保留已预留槽位。独占标记按操作拥有者登记与释放，撤销先建立独占屏障，阻止后台策略继续下发。撤销优先于所有尚未下发的转换。对已下发的转换，先结束同沙盒在途 RPC，再进行 S1 安全收敛，避免撤销停机与 unpause 重叠。
+
+未认领持久槽位票据自原始 queuedAt 起保留 FIFO 顺序最多 10 分钟。过期按 cancelled 审计，取消代码保持可查询。认领指活跃调用者成功绑定等待器，之后按普通 FIFO 等待；期限不作用于已认领等待者或执行租约。重启后无活跃认领者，沿用原票据时间。未来异常票据时间视为过期。未知命令结果按 S2.1 审计规则处理。
+
+### 5.3 cgroup v2 内存压力
+
+只读观测使用 /proc/self/cgroup 与 mountinfo 定位 cgroup v2。对现有 systemd 部署，Worker 位于 system.slice，Rootless 容器可能位于 Worker 子层级或其账户的 user.slice。观察覆盖这些分支的共同祖先及其可见上层。Core 叶级、单个容器配额和宿主机 MemAvailable 不参与共同预算计算。未知部署布局、视图上层缺失、控制文件无法读取、数据格式错误或采样过期时，压力观测不可用。正常定时回收继续运行。
+
+逐层读取 memory.max、memory.current、memory.stat、memory.high 与 memory.events。有限且有效的 memory.high 可先于 memory.max 限制预算。估算可回收缓存在 inactive_file 与扣除共享、脏页和正在回写页后的 file 余量中取较小值。按各层临界余量判定压力，同时保留最紧的上限与剩余预算供诊断。memory.events 计数用于观测内核回收与 OOM 信号。预留取 256 MiB 和上限 15% 的较大值，封顶为上限的 25%。默认每 15 秒采样，连续两次低于预留进入压力，连续两次达到预留加上限 5% 的恢复线后退出压力。当前样本达到安全水位即暂停进一步回收。压力期间只考虑最早冻结且没有有效租约或待激活请求的沙盒。每次确认一台物理停机后立即重新观测，再决定是否继续。失败目标指数退避上限 60 秒，容量不足时等待适宜的槽位。没有合格目标时记录压力未缓解，保留运行中的任务。当单个运行槽位持续被有效租约占用，或每次释放都立即交给下一位 FIFO 等待者时，冻结实例可能长期等待休眠。确定性竞争测试覆盖连续交接下的延后、槽位空闲后的压力回收，以及临时解冻期间新请求的等待。
+
+### 5.4 S2.3 与验收
+
+Core 通过 `SandboxScheduler.getSchedulingSnapshot()` 提供只读快照，包含有效策略、槽位、实例保留时钟与预计截止时间、内存观测与压力状态、最近回收动作以及重试时间。最近动作、采样和退避诊断保留在当前 Core 进程中。快照仅供 Core 内调用，内存观测结果不含宿主机路径。新增确定性测试与独立 Linux 验收，Linux 验收复用现有 Runtime 并检查冻结前后的 PID 与 starttime、休眠后的进程消失、唤醒后的文件与依赖和槽位 FIFO。S1 A–H 保留原有入口和断言。
+
+在已经完成 S1 环境准备的 Linux 上，以非特权 Podman 用户从仓库根目录运行独立验收。脚本使用本地已有的 Stardust 基础镜像、临时 SQLite 和独立测试实例，验证完成后清理本次创建的实例。
+
+```sh
+npm run build
+node --experimental-sqlite scripts/sandbox/verify-linux-scheduler.mjs --confirm-linux-scheduler-check
+```
+
+Linux 发布流水线先解包正式归档，然后在 Rootless Podman OCI 验收中执行解包后的 S2.2 脚本。原有 S1 A–H 验收完成后，S2.2 复用该次构建的 OCI 镜像和隔离存储。S2.2 退出状态与完成标记共同决定发布门禁结果。
+
+PVE 可用正式发布包中的 `apps/server/dist/verify-linux-scheduler.mjs` 验收。默认安装路径示例使用现有 Worker 账户、已构建的基础镜像及对应 Podman 存储。自定义部署使用现有 Worker 服务的目录配置。
+
+```sh
+sandbox_uid=$(id -u stardust-sandbox)
+sandbox_xdg_dir="/run/user/$sandbox_uid"
+node_bin=/usr/local/lib/stardust-node24/bin/node
+[ -x "$node_bin" ] || node_bin="$(command -v node)"
+sudo runuser -u stardust-sandbox -- env \
+  TMPDIR=/tmp XDG_RUNTIME_DIR="$sandbox_xdg_dir" \
+  DBUS_SESSION_BUS_ADDRESS="unix:path=$sandbox_xdg_dir/bus" \
+  STARDUST_SANDBOX_RUNTIME_ROOT=/var/lib/stardust-sandbox \
+  STARDUST_SANDBOX_RUNROOT="$sandbox_xdg_dir/stardust-podman-runroot" \
+  "$node_bin" --experimental-sqlite \
+  /opt/stardust/current/apps/server/dist/verify-linux-scheduler.mjs --confirm-linux-scheduler-check
+```

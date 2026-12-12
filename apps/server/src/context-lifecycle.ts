@@ -755,12 +755,14 @@ export function scopeHasEligibleSynthesisBatch(
 export function syncScopeSynthesisCycle(db: DatabaseSync, scopeId: string, inMemory?: StarcoreDeclaredDefaults): string | null {
   const policy = resolveScopePolicyFromDb(db, scopeId, inMemory);
   const existingSynth = db
-    .prepare(`SELECT id, status, snapshot FROM context_library_jobs
-      WHERE scope_id=? AND kind='synthesize' AND status IN ('pending','processing','failed') LIMIT 1`)
+    .prepare(`SELECT id, status, error, snapshot FROM context_library_jobs
+      WHERE scope_id=? AND kind='synthesize'
+        AND (status IN ('pending','processing','failed') OR (status='cancelled' AND error='REQUEST_CANCELLED'))
+      ORDER BY rowid DESC LIMIT 1`)
     .get(scopeId);
   if (existingSynth) {
     const id = String(existingSynth.id);
-    if (existingSynth.status === "failed" && policy.modelId) {
+    if ((existingSynth.status === "failed" || existingSynth.status === "cancelled") && policy.modelId) {
       let state: { conversationFailures?: Record<string, { failures: number; maxOrdinal: number; error: string }>; retryAfter?: number } = {};
       try { state = JSON.parse(String(existingSynth.snapshot)); } catch {}
       const failures = { ...(state.conversationFailures ?? {}) };
@@ -781,7 +783,7 @@ export function syncScopeSynthesisCycle(db: DatabaseSync, scopeId: string, inMem
       }
       if (scopeHasEligibleSynthesisBatch(db, scopeId, policy, failures)) {
         const nextState = { ...state, conversationFailures: failures, retryAfter: undefined };
-        db.prepare("UPDATE context_library_jobs SET status='pending', finished_at=NULL, snapshot=? WHERE id=? AND status='failed'").run(
+        db.prepare("UPDATE context_library_jobs SET status='pending', error=NULL, finished_at=NULL, snapshot=? WHERE id=? AND status IN ('failed','cancelled')").run(
           JSON.stringify(nextState),
           id,
         );

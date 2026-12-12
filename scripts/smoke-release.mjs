@@ -15,6 +15,7 @@ const expected=JSON.parse(await readFile(join(root,'version.json'),'utf8'));
 assert.deepEqual((await readdir(root)).sort(),['apps','lifecycle','node_modules','package.json','version.json']);
 assert.deepEqual((await readdir(join(root,'lifecycle'))).sort(),['archive.py','files.mjs','manage.mjs','running-port.mjs']);
 for(const required of [
+  'apps/server/dist/verify-linux-scheduler.mjs',
   'apps/server/dist/sandbox-worker.js',
   'apps/server/dist/sandbox-preflight.js',
   'apps/web/dist/sandbox-ui.js',

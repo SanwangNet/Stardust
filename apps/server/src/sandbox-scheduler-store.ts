@@ -55,6 +55,7 @@ export type SchedulerLeaseStatus = "active" | "released" | "revoked" | "interrup
 export type SandboxSchedulerErrorCode =
   | SandboxErrorCode
   | "SANDBOX_SCHEDULER_CLOSED"
+  | "SANDBOX_RETENTION_DEFERRED"
   | "SANDBOX_POLICY_INVALID"
   | "SANDBOX_QUEUE_FULL"
   | "SANDBOX_REQUEST_NOT_FOUND"
@@ -1189,10 +1190,11 @@ export class SandboxSchedulerStore {
         .all() as { sandbox_id: string; scheduling_state: SandboxSchedulingState; slot_held: number; idle_since_ms: number | null }[];
       for (const row of allInstances) {
         const active = this.countActiveLeasesForSandbox(row.sandbox_id);
-        const nextIdleMs =
-          active === 0 && row.scheduling_state === "running" && row.slot_held === 1
-            ? (row.idle_since_ms ?? nowMs)
-            : null;
+        let nextIdleMs: number | null = null;
+        if (active === 0 && row.slot_held === 1) {
+          if (row.scheduling_state === "running") nextIdleMs = row.idle_since_ms ?? nowMs;
+          if (row.scheduling_state === "degraded_unknown") nextIdleMs = row.idle_since_ms;
+        }
         const nextIdleIso = nextIdleMs !== null ? new Date(nextIdleMs).toISOString() : null;
         this.db
           .prepare(
@@ -1267,7 +1269,6 @@ export class SandboxSchedulerStore {
 
   /**
    * Read-only S2.2 candidate evaluator based on persisted `idle_since_ms` and `frozen_at_ms`.
-   * S2.1 does NOT start any periodic timer calling this method automatically.
    */
   collectRetentionCandidates(nowMs: number): SandboxLifecycleRetentionCandidates {
     const policy = this.getPolicy();

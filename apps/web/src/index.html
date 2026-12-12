@@ -164,6 +164,11 @@
                       </div>
                       <label class="model-check context-check-row"><input id="context-stream" name="stream" type="checkbox"><span>启用流式请求<small>以流式方式接收综合与整理结果，减少长文本等待超时。</small></span></label>
                       <div class="context-field">
+                        <label for="context-timeout">请求超时（秒）</label>
+                        <input id="context-timeout" name="timeoutSeconds" type="number" min="10" max="1800" step="1" value="180" required>
+                        <span class="field-hint">允许范围：10–1,800 秒（默认 180 秒，独立于主对话模型超时）。</span>
+                      </div>
+                      <div class="context-field">
                         <label for="context-synthesis-prompt">综合补充提示词</label>
                         <textarea id="context-synthesis-prompt" name="synthesisPrompt" rows="3" placeholder="可选：补充短期综合希望保留的信息重点或术语约定"></textarea>
                       </div>
@@ -429,6 +434,11 @@
                         <input id="memory-stream" name="stream" type="checkbox">
                         <span>启用流式请求<small>以流式方式接收反思结果，降低长输出超时风险。</small></span>
                       </label>
+                      <div class="context-field">
+                        <label for="memory-timeout">请求超时（秒）</label>
+                        <input id="memory-timeout" name="timeoutSeconds" type="number" min="10" max="1800" step="1" value="300" required>
+                        <span class="field-hint">允许范围：10–1,800 秒（默认 300 秒，用于记忆综合、人物印象与记忆概览，独立于主模型超时）。</span>
+                      </div>
                       <div class="context-field">
                         <label for="memory-prompt">反思补充提示词</label>
                         <textarea id="memory-prompt" name="prompt" rows="3" placeholder="可选：补充记忆沉淀、人物印象或概览表达风格偏好"></textarea>

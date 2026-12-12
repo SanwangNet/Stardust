@@ -6,7 +6,17 @@ import { ELIGIBLE_CONTEXT_RECORD_SQL } from "./context-lifecycle.js";
 import { contextConversationId, escapeContextXml } from "./context-xml.js";
 import { logger, type LogService } from "./logger.js";
 import { memoryLexemes, memoryLexicalScore } from "./memory-lexical.js";
-import { compressionDiagnostic, ModelError, type ModelDiagnostic } from "./model-diagnostics.js";
+import {
+  compressionDiagnostic,
+  createCancelReason,
+  createTimeoutSignal,
+  extractCancelSource,
+  isTimeoutReason,
+  isValidCancelSource,
+  ModelError,
+  type ModelCancelSource,
+  type ModelDiagnostic,
+} from "./model-diagnostics.js";
 import { compressionFailureDiagnostic } from "./model.js";
 import {
   MemoryPlanValidationError,
@@ -55,10 +65,11 @@ export type MemoryModelCaller = (
   signal: AbortSignal,
   context?: {
     taskId: string;
+    timeoutMs?: number;
     stream?: boolean;
     privateTexts?: string[];
     maxOutputTokens?: number;
-    responseMeta?: { finishReason?: string; truncated?: boolean };
+    responseMeta?: { finishReason?: string; truncated?: boolean; effectiveTimeoutMs?: number };
   },
 ) => Promise<string>;
 
@@ -142,6 +153,8 @@ export type MemoryAttemptErrorDiagnostic = {
   stream: boolean;
   modelId: string | null;
   durationMs: number;
+  timeoutMs: number | null;
+  cancelSource: ModelCancelSource | null;
   retryAfterMs: number | null;
 };
 
@@ -175,6 +188,11 @@ function parseAttemptErrorDiagnostic(raw: unknown): MemoryAttemptErrorDiagnostic
       stream: parsed.stream === true,
       modelId: typeof parsed.modelId === "string" ? parsed.modelId : null,
       durationMs: typeof parsed.durationMs === "number" && Number.isFinite(parsed.durationMs) ? parsed.durationMs : 0,
+      timeoutMs:
+        typeof parsed.timeoutMs === "number" && Number.isFinite(parsed.timeoutMs) && parsed.timeoutMs > 0
+          ? Math.round(parsed.timeoutMs)
+          : null,
+      cancelSource: isValidCancelSource(parsed.cancelSource) ? parsed.cancelSource : null,
       retryAfterMs: typeof parsed.retryAfterMs === "number" && Number.isFinite(parsed.retryAfterMs) ? parsed.retryAfterMs : null,
     };
   } catch {
@@ -196,22 +214,48 @@ function parseValidationError(raw: unknown): MemoryValidationDiagnostic | null {
 
 function abortable<T>(pending: Promise<T>, signal: AbortSignal): Promise<T> {
   return new Promise((resolve, reject) => {
-    const onAbort = () => {
+    let settled = false;
+    const rejectAborted = () => {
+      if (settled) return;
+      settled = true;
       cleanup();
-      reject(new Error(signal.reason instanceof Error && signal.reason.name === "TimeoutError" ? "REFLECTION_TIMEOUT" : "INTERRUPTED"));
+      reject(
+        new Error(
+          isTimeoutReason(signal.reason)
+            ? "TIMEOUT"
+            : extractCancelSource(signal.reason) === "manual_cancel"
+              ? "REQUEST_CANCELLED"
+              : "INTERRUPTED",
+        ),
+      );
+    };
+    const onAbort = () => {
+      // Allow ModelService to finish normalizing its full ModelError diagnostic first;
+      // mocks that ignore `signal` still abort after microtasks without needing any timer tick.
+      let gate = Promise.resolve();
+      for (let i = 0; i < 6; i++) gate = gate.then(() => {});
+      void gate.then(rejectAborted);
     };
     const cleanup = () => signal.removeEventListener("abort", onAbort);
     if (signal.aborted) {
       onAbort();
-      return;
+    } else {
+      signal.addEventListener("abort", onAbort, { once: true });
     }
-    signal.addEventListener("abort", onAbort, { once: true });
     pending.then(
       val => {
+        if (settled) return;
+        if (signal.aborted) {
+          rejectAborted();
+          return;
+        }
+        settled = true;
         cleanup();
         resolve(val);
       },
       err => {
+        if (settled) return;
+        settled = true;
         cleanup();
         reject(err);
       },
@@ -225,6 +269,8 @@ export class MemoryCoordinator {
   private workerTimer?: ReturnType<typeof setTimeout>;
   private scheduleTimer?: ReturnType<typeof setTimeout>;
   private controller?: AbortController;
+  private runningCycleId?: string;
+  private pendingCancelCycleId?: string;
 
   constructor(
     private readonly db: DatabaseSync,
@@ -308,6 +354,9 @@ export class MemoryCoordinator {
       throw error;
     }
 
+    if (current.modelId !== next.modelId && this.running) {
+      this.controller?.abort(createCancelReason("config_changed"));
+    }
     if (this.active) {
       this.armSchedule();
       this.wake(0);
@@ -318,27 +367,131 @@ export class MemoryCoordinator {
   start(): void {
     if (this.active) return;
     this.active = true;
-    const nowIso = new Date(this.now()).toISOString();
+    const nowMs = this.now();
+    const nowIso = new Date(nowMs).toISOString();
     this.db
       .prepare(
-        "UPDATE memory_attempts SET status='cancelled', error='INTERRUPTED', finished_at=? WHERE status='processing'",
+        "UPDATE memory_attempts SET status='cancelled', error='INTERRUPTED', cancel_source=coalesce(cancel_source, 'service_restart'), finished_at=? WHERE status='processing'",
       )
       .run(nowIso);
     this.db
       .prepare("UPDATE memory_cycles SET status='pending', error='INTERRUPTED' WHERE status='processing'")
       .run();
+
+    // Preserve service_failures across restarts, and guard against infinite billable retries if a crash loop interrupts >=3 consecutive attempts.
+    const openCycle = this.db
+      .prepare("SELECT id FROM memory_cycles WHERE status = 'pending' LIMIT 1")
+      .get();
+    if (openCycle) {
+      const recentAttempts = this.db
+        .prepare("SELECT status, error FROM memory_attempts WHERE cycle_id = ? ORDER BY attempt_number DESC LIMIT 6")
+        .all(String(openCycle.id));
+      let trailingInterruptions = 0;
+      for (const att of recentAttempts) {
+        if (att.status === "cancelled" && att.error === "INTERRUPTED") {
+          trailingInterruptions++;
+        } else {
+          break;
+        }
+      }
+      if (trailingInterruptions >= 3) {
+        const priorFailures = Number(
+          this.db.prepare("SELECT service_failures AS failures FROM memory_state WHERE id=1").get()?.failures ?? 0,
+        );
+        this.db
+          .prepare(
+            `UPDATE memory_state
+             SET service_state = 'recovery_paused',
+                 service_category = 'INTERRUPTED',
+                 service_failures = ?,
+                 service_retry_at = NULL,
+                 updated_at = ?
+             WHERE id = 1`,
+          )
+          .run(Math.max(priorFailures, trailingInterruptions), nowIso);
+      }
+    }
+
     this.checkSchedule();
     this.armSchedule();
     this.wake(0);
   }
 
   stop(): void {
+    const wasActive = this.active;
     this.active = false;
     if (this.workerTimer) clearTimeout(this.workerTimer);
     if (this.scheduleTimer) clearTimeout(this.scheduleTimer);
     this.workerTimer = undefined;
     this.scheduleTimer = undefined;
-    this.controller?.abort();
+    const ctrl = this.controller;
+    if (wasActive && this.running) {
+      try {
+        const nowIso = new Date(this.now()).toISOString();
+        this.db
+          .prepare(
+            "UPDATE memory_attempts SET status='cancelled', error='INTERRUPTED', cancel_source=coalesce(cancel_source, 'service_shutdown'), finished_at=? WHERE status='processing'",
+          )
+          .run(nowIso);
+        this.db
+          .prepare("UPDATE memory_cycles SET status='pending', error='INTERRUPTED' WHERE status='processing'")
+          .run();
+      } catch {}
+    }
+    ctrl?.abort(createCancelReason("service_shutdown"));
+  }
+
+  cancelCycle(cycleId?: string): boolean {
+    const row = cycleId
+      ? this.db.prepare("SELECT id, status FROM memory_cycles WHERE id = ?").get(cycleId)
+      : this.db.prepare("SELECT id, status FROM memory_cycles WHERE status IN ('pending', 'processing') ORDER BY created_at ASC LIMIT 1").get();
+    if (!row) {
+      if (cycleId) throw new Error("NOT_FOUND");
+      return false;
+    }
+    const targetId = String(row.id);
+    const status = String(row.status);
+    if (status !== "pending" && status !== "processing") {
+      if (cycleId) throw new Error("CYCLE_NOT_CANCELLABLE");
+      return false;
+    }
+
+    if (this.running && this.runningCycleId === targetId) {
+      this.pendingCancelCycleId = targetId;
+      this.controller?.abort(createCancelReason("manual_cancel"));
+      return true;
+    }
+
+    const nowMs = this.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const cfg = this.settings();
+    const nextScheduled = cfg.autoReflect ? nowMs + cfg.intervalHours * 3_600_000 : null;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.db
+        .prepare(
+          "UPDATE memory_attempts SET status='cancelled', error='REQUEST_CANCELLED', cancel_source='manual_cancel', finished_at=? WHERE cycle_id=? AND status='processing'",
+        )
+        .run(nowIso, targetId);
+      const updated = this.db
+        .prepare(
+          "UPDATE memory_cycles SET status='cancelled', error='REQUEST_CANCELLED', finished_at=? WHERE id=? AND status IN ('pending', 'processing')",
+        )
+        .run(nowIso, targetId);
+      if (updated.changes && nextScheduled !== null) {
+        this.db
+          .prepare("UPDATE memory_state SET next_reflection_at=coalesce(next_reflection_at, ?), updated_at=? WHERE id=1")
+          .run(nextScheduled, nowIso);
+      }
+      this.db.exec("COMMIT");
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {}
+      throw err;
+    }
+    if (this.active) this.armSchedule();
+    return true;
   }
 
   resumeService(): void {
@@ -428,7 +581,7 @@ export class MemoryCoordinator {
       .prepare("SELECT id, status, snapshot FROM memory_cycles WHERE id=?")
       .get(cycleId);
     if (!row) throw new Error("NOT_FOUND");
-    if (row.status !== "failed") throw new Error("CYCLE_NOT_RETRYABLE");
+    if (row.status !== "failed" && row.status !== "cancelled") throw new Error("CYCLE_NOT_RETRYABLE");
 
     const snap = parseSnapshot(row.snapshot);
     delete snap.retryAfter;
@@ -443,7 +596,7 @@ export class MemoryCoordinator {
         .run(nowIso);
       this.db
         .prepare(
-          "UPDATE memory_cycles SET status='pending', failures=0, error=NULL, finished_at=NULL, snapshot=? WHERE id=? AND status='failed'",
+          "UPDATE memory_cycles SET status='pending', failures=0, error=NULL, finished_at=NULL, snapshot=? WHERE id=? AND status IN ('failed', 'cancelled')",
         )
         .run(JSON.stringify(snap), cycleId);
       this.db.exec("COMMIT");
@@ -1374,9 +1527,14 @@ export class MemoryCoordinator {
     }
 
     this.running = true;
+    this.runningCycleId = cycleId;
+    let shouldWake = true;
     let nextDelay = 0;
     let attemptId: string | undefined;
+    let attemptStartedMs: number | undefined;
     let attemptStartedPerf: number | undefined;
+    let attemptEffectiveTimeoutMs = cfg.timeoutMs;
+    const dispatchModelId = cfg.modelId;
     let attemptPrivateTexts: string[] = [];
     const secrets = collectPlatformSecrets(this.db);
 
@@ -1428,9 +1586,13 @@ export class MemoryCoordinator {
             const built = this.buildSynthesisInput([], cfg);
             const promptText = memoryReflectionPrompt(cfg.prompt);
             attemptPrivateTexts = [promptText, built.xml, ...built.privateTexts];
+            attemptStartedMs = this.now();
             attemptStartedPerf = performance.now();
-            attemptId = this.startAttempt(cycleId, "synthesize", null, cfg.modelId, cfg.stream, promptText, built.xml, secrets);
-            const response = await this.invokeModel(cfg, cycleId, promptText, built.xml, built.privateTexts, attemptId, secrets);
+            attemptEffectiveTimeoutMs = cfg.timeoutMs;
+            attemptId = this.startAttempt(cycleId, "synthesize", null, cfg.modelId, cfg.stream, cfg.timeoutMs, promptText, built.xml, secrets);
+            const response = await this.invokeModel(cfg, cycleId, promptText, built.xml, built.privateTexts, attemptId, secrets, value => {
+              attemptEffectiveTimeoutMs = value;
+            });
             const validated = validateMemorySynthesisPlan(
               { sources: built.sources, entries: built.existingItems, personIdByRef: built.personIdByRef },
               response,
@@ -1448,9 +1610,13 @@ export class MemoryCoordinator {
         const built = this.buildSynthesisInput(batchRows, cfg);
         const promptText = memoryReflectionPrompt(cfg.prompt);
         attemptPrivateTexts = [promptText, built.xml, ...built.privateTexts];
+        attemptStartedMs = this.now();
         attemptStartedPerf = performance.now();
-        attemptId = this.startAttempt(cycleId, "synthesize", null, cfg.modelId, cfg.stream, promptText, built.xml, secrets);
-        const response = await this.invokeModel(cfg, cycleId, promptText, built.xml, built.privateTexts, attemptId, secrets);
+        attemptEffectiveTimeoutMs = cfg.timeoutMs;
+        attemptId = this.startAttempt(cycleId, "synthesize", null, cfg.modelId, cfg.stream, cfg.timeoutMs, promptText, built.xml, secrets);
+        const response = await this.invokeModel(cfg, cycleId, promptText, built.xml, built.privateTexts, attemptId, secrets, value => {
+          attemptEffectiveTimeoutMs = value;
+        });
         const validated = validateMemorySynthesisPlan(
           { sources: built.sources, entries: built.existingItems, personIdByRef: built.personIdByRef },
           response,
@@ -1503,9 +1669,13 @@ export class MemoryCoordinator {
         const promptText = personImpressionPrompt(cfg.prompt);
         const impressionPrivates = selected.map(m => m.content);
         attemptPrivateTexts = [promptText, inputXml, ...impressionPrivates];
+        attemptStartedMs = this.now();
         attemptStartedPerf = performance.now();
-        attemptId = this.startAttempt(cycleId, "impression", personId, cfg.modelId, cfg.stream, promptText, inputXml, secrets);
-        const response = await this.invokeModel(cfg, cycleId, promptText, inputXml, impressionPrivates, attemptId, secrets);
+        attemptEffectiveTimeoutMs = cfg.timeoutMs;
+        attemptId = this.startAttempt(cycleId, "impression", personId, cfg.modelId, cfg.stream, cfg.timeoutMs, promptText, inputXml, secrets);
+        const response = await this.invokeModel(cfg, cycleId, promptText, inputXml, impressionPrivates, attemptId, secrets, value => {
+          attemptEffectiveTimeoutMs = value;
+        });
         const result = validatePersonImpressionOutput(response, new Set(personIdByRef.keys()), personIdByRef);
 
         const commitIso = new Date(this.now()).toISOString();
@@ -1528,6 +1698,11 @@ export class MemoryCoordinator {
           }
 
           delete snap.retryAfter;
+          this.db
+            .prepare(
+              "UPDATE memory_state SET service_state='idle', service_category='NONE', service_failures=0, service_retry_at=NULL, updated_at=? WHERE id=1",
+            )
+            .run(commitIso);
           this.db.prepare(
             "UPDATE memory_cycles SET status='pending', updated_impressions=updated_impressions+1, failures=0, error=NULL, snapshot=? WHERE id=?",
           ).run(JSON.stringify(snap), cycleId);
@@ -1621,9 +1796,13 @@ export class MemoryCoordinator {
 
         const promptText = memoryOverviewPrompt(cfg.prompt);
         attemptPrivateTexts = [promptText, inputXml, ...privateTexts];
+        attemptStartedMs = this.now();
         attemptStartedPerf = performance.now();
-        attemptId = this.startAttempt(cycleId, "overview", null, cfg.modelId, cfg.stream, promptText, inputXml, secrets);
-        const response = await this.invokeModel(cfg, cycleId, promptText, inputXml, privateTexts, attemptId, secrets);
+        attemptEffectiveTimeoutMs = cfg.timeoutMs;
+        attemptId = this.startAttempt(cycleId, "overview", null, cfg.modelId, cfg.stream, cfg.timeoutMs, promptText, inputXml, secrets);
+        const response = await this.invokeModel(cfg, cycleId, promptText, inputXml, privateTexts, attemptId, secrets, value => {
+          attemptEffectiveTimeoutMs = value;
+        });
         const overviewContent = validateMemoryOverviewOutput(response, new Set(personIdByRef.keys()), personIdByRef);
         const safeOverview = redactMemoryStorageText(overviewContent, secrets);
         const finishedAttemptId = attemptId;
@@ -1648,19 +1827,131 @@ export class MemoryCoordinator {
       if (!this.active) return;
       const errNowMs = this.now();
       const errNowIso = new Date(errNowMs).toISOString();
-      const elapsedMs = attemptStartedPerf !== undefined ? Math.max(0, Math.round(performance.now() - attemptStartedPerf)) : 0;
+      const clockElapsed = attemptStartedMs !== undefined ? Math.max(0, errNowMs - attemptStartedMs) : 0;
+      const perfElapsed = attemptStartedPerf !== undefined ? Math.max(0, Math.round(performance.now() - attemptStartedPerf)) : 0;
+      const elapsedMs = clockElapsed > 0 ? clockElapsed : perfElapsed;
+
+      if (this.settings().modelId !== dispatchModelId && this.pendingCancelCycleId !== cycleId) {
+        if (attemptId) {
+          this.db
+            .prepare(
+              `UPDATE memory_attempts
+               SET status = 'cancelled',
+                   error = 'CONFIG_CHANGED',
+                   cancel_source = 'config_changed',
+                   timeout_ms = coalesce(timeout_ms, ?),
+                   duration_ms = coalesce(duration_ms, ?),
+                   finished_at = ?
+               WHERE id = ? AND status = 'processing'`,
+            )
+            .run(attemptEffectiveTimeoutMs, elapsedMs, errNowIso, attemptId);
+        }
+        this.db
+          .prepare("UPDATE memory_cycles SET status='pending', error='CONFIG_CHANGED' WHERE id=? AND status='processing'")
+          .run(cycleId);
+        nextDelay = 0;
+        return;
+      }
+
       const trackedDiagnostic = compressionFailureDiagnostic(error);
       const diagnostic: ModelDiagnostic | undefined =
         trackedDiagnostic ??
         (error instanceof ModelError
           ? compressionDiagnostic(
-              { ...error.diagnostic, modelId: cfg.modelId, durationMs: error.diagnostic.durationMs ?? elapsedMs },
+              {
+                ...error.diagnostic,
+                modelId: cfg.modelId,
+                timeoutMs: error.diagnostic.timeoutMs ?? attemptEffectiveTimeoutMs,
+                durationMs: error.diagnostic.durationMs ?? elapsedMs,
+              },
               [...secrets],
               attemptPrivateTexts,
             )
           : undefined);
       const planDiag = error instanceof MemoryPlanValidationError ? error.diagnostic : null;
       const rawMessage = error instanceof Error ? error.message : "";
+      const controllerReason = this.controller?.signal.aborted ? this.controller.signal.reason : undefined;
+      const controllerCancelSource = extractCancelSource(controllerReason);
+      const isTimedOut =
+        diagnostic?.category === "TIMEOUT" ||
+        diagnostic?.cancelSource === "timeout" ||
+        rawMessage === "TIMEOUT" ||
+        rawMessage === "REFLECTION_TIMEOUT" ||
+        isTimeoutReason(error);
+      const isManualCancel =
+        !isTimedOut &&
+        (this.pendingCancelCycleId === cycleId ||
+          controllerCancelSource === "manual_cancel" ||
+          diagnostic?.category === "REQUEST_CANCELLED" ||
+          rawMessage === "REQUEST_CANCELLED");
+
+      const resolvedTimeoutMs = diagnostic?.timeoutMs ?? attemptEffectiveTimeoutMs;
+      const resolvedCancelSource: ModelCancelSource | null = isTimedOut
+        ? "timeout"
+        : isManualCancel
+          ? "manual_cancel"
+          : (diagnostic?.cancelSource ??
+            controllerCancelSource ??
+            (rawMessage === "INTERRUPTED" ? "service_shutdown" : null));
+
+      if (isManualCancel) {
+        const safeModel = sanitizeDiagnostic(diagnostic?.modelId ?? cfg.modelId, secrets, 128).text.trim() || null;
+        const recordedDuration =
+          typeof diagnostic?.durationMs === "number" && Number.isFinite(diagnostic.durationMs)
+            ? Math.round(diagnostic.durationMs)
+            : elapsedMs;
+        const cancelDiag: MemoryAttemptErrorDiagnostic = {
+          source: "stardust",
+          category: "REQUEST_CANCELLED",
+          status: typeof diagnostic?.status === "number" && Number.isInteger(diagnostic.status) ? diagnostic.status : null,
+          code: "REQUEST_CANCELLED",
+          type: null,
+          message: null,
+          networkCategory: null,
+          stream: cfg.stream,
+          modelId: safeModel && !safeModel.includes("[REDACTED]") ? safeModel : null,
+          durationMs: recordedDuration,
+          timeoutMs: resolvedTimeoutMs,
+          cancelSource: "manual_cancel",
+          retryAfterMs: null,
+        };
+        if (attemptId) {
+          this.db
+            .prepare(
+              `UPDATE memory_attempts
+               SET status = 'cancelled',
+                   error = 'REQUEST_CANCELLED',
+                   cancel_source = 'manual_cancel',
+                   timeout_ms = coalesce(?, timeout_ms),
+                   duration_ms = coalesce(duration_ms, ?),
+                   error_diagnostic = coalesce(?, error_diagnostic),
+                   finished_at = ?
+               WHERE id = ? AND status = 'processing'`,
+            )
+            .run(resolvedTimeoutMs, recordedDuration, JSON.stringify(cancelDiag), errNowIso, attemptId);
+        }
+        const nextScheduled = cfg.autoReflect ? errNowMs + cfg.intervalHours * 3_600_000 : null;
+        this.db
+          .prepare(
+            "UPDATE memory_cycles SET status='cancelled', error='REQUEST_CANCELLED', finished_at=? WHERE id=? AND status IN ('processing', 'pending')",
+          )
+          .run(errNowIso, cycleId);
+        if (nextScheduled !== null) {
+          this.db
+            .prepare("UPDATE memory_state SET next_reflection_at=coalesce(next_reflection_at, ?), updated_at=? WHERE id=1")
+            .run(nextScheduled, errNowIso);
+        }
+        this.armSchedule();
+        shouldWake = false;
+        this.logs.write("INFO", "memory", "记忆反思周期已主动取消。", {
+          taskId: cycleId,
+          code: "REQUEST_CANCELLED",
+          timeoutMs: resolvedTimeoutMs,
+          cancelSource: "manual_cancel",
+        });
+        return;
+      }
+
       const knownCodes = new Set([
         "INVALID_MEMORY_PLAN",
         "MEMORY_VERSION_CONFLICT",
@@ -1669,10 +1960,12 @@ export class MemoryCoordinator {
         "MEMORY_REFLECTION_HISTORY_OVER_BUDGET",
         "MEMORY_REFLECTION_DERIVATION_OVER_BUDGET",
         "MEMORY_REFLECTION_INPUT_OVER_BUDGET",
+        "TIMEOUT",
         "REFLECTION_TIMEOUT",
         "INTERRUPTED",
       ]);
-      const category = diagnostic?.category ?? (knownCodes.has(rawMessage) ? rawMessage : "MEMORY_REFLECTION_FAILED");
+      const rawCategory = diagnostic?.category ?? (knownCodes.has(rawMessage) ? rawMessage : "MEMORY_REFLECTION_FAILED");
+      const category = isTimedOut && rawCategory === "REFLECTION_TIMEOUT" ? "TIMEOUT" : isTimedOut && !diagnostic?.category ? "TIMEOUT" : rawCategory;
 
       if (attemptId) {
         const postCommitConflict = [
@@ -1700,6 +1993,8 @@ export class MemoryCoordinator {
                 durationMs: typeof diagnostic?.durationMs === "number" && Number.isFinite(diagnostic.durationMs)
                   ? Math.round(diagnostic.durationMs)
                   : elapsedMs,
+                timeoutMs: resolvedTimeoutMs,
+                cancelSource: resolvedCancelSource,
                 retryAfterMs: typeof diagnostic?.retryAfterMs === "number" && Number.isFinite(diagnostic.retryAfterMs)
                   ? Math.round(diagnostic.retryAfterMs)
                   : null,
@@ -1712,7 +2007,9 @@ export class MemoryCoordinator {
             `UPDATE memory_attempts
              SET status = 'failed',
                  error = ?,
+                 timeout_ms = coalesce(?, timeout_ms),
                  duration_ms = coalesce(duration_ms, ?),
+                 cancel_source = coalesce(?, cancel_source),
                  error_diagnostic = coalesce(?, error_diagnostic),
                  validation_error = coalesce(?, validation_error),
                  output_truncated = CASE WHEN ? = 1 THEN 1 ELSE output_truncated END,
@@ -1721,7 +2018,9 @@ export class MemoryCoordinator {
           )
           .run(
             category,
+            resolvedTimeoutMs,
             recordedDuration,
+            resolvedCancelSource,
             errorDiag ? JSON.stringify(errorDiag) : null,
             planDiag ? JSON.stringify(planDiag) : null,
             planDiag?.likelyTruncated ? 1 : 0,
@@ -1742,12 +2041,14 @@ export class MemoryCoordinator {
         );
       const permanentService = status === 401 || denied || status === 404;
       const transientService =
-        rawMessage === "REFLECTION_TIMEOUT" ||
+        isTimedOut ||
+        status === 408 ||
         (!!diagnostic &&
           (status === 429 ||
             (status !== undefined && status >= 500) ||
             [
               "TIMEOUT",
+              "REFLECTION_TIMEOUT",
               "NETWORK_ERROR",
               "DNS_ERROR",
               "CONNECTION_REFUSED",
@@ -1783,7 +2084,11 @@ export class MemoryCoordinator {
         this.db
           .prepare("UPDATE memory_cycles SET status='pending', error=? WHERE id=? AND status='processing'")
           .run(category, cycleId);
-        nextDelay = retryAt === null ? 60_000 : Math.max(200, Math.min(60_000, retryAt - errNowMs));
+        if (retryAt === null) {
+          shouldWake = false;
+        } else {
+          nextDelay = Math.max(200, Math.min(60_000, retryAt - errNowMs));
+        }
       } else {
         const curCycle = this.db
           .prepare("SELECT failures, snapshot FROM memory_cycles WHERE id=?")
@@ -1813,11 +2118,18 @@ export class MemoryCoordinator {
           this.armSchedule();
         }
       }
-      this.logs.write("WARN", "memory", "记忆反思周期执行异常。", { taskId: cycleId, code: category });
+      this.logs.write("WARN", "memory", "记忆反思周期执行异常。", {
+        taskId: cycleId,
+        code: category,
+        timeoutMs: resolvedTimeoutMs,
+        cancelSource: resolvedCancelSource,
+      });
     } finally {
       this.controller = undefined;
+      this.runningCycleId = undefined;
+      if (this.pendingCancelCycleId === cycleId) this.pendingCancelCycleId = undefined;
       this.running = false;
-      if (this.active) this.wake(nextDelay);
+      if (this.active && shouldWake) this.wake(nextDelay);
     }
   }
 
@@ -1827,6 +2139,7 @@ export class MemoryCoordinator {
     targetPersonId: string | null,
     modelId: string,
     stream: boolean,
+    timeoutMs: number,
     promptText: string,
     inputXml: string,
     secrets: readonly string[],
@@ -1844,9 +2157,9 @@ export class MemoryCoordinator {
     this.db
       .prepare(
         `INSERT INTO memory_attempts(
-          id, cycle_id, attempt_number, stage, target_person_id, model_id, request_stream, status,
+          id, cycle_id, attempt_number, stage, target_person_id, model_id, request_stream, timeout_ms, status,
           input_bytes, prompt_text, input_text, started_at
-        ) VALUES(?, ?, ?, ?, ?, ?, ?, 'processing', ?, ?, ?, ?)`,
+        ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, 'processing', ?, ?, ?, ?)`,
       )
       .run(
         attemptId,
@@ -1856,6 +2169,7 @@ export class MemoryCoordinator {
         targetPersonId,
         safeModel,
         stream ? 1 : 0,
+        timeoutMs,
         Buffer.byteLength(inputXml, "utf8"),
         safePrompt,
         safeInput,
@@ -1872,30 +2186,48 @@ export class MemoryCoordinator {
     privateTexts: string[],
     attemptId: string,
     secrets: readonly string[],
+    onEffectiveTimeout?: (timeoutMs: number) => void,
   ): Promise<string> {
     if (bytes(inputXml) > cfg.inputBudgetBytes) throw new Error("MEMORY_REFLECTION_INPUT_OVER_BUDGET");
     this.controller = new AbortController();
-    const timeout = AbortSignal.timeout(90_000);
-    const signal = AbortSignal.any([this.controller.signal, timeout]);
+    const timeout = createTimeoutSignal(cfg.timeoutMs);
+    const signal = AbortSignal.any([this.controller.signal, timeout.signal]);
     const callCtx: {
       taskId: string;
+      timeoutMs?: number;
       stream?: boolean;
       privateTexts?: string[];
       maxOutputTokens?: number;
-      responseMeta?: { finishReason?: string; truncated?: boolean };
+      responseMeta?: { finishReason?: string; truncated?: boolean; effectiveTimeoutMs?: number };
     } = {
       taskId: cycleId,
+      timeoutMs: cfg.timeoutMs,
       stream: cfg.stream,
       privateTexts,
       maxOutputTokens: cfg.maxOutputTokens,
     };
 
-    const callStarted = performance.now();
-    const rawResponse = await abortable(
-      this.callModel!(cfg.modelId, promptText, inputXml, signal, callCtx),
-      signal,
-    );
-    const callDurationMs = Math.max(0, Math.round(performance.now() - callStarted));
+    const callStartedMs = this.now();
+    const callStartedPerf = performance.now();
+    let rawResponse: string;
+    try {
+      rawResponse = await abortable(
+        this.callModel!(cfg.modelId, promptText, inputXml, signal, callCtx),
+        signal,
+      );
+    } finally {
+      timeout.cleanup();
+      if (typeof callCtx.responseMeta?.effectiveTimeoutMs === "number" && callCtx.responseMeta.effectiveTimeoutMs > 0) {
+        onEffectiveTimeout?.(callCtx.responseMeta.effectiveTimeoutMs);
+      }
+    }
+    const effectiveTimeoutMs =
+      typeof callCtx.responseMeta?.effectiveTimeoutMs === "number" && callCtx.responseMeta.effectiveTimeoutMs > 0
+        ? callCtx.responseMeta.effectiveTimeoutMs
+        : cfg.timeoutMs;
+    const clockElapsed = Math.max(0, this.now() - callStartedMs);
+    const perfElapsed = Math.max(0, Math.round(performance.now() - callStartedPerf));
+    const callDurationMs = clockElapsed > 0 ? clockElapsed : perfElapsed;
     const outputBytes = typeof rawResponse === "string" ? Buffer.byteLength(rawResponse, "utf8") : 0;
     const sanitizedOut =
       typeof rawResponse === "string"
@@ -1907,10 +2239,10 @@ export class MemoryCoordinator {
     this.db
       .prepare(
         `UPDATE memory_attempts
-         SET duration_ms = ?, output_bytes = ?, raw_output = ?, raw_output_clipped = ?, finish_reason = ?, output_truncated = ?
+         SET timeout_ms = ?, duration_ms = ?, output_bytes = ?, raw_output = ?, raw_output_clipped = ?, finish_reason = ?, output_truncated = ?
          WHERE id = ?`,
       )
-      .run(callDurationMs, outputBytes, sanitizedOut.text, sanitizedOut.clipped ? 1 : 0, finishReason, truncated, attemptId);
+      .run(effectiveTimeoutMs, callDurationMs, outputBytes, sanitizedOut.text, sanitizedOut.clipped ? 1 : 0, finishReason, truncated, attemptId);
 
     return rawResponse;
   }
@@ -2086,12 +2418,13 @@ export class MemoryCoordinator {
     const attempts = this.db
       .prepare(
         `SELECT id, attempt_number AS attemptNumber, stage, target_person_id AS targetPersonId,
-                model_id AS modelId, request_stream AS requestStream, duration_ms AS durationMs,
+                model_id AS modelId, request_stream AS requestStream, timeout_ms AS timeoutMs, duration_ms AS durationMs,
                 status, input_bytes AS inputBytes, output_bytes AS outputBytes,
                 prompt_text AS promptText, input_text AS inputText, raw_output AS rawOutput,
                 raw_output_clipped AS rawOutputClipped, finish_reason AS finishReason,
                 output_truncated AS outputTruncated, validation_error AS validationError,
-                error_diagnostic AS errorDiagnostic, error, started_at AS startedAt, finished_at AS finishedAt
+                error_diagnostic AS errorDiagnostic, cancel_source AS cancelSource, error,
+                started_at AS startedAt, finished_at AS finishedAt
          FROM memory_attempts
          WHERE cycle_id = ?
          ORDER BY attempt_number DESC`,
@@ -2101,6 +2434,16 @@ export class MemoryCoordinator {
         const validationError = parseValidationError(a.validationError);
         const errorDiagnostic = parseAttemptErrorDiagnostic(a.errorDiagnostic);
         const requestStream = a.requestStream === 1 ? true : a.requestStream === 0 ? false : null;
+        const timeoutMs =
+          typeof a.timeoutMs === "number" ? Number(a.timeoutMs) : errorDiagnostic?.timeoutMs ?? null;
+        const cancelSource: ModelCancelSource | null = isValidCancelSource(a.cancelSource)
+          ? a.cancelSource
+          : errorDiagnostic?.cancelSource ??
+            (a.error === "INTERRUPTED"
+              ? "service_restart"
+              : a.error === "TIMEOUT" || a.error === "REFLECTION_TIMEOUT" || errorDiagnostic?.category === "TIMEOUT"
+                ? "timeout"
+                : null);
         const error = typeof a.error === "string" ? a.error : null;
         return {
           id: String(a.id),
@@ -2115,6 +2458,7 @@ export class MemoryCoordinator {
               : null,
           modelId: typeof a.modelId === "string" ? a.modelId : null,
           requestStream,
+          timeoutMs,
           durationMs: typeof a.durationMs === "number" ? Number(a.durationMs) : null,
           status: String(a.status),
           inputBytes: typeof a.inputBytes === "number" ? Number(a.inputBytes) : null,
@@ -2127,6 +2471,7 @@ export class MemoryCoordinator {
           outputTruncated: Number(a.outputTruncated) === 1,
           validationError,
           errorDiagnostic,
+          cancelSource,
           legacyErrorWithoutDiagnostic: Boolean(
             String(a.status) === "failed" && error && !validationError && !errorDiagnostic && requestStream === null,
           ),

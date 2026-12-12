@@ -1,0 +1,177 @@
+#!/usr/bin/env node
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { setTimeout as delay } from "node:timers/promises";
+if (process.platform !== "linux" || process.getuid() === 0 || process.argv[2] !== "--confirm-linux-scheduler-check") {
+  throw new Error("Usage as an unprivileged Linux Podman user: node --experimental-sqlite <verify-linux-scheduler.mjs> --confirm-linux-scheduler-check");
+}
+
+const dist = existsSync(new URL("./podman-runtime.js", import.meta.url))
+  ? new URL("./", import.meta.url) : new URL("../../apps/server/dist/", import.meta.url);
+const { PodmanRuntime } = await import(new URL("podman-runtime.js", dist).href);
+const { SandboxScheduler } = await import(new URL("sandbox-scheduler.js", dist).href);
+
+const directory = await mkdtemp(join(tmpdir(), "stardust-s2-2-"));
+const db = new DatabaseSync(join(directory, "retention.sqlite"));
+const runtime = new PodmanRuntime({ durableRuntimeRoot: directory });
+const scheduler = new SandboxScheduler({ db, runtime });
+const id = () => "sbx-s22-" + randomUUID().replaceAll("-", "");
+const [first, second, third] = [id(), id(), id()];
+const owned = [first, second, third];
+// The scheduler's idle timer is unref'ed. Keep the standalone check alive
+// while it waits for FIFO activation and bound the wait with the same timer.
+const deadline = new AbortController();
+const signal = deadline.signal;
+const timeout = setTimeout(() => deadline.abort(new Error("S2.2 Linux scheduler check timed out")), 180_000);
+
+async function starttime(pid) {
+  try {
+    const raw = await readFile("/proc/" + pid + "/stat", "utf8");
+    const value = raw.slice(raw.lastIndexOf(")") + 1).trim().split(/\s+/)[19];
+    assert.match(value, /^\d+$/);
+    return value;
+  } catch (err) {
+    if (err.code === "ENOENT" || err.code === "ESRCH") return null;
+    throw err;
+  }
+}
+
+async function kernelFrozen(pid) {
+  const membership = await readFile("/proc/" + pid + "/cgroup", "utf8");
+  const scope = membership.split("\n").find(line => line.startsWith("0::"))?.slice(3);
+  assert.ok(scope?.startsWith("/") && !scope.split("/").includes(".."), "readable unified cgroup membership");
+  return /^frozen 1$/m.test(await readFile(join("/sys/fs/cgroup", scope, "cgroup.events"), "utf8"));
+}
+
+async function waitForState(sandboxId, expected) {
+  while (scheduler.getInstance(sandboxId)?.schedulingState !== expected) {
+    await delay(100, undefined, { signal });
+  }
+  return runtime.inspect(sandboxId, { signal });
+}
+
+function request(sandboxId, requestId) {
+  const pending = scheduler.acquireLease({
+    sandboxId, requestId, createIfMissing: {}, signal, allowDegradedForAdminVerify: true,
+  });
+  void pending.catch(() => {});
+  return pending;
+}
+
+async function execute(sandboxId, script) {
+  const result = await scheduler.execute({
+    sandboxId, signal, allowDegradedForAdminVerify: true,
+    execution: { argv: ["/bin/bash", "-ec", script], timeoutMs: 30_000 },
+  });
+  assert.equal(result.execution.exitCode, 0, result.execution.stderr);
+}
+
+let testError;
+try {
+  const initialized = await scheduler.initialize({ signal });
+  assert.equal(initialized.runtimeReachable, true, "Rootless Podman must be available");
+  scheduler.updatePolicy({ idleFreezeSeconds: 10, freezeHibernateSeconds: 30, memoryPressureReclaimEnabled: false });
+
+  const active = await request(first, "req-s22-first");
+  await execute(first, [
+    "mkdir -p /home/agent/s22/fixture",
+    "cd /home/agent/s22",
+    "printf 'note\\n' > /home/agent/s22/note.txt",
+    "printf 'artifact\\n' > /output/s22.txt",
+    "printf 'rootfs\\n' > /tmp/s22-rootfs.txt",
+    "printf '%s\\n' '{\"name\":\"stardust-s22-fixture\",\"version\":\"1.0.0\",\"main\":\"index.js\"}' > fixture/package.json",
+    "printf '%s\\n' 'module.exports = 42' > fixture/index.js",
+    "npm pack --offline --ignore-scripts ./fixture",
+    "npm install --offline --ignore-scripts --no-audit --no-fund ./stardust-s22-fixture-1.0.0.tgz",
+    "rm -r fixture stardust-s22-fixture-1.0.0.tgz",
+    "node -e 'if (require(\"stardust-s22-fixture\") !== 42) process.exit(1)'",
+  ].join("\n"));
+
+  const initial = await runtime.inspect(first, { signal });
+  assert.ok(initial.running && !initial.paused && initial.pid);
+  const originalStart = await starttime(initial.pid);
+  assert.ok(originalStart);
+
+  const b = request(second, "req-s22-second");
+  const c = request(third, "req-s22-third");
+  await delay(11_000, undefined, { signal });
+  const stillActive = await runtime.inspect(first, { signal });
+  assert.ok(stillActive.running && !stillActive.paused);
+  assert.equal(stillActive.pid, initial.pid);
+  assert.equal(await starttime(initial.pid), originalStart);
+  assert.equal(scheduler.getRequest("req-s22-second").status, "queued");
+  assert.equal(scheduler.getRequest("req-s22-third").status, "queued");
+  await active.release();
+
+  const bLease = await b;
+  const frozen = await runtime.inspect(first, { signal });
+  assert.equal(frozen.state, "frozen");
+  assert.ok(frozen.paused && !frozen.running);
+  assert.equal(frozen.pid, initial.pid);
+  assert.equal(await starttime(initial.pid), originalStart);
+  assert.equal(await kernelFrozen(initial.pid), true);
+  assert.equal(scheduler.getRequest("req-s22-third").status, "queued");
+
+  const waking = request(first, "req-s22-resume");
+  await bLease.release();
+  const cLease = await c;
+  assert.equal(scheduler.getRequest("req-s22-resume").status, "queued");
+  await cLease.release();
+
+  const resumed = await waking;
+  const running = await runtime.inspect(first, { signal });
+  assert.ok(running.running && !running.paused);
+  assert.equal(running.pid, initial.pid);
+  assert.equal(await starttime(initial.pid), originalStart);
+  assert.equal(await kernelFrozen(initial.pid), false);
+  await resumed.release();
+
+  const stopped = await waitForState(first, "hibernated");
+  assert.equal(stopped.state, "stopped");
+  assert.ok(!stopped.running && !stopped.paused);
+  assert.equal(stopped.pid, null);
+  assert.notEqual(await starttime(initial.pid), originalStart);
+
+  const restarted = await request(first, "req-s22-restart");
+  const after = await runtime.inspect(first, { signal });
+  assert.ok(after.running && !after.paused);
+  assert.equal(after.containerId, initial.containerId);
+  assert.ok(after.pid !== initial.pid || await starttime(after.pid) !== originalStart);
+  await execute(first, [
+    'test "$(cat /home/agent/s22/note.txt)" = note',
+    'test "$(cat /output/s22.txt)" = artifact',
+    'test "$(cat /tmp/s22-rootfs.txt)" = rootfs',
+    "cd /home/agent/s22",
+    "node -e 'if (require(\"stardust-s22-fixture\") !== 42) process.exit(1)'",
+  ].join("\n"));
+  await restarted.release();
+} catch (err) {
+  testError = err;
+} finally {
+  clearTimeout(timeout);
+  scheduler.shutdownSync();
+  db.close();
+  const cleanupErrors = [];
+  for (const sandboxId of owned) {
+    try {
+      await runtime.destroy(sandboxId);
+    } catch (err) {
+      if (err.code !== "SANDBOX_NOT_FOUND") cleanupErrors.push(err);
+    }
+  }
+  if (cleanupErrors.length) {
+    throw new AggregateError(
+      [...(testError ? [testError] : []), ...cleanupErrors],
+      "Scheduler check cleanup failed. Local test state retained at " + directory,
+    );
+  }
+  await rm(directory, { recursive: true, force: true });
+}
+if (testError) throw testError;
+console.log("S2.2 Linux scheduler check passed");
+

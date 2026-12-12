@@ -1806,3 +1806,203 @@ test("refinement II: 35-attempt master-detail explorer preserves live poll state
   await flush();
   assert.match(ui.ids.get("memory-retrieval-feedback").textContent, /Provider gateway 502/);
 });
+
+test("memory timeout settings convert seconds <-> milliseconds (10–1800s) and cycle diagnostics display effective timeout, category, and cancel source", async t => {
+  let storedTimeoutMs = undefined; // simulate legacy config without timeoutMs initially
+  const savedBodies = [];
+  let cancelledCycleId = null;
+
+  const ui = createMemoryFixture(t, (url, init) => {
+    if (url.pathname === "/api/v1/memory") {
+      const base = makeOverview();
+      if (storedTimeoutMs !== undefined) base.settings.timeoutMs = storedTimeoutMs;
+      base.cycles = [
+        {
+          id: "cyc-diag-timeout",
+          triggerKind: "scheduled",
+          status: cancelledCycleId ? "cancelled" : "processing",
+          startCursor: 10,
+          currentCursor: 10,
+          targetSequence: 18,
+          phase: "synthesize",
+          batchCount: 0,
+          updatedImpressions: 0,
+          overviewUpdated: false,
+          failures: 1,
+          error: cancelledCycleId ? "REQUEST_CANCELLED" : "TIMEOUT",
+          attemptCount: 2,
+          createdAt: "2026-12-11T09:00:00.000Z",
+          startedAt: "2026-12-11T09:00:00.000Z",
+          finishedAt: cancelledCycleId ? "2026-12-11T09:06:00.000Z" : null,
+        },
+      ];
+      return base;
+    }
+    if (url.pathname === "/api/v1/memory/settings" && init?.method === "PUT") {
+      const body = JSON.parse(String(init.body));
+      savedBodies.push(body);
+      storedTimeoutMs = body.timeoutMs;
+      return { settings: { ...makeOverview().settings, timeoutMs: storedTimeoutMs } };
+    }
+    if (url.pathname === "/api/v1/memory/cycles/cyc-diag-timeout/cancel" && init?.method === "POST") {
+      cancelledCycleId = "cyc-diag-timeout";
+      return { cancelled: true };
+    }
+    if (url.pathname === "/api/v1/memory/cycles/cyc-diag-timeout") {
+      return {
+        cycle: {
+          id: "cyc-diag-timeout",
+          triggerKind: "scheduled",
+          status: cancelledCycleId ? "cancelled" : "processing",
+          startCursor: 10,
+          currentCursor: 10,
+          targetSequence: 18,
+          phase: "synthesize",
+          batchCount: 0,
+          updatedImpressions: 0,
+          overviewUpdated: false,
+          failures: 1,
+          error: cancelledCycleId ? "REQUEST_CANCELLED" : "TIMEOUT",
+          attemptCount: 2,
+          createdAt: "2026-12-11T09:00:00.000Z",
+          startedAt: "2026-12-11T09:00:00.000Z",
+          finishedAt: cancelledCycleId ? "2026-12-11T09:06:00.000Z" : null,
+        },
+        attempts: [
+          {
+            id: "att-cancel",
+            attemptNumber: 2,
+            stage: "synthesize",
+            targetPerson: null,
+            modelId: "reflect-pro",
+            requestStream: true,
+            timeoutMs: 420_000,
+            durationMs: 18_500,
+            cancelSource: "manual_cancel",
+            status: "cancelled",
+            inputBytes: 8400,
+            outputBytes: null,
+            promptText: "sys",
+            inputText: "<memory-reflection/>",
+            rawOutput: null,
+            rawOutputClipped: false,
+            finishReason: null,
+            outputTruncated: false,
+            validationError: null,
+            errorDiagnostic: {
+              source: "stardust",
+              category: "REQUEST_CANCELLED",
+              status: 499,
+              code: "REQUEST_CANCELLED",
+              type: null,
+              message: null,
+              networkCategory: null,
+              stream: true,
+              modelId: "reflect-pro",
+              durationMs: 18_500,
+              timeoutMs: 420_000,
+              cancelSource: "manual_cancel",
+              retryAfterMs: null,
+            },
+            error: "REQUEST_CANCELLED",
+            startedAt: "2026-12-11T09:05:40.000Z",
+            finishedAt: "2026-12-11T09:05:58.500Z",
+          },
+          {
+            id: "att-timeout",
+            attemptNumber: 1,
+            stage: "synthesize",
+            targetPerson: null,
+            modelId: "reflect-pro",
+            requestStream: false,
+            timeoutMs: 300_000,
+            durationMs: 300_012,
+            cancelSource: "timeout",
+            status: "failed",
+            inputBytes: 8400,
+            outputBytes: null,
+            promptText: "sys",
+            inputText: "<memory-reflection/>",
+            rawOutput: null,
+            rawOutputClipped: false,
+            finishReason: null,
+            outputTruncated: false,
+            validationError: null,
+            errorDiagnostic: {
+              source: "stardust",
+              category: "TIMEOUT",
+              status: 504,
+              code: "TIMEOUT",
+              type: null,
+              message: null,
+              networkCategory: "TIMEOUT",
+              stream: false,
+              modelId: "reflect-pro",
+              durationMs: 300_012,
+              timeoutMs: 300_000,
+              cancelSource: "timeout",
+              retryAfterMs: null,
+            },
+            error: "TIMEOUT",
+            startedAt: "2026-12-11T09:00:00.000Z",
+            finishedAt: "2026-12-11T09:05:00.012Z",
+          },
+        ],
+      };
+    }
+    return { status: 404, body: { error: "NOT_FOUND" } };
+  });
+
+  await flush();
+
+  // 1. Legacy payload omitting timeoutMs populates 300 seconds in WebUI
+  ui.docRoot.querySelector('[data-memory-open="memory-settings-dialog"]').click();
+  const timeoutInput = ui.ids.get("memory-timeout");
+  const settingsForm = ui.ids.get("memory-settings-form");
+  const settingsDialog = ui.ids.get("memory-settings-dialog");
+  assert.equal(timeoutInput.value, "300");
+
+  // 2. Out-of-bounds seconds (< 10 or > 1800) rejected in UI before sending PUT
+  timeoutInput.value = "9";
+  settingsForm.dispatch("submit");
+  await flush();
+  assert.equal(savedBodies.length, 0);
+  assert.match(settingsDialog.querySelector(".context-dialog-feedback").textContent, /10–1,800 秒/);
+
+  timeoutInput.value = "1801";
+  settingsForm.dispatch("submit");
+  await flush();
+  assert.equal(savedBodies.length, 0);
+
+  // 3. Valid 420 seconds saves as 420,000 ms to backend and reloads as 420 seconds
+  timeoutInput.value = "420";
+  settingsForm.dispatch("submit");
+  await flush(6);
+  assert.equal(savedBodies.length, 1);
+  assert.equal(savedBodies[0].timeoutMs, 420_000);
+  assert.equal(timeoutInput.value, "420");
+  settingsDialog.querySelector("[data-memory-close]").click();
+
+  // 4. Diagnostic workbench displays effective timeout, failure category, cancel source, and cancel button
+  ui.ids.get("memory-cycles-list").querySelector(".memory-cycle-row").click();
+  await flush(6);
+  const detailRoot = ui.ids.get("memory-detail-content");
+
+  // Attempt #2 (selected by default): manual_cancel
+  assert.match(detailRoot.textContent, /有效超时420 秒（420,000 ms）/);
+  assert.match(detailRoot.textContent, /失败类别用户主动取消（REQUEST_CANCELLED）/);
+  assert.match(detailRoot.textContent, /取消来源用户主动取消（manual_cancel）/);
+
+  // Switch to Attempt #1: timeout
+  detailRoot.querySelector('[data-attempt-id="att-timeout"]').click();
+  assert.match(detailRoot.textContent, /有效超时300 秒（300,000 ms）/);
+  assert.match(detailRoot.textContent, /失败类别请求超时（TIMEOUT）/);
+  assert.match(detailRoot.textContent, /取消来源请求超时自动中止（timeout）/);
+
+  // Active cycle cancel button invokes POST /api/v1/memory/cycles/:id/cancel
+  const cancelBtn = detailRoot.querySelectorAll("button").find(b => b.textContent === "取消当前周期");
+  assert.ok(cancelBtn);
+  cancelBtn.click();
+  await flush(6);
+  assert.equal(cancelledCycleId, "cyc-diag-timeout");
+});

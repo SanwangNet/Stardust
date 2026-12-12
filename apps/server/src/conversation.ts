@@ -9,7 +9,7 @@ import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { projectConfigRoot } from "./env.js";
 import { buildConversationContext, type ConversationContextMessage } from "./conversation-context.js";
-import { ModelError } from "./model.js";
+import { ModelError, type BackgroundModelCallContext } from "./model.js";
 import { GlobalContextService, migrateGlobalContext, migrateGlobalContextOutcome, migrateGlobalContextEvidence, migrateMemoryScopes, migrateMemoryIdentity, WEB_CONTEXT_OWNER } from "./global-context.js";
 import { searchHistory, type HistoryEvidence } from "./history-search.js";
 import type { HistoryToolModel, ModelActivity } from "./history-agent.js";
@@ -34,7 +34,7 @@ export type ConversationMessage = { id: string; conversationId: string; role: "u
 export interface ConversationModel extends MemoryEmbeddingModel {
   chatContext(messages: ConversationContextMessage[], signal?: AbortSignal): Promise<string>;
   synthesizeGlobalContext?(system: string, input: string, signal?: AbortSignal): Promise<string>;
-  compressContext?(modelId: string, system: string, input: string, signal: AbortSignal, context?: {taskId:string;stream?:boolean;privateTexts?:string[];maxOutputTokens?:number;dispatchTracked?:boolean;onDispatch?:()=>void}): Promise<string>;
+  compressContext?(modelId: string, system: string, input: string, signal: AbortSignal, context?: BackgroundModelCallContext): Promise<string>;
   reflectMemory?: MemoryModelCaller;
   contextCompressionAvailable?(): boolean;
   chatWithTools?: HistoryToolModel["chatWithTools"];
@@ -42,6 +42,7 @@ export interface ConversationModel extends MemoryEmbeddingModel {
 export type ConversationOptions = {
   contextFlow?: { enabled: boolean; definition?: ExecutableFlow };
   memoryClock?: () => number;
+  contextClock?: () => number;
 };
 export type WebSubmitExecute = (context: ConversationContextMessage[], activity: (activity: Omit<ModelActivity, "requestId">) => void, evidence: (item: HistoryEvidence) => void, modelObserver?:ContextModelObserver) => Promise<string>;
 export type WebSubmitOptions = { signal?: AbortSignal; flowDefinition?: ExecutableFlow; prepareSkills?: (context: ConversationContextMessage[], budgetBytes: number) => Promise<{ message?: ConversationContextMessage; assertAvailable: () => void }>; contextHandle?: WebContextHandle };
@@ -99,7 +100,12 @@ export class ConversationService {
         this.contextDb = new DatabaseSync(path);
         this.contextDb.exec("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=250");
       }
-      this.library = new ContextLibraryCoordinator(this.contextDb ?? this.db,model.compressContext?.bind(model),model.contextCompressionAvailable?.bind(model));
+      this.library = new ContextLibraryCoordinator(
+        this.contextDb ?? this.db,
+        model.compressContext?.bind(model),
+        model.contextCompressionAvailable?.bind(model),
+        options.contextClock ?? options.memoryClock,
+      );
       this.memory = new MemoryCoordinator(
         this.contextDb ?? this.db,
         (model.reflectMemory ?? model.compressContext)?.bind(model),

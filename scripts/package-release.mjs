@@ -13,6 +13,12 @@ const meta=version({format:1,sha,sequence,version:pkg.version,dataFormat:pkg.sta
 await mkdir(output,{recursive:true});
 await mkdir(join(staging,'lifecycle'),{recursive:true});
 for(const name of ['manage.mjs','files.mjs','running-port.mjs','archive.py'])await copyFile(new URL('./lifecycle/'+name,import.meta.url),join(staging,'lifecycle',name));
+// Keep this non-privileged check alongside its imports and within the
+// existing archive whitelist used by deployed lifecycle managers.
+const serverDist=join(staging,'apps','server','dist');
+await mkdir(serverDist,{recursive:true});
+await copyFile(new URL('./sandbox/verify-linux-scheduler.mjs',import.meta.url),
+  join(serverDist,'verify-linux-scheduler.mjs'));
 const sandboxBundle=[
   ['./sandbox/install-linux-runtime.sh','scripts/install-linux-runtime.sh'],
   ['./sandbox/build-base-image.sh','scripts/build-base-image.sh'],

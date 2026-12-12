@@ -130,6 +130,9 @@ export function installContextLibraryTables(db:DatabaseSync):void {
     attempt_number INTEGER NOT NULL CHECK(attempt_number>0),
     conversation_id TEXT REFERENCES conversations(id) ON DELETE SET NULL,
     model_id TEXT,
+    request_stream INTEGER CHECK(request_stream IN (0,1)),
+    timeout_ms INTEGER CHECK(timeout_ms>0),
+    duration_ms INTEGER CHECK(duration_ms>=0),
     status TEXT NOT NULL CHECK(status IN ('processing','done','failed','cancelled')),
     snapshot TEXT NOT NULL CHECK(json_valid(snapshot)),
     record_count INTEGER NOT NULL DEFAULT 0,
@@ -145,6 +148,8 @@ export function installContextLibraryTables(db:DatabaseSync):void {
     finish_reason TEXT,
     output_truncated INTEGER,
     validation_error TEXT,
+    error_diagnostic TEXT,
+    cancel_source TEXT,
     outcome TEXT,
     error TEXT,
     started_at TEXT NOT NULL,
@@ -182,6 +187,31 @@ export function installContextLibraryTables(db:DatabaseSync):void {
     PRIMARY KEY(job_id,message_id)
   );`);
   installContextLibraryTriggers(db);
+}
+
+export function ensureContextAttemptDiagnosticColumns(db: DatabaseSync): void {
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='context_library_attempts'").get()) return;
+  const existing = new Set(db.prepare("PRAGMA table_info(context_library_attempts)").all().map(r => String(r.name)));
+  const additions: [string, string][] = [
+    ["model_id", "TEXT"],
+    ["request_stream", "INTEGER CHECK(request_stream IN (0,1))"],
+    ["timeout_ms", "INTEGER CHECK(timeout_ms>0)"],
+    ["duration_ms", "INTEGER CHECK(duration_ms>=0)"],
+    ["prompt_text", "TEXT"],
+    ["input_xml", "TEXT"],
+    ["raw_output", "TEXT"],
+    ["raw_output_clipped", "INTEGER NOT NULL DEFAULT 0"],
+    ["finish_reason", "TEXT"],
+    ["output_truncated", "INTEGER"],
+    ["validation_error", "TEXT"],
+    ["error_diagnostic", "TEXT"],
+    ["cancel_source", "TEXT"],
+  ];
+  for (const [col, def] of additions) {
+    if (!existing.has(col)) {
+      db.exec(`ALTER TABLE context_library_attempts ADD COLUMN ${col} ${def};`);
+    }
+  }
 }
 
 export type LibraryRecord = ContextPlanRecord & {fingerprint:string};

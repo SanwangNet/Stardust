@@ -50,6 +50,7 @@ import {
 } from "./sandbox-runtime.js";
 import { WorkerSandboxRuntimeClient } from "./sandbox-worker-client.js";
 import { SandboxScheduler } from "./sandbox-scheduler.js";
+import type { SandboxRetentionOptions } from "./sandbox-retention.js";
 
 // Resolve once when this process starts: changing current cannot change its identity.
 export function readRunningCommit(root: string = applicationRoot): string {
@@ -104,6 +105,7 @@ export interface AppOptions {
   /** In-process test seam for read-only Sandbox deployment preflight inspection. */
   sandboxPreflightHost?: import("./sandbox-preflight.js").PreflightHostInspector;
   sandboxSchedulerClock?: () => number;
+  sandboxRetention?: SandboxRetentionOptions;
   onSandboxSchedulerReady?: (scheduler: SandboxScheduler) => void;
 }
 
@@ -302,7 +304,8 @@ export function createStardustServer(options: AppOptions = {}): Server {
       const scheduler = new SandboxScheduler({
         db: conversations["db"],
         runtime: sandboxRuntime,
-        storageService: storage,
+        ...(hasActiveSandboxRuntime ? { storageService: storage } : {}),
+        ...(options.sandboxRetention ? { retention: options.sandboxRetention } : {}),
         ...(options.sandboxSchedulerClock ? { clock: options.sandboxSchedulerClock } : {}),
         logs,
       });
@@ -354,39 +357,37 @@ export function createStardustServer(options: AppOptions = {}): Server {
   if (typeof (extensions as { setStorageHost?: unknown }).setStorageHost === "function") {
     extensions.setStorageHost((starcoreId, getSignal) => storage.createStarcoreHost(starcoreId, getSignal));
   }
-  const useWorkerBridge =
+  const workerConfigured =
     Boolean(process.env.STARDUST_SANDBOX_SOCKET?.trim()) ||
-    process.env.STARDUST_MANAGED_ENDPOINT === "1" ||
     (process.platform === "linux" && existsSync(DEFAULT_SANDBOX_WORKER_SOCKET_PATH));
+  const useWorkerBridge = workerConfigured || process.env.STARDUST_MANAGED_ENDPOINT === "1";
+  const hasActiveSandboxRuntime = workerConfigured ||
+    storage.sandboxAccessController.isCrossAccountSyncRequired() || Boolean(options.sandboxRuntime);
 
-  const sandboxRuntime =
-    options.sandboxRuntime ??
+  // Core owns grant convergence once the scheduler is available. Pass the
+  // Runtime the mount verification methods without registering a second listener.
+  const runtimeStorage = {
+    verifySandboxMountSources: storage.verifySandboxMountSources.bind(storage),
+    resolveSandboxMountPlan: storage.resolveSandboxMountPlan.bind(storage),
+  };
+  const sandboxRuntime = options.sandboxRuntime ??
     (useWorkerBridge
       ? new WorkerSandboxRuntimeClient({
           durableRuntimeRoot: storageDurableRoot,
-          storageService: storage,
+          storageService: runtimeStorage,
           coreSha: runningSha,
           logs,
         })
       : new PodmanRuntime({
           durableRuntimeRoot: storageDurableRoot,
-          storageService: storage,
+          storageService: runtimeStorage,
           logs,
         }));
 
-  const hasActiveSandboxRuntime =
-    storage.sandboxAccessController.isCrossAccountSyncRequired() ||
-    useWorkerBridge ||
-    Boolean(options.sandboxRuntime);
-
-  // If a custom sandboxRuntime was injected via options, bind grant revocation convergence hook
-  if (
-    options.sandboxRuntime &&
-    typeof options.sandboxRuntime.convergeRevokedMounts === "function"
-  ) {
+  if (hasActiveSandboxRuntime && typeof sandboxRuntime.convergeRevokedMounts === "function") {
     storage.registerSandboxGrantChangeListener(async (ev) => {
-      if (sandboxScheduler) return;
-      await options.sandboxRuntime!.convergeRevokedMounts!({
+      if (sandboxScheduler || serverClosing) return;
+      await sandboxRuntime.convergeRevokedMounts!({
         ...(ev.starcoreId ? { starcoreId: ev.starcoreId } : {}),
         reason: ev.reason,
       });
@@ -402,6 +403,7 @@ export function createStardustServer(options: AppOptions = {}): Server {
       } else if (event === "disabled" || event === "uninstalled") {
         void storage.syncCrossAccountSandboxAcls().catch(() => {});
         const reason = `星核 ${starcoreId} 已停用或卸载，关联沙盒只读挂载即时隔离。`;
+        if (serverClosing || !hasActiveSandboxRuntime) return;
         if (sandboxScheduler) {
           void sandboxScheduler.handleGrantRevocation({ starcoreId, reason }).catch(() => {});
         } else {
@@ -1465,7 +1467,7 @@ export function createStardustServer(options: AppOptions = {}): Server {
               logs.write("WARN", "storage", "启动阶段同步沙盒目录权限或收敛挂载未完成。");
             }
           }
-          if (!serverClosing && (options.startConversations || options.conversationService)) {
+          if (!serverClosing && (hasActiveSandboxRuntime || options.startConversations || options.conversationService)) {
             try { await openConversations(); } catch { logs.write("ERROR", "global-context", "无法打开会话数据库。"); }
           }
         })();

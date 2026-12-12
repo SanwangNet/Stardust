@@ -10,7 +10,8 @@ for (const filename of ["index.html", "style.css", "favicon.svg"]) {
 }
 await cp(join(webRoot, "src", "fonts"), join(webRoot, "dist", "fonts"), { recursive: true, force: true });
 
-const sandboxDistRoot = join(root, "apps", "server", "dist", "sandbox");
+const serverDistRoot = join(root, "apps", "server", "dist");
+const sandboxDistRoot = join(serverDistRoot, "sandbox");
 const sandboxAssets = [
   ["scripts/sandbox/install-linux-runtime.sh", "scripts/install-linux-runtime.sh"],
   ["scripts/sandbox/build-base-image.sh", "scripts/build-base-image.sh"],
@@ -25,5 +26,7 @@ for (const [srcRel, dstRel] of sandboxAssets) {
   const text = (await readFile(join(root, srcRel), "utf8")).replaceAll("\r\n", "\n");
   await writeFile(dstPath, text, "utf8");
 }
+await copyFile(join(root, "scripts", "sandbox", "verify-linux-scheduler.mjs"),
+  join(serverDistRoot, "verify-linux-scheduler.mjs"));
 
 console.log("[Stardust] 前端静态文件已准备好");

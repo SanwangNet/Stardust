@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import { performance } from "node:perf_hooks";
+import { SandboxRetentionCoordinator, type SandboxRetentionOptions } from "./sandbox-retention.js";
 import { logger, type LogService } from "./logger.js";
 import {
   SandboxRuntimeError,
@@ -38,7 +40,8 @@ export interface SandboxSchedulerOptions {
   logs?: LogService;
   /** Optional deterministic epoch identifier for restart recovery testing. */
   schedulerEpoch?: string;
-  /** S2.2 reserved plug-in strategy for selecting frozen sandboxes under memory pressure (never auto-triggered in S2.1). */
+  retention?: SandboxRetentionOptions;
+  /** Plug-in strategy for selecting frozen sandboxes under confirmed memory pressure. */
   memoryPressureStrategy?: SandboxMemoryPressureStrategy;
 }
 
@@ -155,6 +158,10 @@ type LiveLeaseEntry = {
   releasePromise: Promise<SchedulerLeaseView> | null;
 };
 
+const unclaimedTicketLifetimeMs = 600_000;
+
+type ExclusiveTransition = { kind: "freezing" | "stopping" | "destroying" | "reconfiguring" | "revoking" };
+
 type SharedActivationEntry = {
   promise: Promise<SandboxScheduledInstanceView>;
   abortController: AbortController;
@@ -173,7 +180,8 @@ function toErrorCodeAndReason(err: unknown): { code: SandboxSchedulerErrorCode; 
 }
 
 function isPhysicallyStoppedSnapshot(snap: SandboxRuntimeState): boolean {
-  return !snap.running && !snap.paused && (snap.state === "stopped" || snap.state === "created" || snap.state === "error");
+  return !snap.running && !snap.paused && snap.pid === null &&
+    (snap.state === "stopped" || snap.state === "created");
 }
 
 function isPhysicallyFrozenSnapshot(snap: SandboxRuntimeState): boolean {
@@ -202,7 +210,7 @@ export class SandboxScheduler {
   /** Per-sandbox mutex serializing all physical state transitions (`create`/`start`/`resume`/`freeze`/`stop`/`destroy`/`reconcile`). */
   private readonly sandboxTransitionChains = new Map<string, Promise<void>>();
   /** Tracks sandboxes currently undergoing an exclusive non-running transition (`freezing` | `stopping` | `destroying` | `reconfiguring` | `revoking`). */
-  private readonly exclusiveTransitionBySandbox = new Map<string, string>();
+  private readonly exclusiveTransitionBySandbox = new Map<string, Set<ExclusiveTransition>>();
   /** Coalesces concurrent activation (`create`/`start`/`resume`) for multiple requests sharing the same sandbox's single slot. */
   private readonly sharedActivations = new Map<string, SharedActivationEntry>();
   /** Live in-memory waiters for `acquireLease` / `execute` / `claimSlotTicket` in `queued` state, keyed by `requestId`. */
@@ -212,11 +220,16 @@ export class SandboxScheduler {
   /** Live in-memory execution leases keyed by `leaseId`. */
   private readonly liveLeases = new Map<string, LiveLeaseEntry>();
 
+  private retention: SandboxRetentionCoordinator | undefined;
+  private readonly retentionOptions: SandboxRetentionOptions | undefined;
   private pumping = false;
   private pumpRequested = false;
 
   constructor(options: SandboxSchedulerOptions) {
-    this.now = options.clock ?? Date.now;
+    const wallStart = Date.now();
+    const monotonicStart = performance.now();
+    this.now = options.clock ?? (() => wallStart + Math.floor(performance.now() - monotonicStart));
+    this.retentionOptions = options.retention;
     this.logs = options.logs ?? logger;
     this.runtime = options.runtime;
     this.storageService = options.storageService;
@@ -253,6 +266,7 @@ export class SandboxScheduler {
     if (next.maxConcurrentRunning > prev.maxConcurrentRunning) {
       void this.pumpQueue();
     }
+    this.retention?.changed();
     return next;
   }
 
@@ -297,17 +311,10 @@ export class SandboxScheduler {
     return this.store.listLeases(options);
   }
 
-  /**
-   * S2.2 reserved read-only retention candidate query (`idleSince` >= `idleFreezeSeconds`, `frozenAt` >= `freezeHibernateSeconds`).
-   * S2.1 intentionally starts NO background timer invoking this automatically.
-   */
   collectRetentionCandidates(atMs = this.now()): SandboxLifecycleRetentionCandidates {
     return this.store.collectRetentionCandidates(atMs);
   }
 
-  /**
-   * S2.2 reserved memory-pressure candidate evaluation hook (no concrete memory threshold active in S2.1).
-   */
   evaluateMemoryPressureTargets(options?: {
     observedFrozenMemoryBytesBySandbox?: Readonly<Record<string, number | null>>;
     hostAvailableMemoryBytes?: number | null;
@@ -315,7 +322,7 @@ export class SandboxScheduler {
     return this.memoryPressureStrategy.selectFrozenReclaimTargets({
       evaluatedAtMs: this.now(),
       policy: this.store.getPolicy(),
-      instances: this.store.listInstances({ includeDestroyed: false }),
+      instances: this.store.listInstances().filter(inst => this.canRetain(inst, "frozen")),
       ...(options?.observedFrozenMemoryBytesBySandbox
         ? { observedFrozenMemoryBytesBySandbox: options.observedFrozenMemoryBytesBySandbox }
         : {}),
@@ -323,6 +330,121 @@ export class SandboxScheduler {
         ? { hostAvailableMemoryBytes: options.hostAvailableMemoryBytes }
         : {}),
     });
+  }
+
+  private beginExclusive(sandboxId: string, kind: ExclusiveTransition["kind"]): () => void {
+    const entry = { kind };
+    const operations = this.exclusiveTransitionBySandbox.get(sandboxId) ?? new Set<ExclusiveTransition>();
+    operations.add(entry);
+    this.exclusiveTransitionBySandbox.set(sandboxId, operations);
+    return () => {
+      operations.delete(entry);
+      if (operations.size === 0) this.exclusiveTransitionBySandbox.delete(sandboxId);
+      void this.pumpQueue();
+    };
+  }
+
+  private isRevoking(sandboxId: string): boolean {
+    return [...(this.exclusiveTransitionBySandbox.get(sandboxId) ?? [])].some(entry => entry.kind === "revoking");
+  }
+
+  private assertNotRevoking(sandboxId: string): void {
+    if (this.isRevoking(sandboxId)) {
+      throw new SandboxSchedulerError("SANDBOX_MOUNT_RECONFIG_REQUIRED", 409, "目录授权正在撤销。");
+    }
+  }
+
+  private hasPendingUse(sandboxId: string): boolean {
+    return this.sharedActivations.has(sandboxId) ||
+      [...this.preparingWaiters.values()].some(waiter => waiter.sandboxId === sandboxId) ||
+      this.store.listRequests({ sandboxId, status: ["queued"] }).length > 0;
+  }
+
+  private canRetain(
+    inst: SandboxScheduledInstanceView, state: "running" | "frozen", pending?: ReadonlySet<string>,
+  ): boolean {
+    return inst.schedulingState === state && inst.physicalState === state &&
+      inst.activeLeaseCount === 0 && !inst.adminInterventionRequired && !inst.reconfigurationRequired &&
+      !(pending?.has(inst.sandboxId) ?? this.hasPendingUse(inst.sandboxId));
+  }
+
+  private ticketDeadline(req: SchedulerRequestView, now: number): number {
+    return req.queuedAtMs > now ? now : req.queuedAtMs + unclaimedTicketLifetimeMs;
+  }
+
+  /** The coordinator uses the same queue and slot accounting as normal admissions. */
+  getRetentionSchedule() {
+    this.assertOpen();
+    const now = this.now();
+    const policy = this.getPolicy();
+    const instances = this.listInstances();
+    const canReserveStopSlot = this.store.countOccupiedSlots() < policy.maxConcurrentRunning;
+    const queued = this.store.listQueuedRequestsFifo();
+    const pending = new Set([
+      ...this.sharedActivations.keys(),
+      ...[...this.preparingWaiters.values()].map(waiter => waiter.sandboxId),
+      ...queued.map(req => req.sandboxId),
+    ]);
+    const ticketDeadlines = queued
+      .filter(req => req.durableTicket && !this.liveWaiters.has(req.requestId))
+      .map(req => this.ticketDeadline(req, now));
+    return {
+      instances: instances.map(inst => {
+        const running = inst.schedulingState === "running";
+        const frozen = inst.schedulingState === "frozen";
+        const deadlineMs = running && inst.idleSinceMs !== null
+          ? inst.idleSinceMs + policy.idleFreezeSeconds * 1000
+          : frozen && inst.frozenAtMs !== null ? inst.frozenAtMs + policy.freezeHibernateSeconds * 1000 : null;
+        return {
+          sandboxId: inst.sandboxId,
+          physicalState: inst.physicalState,
+          schedulingState: inst.schedulingState,
+          slotHeld: inst.slotHeld,
+          activeLeaseCount: inst.activeLeaseCount,
+          idleSinceMs: inst.idleSinceMs,
+          frozenAtMs: inst.frozenAtMs,
+          deadlineMs,
+          eligible: (running || (frozen && canReserveStopSlot)) &&
+            !this.exclusiveTransitionBySandbox.has(inst.sandboxId) &&
+            this.canRetain(inst, running ? "running" : "frozen", pending),
+        };
+      }),
+      ticketExpiresAtMs: ticketDeadlines.length ? Math.min(...ticketDeadlines) : null,
+      observeMemory: policy.memoryPressureReclaimEnabled && instances.some(inst =>
+        !inst.adminInterventionRequired && (inst.physicalState === "running" || inst.physicalState === "frozen")),
+      runtimeUnknown: instances.some(inst => inst.schedulingState === "degraded_unknown"),
+    };
+  }
+
+  /** Trusted in-process read-only diagnostics for S2.3. */
+  getSchedulingSnapshot() {
+    const schedule = this.getRetentionSchedule();
+    return {
+      policy: this.getPolicy(),
+      slots: this.getSlotSummary(),
+      ...schedule,
+      retention: this.retention?.diagnostics() ?? null,
+    };
+  }
+
+  expireUnclaimedSlotTickets(dispatch: boolean): void {
+    if (dispatch) {
+      void this.pumpQueue();
+    } else {
+      for (const req of this.store.listQueuedRequestsFifo()) this.expireTicket(req);
+    }
+  }
+
+  private expireTicket(req: SchedulerRequestView): boolean {
+    const now = this.now();
+    if (!req.durableTicket || req.status !== "queued" || this.liveWaiters.has(req.requestId) ||
+        this.ticketDeadline(req, now) > now) return false;
+    this.store.finalizeRequest(req.requestId, {
+      status: "cancelled",
+      failureCode: "SANDBOX_SLOT_TICKET_EXPIRED",
+      failureReason: "持久槽位票据已超过认领期限。",
+    }, now);
+    return true;
   }
 
   private runSerializedOnSandbox<T>(sandboxId: string, task: () => Promise<T>): Promise<T> {
@@ -337,7 +459,10 @@ export class SandboxScheduler {
 
     return prev
       .catch(() => {})
-      .then(task)
+      .then(() => {
+        this.assertOpen();
+        return task();
+      })
       .finally(() => {
         releaseChain();
         if (this.sandboxTransitionChains.get(validId) === nextChain) {
@@ -372,7 +497,13 @@ export class SandboxScheduler {
   async initialize(options?: { signal?: AbortSignal }): Promise<SandboxReconciliationReport> {
     this.assertOpen();
     const epochRecovery = this.recoverEpochRecordsOnly();
-    return await this.reconcileInternal(epochRecovery, options?.signal);
+    const signal = options?.signal
+      ? AbortSignal.any([this.shutdownController.signal, options.signal]) : this.shutdownController.signal;
+    const report = await this.reconcileInternal(epochRecovery, signal);
+    this.assertOpen();
+    this.retention ??= new SandboxRetentionCoordinator(this, this.now, this.logs, this.retentionOptions);
+    this.retention.runtimeReconciled(report.runtimeReachable);
+    return report;
   }
 
   /**
@@ -384,7 +515,11 @@ export class SandboxScheduler {
     if (!this.epochRecovered) {
       return await this.initialize(options);
     }
-    return await this.reconcileInternal(null, options?.signal);
+    const signal = options?.signal
+      ? AbortSignal.any([this.shutdownController.signal, options.signal]) : this.shutdownController.signal;
+    const report = await this.reconcileInternal(null, signal);
+    this.retention?.runtimeReconciled(report.runtimeReachable);
+    return report;
   }
 
   private async reconcileInternal(
@@ -406,18 +541,20 @@ export class SandboxScheduler {
       runtimeReachable = false;
     }
 
+    this.assertOpen();
+    signal?.throwIfAborted();
     const dbInstances = this.store.listInstances({ includeDestroyed: false });
     if (!runtimeReachable) {
       // Fail-closed when Worker / Runtime is unreachable: NEVER release slots of previously slot-holding sandboxes!
       const nowMs = this.now();
       for (const inst of dbInstances) {
-        if (inst.slotHeld) {
+        if (!inst.adminInterventionRequired && !this.sandboxTransitionChains.has(inst.sandboxId)) {
           this.store.upsertInstance(
             {
               sandboxId: inst.sandboxId,
               physicalState: "unknown",
               schedulingState: "degraded_unknown",
-              slotHeld: true,
+              slotHeld: inst.slotHeld,
               lastErrorCode: "SANDBOX_RUNTIME_UNAVAILABLE",
               lastErrorMessage: "Sandbox Runtime Worker 当前不可达，保守保留运行槽位占用直至恢复对账。",
             },
@@ -442,7 +579,9 @@ export class SandboxScheduler {
     for (const sbId of candidateIds) {
       await this.runSerializedOnSandbox(sbId, async () => {
         const before = this.store.getInstance(sbId);
-        const updated = await this.syncInstanceFromInspect(sbId, signal);
+        signal?.throwIfAborted();
+        const updated = await this.syncInstanceFromInspect(sbId, signal, true);
+        if (updated.schedulingState === "degraded_unknown") runtimeReachable = false;
         reconciledSandboxIds.push(sbId);
         if (!before?.slotHeld && updated.slotHeld && updated.schedulingState === "running") {
           adoptedRunningSandboxIds.push(sbId);
@@ -460,7 +599,7 @@ export class SandboxScheduler {
 
     return {
       schedulerEpoch: this.schedulerEpoch,
-      runtimeReachable: true,
+      runtimeReachable,
       epochRecovery,
       reconciledSandboxIds,
       adoptedRunningSandboxIds,
@@ -476,8 +615,10 @@ export class SandboxScheduler {
   private async syncInstanceFromInspect(
     sandboxId: string,
     signal?: AbortSignal,
+    preserveQuarantine = false,
   ): Promise<SandboxScheduledInstanceView> {
     const validId = validateSandboxId(sandboxId);
+    this.assertOpen();
     const existing = this.store.getInstance(validId);
     const nowMs = this.now();
 
@@ -485,6 +626,9 @@ export class SandboxScheduler {
     try {
       snap = await this.runtime.inspect(validId, { ...(signal ? { signal } : {}) });
     } catch (err) {
+      this.assertOpen();
+      signal?.throwIfAborted();
+      if (preserveQuarantine && existing?.adminInterventionRequired) return existing;
       if (err instanceof SandboxRuntimeError && err.code === "SANDBOX_NOT_FOUND") {
         // Container confirmed physically absent -> release any stale slot!
         return this.store.upsertInstance(
@@ -519,9 +663,21 @@ export class SandboxScheduler {
       );
     }
 
+    this.assertOpen();
+    signal?.throwIfAborted();
+    return this.recordPhysicalSnapshot(validId, snap, this.store.getInstance(validId), preserveQuarantine);
+  }
+
+  private recordPhysicalSnapshot(
+    validId: string,
+    snap: SandboxRuntimeState,
+    existing: SandboxScheduledInstanceView | null,
+    preserveQuarantine = false,
+  ): SandboxScheduledInstanceView {
+    const nowMs = this.now();
     const activeLeases = this.store.countActiveLeasesForSandbox(validId);
 
-    if (snap.adminInterventionRequired) {
+    if (snap.adminInterventionRequired || (preserveQuarantine && existing?.adminInterventionRequired)) {
       const stillOccupyingResources = Boolean(snap.running || snap.paused || snap.state === "unknown");
       return this.store.upsertInstance(
         {
@@ -555,7 +711,7 @@ export class SandboxScheduler {
           lastErrorCode: null,
           lastErrorMessage: null,
           lastActivityAtMs: existing?.lastActivityAtMs ?? nowMs,
-          idleSinceMs: activeLeases === 0 ? (existing?.idleSinceMs ?? nowMs) : null,
+          idleSinceMs: activeLeases === 0 ? Math.min(existing?.idleSinceMs ?? nowMs, nowMs) : null,
           frozenAtMs: null,
           hibernatedAtMs: null,
         },
@@ -578,7 +734,7 @@ export class SandboxScheduler {
           lastErrorMessage: null,
           lastActivityAtMs: existing?.lastActivityAtMs ?? nowMs,
           idleSinceMs: null,
-          frozenAtMs: existing?.frozenAtMs ?? nowMs,
+          frozenAtMs: Math.min(existing?.frozenAtMs ?? nowMs, nowMs),
           hibernatedAtMs: null,
         },
         nowMs,
@@ -596,8 +752,8 @@ export class SandboxScheduler {
           slotHeld: false,
           reconfigurationRequired: snap.mountStatus.reconfigurationRequired,
           adminInterventionRequired: false,
-          lastErrorCode: snap.state === "error" ? "SANDBOX_COMMAND_FAILED" : null,
-          lastErrorMessage: snap.state === "error" ? snap.errorDiagnostic : null,
+          lastErrorCode: null,
+          lastErrorMessage: null,
           lastActivityAtMs: existing?.lastActivityAtMs ?? nowMs,
           idleSinceMs: null,
           frozenAtMs: null,
@@ -684,20 +840,24 @@ export class SandboxScheduler {
 
     try {
       return await this.runSerializedOnSandbox(validId, async () => {
+        this.assertNotRevoking(validId);
         this.store.markRequestExecuting(reqRecord.requestId, { leaseId: null, execDispatched: false }, this.now());
         await this.runtime.create({
           ...request,
           id: validId,
           ...(slotLease.signal ? { signal: slotLease.signal } : {}),
         });
-        const synced = await this.syncInstanceFromInspect(validId);
+        const synced = await this.syncInstanceFromInspect(validId, this.shutdownController.signal);
+        this.assertNotRevoking(validId);
         this.store.finalizeRequest(reqRecord.requestId, { status: "succeeded" }, this.now());
         return synced;
       });
     } catch (err) {
+      if (this.closed) throw err;
       await this.runSerializedOnSandbox(validId, async () => {
         await this.syncInstanceFromInspect(validId).catch(() => {});
       });
+      this.assertOpen();
       const diag = toErrorCodeAndReason(err);
       this.store.finalizeRequest(
         reqRecord.requestId,
@@ -786,87 +946,10 @@ export class SandboxScheduler {
       signal?: AbortSignal;
     },
   ): Promise<SandboxScheduledInstanceView> {
-    this.assertOpen();
-    const validId = validateSandboxId(sandboxId);
-
-    this.assertZeroActiveLeases(validId, "冻结");
-    this.exclusiveTransitionBySandbox.set(validId, "freezing");
-
-    try {
-      return await this.runSerializedOnSandbox(validId, async () => {
-        this.assertZeroActiveLeases(validId, "冻结");
-
-        let preSnap: SandboxRuntimeState;
-        try {
-          preSnap = await this.runtime.inspect(validId, { ...(options?.signal ? { signal: options.signal } : {}) });
-        } catch (inspectErr) {
-          await this.syncInstanceFromInspect(validId).catch(() => {});
-          throw inspectErr;
-        }
-        if (preSnap.adminInterventionRequired) {
-          await this.syncInstanceFromInspect(validId);
-          throw new SandboxSchedulerError(
-            "SANDBOX_ADMIN_INTERVENTION_REQUIRED",
-            423,
-            preSnap.adminInterventionReason ?? `沙盒 ${validId} 需管理员介入处理。`,
-          );
-        }
-        if (isPhysicallyFrozenSnapshot(preSnap)) {
-          return await this.syncInstanceFromInspect(validId);
-        }
-        if (!isPhysicallyRunningSnapshot(preSnap)) {
-          await this.syncInstanceFromInspect(validId);
-          throw new SandboxSchedulerError(
-            "SANDBOX_INVALID_STATE",
-            409,
-            `沙盒 ${validId} 当前物理状态为 ${preSnap.state}，仅运行中的沙盒允许冻结。`,
-          );
-        }
-
-        // Keep running slot held throughout `freezing` transition!
-        this.store.upsertInstance(
-          {
-            sandboxId: validId,
-            starcoreId: preSnap.starcoreId,
-            displayName: preSnap.displayName,
-            physicalState: "running",
-            schedulingState: "freezing",
-            slotHeld: true,
-            idleSinceMs: null,
-          },
-          this.now(),
-        );
-
-        try {
-          await this.runtime.freeze(validId, { ...(options?.signal ? { signal: options.signal } : {}) });
-        } catch (freezeErr) {
-          await this.syncInstanceFromInspect(validId);
-          throw freezeErr;
-        }
-
-        const postEval = await this.syncInstanceFromInspect(validId);
-        if (postEval.schedulingState !== "frozen" || postEval.slotHeld) {
-          throw new SandboxSchedulerError(
-            "SANDBOX_FREEZE_FAILED",
-            503,
-            `冻结沙盒 ${validId} 后物理状态未确认为 frozen（实际：${postEval.physicalState}），运行槽位保持锁定未释放。`,
-          );
-        }
-
-        return postEval;
-      });
-    } finally {
-      this.exclusiveTransitionBySandbox.delete(validId);
-      void this.pumpQueue();
-    }
+    return this.retireSandbox(sandboxId, "freeze", options);
   }
 
-  /**
-   * Stops a `running` or `frozen` sandbox into `hibernated` state (freeing container process memory while retaining
-   * persistent filesystems and installed packages; no CRIU).
-   * Releases any held running slot ONLY after `runtime.inspect` confirms `running === false && paused === false`.
-   * Rejects with `SANDBOX_LEASE_ACTIVE` whenever any active execution lease is held on the sandbox.
-   */
+  /** Stops the container while retaining its writable rootfs and named volumes. */
   async hibernateSandbox(
     sandboxId: string,
     options?: {
@@ -875,67 +958,162 @@ export class SandboxScheduler {
       signal?: AbortSignal;
     },
   ): Promise<SandboxScheduledInstanceView> {
+    return this.retireSandbox(sandboxId, "hibernate", options);
+  }
+
+  private assertRetentionAllowed(
+    sandboxId: string,
+    action: "freeze" | "hibernate",
+    reason: string | undefined,
+  ): void {
+    const deferred = () => new SandboxSchedulerError(
+      "SANDBOX_RETENTION_DEFERRED", 409, "沙盒回收条件已变更，等待重新评估。",
+    );
+    if (this.isRevoking(sandboxId)) throw deferred();
+    if (!reason || reason === "manual") return;
+
+    const inst = this.store.getInstance(sandboxId);
+    const state = action === "freeze" ? "running" : "frozen";
+    if (!inst || !this.canRetain(inst, state) || (this.exclusiveTransitionBySandbox.get(sandboxId)?.size ?? 0) > 1) {
+      throw deferred();
+    }
+    const policy = this.store.getPolicy();
+    if (reason === "policy_pressure" &&
+        (!policy.memoryPressureReclaimEnabled || !this.retention?.canReclaimPressure())) throw deferred();
+    const since = action === "freeze" ? inst.idleSinceMs : inst.frozenAtMs;
+    const waitMs = (action === "freeze" ? policy.idleFreezeSeconds : policy.freezeHibernateSeconds) * 1000;
+    if (since === null || since > this.now() || (reason !== "policy_pressure" && this.now() - since < waitMs)) {
+      throw deferred();
+    }
+  }
+
+  private async retireSandbox(
+    sandboxId: string,
+    action: "freeze" | "hibernate",
+    options?: {
+      reason?: "manual" | "policy_idle" | "policy_hibernate" | "policy_pressure";
+      timeoutSeconds?: number;
+      signal?: AbortSignal;
+    },
+  ): Promise<SandboxScheduledInstanceView> {
     this.assertOpen();
     const validId = validateSandboxId(sandboxId);
-
-    this.assertZeroActiveLeases(validId, "停止/休眠");
-    this.exclusiveTransitionBySandbox.set(validId, "stopping");
+    const freeze = action === "freeze";
+    const label = freeze ? "冻结" : "停止/休眠";
+    const automated = Boolean(options?.reason && options.reason !== "manual");
+    this.assertZeroActiveLeases(validId, label);
+    this.assertRetentionAllowed(validId, action, options?.reason);
+    const release = this.beginExclusive(validId, freeze ? "freezing" : "stopping");
+    const shutdown = this.shutdownController.signal;
+    const signal = options?.signal ? AbortSignal.any([shutdown, options.signal]) : shutdown;
 
     try {
       return await this.runSerializedOnSandbox(validId, async () => {
-        this.assertZeroActiveLeases(validId, "停止/休眠");
+        signal.throwIfAborted();
+        this.assertZeroActiveLeases(validId, label);
+        this.assertRetentionAllowed(validId, action, options?.reason);
 
         let preSnap: SandboxRuntimeState;
         try {
-          preSnap = await this.runtime.inspect(validId, { ...(options?.signal ? { signal: options.signal } : {}) });
-        } catch (inspectErr) {
-          await this.syncInstanceFromInspect(validId).catch(() => {});
-          throw inspectErr;
-        }
-        if (isPhysicallyStoppedSnapshot(preSnap) && !preSnap.adminInterventionRequired) {
-          return await this.syncInstanceFromInspect(validId);
+          preSnap = await this.runtime.inspect(validId, { signal });
+        } catch (err) {
+          this.assertOpen();
+          signal.throwIfAborted();
+          if (err instanceof SandboxRuntimeError && err.code === "SANDBOX_NOT_FOUND") {
+            await this.syncInstanceFromInspect(validId, shutdown, automated);
+          } else {
+            const diag = toErrorCodeAndReason(err);
+            const current = this.store.getInstance(validId);
+            if (current && !current.adminInterventionRequired && !this.isRevoking(validId)) {
+              this.store.upsertInstance({
+                sandboxId: validId, physicalState: "unknown", schedulingState: "degraded_unknown", slotHeld: current.slotHeld,
+                lastErrorCode: diag.code, lastErrorMessage: diag.message,
+              }, this.now());
+            }
+          }
+          throw err;
         }
 
+        signal.throwIfAborted();
+        this.assertZeroActiveLeases(validId, label);
+        this.assertRetentionAllowed(validId, action, options?.reason);
         const existing = this.store.getInstance(validId);
-        const holdSlotDuringStop = Boolean(existing?.slotHeld || preSnap.running);
-
-        this.store.upsertInstance(
-          {
-            sandboxId: validId,
-            starcoreId: preSnap.starcoreId,
-            displayName: preSnap.displayName,
-            physicalState: preSnap.state,
-            schedulingState: "stopping",
-            slotHeld: holdSlotDuringStop,
-            idleSinceMs: null,
-          },
-          this.now(),
-        );
-
-        try {
-          await this.runtime.stop(validId, {
-            ...(options?.timeoutSeconds !== undefined ? { timeoutSeconds: options.timeoutSeconds } : {}),
-            ...(options?.signal ? { signal: options.signal } : {}),
-          });
-        } catch (stopErr) {
-          await this.syncInstanceFromInspect(validId);
-          throw stopErr;
-        }
-
-        const postEval = await this.syncInstanceFromInspect(validId);
-        if (postEval.schedulingState !== "hibernated" || postEval.slotHeld) {
+        if (((freeze || automated) && preSnap.adminInterventionRequired) ||
+            (automated && preSnap.mountStatus.reconfigurationRequired)) {
+          this.recordPhysicalSnapshot(validId, preSnap, existing, automated);
           throw new SandboxSchedulerError(
-            "SANDBOX_COMMAND_FAILED",
-            503,
-            `停止沙盒 ${validId} 后物理状态未确认为已停止（实际：${postEval.physicalState}），运行槽位保持保守锁定。`,
+            preSnap.adminInterventionRequired ? "SANDBOX_ADMIN_INTERVENTION_REQUIRED" : "SANDBOX_RETENTION_DEFERRED",
+            preSnap.adminInterventionRequired ? 423 : 409, "沙盒授权需要收敛或管理员介入。",
           );
         }
 
-        return postEval;
+        const running = isPhysicallyRunningSnapshot(preSnap);
+        const frozen = isPhysicallyFrozenSnapshot(preSnap);
+        const suitable = freeze ? running : frozen || (!automated && running);
+        if (!suitable) {
+          const synced = this.recordPhysicalSnapshot(validId, preSnap, existing, automated);
+          if (automated) {
+            throw new SandboxSchedulerError("SANDBOX_RETENTION_DEFERRED", 409, "运行时状态已变更，已更新对账。");
+          }
+          if ((freeze && frozen) || (!freeze && isPhysicallyStoppedSnapshot(preSnap))) return synced;
+          throw new SandboxSchedulerError("SANDBOX_INVALID_STATE", 409, `沙盒 ${validId} 当前无法${label}（${preSnap.state}）。`);
+        }
+
+        // Stopping a frozen container temporarily unpauses it. The reservation
+        // and the transition marker must both exist before issuing that RPC.
+        if (frozen && !existing?.slotHeld && this.getSlotSummary().availableSlots === 0) {
+          throw new SandboxSchedulerError(
+            automated ? "SANDBOX_RETENTION_DEFERRED" : "SANDBOX_INVALID_STATE",
+            409, "等待可用于停止冻结沙盒的运行槽位。",
+          );
+        }
+        this.store.upsertInstance({
+          sandboxId: validId,
+          starcoreId: preSnap.starcoreId,
+          displayName: preSnap.displayName,
+          physicalState: preSnap.state,
+          schedulingState: freeze ? "freezing" : "stopping",
+          slotHeld: true,
+        }, this.now());
+
+        try {
+          if (freeze) {
+            await this.runtime.freeze(validId, { signal });
+          } else {
+            await this.runtime.stop(validId, {
+              ...(options?.timeoutSeconds !== undefined ? { timeoutSeconds: options.timeoutSeconds } : {}),
+              signal,
+            });
+          }
+        } catch (err) {
+          const synced = await this.syncInstanceFromInspect(validId, shutdown, automated);
+          if (!synced.adminInterventionRequired && !this.isRevoking(validId)) {
+            const diag = toErrorCodeAndReason(err);
+            this.store.upsertInstance({
+              ...synced, lastErrorCode: diag.code, lastErrorMessage: diag.message,
+            }, this.now());
+          }
+          throw err;
+        }
+
+        if (this.isRevoking(validId)) {
+          // Authorization convergence owns the final diagnostic and state.
+          await this.syncInstanceFromInspect(validId, shutdown, true);
+          throw new SandboxSchedulerError("SANDBOX_RETENTION_DEFERRED", 409, "目录授权正在撤销。");
+        }
+        const confirmed = await this.syncInstanceFromInspect(validId, shutdown, automated);
+        if (confirmed.schedulingState !== (freeze ? "frozen" : "hibernated") || confirmed.slotHeld) {
+          const code = freeze ? "SANDBOX_FREEZE_FAILED" : "SANDBOX_COMMAND_FAILED";
+          const message = `沙盒 ${label}后未确认目标物理状态（${confirmed.physicalState}）。`;
+          if (!confirmed.adminInterventionRequired) {
+            this.store.upsertInstance({ ...confirmed, lastErrorCode: code, lastErrorMessage: message }, this.now());
+          }
+          throw new SandboxSchedulerError(code, 503, message);
+        }
+        return confirmed;
       });
     } finally {
-      this.exclusiveTransitionBySandbox.delete(validId);
-      void this.pumpQueue();
+      release();
     }
   }
 
@@ -957,10 +1135,11 @@ export class SandboxScheduler {
     this.assertOpen();
     const validId = validateSandboxId(sandboxId);
     this.assertZeroActiveLeases(validId, "重配置只读挂载");
-    this.exclusiveTransitionBySandbox.set(validId, "reconfiguring");
+    const endExclusive = this.beginExclusive(validId, "reconfiguring");
 
     try {
       return await this.runSerializedOnSandbox(validId, async () => {
+        this.assertNotRevoking(validId);
         this.assertZeroActiveLeases(validId, "重配置只读挂载");
         await this.runtime.reconfigureMounts(validId, {
           allowDegradedForAdminVerify: Boolean(options?.allowDegradedForAdminVerify),
@@ -969,8 +1148,7 @@ export class SandboxScheduler {
         return await this.syncInstanceFromInspect(validId);
       });
     } finally {
-      this.exclusiveTransitionBySandbox.delete(validId);
-      void this.pumpQueue();
+      endExclusive();
     }
   }
 
@@ -984,13 +1162,14 @@ export class SandboxScheduler {
       this.assertZeroActiveLeases(validId, "销毁");
     }
 
-    this.exclusiveTransitionBySandbox.set(validId, "destroying");
+    const endExclusive = this.beginExclusive(validId, "destroying");
     try {
       if (options?.force) {
         this.preemptActiveLeasesAndWaitersForSandbox(validId, "SANDBOX_DESTROYED", "管理员强制销毁沙盒实例。");
       }
 
       return await this.runSerializedOnSandbox(validId, async () => {
+        this.assertNotRevoking(validId);
         if (!options?.force) {
           this.assertZeroActiveLeases(validId, "销毁");
         }
@@ -1031,8 +1210,7 @@ export class SandboxScheduler {
         return synced;
       });
     } finally {
-      this.exclusiveTransitionBySandbox.delete(validId);
-      void this.pumpQueue();
+      endExclusive();
     }
   }
 
@@ -1048,19 +1226,22 @@ export class SandboxScheduler {
       .listInstances({ includeDestroyed: false })
       .filter((inst) => (event.starcoreId ? inst.starcoreId === event.starcoreId : Boolean(inst.starcoreId)));
 
-    for (const inst of affectedInstances) {
-      this.exclusiveTransitionBySandbox.set(inst.sandboxId, "revoking");
-    }
+    const releaseBarriers = affectedInstances.map(inst => this.beginExclusive(inst.sandboxId, "revoking"));
 
     try {
+      const pendingTransitions = affectedInstances.map(inst => this.sandboxTransitionChains.get(inst.sandboxId));
+      await Promise.all(pendingTransitions);
+      if (this.closed) return null;
       let report: SandboxRevocationConvergenceReport | null = null;
       if (typeof this.runtime.convergeRevokedMounts === "function") {
         report = await this.runtime.convergeRevokedMounts({
           ...(event.starcoreId ? { starcoreId: event.starcoreId } : {}),
           reason: event.reason,
-        });
+          signal: this.shutdownController.signal,
+        }).catch(() => null);
       }
 
+      if (this.closed) return report;
       const idsToSync = new Set<string>(affectedInstances.map((i) => i.sandboxId));
       if (report) {
         for (const item of report.items) {
@@ -1072,7 +1253,20 @@ export class SandboxScheduler {
         const reportItem = report?.items.find((it) => it.sandboxId === sbId);
         // Preempt active leases & in-flight activations ONLY on sandboxes whose mounts were actually revoked/invalidated!
         await this.runSerializedOnSandbox(sbId, async () => {
-          const synced = await this.syncInstanceFromInspect(sbId);
+          let synced = await this.syncInstanceFromInspect(sbId, this.shutdownController.signal, true);
+          const staleMountStillLive = synced.reconfigurationRequired &&
+            (synced.physicalState === "running" || synced.physicalState === "frozen");
+          if (!synced.adminInterventionRequired &&
+              ((reportItem && !reportItem.converged) || synced.physicalState === "unknown" || staleMountStillLive)) {
+            synced = this.store.upsertInstance({
+              ...synced,
+              schedulingState: "quarantined",
+              slotHeld: synced.slotHeld || synced.physicalState === "unknown" || synced.physicalState === "running",
+              adminInterventionRequired: true,
+              lastErrorCode: "SANDBOX_ADMIN_INTERVENTION_REQUIRED",
+              lastErrorMessage: event.reason,
+            }, this.now());
+          }
           if (reportItem || synced.reconfigurationRequired || synced.adminInterventionRequired) {
             this.preemptActiveLeasesAndWaitersForSandbox(
               sbId,
@@ -1083,19 +1277,14 @@ export class SandboxScheduler {
               { rejectQueuedWithoutAutoReconfig: true, quarantined: synced.adminInterventionRequired },
             );
             // Re-sync after revoking active leases so `activeLeaseCount` and `idleSince` reflect 0 active leases
-            await this.syncInstanceFromInspect(sbId);
+            await this.syncInstanceFromInspect(sbId, this.shutdownController.signal, true);
           }
         });
       }
 
       return report;
     } finally {
-      for (const inst of affectedInstances) {
-        if (this.exclusiveTransitionBySandbox.get(inst.sandboxId) === "revoking") {
-          this.exclusiveTransitionBySandbox.delete(inst.sandboxId);
-        }
-      }
-      void this.pumpQueue();
+      for (const release of releaseBarriers) release();
     }
   }
 
@@ -1203,7 +1392,7 @@ export class SandboxScheduler {
     this.assertOpen();
     const validSandboxId = validateSandboxId(request.sandboxId);
     const requestId = validateSchedulerRequestId(request.requestId);
-    return this.store.enqueueRequest(
+    const ticket = this.store.enqueueRequest(
       {
         requestId,
         sandboxId: validSandboxId,
@@ -1215,6 +1404,8 @@ export class SandboxScheduler {
       },
       this.now(),
     );
+    void this.pumpQueue();
+    return ticket;
   }
 
   /**
@@ -1229,7 +1420,8 @@ export class SandboxScheduler {
     if (!existing) {
       throw new SandboxSchedulerError("SANDBOX_REQUEST_NOT_FOUND", 404, `未找到排队票据 ${requestId}。`);
     }
-    if (existing.status !== "queued") {
+    if (this.expireTicket(existing)) void this.pumpQueue();
+    if (this.store.getRequest(requestId)?.status !== "queued") {
       throw new SandboxSchedulerError(
         "SANDBOX_REQUEST_INVALID_STATE",
         409,
@@ -1336,6 +1528,7 @@ export class SandboxScheduler {
         throw new SandboxSchedulerError("SANDBOX_REQUEST_CANCELLED", 499, "命令下发前执行请求已取消。");
       }
 
+      this.assertNotRevoking(request.sandboxId);
       // Persist `exec_dispatched = 1` strictly BEFORE invoking `runtime.execute`!
       this.store.markRequestExecuting(
         requestId,
@@ -1375,6 +1568,7 @@ export class SandboxScheduler {
         void this.pumpQueue();
       }
 
+      this.assertOpen();
       return {
         request: this.store.getRequest(requestId)!,
         lease: this.store.getLease(leaseHandle.leaseId)!,
@@ -1583,7 +1777,7 @@ export class SandboxScheduler {
           // Unclaimed durable slot tickets stay queued in FIFO position (holding FIFO fairness!) until claimed or cancelled
           const waiter = this.liveWaiters.get(req.requestId);
           if (!waiter) {
-            if (req.durableTicket) {
+            if (req.durableTicket && !this.expireTicket(req)) {
               headBlockedForNewSlot = true;
             }
             continue;
@@ -1672,6 +1866,7 @@ export class SandboxScheduler {
       } while (this.pumpRequested && !this.closed);
     } finally {
       this.pumping = false;
+      this.retention?.changed();
     }
   }
 
@@ -1688,6 +1883,7 @@ export class SandboxScheduler {
         if (waiter.abortController.signal.aborted || waiter.callerSignal?.aborted || this.closed) {
           throw new SandboxSchedulerError("SANDBOX_REQUEST_CANCELLED", 499, "签发执行租约前请求已取消。");
         }
+        this.assertNotRevoking(waiter.sandboxId);
         const inst = this.store.getInstance(waiter.sandboxId);
         if (!inst || !inst.slotHeld || inst.schedulingState !== "running") {
           throw new SandboxSchedulerError(
@@ -1723,6 +1919,10 @@ export class SandboxScheduler {
       waiter.resolveLease(leaseHandle);
     } catch (err) {
       this.cleanupWaiterListeners(waiter);
+      if (this.closed) {
+        waiter.rejectLease(err);
+        return;
+      }
       const diag = toErrorCodeAndReason(err);
       const isCancelled =
         diag.code === "SANDBOX_REQUEST_CANCELLED" ||
@@ -1746,13 +1946,14 @@ export class SandboxScheduler {
           if (!this.sharedActivations.has(waiter.sandboxId)) {
             await this.syncInstanceFromInspect(waiter.sandboxId).catch(() => {});
           }
-        });
+        }).catch(() => {});
       }
 
       waiter.rejectLease(err);
       void this.pumpQueue();
     } finally {
       this.preparingWaiters.delete(reqView.requestId);
+      void this.pumpQueue();
     }
   }
 
@@ -1826,6 +2027,9 @@ export class SandboxScheduler {
       }
     }
 
+    this.assertOpen();
+    signal.throwIfAborted();
+    this.assertNotRevoking(sandboxId);
     if (!snap) {
       if (!waiter.createIfMissing) {
         await this.syncInstanceFromInspect(sandboxId).catch(() => {});
@@ -1854,6 +2058,8 @@ export class SandboxScheduler {
       snap = await this.runtime.inspect(sandboxId, { signal });
     }
 
+    this.assertOpen();
+    signal.throwIfAborted();
     if (snap.adminInterventionRequired) {
       await this.syncInstanceFromInspect(sandboxId);
       throw new SandboxSchedulerError(
@@ -1885,6 +2091,9 @@ export class SandboxScheduler {
       }
     }
 
+    this.assertOpen();
+    signal.throwIfAborted();
+    this.assertNotRevoking(sandboxId);
     if (!isPhysicallyRunningSnapshot(snap)) {
       this.store.upsertInstance(
         {
@@ -1950,6 +2159,7 @@ export class SandboxScheduler {
         this.liveLeases.delete(dbLease.leaseId);
 
         liveEntry.releasePromise = Promise.resolve().then(() => {
+          this.assertOpen();
           const nowMs = this.now();
           const outcome = options?.outcome ?? "succeeded";
           const res = this.store.releaseLease(
@@ -1971,6 +2181,7 @@ export class SandboxScheduler {
               nowMs,
             );
           }
+          this.retention?.changed();
           return res.lease;
         });
 
@@ -1986,6 +2197,7 @@ export class SandboxScheduler {
   shutdownSync(): void {
     if (this.closed) return;
     this.closed = true;
+    this.retention?.shutdown();
     this.shutdownController.abort();
 
     if (this.unregisterGrantListener) {
