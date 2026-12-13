@@ -14,6 +14,9 @@ import {
   type SandboxRuntimeState,
 } from "./sandbox-runtime.js";
 import {
+  DEFAULT_RECLAIM_STOP_TIMEOUT_SECONDS,
+  DEFAULT_RECLAIM_TRANSITION_TIMEOUT_MS,
+  MAX_CONCURRENT_RECLAIMS,
   SandboxSchedulerError,
   SandboxSchedulerStore,
   validateSchedulerRequestId,
@@ -22,6 +25,7 @@ import {
   type SandboxMemoryPressureContext,
   type SandboxMemoryPressureStrategy,
   type SandboxPhysicalState,
+  type SandboxReclaimReason,
   type SandboxScheduledInstanceView,
   type SandboxSchedulerErrorCode,
   type SandboxSchedulerPolicy,
@@ -43,6 +47,10 @@ export interface SandboxSchedulerOptions {
   retention?: SandboxRetentionOptions;
   /** Plug-in strategy for selecting frozen sandboxes under confirmed memory pressure. */
   memoryPressureStrategy?: SandboxMemoryPressureStrategy;
+  /** Bounded execution timeout in ms for a frozen-sandbox reclaim stop transition (default 25_000 ms). */
+  reclaimTransitionTimeoutMs?: number;
+  /** Container stop grace timeout in seconds passed to `runtime.stop` during frozen-sandbox reclaim (default 1 s). */
+  reclaimStopTimeoutSeconds?: number;
 }
 
 export interface SandboxSlotSummary {
@@ -52,6 +60,79 @@ export interface SandboxSlotSummary {
   /** Positive when `maxConcurrentRunning` was lowered below current `occupiedSlots` (natural drain active). */
   drainingExcessSlots: number;
   queuedRequests: number;
+}
+
+export interface SandboxActiveReclaimView {
+  sandboxId: string;
+  reason: SandboxReclaimReason;
+  startedAtMs: number;
+  startedAt: string;
+}
+
+export interface SandboxLastReclaimResultView {
+  sandboxId: string;
+  action: "hibernate";
+  reason: SandboxReclaimReason;
+  startedAtMs: number;
+  startedAt: string;
+  finishedAtMs: number;
+  finishedAt: string;
+  durationMs: number;
+  result: "confirmed" | "failed";
+  errorCode: string | null;
+  errorMessage: string | null;
+  lockedLane: boolean;
+}
+
+export interface SandboxReclaimBackoffItemView {
+  sandboxId: string;
+  failures: number;
+  untilMs: number;
+  until: string;
+  remainingMs: number;
+  lastErrorCode: string | null;
+}
+
+export interface SandboxReclaimLaneSnapshot {
+  /** Global fixed maximum concurrent frozen-sandbox reclaims (always 1). */
+  maxConcurrentReclaims: typeof MAX_CONCURRENT_RECLAIMS;
+  /** Number of reclaim lane reservations currently held (0 or 1; includes active stop or conservative post-failure lock). */
+  occupiedReclaims: number;
+  /** Available reclaim lane capacity (1 when free, 0 when active or conservatively locked). */
+  availableReclaims: number;
+  /** Structured view of the currently executing frozen-sandbox reclaim transition (null if idle or only holding a conservative lock). */
+  activeReclaim: SandboxActiveReclaimView | null;
+  /** Currently reclaiming sandbox ID (null if idle or conservatively locked after stop failure). */
+  reclaimingSandboxId: string | null;
+  /** Reason for the currently executing reclaim transition. */
+  reclaimReason: SandboxReclaimReason | null;
+  /** Epoch timestamp (ms) when the currently executing reclaim transition started. */
+  reclaimStartedAtMs: number | null;
+  /** ISO-8601 timestamp when the currently executing reclaim transition started. */
+  reclaimStartedAt: string | null;
+  /** Most recent frozen-sandbox reclaim outcome. */
+  lastReclaimResult: SandboxLastReclaimResultView | null;
+  /** Abnormal conservative lock state when a stop failure left physical state unknown or unpaused over business capacity. */
+  lock: {
+    locked: boolean;
+    sandboxId: string | null;
+    reason: SandboxReclaimReason | null;
+    lockedSinceMs: number | null;
+    lockedSince: string | null;
+    schedulingState: SandboxSchedulingState | null;
+    knownPhysicalState: SandboxPhysicalState | null;
+    errorCode: string | null;
+    errorMessage: string | null;
+  };
+  /** Retry and runtime-reconciliation backoff status. */
+  backoff: {
+    activeCount: number;
+    sandboxes: SandboxReclaimBackoffItemView[];
+    runtimeReconcileFailures: number;
+    runtimeReconcileBackoffMs: number;
+    nextRuntimeReconcileAtMs: number | null;
+    nextRuntimeReconcileAt: string | null;
+  };
 }
 
 export interface SandboxReconciliationReport {
@@ -222,6 +303,13 @@ export class SandboxScheduler {
 
   private retention: SandboxRetentionCoordinator | undefined;
   private readonly retentionOptions: SandboxRetentionOptions | undefined;
+  private readonly reclaimTransitionTimeoutMs: number;
+  private readonly reclaimStopTimeoutSeconds: number;
+  /** Global mutex serializing frozen-sandbox physical stop transitions on the single dedicated Reclaim Lane (`max = 1`). */
+  private reclaimLaneChain: Promise<void> = Promise.resolve();
+  /** Per-sandbox abort controllers for in-flight or waiting reclaim transitions so urgent grant revocation preempts immediately. */
+  private readonly activeReclaimAborts = new Map<string, AbortController>();
+  private lastReclaimResult: SandboxLastReclaimResultView | null = null;
   private pumping = false;
   private pumpRequested = false;
 
@@ -230,6 +318,19 @@ export class SandboxScheduler {
     const monotonicStart = performance.now();
     this.now = options.clock ?? (() => wallStart + Math.floor(performance.now() - monotonicStart));
     this.retentionOptions = options.retention;
+    this.reclaimTransitionTimeoutMs =
+      typeof options.reclaimTransitionTimeoutMs === "number" &&
+      Number.isFinite(options.reclaimTransitionTimeoutMs) &&
+      options.reclaimTransitionTimeoutMs > 0
+        ? Math.floor(options.reclaimTransitionTimeoutMs)
+        : DEFAULT_RECLAIM_TRANSITION_TIMEOUT_MS;
+    this.reclaimStopTimeoutSeconds =
+      typeof options.reclaimStopTimeoutSeconds === "number" &&
+      Number.isInteger(options.reclaimStopTimeoutSeconds) &&
+      options.reclaimStopTimeoutSeconds >= 0 &&
+      options.reclaimStopTimeoutSeconds <= 60
+        ? options.reclaimStopTimeoutSeconds
+        : DEFAULT_RECLAIM_STOP_TIMEOUT_SECONDS;
     this.logs = options.logs ?? logger;
     this.runtime = options.runtime;
     this.storageService = options.storageService;
@@ -372,13 +473,17 @@ export class SandboxScheduler {
     return req.queuedAtMs > now ? now : req.queuedAtMs + unclaimedTicketLifetimeMs;
   }
 
-  /** The coordinator uses the same queue and slot accounting as normal admissions. */
+  /**
+   * Returns retention schedule candidates.
+   * Frozen-to-hibernated stops use the dedicated single-capacity Reclaim Lane (`MAX_CONCURRENT_RECLAIMS = 1`)
+   * rather than ordinary business running slots, eliminating starvation when `occupiedSlots >= maxConcurrentRunning`.
+   */
   getRetentionSchedule() {
     this.assertOpen();
     const now = this.now();
     const policy = this.getPolicy();
     const instances = this.listInstances();
-    const canReserveStopSlot = this.store.countOccupiedSlots() < policy.maxConcurrentRunning;
+    const canReserveReclaimLane = !this.store.listReclaimLaneHolders().some(holder => holder.reclaimLocked);
     const queued = this.store.listQueuedRequestsFifo();
     const pending = new Set([
       ...this.sharedActivations.keys(),
@@ -400,11 +505,15 @@ export class SandboxScheduler {
           physicalState: inst.physicalState,
           schedulingState: inst.schedulingState,
           slotHeld: inst.slotHeld,
+          reclaimLaneHeld: inst.reclaimLaneHeld,
+          reclaimLocked: inst.reclaimLocked,
+          reclaimReason: inst.reclaimReason,
+          reclaimStartedAtMs: inst.reclaimStartedAtMs,
           activeLeaseCount: inst.activeLeaseCount,
           idleSinceMs: inst.idleSinceMs,
           frozenAtMs: inst.frozenAtMs,
           deadlineMs,
-          eligible: (running || (frozen && canReserveStopSlot)) &&
+          eligible: (running || (frozen && canReserveReclaimLane)) &&
             !this.exclusiveTransitionBySandbox.has(inst.sandboxId) &&
             this.canRetain(inst, running ? "running" : "frozen", pending),
         };
@@ -416,14 +525,91 @@ export class SandboxScheduler {
     };
   }
 
+  private getReclaimSnapshot(
+    retentionDiag: ReturnType<SandboxRetentionCoordinator["diagnostics"]> | null,
+  ): SandboxReclaimLaneSnapshot {
+    const now = this.now();
+    const holders = this.store.listReclaimLaneHolders();
+    const holder = holders[0] ?? null;
+    const isLocked = Boolean(holder?.reclaimLocked);
+    const isActivelyStopping = Boolean(holder && !holder.reclaimLocked && holder.schedulingState === "stopping");
+    const occupiedReclaims = Math.min(MAX_CONCURRENT_RECLAIMS, holders.length);
+    const availableReclaims = Math.max(0, MAX_CONCURRENT_RECLAIMS - occupiedReclaims);
+    const activeReclaim: SandboxActiveReclaimView | null =
+      isActivelyStopping && holder
+        ? {
+            sandboxId: holder.sandboxId,
+            reason: holder.reclaimReason ?? "policy_hibernate",
+            startedAtMs: holder.reclaimStartedAtMs ?? now,
+            startedAt: holder.reclaimStartedAt ?? new Date(now).toISOString(),
+          }
+        : null;
+
+    const reconcileAtMs = retentionDiag?.reconcileAtMs ?? null;
+    const retryItems: SandboxReclaimBackoffItemView[] = (retentionDiag?.retry ?? []).map((entry) => ({
+      sandboxId: entry.sandboxId,
+      failures: entry.failures,
+      untilMs: entry.untilMs,
+      until: new Date(entry.untilMs).toISOString(),
+      remainingMs: Math.max(0, entry.untilMs - now),
+      lastErrorCode: entry.lastErrorCode ?? null,
+    }));
+
+    return {
+      maxConcurrentReclaims: MAX_CONCURRENT_RECLAIMS,
+      occupiedReclaims,
+      availableReclaims,
+      activeReclaim,
+      reclaimingSandboxId: activeReclaim?.sandboxId ?? null,
+      reclaimReason: activeReclaim?.reason ?? null,
+      reclaimStartedAtMs: activeReclaim?.startedAtMs ?? null,
+      reclaimStartedAt: activeReclaim?.startedAt ?? null,
+      lastReclaimResult: this.lastReclaimResult ? { ...this.lastReclaimResult } : null,
+      lock:
+        isLocked && holder
+          ? {
+              locked: true,
+              sandboxId: holder.sandboxId,
+              reason: holder.reclaimReason,
+              lockedSinceMs: holder.reclaimStartedAtMs,
+              lockedSince: holder.reclaimStartedAt,
+              schedulingState: holder.schedulingState,
+              knownPhysicalState: holder.physicalState,
+              errorCode: holder.lastErrorCode,
+              errorMessage: holder.lastErrorMessage,
+            }
+          : {
+              locked: false,
+              sandboxId: null,
+              reason: null,
+              lockedSinceMs: null,
+              lockedSince: null,
+              schedulingState: null,
+              knownPhysicalState: null,
+              errorCode: null,
+              errorMessage: null,
+            },
+      backoff: {
+        activeCount: retryItems.length + (reconcileAtMs !== null ? 1 : 0),
+        sandboxes: retryItems,
+        runtimeReconcileFailures: retentionDiag?.reconcileFailures ?? 0,
+        runtimeReconcileBackoffMs: retentionDiag?.reconcileBackoffMs ?? 0,
+        nextRuntimeReconcileAtMs: reconcileAtMs,
+        nextRuntimeReconcileAt: reconcileAtMs !== null ? new Date(reconcileAtMs).toISOString() : null,
+      },
+    };
+  }
+
   /** Trusted in-process read-only diagnostics for S2.3. */
   getSchedulingSnapshot() {
     const schedule = this.getRetentionSchedule();
+    const retention = this.retention?.diagnostics() ?? null;
     return {
       policy: this.getPolicy(),
       slots: this.getSlotSummary(),
+      reclaim: this.getReclaimSnapshot(retention),
       ...schedule,
-      retention: this.retention?.diagnostics() ?? null,
+      retention,
     };
   }
 
@@ -469,6 +655,45 @@ export class SandboxScheduler {
           this.sandboxTransitionChains.delete(validId);
         }
       });
+  }
+
+  private async runSerializedOnReclaimLane<T>(signal: AbortSignal, task: () => Promise<T>): Promise<T> {
+    signal.throwIfAborted();
+    const prev = this.reclaimLaneChain;
+    let releaseTurn!: () => void;
+    const gate = new Promise<void>((r) => {
+      releaseTurn = r;
+    });
+    const nextChain = prev.then(() => gate, () => gate);
+    this.reclaimLaneChain = nextChain;
+
+    try {
+      await new Promise<void>((resolveWait, rejectWait) => {
+        if (signal.aborted) {
+          rejectWait(signal.reason ?? new DOMException("Aborted", "AbortError"));
+          return;
+        }
+        const onAbort = () => {
+          rejectWait(signal.reason ?? new DOMException("Aborted", "AbortError"));
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+        prev.then(
+          () => {
+            signal.removeEventListener("abort", onAbort);
+            resolveWait();
+          },
+          () => {
+            signal.removeEventListener("abort", onAbort);
+            resolveWait();
+          },
+        );
+      });
+      this.assertOpen();
+      signal.throwIfAborted();
+      return await task();
+    } finally {
+      releaseTurn();
+    }
   }
 
   /**
@@ -555,8 +780,10 @@ export class SandboxScheduler {
               physicalState: "unknown",
               schedulingState: "degraded_unknown",
               slotHeld: inst.slotHeld,
+              reclaimLaneHeld: inst.reclaimLaneHeld,
+              reclaimLocked: inst.reclaimLaneHeld,
               lastErrorCode: "SANDBOX_RUNTIME_UNAVAILABLE",
-              lastErrorMessage: "Sandbox Runtime Worker 当前不可达，保守保留运行槽位占用直至恢复对账。",
+              lastErrorMessage: "Sandbox Runtime Worker 当前不可达，保守保留运行槽位与回收通道占用直至恢复对账。",
             },
             nowMs,
           );
@@ -630,13 +857,17 @@ export class SandboxScheduler {
       signal?.throwIfAborted();
       if (preserveQuarantine && existing?.adminInterventionRequired) return existing;
       if (err instanceof SandboxRuntimeError && err.code === "SANDBOX_NOT_FOUND") {
-        // Container confirmed physically absent -> release any stale slot!
-        return this.store.upsertInstance(
+        // Container confirmed physically absent -> release any stale slot or reclaim lane reservation!
+        const destroyed = this.store.upsertInstance(
           {
             sandboxId: validId,
             physicalState: "absent",
             schedulingState: existing ? "destroyed" : "destroyed",
             slotHeld: false,
+            reclaimLaneHeld: false,
+            reclaimLocked: false,
+            reclaimReason: null,
+            reclaimStartedAtMs: null,
             reconfigurationRequired: false,
             adminInterventionRequired: false,
             idleSinceMs: null,
@@ -645,17 +876,33 @@ export class SandboxScheduler {
           },
           nowMs,
         );
+        this.releaseOverflowReclaimLocksIfWithinCapacity(nowMs);
+        return destroyed;
       }
 
-      // Inspect failed for another reason (e.g. Worker dropped mid-reconcile): fail-closed on slot!
+      // Inspect failed for another reason (e.g. Worker dropped mid-reconcile or mid-reclaim): fail-closed on both business slot and reclaim lane!
       const keepSlot = Boolean(existing?.slotHeld);
+      const keepReclaim = Boolean(existing?.reclaimLaneHeld);
       const diag = toErrorCodeAndReason(err);
+      if (keepReclaim && !existing?.reclaimLocked) {
+        this.logs.write(
+          "WARN",
+          "sandbox-scheduler",
+          "冻结沙盒回收停机失败且物理状态未知，已保守锁定独立回收通道等待 Runtime 对账。",
+          {
+            code: "SANDBOX_RECLAIM_LANE_LOCKED_UNKNOWN",
+            scope: validId,
+          },
+        );
+      }
       return this.store.upsertInstance(
         {
           sandboxId: validId,
           physicalState: "unknown",
           schedulingState: existing?.adminInterventionRequired ? "quarantined" : "degraded_unknown",
           slotHeld: keepSlot,
+          reclaimLaneHeld: keepReclaim,
+          reclaimLocked: keepReclaim,
           lastErrorCode: diag.code,
           lastErrorMessage: diag.message,
         },
@@ -666,6 +913,40 @@ export class SandboxScheduler {
     this.assertOpen();
     signal?.throwIfAborted();
     return this.recordPhysicalSnapshot(validId, snap, this.store.getInstance(validId), preserveQuarantine);
+  }
+
+  /**
+   * Releases an overflow reclaim lock on a known-`running` sandbox ONLY once total occupied business slots
+   * have naturally drained back within `policy.maxConcurrentRunning` (never unlocks `unknown` or `quarantined` holders).
+   */
+  private releaseOverflowReclaimLocksIfWithinCapacity(nowMs: number): void {
+    const holders = this.store.listReclaimLaneHolders();
+    if (holders.length === 0) return;
+    const maxRunning = this.store.getPolicy().maxConcurrentRunning;
+    if (this.store.countOccupiedSlots() > maxRunning) return;
+    for (const h of holders) {
+      if (
+        h.reclaimLocked &&
+        h.slotHeld &&
+        h.schedulingState === "running" &&
+        h.physicalState === "running" &&
+        !h.adminInterventionRequired
+      ) {
+        this.store.upsertInstance(
+          {
+            sandboxId: h.sandboxId,
+            physicalState: h.physicalState,
+            schedulingState: h.schedulingState,
+            slotHeld: true,
+            reclaimLaneHeld: false,
+            reclaimLocked: false,
+            reclaimReason: null,
+            reclaimStartedAtMs: null,
+          },
+          nowMs,
+        );
+      }
+    }
   }
 
   private recordPhysicalSnapshot(
@@ -679,7 +960,9 @@ export class SandboxScheduler {
 
     if (snap.adminInterventionRequired || (preserveQuarantine && existing?.adminInterventionRequired)) {
       const stillOccupyingResources = Boolean(snap.running || snap.paused || snap.state === "unknown");
-      return this.store.upsertInstance(
+      const confirmedNonRunning = isPhysicallyStoppedSnapshot(snap) || isPhysicallyFrozenSnapshot(snap);
+      const keepReclaim = Boolean(existing?.reclaimLaneHeld && !confirmedNonRunning);
+      const quarantined = this.store.upsertInstance(
         {
           sandboxId: validId,
           starcoreId: snap.starcoreId,
@@ -687,6 +970,9 @@ export class SandboxScheduler {
           physicalState: snap.state,
           schedulingState: "quarantined",
           slotHeld: stillOccupyingResources || (Boolean(existing?.slotHeld) && !isPhysicallyStoppedSnapshot(snap)),
+          reclaimLaneHeld: keepReclaim,
+          reclaimLocked: keepReclaim,
+          ...(keepReclaim ? {} : { reclaimReason: null, reclaimStartedAtMs: null }),
           reconfigurationRequired: snap.mountStatus.reconfigurationRequired,
           adminInterventionRequired: true,
           lastErrorCode: "SANDBOX_ADMIN_INTERVENTION_REQUIRED",
@@ -695,9 +981,26 @@ export class SandboxScheduler {
         },
         nowMs,
       );
+      if (!keepReclaim) this.releaseOverflowReclaimLocksIfWithinCapacity(nowMs);
+      return quarantined;
     }
 
     if (isPhysicallyRunningSnapshot(snap)) {
+      const otherOccupied = this.store.countOccupiedSlots() - (existing?.slotHeld ? 1 : 0);
+      const totalOccupiedAfter = otherOccupied + 1;
+      const maxRunning = this.store.getPolicy().maxConcurrentRunning;
+      const keepOverflowReclaimLock = Boolean(existing?.reclaimLaneHeld && totalOccupiedAfter > maxRunning);
+      if (keepOverflowReclaimLock && !existing?.reclaimLocked) {
+        this.logs.write(
+          "WARN",
+          "sandbox-scheduler",
+          "冻结沙盒回收停机未完成且容器已解除冻结为运行态（超出业务槽位上限），已保守锁定独立回收通道并等待自然排空/重新回收。",
+          {
+            code: "SANDBOX_RECLAIM_LANE_LOCKED_OVERFLOW",
+            scope: validId,
+          },
+        );
+      }
       return this.store.upsertInstance(
         {
           sandboxId: validId,
@@ -706,6 +1009,9 @@ export class SandboxScheduler {
           physicalState: "running",
           schedulingState: "running",
           slotHeld: true,
+          reclaimLaneHeld: keepOverflowReclaimLock,
+          reclaimLocked: keepOverflowReclaimLock,
+          ...(keepOverflowReclaimLock ? {} : { reclaimReason: null, reclaimStartedAtMs: null }),
           reconfigurationRequired: snap.mountStatus.reconfigurationRequired,
           adminInterventionRequired: false,
           lastErrorCode: null,
@@ -720,7 +1026,7 @@ export class SandboxScheduler {
     }
 
     if (isPhysicallyFrozenSnapshot(snap)) {
-      return this.store.upsertInstance(
+      const frozenView = this.store.upsertInstance(
         {
           sandboxId: validId,
           starcoreId: snap.starcoreId,
@@ -728,6 +1034,10 @@ export class SandboxScheduler {
           physicalState: "frozen",
           schedulingState: "frozen",
           slotHeld: false,
+          reclaimLaneHeld: false,
+          reclaimLocked: false,
+          reclaimReason: null,
+          reclaimStartedAtMs: null,
           reconfigurationRequired: snap.mountStatus.reconfigurationRequired,
           adminInterventionRequired: false,
           lastErrorCode: null,
@@ -739,10 +1049,12 @@ export class SandboxScheduler {
         },
         nowMs,
       );
+      this.releaseOverflowReclaimLocksIfWithinCapacity(nowMs);
+      return frozenView;
     }
 
     if (isPhysicallyStoppedSnapshot(snap)) {
-      return this.store.upsertInstance(
+      const stoppedView = this.store.upsertInstance(
         {
           sandboxId: validId,
           starcoreId: snap.starcoreId,
@@ -750,6 +1062,10 @@ export class SandboxScheduler {
           physicalState: snap.state,
           schedulingState: "hibernated",
           slotHeld: false,
+          reclaimLaneHeld: false,
+          reclaimLocked: false,
+          reclaimReason: null,
+          reclaimStartedAtMs: null,
           reconfigurationRequired: snap.mountStatus.reconfigurationRequired,
           adminInterventionRequired: false,
           lastErrorCode: null,
@@ -761,9 +1077,12 @@ export class SandboxScheduler {
         },
         nowMs,
       );
+      this.releaseOverflowReclaimLocksIfWithinCapacity(nowMs);
+      return stoppedView;
     }
 
-    // Physical state is "unknown" or an unexpected intermediate state: keep slot conservatively if already held!
+    // Physical state is "unknown" or an unexpected intermediate state: keep slot and reclaim lane conservatively if already held!
+    const keepReclaim = Boolean(existing?.reclaimLaneHeld && !isPhysicallyStoppedSnapshot(snap));
     return this.store.upsertInstance(
       {
         sandboxId: validId,
@@ -772,6 +1091,8 @@ export class SandboxScheduler {
         physicalState: snap.state,
         schedulingState: "degraded_unknown",
         slotHeld: Boolean(existing?.slotHeld || snap.running),
+        reclaimLaneHeld: keepReclaim,
+        reclaimLocked: keepReclaim,
         reconfigurationRequired: snap.mountStatus.reconfigurationRequired,
         adminInterventionRequired: false,
         lastErrorCode: "SANDBOX_INVALID_STATE",
@@ -987,6 +1308,68 @@ export class SandboxScheduler {
     }
   }
 
+  private inspectPreflightForRetire = async (
+    validId: string,
+    signal: AbortSignal,
+    shutdown: AbortSignal,
+    automated: boolean,
+  ): Promise<SandboxRuntimeState> => {
+    try {
+      return await this.runtime.inspect(validId, { signal });
+    } catch (err) {
+      this.assertOpen();
+      signal.throwIfAborted();
+      if (err instanceof SandboxRuntimeError && err.code === "SANDBOX_NOT_FOUND") {
+        await this.syncInstanceFromInspect(validId, shutdown, automated);
+      } else {
+        const diag = toErrorCodeAndReason(err);
+        const current = this.store.getInstance(validId);
+        if (current && !current.adminInterventionRequired && !this.isRevoking(validId)) {
+          this.store.upsertInstance(
+            {
+              sandboxId: validId,
+              physicalState: "unknown",
+              schedulingState: "degraded_unknown",
+              slotHeld: current.slotHeld,
+              reclaimLaneHeld: current.reclaimLaneHeld,
+              reclaimLocked: current.reclaimLaneHeld,
+              lastErrorCode: diag.code,
+              lastErrorMessage: diag.message,
+            },
+            this.now(),
+          );
+        }
+      }
+      throw err;
+    }
+  };
+
+  private recordReclaimOutcome(params: {
+    sandboxId: string;
+    reason: SandboxReclaimReason;
+    startedAtMs: number;
+    finishedAtMs: number;
+    result: "confirmed" | "failed";
+    errorCode: string | null;
+    errorMessage: string | null;
+    lockedLane: boolean;
+  }): void {
+    this.lastReclaimResult = {
+      sandboxId: params.sandboxId,
+      action: "hibernate",
+      reason: params.reason,
+      startedAtMs: params.startedAtMs,
+      startedAt: new Date(params.startedAtMs).toISOString(),
+      finishedAtMs: params.finishedAtMs,
+      finishedAt: new Date(params.finishedAtMs).toISOString(),
+      durationMs: Math.max(0, params.finishedAtMs - params.startedAtMs),
+      result: params.result,
+      errorCode: params.errorCode,
+      errorMessage: params.errorMessage,
+      lockedLane: params.lockedLane,
+    };
+  }
+
   private async retireSandbox(
     sandboxId: string,
     action: "freeze" | "hibernate",
@@ -1005,112 +1388,255 @@ export class SandboxScheduler {
     this.assertRetentionAllowed(validId, action, options?.reason);
     const release = this.beginExclusive(validId, freeze ? "freezing" : "stopping");
     const shutdown = this.shutdownController.signal;
-    const signal = options?.signal ? AbortSignal.any([shutdown, options.signal]) : shutdown;
+    const callerOrShutdown = options?.signal ? AbortSignal.any([shutdown, options.signal]) : shutdown;
 
     try {
       return await this.runSerializedOnSandbox(validId, async () => {
-        signal.throwIfAborted();
+        callerOrShutdown.throwIfAborted();
         this.assertZeroActiveLeases(validId, label);
         this.assertRetentionAllowed(validId, action, options?.reason);
 
-        let preSnap: SandboxRuntimeState;
-        try {
-          preSnap = await this.runtime.inspect(validId, { signal });
-        } catch (err) {
-          this.assertOpen();
+        const executeTransition = async (
+          signal: AbortSignal,
+          useReclaimLane: boolean,
+        ): Promise<SandboxScheduledInstanceView> => {
           signal.throwIfAborted();
-          if (err instanceof SandboxRuntimeError && err.code === "SANDBOX_NOT_FOUND") {
-            await this.syncInstanceFromInspect(validId, shutdown, automated);
-          } else {
-            const diag = toErrorCodeAndReason(err);
-            const current = this.store.getInstance(validId);
-            if (current && !current.adminInterventionRequired && !this.isRevoking(validId)) {
-              this.store.upsertInstance({
-                sandboxId: validId, physicalState: "unknown", schedulingState: "degraded_unknown", slotHeld: current.slotHeld,
-                lastErrorCode: diag.code, lastErrorMessage: diag.message,
-              }, this.now());
+          this.assertZeroActiveLeases(validId, label);
+          this.assertRetentionAllowed(validId, action, options?.reason);
+
+          const preSnap = await this.inspectPreflightForRetire(validId, signal, shutdown, automated);
+
+          signal.throwIfAborted();
+          this.assertZeroActiveLeases(validId, label);
+          this.assertRetentionAllowed(validId, action, options?.reason);
+          let existing = this.store.getInstance(validId);
+          if (
+            ((freeze || automated) && preSnap.adminInterventionRequired) ||
+            (automated && preSnap.mountStatus.reconfigurationRequired)
+          ) {
+            this.recordPhysicalSnapshot(validId, preSnap, existing, automated);
+            throw new SandboxSchedulerError(
+              preSnap.adminInterventionRequired ? "SANDBOX_ADMIN_INTERVENTION_REQUIRED" : "SANDBOX_RETENTION_DEFERRED",
+              preSnap.adminInterventionRequired ? 423 : 409,
+              "沙盒授权需要收敛或管理员介入。",
+            );
+          }
+
+          const running = isPhysicallyRunningSnapshot(preSnap);
+          const frozen = isPhysicallyFrozenSnapshot(preSnap);
+          const suitable = freeze ? running : frozen || (!automated && running);
+          if (!suitable) {
+            const synced = this.recordPhysicalSnapshot(validId, preSnap, existing, automated);
+            if (automated) {
+              throw new SandboxSchedulerError("SANDBOX_RETENTION_DEFERRED", 409, "运行时状态已变更，已更新对账。");
             }
+            if ((freeze && frozen) || (!freeze && isPhysicallyStoppedSnapshot(preSnap))) return synced;
+            throw new SandboxSchedulerError(
+              "SANDBOX_INVALID_STATE",
+              409,
+              `沙盒 ${validId} 当前无法${label}（${preSnap.state}）。`,
+            );
           }
-          throw err;
-        }
 
-        signal.throwIfAborted();
-        this.assertZeroActiveLeases(validId, label);
-        this.assertRetentionAllowed(validId, action, options?.reason);
-        const existing = this.store.getInstance(validId);
-        if (((freeze || automated) && preSnap.adminInterventionRequired) ||
-            (automated && preSnap.mountStatus.reconfigurationRequired)) {
-          this.recordPhysicalSnapshot(validId, preSnap, existing, automated);
-          throw new SandboxSchedulerError(
-            preSnap.adminInterventionRequired ? "SANDBOX_ADMIN_INTERVENTION_REQUIRED" : "SANDBOX_RETENTION_DEFERRED",
-            preSnap.adminInterventionRequired ? 423 : 409, "沙盒授权需要收敛或管理员介入。",
-          );
-        }
-
-        const running = isPhysicallyRunningSnapshot(preSnap);
-        const frozen = isPhysicallyFrozenSnapshot(preSnap);
-        const suitable = freeze ? running : frozen || (!automated && running);
-        if (!suitable) {
-          const synced = this.recordPhysicalSnapshot(validId, preSnap, existing, automated);
-          if (automated) {
-            throw new SandboxSchedulerError("SANDBOX_RETENTION_DEFERRED", 409, "运行时状态已变更，已更新对账。");
+          // If this is a frozen container stopping without an existing business slot, it MUST use the dedicated Reclaim Lane!
+          if (!freeze && frozen && !useReclaimLane) {
+            // Physical state drifted from `running` to `frozen` before preflight inspect: sync and delegate to Reclaim Lane.
+            this.recordPhysicalSnapshot(validId, preSnap, existing, automated);
+            return await this.runSerializedOnReclaimLane(signal, () => executeTransition(signal, true));
           }
-          if ((freeze && frozen) || (!freeze && isPhysicallyStoppedSnapshot(preSnap))) return synced;
-          throw new SandboxSchedulerError("SANDBOX_INVALID_STATE", 409, `沙盒 ${validId} 当前无法${label}（${preSnap.state}）。`);
-        }
 
-        // Stopping a frozen container temporarily unpauses it. The reservation
-        // and the transition marker must both exist before issuing that RPC.
-        if (frozen && !existing?.slotHeld && this.getSlotSummary().availableSlots === 0) {
-          throw new SandboxSchedulerError(
-            automated ? "SANDBOX_RETENTION_DEFERRED" : "SANDBOX_INVALID_STATE",
-            409, "等待可用于停止冻结沙盒的运行槽位。",
-          );
-        }
-        this.store.upsertInstance({
-          sandboxId: validId,
-          starcoreId: preSnap.starcoreId,
-          displayName: preSnap.displayName,
-          physicalState: preSnap.state,
-          schedulingState: freeze ? "freezing" : "stopping",
-          slotHeld: true,
-        }, this.now());
+          const reclaimReason: SandboxReclaimReason =
+            options?.reason === "policy_pressure"
+              ? "policy_pressure"
+              : options?.reason === "policy_hibernate"
+                ? "policy_hibernate"
+                : "manual";
+          let usedDedicatedReclaimLane = false;
+          const startedAtMs = this.now();
 
-        try {
-          if (freeze) {
-            await this.runtime.freeze(validId, { signal });
+          if (!freeze && frozen) {
+            // Re-sync physical frozen state (clearing any prior resolved lock on THIS sandbox while keeping frozenAtMs)
+            // and re-verify retention deadlines/pending requests right before atomically acquiring the single Reclaim Lane!
+            existing = this.recordPhysicalSnapshot(validId, preSnap, existing, automated);
+            this.assertZeroActiveLeases(validId, label);
+            this.assertRetentionAllowed(validId, action, options?.reason);
+
+            const claim = this.store.tryReserveReclaimLane(
+              {
+                sandboxId: validId,
+                starcoreId: preSnap.starcoreId,
+                displayName: preSnap.displayName,
+                reason: reclaimReason,
+                knownPhysicalState: preSnap.state,
+                disallowPendingRequests: automated,
+              },
+              startedAtMs,
+            );
+            if (!claim.granted) {
+              if (claim.deferredByPendingRequest || automated) {
+                throw new SandboxSchedulerError(
+                  "SANDBOX_RETENTION_DEFERRED",
+                  409,
+                  claim.deferredByPendingRequest
+                    ? `沙盒 ${validId} 已有待执行的激活请求，已推迟本次冻结休眠。`
+                    : `独立资源回收通道当前正忙或已被保守锁定（占用沙盒：${claim.holderSandboxId ?? "unknown"}）。`,
+                );
+              }
+              throw new SandboxSchedulerError(
+                "SANDBOX_RECLAIM_BUSY",
+                409,
+                `独立资源回收通道当前已被 ${claim.holderSandboxId ?? "其他沙盒"} 保守锁定，需完成 Runtime 对账后方可停止其他冻结沙盒。`,
+              );
+            }
+            usedDedicatedReclaimLane = true;
           } else {
-            await this.runtime.stop(validId, {
-              ...(options?.timeoutSeconds !== undefined ? { timeoutSeconds: options.timeoutSeconds } : {}),
-              signal,
+            // Freezing a `running` sandbox or manually stopping an already-`running` sandbox reuses its own business slot.
+            this.store.upsertInstance(
+              {
+                sandboxId: validId,
+                starcoreId: preSnap.starcoreId,
+                displayName: preSnap.displayName,
+                physicalState: preSnap.state,
+                schedulingState: freeze ? "freezing" : "stopping",
+                slotHeld: true,
+              },
+              startedAtMs,
+            );
+          }
+
+          try {
+            if (freeze) {
+              await this.runtime.freeze(validId, { signal });
+            } else if (usedDedicatedReclaimLane) {
+              const boundedStopSignal = AbortSignal.any([
+                signal,
+                AbortSignal.timeout(this.reclaimTransitionTimeoutMs),
+              ]);
+              const stopTimeoutSeconds = options?.timeoutSeconds ?? this.reclaimStopTimeoutSeconds;
+              await this.runtime.stop(validId, {
+                timeoutSeconds: stopTimeoutSeconds,
+                signal: boundedStopSignal,
+              });
+            } else {
+              await this.runtime.stop(validId, {
+                ...(options?.timeoutSeconds !== undefined ? { timeoutSeconds: options.timeoutSeconds } : {}),
+                signal,
+              });
+            }
+          } catch (err) {
+            const synced = await this.syncInstanceFromInspect(validId, shutdown, automated);
+            const diag = toErrorCodeAndReason(err);
+            let finalView = synced;
+            if (!synced.adminInterventionRequired && !this.isRevoking(validId)) {
+              finalView = this.store.upsertInstance(
+                {
+                  ...synced,
+                  lastErrorCode: diag.code,
+                  lastErrorMessage: diag.message,
+                },
+                this.now(),
+              );
+            }
+            if (usedDedicatedReclaimLane) {
+              this.recordReclaimOutcome({
+                sandboxId: validId,
+                reason: reclaimReason,
+                startedAtMs,
+                finishedAtMs: this.now(),
+                result: "failed",
+                errorCode: diag.code,
+                errorMessage: diag.message,
+                lockedLane: finalView.reclaimLocked,
+              });
+            }
+            throw err;
+          }
+
+          if (this.isRevoking(validId)) {
+            // Authorization convergence owns the final diagnostic and state.
+            const syncedRevoke = await this.syncInstanceFromInspect(validId, shutdown, true);
+            if (usedDedicatedReclaimLane) {
+              this.recordReclaimOutcome({
+                sandboxId: validId,
+                reason: reclaimReason,
+                startedAtMs,
+                finishedAtMs: this.now(),
+                result: syncedRevoke.schedulingState === "hibernated" ? "confirmed" : "failed",
+                errorCode: syncedRevoke.schedulingState === "hibernated" ? null : "SANDBOX_RETENTION_DEFERRED",
+                errorMessage: syncedRevoke.schedulingState === "hibernated" ? null : "目录授权正在撤销。",
+                lockedLane: syncedRevoke.reclaimLocked,
+              });
+            }
+            throw new SandboxSchedulerError("SANDBOX_RETENTION_DEFERRED", 409, "目录授权正在撤销。");
+          }
+
+          const confirmed = await this.syncInstanceFromInspect(validId, shutdown, automated);
+          if (
+            confirmed.schedulingState !== (freeze ? "frozen" : "hibernated") ||
+            confirmed.slotHeld ||
+            confirmed.reclaimLaneHeld
+          ) {
+            const code = freeze ? "SANDBOX_FREEZE_FAILED" : "SANDBOX_COMMAND_FAILED";
+            const message = `沙盒 ${label}后未确认目标物理状态（${confirmed.physicalState}）。`;
+            let finalView = confirmed;
+            if (!confirmed.adminInterventionRequired) {
+              finalView = this.store.upsertInstance(
+                { ...confirmed, lastErrorCode: code, lastErrorMessage: message },
+                this.now(),
+              );
+            }
+            if (usedDedicatedReclaimLane) {
+              this.recordReclaimOutcome({
+                sandboxId: validId,
+                reason: reclaimReason,
+                startedAtMs,
+                finishedAtMs: this.now(),
+                result: "failed",
+                errorCode: code,
+                errorMessage: message,
+                lockedLane: finalView.reclaimLocked,
+              });
+            }
+            throw new SandboxSchedulerError(code, 503, message);
+          }
+
+          if (usedDedicatedReclaimLane) {
+            this.recordReclaimOutcome({
+              sandboxId: validId,
+              reason: reclaimReason,
+              startedAtMs,
+              finishedAtMs: this.now(),
+              result: "confirmed",
+              errorCode: null,
+              errorMessage: null,
+              lockedLane: false,
             });
           }
-        } catch (err) {
-          const synced = await this.syncInstanceFromInspect(validId, shutdown, automated);
-          if (!synced.adminInterventionRequired && !this.isRevoking(validId)) {
-            const diag = toErrorCodeAndReason(err);
-            this.store.upsertInstance({
-              ...synced, lastErrorCode: diag.code, lastErrorMessage: diag.message,
-            }, this.now());
-          }
-          throw err;
+          return confirmed;
+        };
+
+        if (freeze) {
+          return await executeTransition(callerOrShutdown, false);
         }
 
-        if (this.isRevoking(validId)) {
-          // Authorization convergence owns the final diagnostic and state.
-          await this.syncInstanceFromInspect(validId, shutdown, true);
-          throw new SandboxSchedulerError("SANDBOX_RETENTION_DEFERRED", 409, "目录授权正在撤销。");
-        }
-        const confirmed = await this.syncInstanceFromInspect(validId, shutdown, automated);
-        if (confirmed.schedulingState !== (freeze ? "frozen" : "hibernated") || confirmed.slotHeld) {
-          const code = freeze ? "SANDBOX_FREEZE_FAILED" : "SANDBOX_COMMAND_FAILED";
-          const message = `沙盒 ${label}后未确认目标物理状态（${confirmed.physicalState}）。`;
-          if (!confirmed.adminInterventionRequired) {
-            this.store.upsertInstance({ ...confirmed, lastErrorCode: code, lastErrorMessage: message }, this.now());
+        const reclaimAbort = new AbortController();
+        this.activeReclaimAborts.set(validId, reclaimAbort);
+        try {
+          if (this.isRevoking(validId)) {
+            throw new SandboxSchedulerError("SANDBOX_RETENTION_DEFERRED", 409, "目录授权正在撤销。");
           }
-          throw new SandboxSchedulerError(code, 503, message);
+          const combinedSignal = AbortSignal.any([callerOrShutdown, reclaimAbort.signal]);
+          const curInst = this.store.getInstance(validId);
+          const holdsRunningBusinessSlot = Boolean(!automated && curInst?.slotHeld && curInst.schedulingState === "running");
+          if (holdsRunningBusinessSlot) {
+            return await executeTransition(combinedSignal, false);
+          }
+          return await this.runSerializedOnReclaimLane(combinedSignal, () => executeTransition(combinedSignal, true));
+        } finally {
+          if (this.activeReclaimAborts.get(validId) === reclaimAbort) {
+            this.activeReclaimAborts.delete(validId);
+          }
         }
-        return confirmed;
       });
     } finally {
       release();
@@ -1227,6 +1753,11 @@ export class SandboxScheduler {
       .filter((inst) => (event.starcoreId ? inst.starcoreId === event.starcoreId : Boolean(inst.starcoreId)));
 
     const releaseBarriers = affectedInstances.map(inst => this.beginExclusive(inst.sandboxId, "revoking"));
+    for (const inst of affectedInstances) {
+      this.activeReclaimAborts.get(inst.sandboxId)?.abort(
+        new SandboxSchedulerError("SANDBOX_MOUNT_RECONFIG_REQUIRED", 409, event.reason),
+      );
+    }
 
     try {
       const pendingTransitions = affectedInstances.map(inst => this.sandboxTransitionChains.get(inst.sandboxId));
@@ -1262,6 +1793,16 @@ export class SandboxScheduler {
               ...synced,
               schedulingState: "quarantined",
               slotHeld: synced.slotHeld || synced.physicalState === "unknown" || synced.physicalState === "running",
+              reclaimLaneHeld:
+                synced.reclaimLaneHeld &&
+                synced.physicalState !== "stopped" &&
+                synced.physicalState !== "created" &&
+                synced.physicalState !== "frozen",
+              reclaimLocked:
+                synced.reclaimLaneHeld &&
+                synced.physicalState !== "stopped" &&
+                synced.physicalState !== "created" &&
+                synced.physicalState !== "frozen",
               adminInterventionRequired: true,
               lastErrorCode: "SANDBOX_ADMIN_INTERVENTION_REQUIRED",
               lastErrorMessage: event.reason,
@@ -2199,6 +2740,10 @@ export class SandboxScheduler {
     this.closed = true;
     this.retention?.shutdown();
     this.shutdownController.abort();
+    for (const ctrl of this.activeReclaimAborts.values()) {
+      ctrl.abort();
+    }
+    this.activeReclaimAborts.clear();
 
     if (this.unregisterGrantListener) {
       this.unregisterGrantListener();

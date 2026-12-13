@@ -4,6 +4,9 @@ import { validateSandboxId, type SandboxErrorCode, type SandboxState } from "./s
 
 export const DEFAULT_MAX_CONCURRENT_RUNNING = 1;
 export const MAX_CONCURRENT_RUNNING_CEILING = 64;
+export const MAX_CONCURRENT_RECLAIMS = 1;
+export const DEFAULT_RECLAIM_STOP_TIMEOUT_SECONDS = 1;
+export const DEFAULT_RECLAIM_TRANSITION_TIMEOUT_MS = 25_000;
 export const DEFAULT_IDLE_FREEZE_SECONDS = 180;
 export const MIN_IDLE_FREEZE_SECONDS = 10;
 export const MAX_IDLE_FREEZE_SECONDS = 86_400;
@@ -52,10 +55,13 @@ export type SchedulerRequestKind = "execute" | "lease" | "slot_ticket" | "lifecy
 
 export type SchedulerLeaseStatus = "active" | "released" | "revoked" | "interrupted";
 
+export type SandboxReclaimReason = "policy_hibernate" | "policy_pressure" | "manual";
+
 export type SandboxSchedulerErrorCode =
   | SandboxErrorCode
   | "SANDBOX_SCHEDULER_CLOSED"
   | "SANDBOX_RETENTION_DEFERRED"
+  | "SANDBOX_RECLAIM_BUSY"
   | "SANDBOX_POLICY_INVALID"
   | "SANDBOX_QUEUE_FULL"
   | "SANDBOX_REQUEST_NOT_FOUND"
@@ -100,6 +106,11 @@ export interface SandboxScheduledInstanceView {
   physicalState: SandboxPhysicalState;
   schedulingState: SandboxSchedulingState;
   slotHeld: boolean;
+  reclaimLaneHeld: boolean;
+  reclaimLocked: boolean;
+  reclaimReason: SandboxReclaimReason | null;
+  reclaimStartedAtMs: number | null;
+  reclaimStartedAt: string | null;
   activeLeaseCount: number;
   reconfigurationRequired: boolean;
   adminInterventionRequired: boolean;
@@ -275,6 +286,11 @@ export function installSandboxSchedulerTables(db: DatabaseSync): void {
         'provisioning','activating','running','freezing','frozen','stopping','hibernated','destroying','destroyed','quarantined','degraded_unknown'
       )),
       slot_held INTEGER NOT NULL DEFAULT 0 CHECK(slot_held IN (0, 1)),
+      reclaim_lane_held INTEGER NOT NULL DEFAULT 0 CHECK(reclaim_lane_held IN (0, 1)),
+      reclaim_locked INTEGER NOT NULL DEFAULT 0 CHECK(reclaim_locked IN (0, 1)),
+      reclaim_reason TEXT CHECK(reclaim_reason IS NULL OR reclaim_reason IN ('policy_hibernate','policy_pressure','manual')),
+      reclaim_started_at_ms INTEGER,
+      reclaim_started_at TEXT,
       active_lease_count INTEGER NOT NULL DEFAULT 0 CHECK(active_lease_count >= 0),
       reconfiguration_required INTEGER NOT NULL DEFAULT 0 CHECK(reconfiguration_required IN (0, 1)),
       admin_intervention_required INTEGER NOT NULL DEFAULT 0 CHECK(admin_intervention_required IN (0, 1)),
@@ -293,6 +309,39 @@ export function installSandboxSchedulerTables(db: DatabaseSync): void {
     );
     CREATE INDEX IF NOT EXISTS sandbox_scheduler_instances_slot ON sandbox_scheduler_instances(slot_held, scheduling_state);
     CREATE INDEX IF NOT EXISTS sandbox_scheduler_instances_starcore ON sandbox_scheduler_instances(starcore_id, scheduling_state);
+  `);
+
+  const existingColumns = new Set(
+    (db.prepare("PRAGMA table_info(sandbox_scheduler_instances)").all() as { name?: string }[])
+      .map((col) => col.name)
+      .filter((name): name is string => typeof name === "string"),
+  );
+  if (!existingColumns.has("reclaim_lane_held")) {
+    db.exec(
+      "ALTER TABLE sandbox_scheduler_instances ADD COLUMN reclaim_lane_held INTEGER NOT NULL DEFAULT 0 CHECK(reclaim_lane_held IN (0, 1))",
+    );
+  }
+  if (!existingColumns.has("reclaim_locked")) {
+    db.exec(
+      "ALTER TABLE sandbox_scheduler_instances ADD COLUMN reclaim_locked INTEGER NOT NULL DEFAULT 0 CHECK(reclaim_locked IN (0, 1))",
+    );
+  }
+  if (!existingColumns.has("reclaim_reason")) {
+    db.exec(
+      "ALTER TABLE sandbox_scheduler_instances ADD COLUMN reclaim_reason TEXT CHECK(reclaim_reason IS NULL OR reclaim_reason IN ('policy_hibernate','policy_pressure','manual'))",
+    );
+  }
+  if (!existingColumns.has("reclaim_started_at_ms")) {
+    db.exec("ALTER TABLE sandbox_scheduler_instances ADD COLUMN reclaim_started_at_ms INTEGER");
+  }
+  if (!existingColumns.has("reclaim_started_at")) {
+    db.exec("ALTER TABLE sandbox_scheduler_instances ADD COLUMN reclaim_started_at TEXT");
+  }
+  db.exec(
+    "CREATE INDEX IF NOT EXISTS sandbox_scheduler_instances_reclaim ON sandbox_scheduler_instances(reclaim_lane_held, reclaim_locked)",
+  );
+
+  db.exec(`
 
     CREATE TABLE IF NOT EXISTS sandbox_scheduler_requests(
       queue_seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -353,6 +402,11 @@ type RawInstanceRow = {
   physical_state: SandboxPhysicalState;
   scheduling_state: SandboxSchedulingState;
   slot_held: number;
+  reclaim_lane_held: number;
+  reclaim_locked: number;
+  reclaim_reason: SandboxReclaimReason | null;
+  reclaim_started_at_ms: number | null;
+  reclaim_started_at: string | null;
   active_lease_count: number;
   reconfiguration_required: number;
   admin_intervention_required: number;
@@ -415,6 +469,11 @@ function mapInstanceRow(row: RawInstanceRow): SandboxScheduledInstanceView {
     physicalState: row.physical_state,
     schedulingState: row.scheduling_state,
     slotHeld: row.slot_held === 1,
+    reclaimLaneHeld: row.reclaim_lane_held === 1,
+    reclaimLocked: row.reclaim_locked === 1,
+    reclaimReason: row.reclaim_reason ?? null,
+    reclaimStartedAtMs: row.reclaim_started_at_ms ?? null,
+    reclaimStartedAt: row.reclaim_started_at ?? null,
     activeLeaseCount: row.active_lease_count,
     reconfigurationRequired: row.reconfiguration_required === 1,
     adminInterventionRequired: row.admin_intervention_required === 1,
@@ -626,6 +685,24 @@ export class SandboxSchedulerStore {
     return Number(row?.cnt ?? 0);
   }
 
+  countOccupiedReclaimLanes(): number {
+    const row = this.db
+      .prepare("SELECT COUNT(*) AS cnt FROM sandbox_scheduler_instances WHERE reclaim_lane_held = 1")
+      .get() as { cnt: number } | undefined;
+    return Number(row?.cnt ?? 0);
+  }
+
+  listReclaimLaneHolders(): SandboxScheduledInstanceView[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM sandbox_scheduler_instances
+         WHERE reclaim_lane_held = 1
+         ORDER BY COALESCE(reclaim_started_at_ms, 0) ASC, sandbox_id ASC`,
+      )
+      .all() as RawInstanceRow[];
+    return rows.map(mapInstanceRow);
+  }
+
   getInstance(sandboxId: string): SandboxScheduledInstanceView | null {
     const validId = validateSandboxId(sandboxId);
     const row = this.db
@@ -659,6 +736,10 @@ export class SandboxSchedulerStore {
       physicalState: SandboxPhysicalState;
       schedulingState: SandboxSchedulingState;
       slotHeld: boolean;
+      reclaimLaneHeld?: boolean;
+      reclaimLocked?: boolean;
+      reclaimReason?: SandboxReclaimReason | null;
+      reclaimStartedAtMs?: number | null;
       reconfigurationRequired?: boolean;
       adminInterventionRequired?: boolean;
       lastErrorCode?: string | null;
@@ -706,26 +787,52 @@ export class SandboxSchedulerStore {
       const frozenAtMs = params.frozenAtMs !== undefined ? params.frozenAtMs : (existing?.frozenAtMs ?? null);
       const hibernatedAtMs =
         params.hibernatedAtMs !== undefined ? params.hibernatedAtMs : (existing?.hibernatedAtMs ?? null);
+      const reclaimLaneHeld =
+        params.reclaimLaneHeld !== undefined ? params.reclaimLaneHeld : (existing?.reclaimLaneHeld ?? false);
+      const reclaimLocked =
+        !reclaimLaneHeld
+          ? false
+          : params.reclaimLocked !== undefined
+            ? params.reclaimLocked
+            : (existing?.reclaimLocked ?? false);
+      const reclaimReason =
+        !reclaimLaneHeld
+          ? null
+          : params.reclaimReason !== undefined
+            ? params.reclaimReason
+            : (existing?.reclaimReason ?? null);
+      const reclaimStartedAtMs =
+        !reclaimLaneHeld
+          ? null
+          : params.reclaimStartedAtMs !== undefined
+            ? params.reclaimStartedAtMs
+            : (existing?.reclaimStartedAtMs ?? null);
       const createdAt = existing?.createdAt ?? nowIso;
 
       this.db
         .prepare(
           `INSERT INTO sandbox_scheduler_instances(
             sandbox_id, starcore_id, display_name, physical_state, scheduling_state,
-            slot_held, active_lease_count, reconfiguration_required, admin_intervention_required,
+            slot_held, reclaim_lane_held, reclaim_locked, reclaim_reason, reclaim_started_at_ms, reclaim_started_at,
+            active_lease_count, reconfiguration_required, admin_intervention_required,
             last_error_code, last_error_message,
             last_activity_at_ms, last_activity_at,
             idle_since_ms, idle_since,
             frozen_at_ms, frozen_at,
             hibernated_at_ms, hibernated_at,
             created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(sandbox_id) DO UPDATE SET
             starcore_id = excluded.starcore_id,
             display_name = excluded.display_name,
             physical_state = excluded.physical_state,
             scheduling_state = excluded.scheduling_state,
             slot_held = excluded.slot_held,
+            reclaim_lane_held = excluded.reclaim_lane_held,
+            reclaim_locked = excluded.reclaim_locked,
+            reclaim_reason = excluded.reclaim_reason,
+            reclaim_started_at_ms = excluded.reclaim_started_at_ms,
+            reclaim_started_at = excluded.reclaim_started_at,
             active_lease_count = excluded.active_lease_count,
             reconfiguration_required = excluded.reconfiguration_required,
             admin_intervention_required = excluded.admin_intervention_required,
@@ -748,6 +855,11 @@ export class SandboxSchedulerStore {
           params.physicalState,
           params.schedulingState,
           params.slotHeld ? 1 : 0,
+          reclaimLaneHeld ? 1 : 0,
+          reclaimLocked ? 1 : 0,
+          reclaimReason,
+          reclaimStartedAtMs,
+          toIso(reclaimStartedAtMs),
           activeLeases,
           reconfigurationRequired ? 1 : 0,
           adminInterventionRequired ? 1 : 0,
@@ -798,6 +910,17 @@ export class SandboxSchedulerStore {
         );
       }
 
+      // Never issue or reuse a business running slot while a sandbox is stopping/locked in the independent reclaim lane!
+      if (existing?.reclaimLaneHeld || existing?.schedulingState === "stopping") {
+        const occupied = this.countOccupiedSlots();
+        return {
+          granted: false,
+          reusedExistingSlot: false,
+          occupiedSlots: occupied,
+          maxConcurrentRunning: policy.maxConcurrentRunning,
+        };
+      }
+
       if (existing?.slotHeld) {
         const occupied = this.countOccupiedSlots();
         return {
@@ -836,6 +959,113 @@ export class SandboxSchedulerStore {
         reusedExistingSlot: false,
         occupiedSlots: occupied + 1,
         maxConcurrentRunning: policy.maxConcurrentRunning,
+      };
+    });
+  }
+
+  /**
+   * Atomically reserves the single global Reclaim Lane (`MAX_CONCURRENT_RECLAIMS = 1`) exclusively for controlled
+   * physical stopping of a `frozen` sandbox without consuming any business running slot (`slot_held` stays `0`).
+   * Rejects if the target holds active leases, is quarantined, has pending activation requests (for automated reclaim),
+   * or if the reclaim lane is already occupied or conservatively locked by an unverified stop failure.
+   */
+  tryReserveReclaimLane(
+    params: {
+      sandboxId: string;
+      starcoreId?: string | null;
+      displayName?: string | null;
+      reason: SandboxReclaimReason;
+      knownPhysicalState: SandboxPhysicalState;
+      disallowPendingRequests: boolean;
+    },
+    nowMs: number,
+  ): {
+    granted: boolean;
+    deferredByPendingRequest: boolean;
+    occupiedReclaims: number;
+    locked: boolean;
+    holderSandboxId: string | null;
+  } {
+    const validId = validateSandboxId(params.sandboxId);
+    return this.inTransaction(() => {
+      const existing = this.getInstance(validId);
+      if (existing?.adminInterventionRequired || existing?.schedulingState === "quarantined") {
+        throw new SandboxSchedulerError(
+          "SANDBOX_ADMIN_INTERVENTION_REQUIRED",
+          423,
+          existing.lastErrorMessage ?? `沙盒 ${validId} 当前处于安全隔离锁定状态，禁止执行普通资源回收。`,
+        );
+      }
+
+      const activeLeases = this.countActiveLeasesForSandbox(validId);
+      if (activeLeases > 0) {
+        throw new SandboxSchedulerError(
+          "SANDBOX_LEASE_ACTIVE",
+          409,
+          `沙盒 ${validId} 当前持有 ${activeLeases} 个有效执行租约，禁止进入回收停机通道。`,
+        );
+      }
+
+      if (params.disallowPendingRequests) {
+        const pendingRow = this.db
+          .prepare(
+            "SELECT COUNT(*) AS cnt FROM sandbox_scheduler_requests WHERE sandbox_id = ? AND status IN ('queued', 'preparing')",
+          )
+          .get(validId) as { cnt: number } | undefined;
+        if (Number(pendingRow?.cnt ?? 0) > 0) {
+          const holders = this.listReclaimLaneHolders();
+          return {
+            granted: false,
+            deferredByPendingRequest: true,
+            occupiedReclaims: holders.length,
+            locked: holders.some((h) => h.reclaimLocked),
+            holderSandboxId: holders[0]?.sandboxId ?? null,
+          };
+        }
+      }
+
+      if (existing?.slotHeld) {
+        throw new SandboxSchedulerError(
+          "SANDBOX_INVALID_STATE",
+          409,
+          `沙盒 ${validId} 当前持有普通业务运行槽位，禁止混用冻结回收通道。`,
+        );
+      }
+
+      const holders = this.listReclaimLaneHolders();
+      if (holders.length >= MAX_CONCURRENT_RECLAIMS) {
+        return {
+          granted: false,
+          deferredByPendingRequest: false,
+          occupiedReclaims: holders.length,
+          locked: holders.some((h) => h.reclaimLocked),
+          holderSandboxId: holders[0]?.sandboxId ?? null,
+        };
+      }
+
+      this.upsertInstance(
+        {
+          sandboxId: validId,
+          ...(params.starcoreId !== undefined ? { starcoreId: params.starcoreId } : {}),
+          ...(params.displayName !== undefined ? { displayName: params.displayName } : {}),
+          physicalState: params.knownPhysicalState,
+          schedulingState: "stopping",
+          slotHeld: false,
+          reclaimLaneHeld: true,
+          reclaimLocked: false,
+          reclaimReason: params.reason,
+          reclaimStartedAtMs: nowMs,
+          idleSinceMs: null,
+        },
+        nowMs,
+      );
+
+      return {
+        granted: true,
+        deferredByPendingRequest: false,
+        occupiedReclaims: 1,
+        locked: false,
+        holderSandboxId: validId,
       };
     });
   }
@@ -1065,7 +1295,7 @@ export class SandboxSchedulerStore {
 
     return this.inTransaction(() => {
       const inst = this.getInstance(validSandboxId);
-      if (!inst || !inst.slotHeld || inst.schedulingState !== "running") {
+      if (!inst || !inst.slotHeld || inst.reclaimLaneHeld || inst.schedulingState !== "running") {
         throw new SandboxSchedulerError(
           "SANDBOX_INVALID_STATE",
           409,
@@ -1184,25 +1414,83 @@ export class SandboxSchedulerStore {
           .run(nowMs, nowIso, l.lease_id);
       }
 
-      // Sync active_lease_count across all known instances after clearing dead-epoch leases
+      // Sync active_lease_count and recover interrupted in-flight transitions across all known instances after clearing dead-epoch leases
       const allInstances = this.db
-        .prepare("SELECT sandbox_id, scheduling_state, slot_held, idle_since_ms FROM sandbox_scheduler_instances")
-        .all() as { sandbox_id: string; scheduling_state: SandboxSchedulingState; slot_held: number; idle_since_ms: number | null }[];
+        .prepare(
+          `SELECT sandbox_id, scheduling_state, physical_state, slot_held, reclaim_lane_held, reclaim_locked, idle_since_ms
+           FROM sandbox_scheduler_instances`,
+        )
+        .all() as {
+        sandbox_id: string;
+        scheduling_state: SandboxSchedulingState;
+        physical_state: SandboxPhysicalState;
+        slot_held: number;
+        reclaim_lane_held: number;
+        reclaim_locked: number;
+        idle_since_ms: number | null;
+      }[];
+      const transientStates = new Set<SandboxSchedulingState>([
+        "provisioning",
+        "activating",
+        "freezing",
+        "stopping",
+        "destroying",
+      ]);
       for (const row of allInstances) {
         const active = this.countActiveLeasesForSandbox(row.sandbox_id);
+        const wasTransient = transientStates.has(row.scheduling_state);
+        const nextSchedulingState: SandboxSchedulingState = wasTransient ? "degraded_unknown" : row.scheduling_state;
+        const nextPhysicalState: SandboxPhysicalState = wasTransient ? "unknown" : row.physical_state;
+        const keepReclaimHeld = row.reclaim_lane_held === 1 ? 1 : 0;
+        const nextReclaimLocked = keepReclaimHeld === 1 && (wasTransient || row.reclaim_locked === 1) ? 1 : 0;
         let nextIdleMs: number | null = null;
         if (active === 0 && row.slot_held === 1) {
-          if (row.scheduling_state === "running") nextIdleMs = row.idle_since_ms ?? nowMs;
-          if (row.scheduling_state === "degraded_unknown") nextIdleMs = row.idle_since_ms;
+          if (nextSchedulingState === "running") nextIdleMs = row.idle_since_ms ?? nowMs;
+          if (nextSchedulingState === "degraded_unknown") nextIdleMs = row.idle_since_ms;
         }
         const nextIdleIso = nextIdleMs !== null ? new Date(nextIdleMs).toISOString() : null;
-        this.db
-          .prepare(
-            `UPDATE sandbox_scheduler_instances
-             SET active_lease_count = ?, idle_since_ms = ?, idle_since = ?, updated_at = ?
-             WHERE sandbox_id = ?`,
-          )
-          .run(active, nextIdleMs, nextIdleIso, nowIso, row.sandbox_id);
+        if (wasTransient && keepReclaimHeld === 1) {
+          this.db
+            .prepare(
+              `UPDATE sandbox_scheduler_instances
+               SET scheduling_state = ?, physical_state = ?, reclaim_lane_held = 1, reclaim_locked = 1,
+                   active_lease_count = ?, idle_since_ms = ?, idle_since = ?,
+                   last_error_code = 'CORE_RESTART_RECLAIM_UNKNOWN',
+                   last_error_message = 'Core 重启前沙盒正处于冻结回收停机转换中，保守锁定回收通道直至物理状态完成对账。',
+                   updated_at = ?
+               WHERE sandbox_id = ?`,
+            )
+            .run(nextSchedulingState, nextPhysicalState, active, nextIdleMs, nextIdleIso, nowIso, row.sandbox_id);
+        } else if (wasTransient) {
+          this.db
+            .prepare(
+              `UPDATE sandbox_scheduler_instances
+               SET scheduling_state = ?, physical_state = ?, reclaim_locked = ?,
+                   active_lease_count = ?, idle_since_ms = ?, idle_since = ?,
+                   last_error_code = COALESCE(last_error_code, 'CORE_RESTART_TRANSITION_UNKNOWN'),
+                   last_error_message = COALESCE(last_error_message, 'Core 重启前沙盒正处于生命周期转换中，需通过 Runtime 对账确认物理状态。'),
+                   updated_at = ?
+               WHERE sandbox_id = ?`,
+            )
+            .run(
+              nextSchedulingState,
+              nextPhysicalState,
+              nextReclaimLocked,
+              active,
+              nextIdleMs,
+              nextIdleIso,
+              nowIso,
+              row.sandbox_id,
+            );
+        } else {
+          this.db
+            .prepare(
+              `UPDATE sandbox_scheduler_instances
+               SET reclaim_locked = ?, active_lease_count = ?, idle_since_ms = ?, idle_since = ?, updated_at = ?
+               WHERE sandbox_id = ?`,
+            )
+            .run(nextReclaimLocked, active, nextIdleMs, nextIdleIso, nowIso, row.sandbox_id);
+        }
       }
 
       const staleRequests = this.db

@@ -131,11 +131,123 @@ try {
   assert.equal(await kernelFrozen(initial.pid), false);
   await resumed.release();
 
+  // S2.2.1 live verification: with `maxConcurrentRunning = 1`, let Sandbox B (`second`) hold an active lease
+  // and run an in-flight task while Sandbox A (`first`) is `frozen` and reaches `freezeHibernateSeconds`.
+  assert.equal(scheduler.getPolicy().maxConcurrentRunning, 1);
+  const refrozen = await waitForState(first, "frozen");
+  assert.equal(refrozen.state, "frozen");
+  assert.ok(refrozen.paused && !refrozen.running);
+  assert.equal(refrozen.pid, initial.pid);
+  assert.equal(await starttime(initial.pid), originalStart);
+
+  const bHoldLease = await request(second, "req-s221-b-hold");
+  const bBefore = await runtime.inspect(second, { signal });
+  assert.ok(bBefore.running && !bBefore.paused && bBefore.pid);
+  const bHoldStart = await starttime(bBefore.pid);
+  assert.ok(bHoldStart);
+  assert.equal(scheduler.getSlotSummary().occupiedSlots, 1);
+  assert.equal(scheduler.getSlotSummary().availableSlots, 0);
+
+  let reclaimWindowActive = false;
+  let reclaimStopObserved = false;
+  let commandsEnteredADuringReclaim = 0;
+  let queuedDuringReclaim = null;
+
+  const origExecute = runtime.execute.bind(runtime);
+  const origStop = runtime.stop.bind(runtime);
+  runtime.execute = async (targetId, req) => {
+    if (targetId === first && (reclaimWindowActive || scheduler.getInstance(first)?.reclaimLaneHeld)) {
+      commandsEnteredADuringReclaim++;
+    }
+    return origExecute(targetId, req);
+  };
+  runtime.stop = async (targetId, opts) => {
+    if (targetId === first) {
+      reclaimWindowActive = true;
+      reclaimStopObserved = true;
+      const midSnap = scheduler.getSchedulingSnapshot();
+      assert.equal(midSnap.slots.maxConcurrentRunning, 1);
+      assert.equal(midSnap.slots.occupiedSlots, 1, "Sandbox B still holds the sole business slot during A's reclaim");
+      assert.equal(midSnap.reclaim.maxConcurrentReclaims, 1);
+      assert.equal(midSnap.reclaim.occupiedReclaims, 1);
+      assert.equal(midSnap.reclaim.reclaimingSandboxId, first);
+      assert.equal(midSnap.reclaim.reclaimReason, "policy_hibernate");
+      queuedDuringReclaim = scheduler.execute({
+        sandboxId: first,
+        requestId: "req-s221-during-reclaim",
+        signal,
+        allowDegradedForAdminVerify: true,
+        execution: { argv: ["/bin/bash", "-ec", "printf 'after-reclaim'"], timeoutMs: 30_000 },
+      });
+      void queuedDuringReclaim.catch(() => {});
+      assert.equal(scheduler.getRequest("req-s221-during-reclaim")?.status, "queued");
+    }
+    try {
+      return await origStop(targetId, opts);
+    } finally {
+      if (targetId === first) reclaimWindowActive = false;
+    }
+  };
+
+  let bTaskSettled = false;
+  const bInFlightTask = scheduler.execute({
+    sandboxId: second,
+    requestId: "req-s221-b-inflight",
+    signal,
+    allowDegradedForAdminVerify: true,
+    execution: {
+      argv: [
+        "/bin/bash",
+        "-ec",
+        "rm -f /tmp/s221-release-b; for _ in $(seq 1 450); do [ -f /tmp/s221-release-b ] && break; sleep 0.2; done; test -f /tmp/s221-release-b; rm -f /tmp/s221-release-b; printf 'b-task-ok'",
+      ],
+      timeoutMs: 120_000,
+    },
+  }).finally(() => {
+    bTaskSettled = true;
+  });
+  void bInFlightTask.catch(() => {});
+
+  // Sandbox A MUST physically stop via the independent Reclaim Lane BEFORE Sandbox B releases its lease!
   const stopped = await waitForState(first, "hibernated");
+  assert.equal(reclaimStopObserved, true);
+  assert.equal(bHoldLease.isReleased(), false);
+  assert.equal(bHoldLease.signal.aborted, false);
+  assert.equal(bTaskSettled, false, "Sandbox B in-flight task must still be running uninterrupted when A finishes stopping");
+
+  const bDuring = await runtime.inspect(second, { signal });
+  assert.ok(bDuring.running && !bDuring.paused);
+  assert.equal(bDuring.pid, bBefore.pid);
+  assert.equal(await starttime(bBefore.pid), bHoldStart);
+
+  // Verify A's original process terminated, active process memory is 0, and zero commands entered A during reclaim
   assert.equal(stopped.state, "stopped");
   assert.ok(!stopped.running && !stopped.paused);
   assert.equal(stopped.pid, null);
+  assert.equal(stopped.memoryUsageBytes, 0);
   assert.notEqual(await starttime(initial.pid), originalStart);
+  assert.equal(commandsEnteredADuringReclaim, 0);
+  assert.ok(queuedDuringReclaim);
+  assert.equal(scheduler.getRequest("req-s221-during-reclaim")?.status, "queued");
+  assert.equal(scheduler.getSchedulingSnapshot().reclaim.occupiedReclaims, 0);
+  assert.equal(scheduler.getSchedulingSnapshot().reclaim.lastReclaimResult?.result, "confirmed");
+
+  // Complete Sandbox B's in-flight task cleanly and release the business slot
+  runtime.execute = origExecute;
+  runtime.stop = origStop;
+  await execute(second, "touch /tmp/s221-release-b");
+  const bTaskResult = await bInFlightTask;
+  assert.equal(bTaskResult.execution.exitCode, 0, bTaskResult.execution.stderr);
+  assert.equal(bTaskResult.execution.stdout, "b-task-ok");
+  assert.equal(bTaskResult.execution.cancelled, false);
+  assert.equal(bTaskResult.execution.timedOut, false);
+  await bHoldLease.release();
+  await scheduler.freezeSandbox(second, { signal });
+
+  // Queued request on Sandbox A now acquires the freed business slot and restarts A cleanly
+  const queuedExecResult = await queuedDuringReclaim;
+  assert.equal(queuedExecResult.execution.exitCode, 0, queuedExecResult.execution.stderr);
+  assert.equal(queuedExecResult.execution.stdout, "after-reclaim");
 
   const restarted = await request(first, "req-s22-restart");
   const after = await runtime.inspect(first, { signal });

@@ -15,11 +15,12 @@ type Reclaim = {
   sandboxId: string;
   action: Action;
   reason: Reason;
+  startedAtMs: number;
   atMs: number;
   result: "confirmed" | "failed";
   errorCode?: string;
 };
-type Retry = { sandboxId: string; failures: number; untilMs: number };
+type Retry = { sandboxId: string; failures: number; untilMs: number; lastErrorCode: string };
 
 const sampleIntervalMs = 15_000;
 
@@ -130,17 +131,19 @@ export class SandboxRetentionCoordinator {
       if (Number.isFinite(this.reconcileAtMs)) return;
 
       const candidates = this.scheduler.collectRetentionCandidates();
-      const eligible = new Set(this.scheduler.getRetentionSchedule().instances
+      const idleEligible = new Set(this.scheduler.getRetentionSchedule().instances
         .filter(item => item.eligible).map(item => item.sandboxId));
       for (const { sandboxId } of candidates.idleFreezeCandidates) {
-        if (eligible.has(sandboxId)) await this.reclaim(sandboxId, "freeze", "policy_idle");
+        if (idleEligible.has(sandboxId)) await this.reclaim(sandboxId, "freeze", "policy_idle");
         signal.throwIfAborted();
-        if (Number.isFinite(this.reconcileAtMs)) return;
+        if (Number.isFinite(this.reconcileAtMs) || this.scheduler.getRetentionSchedule().runtimeUnknown) return;
       }
       for (const { sandboxId } of candidates.freezeHibernateCandidates) {
-        if (eligible.has(sandboxId)) await this.reclaim(sandboxId, "hibernate", "policy_hibernate");
+        const eligibleNow = this.scheduler.getRetentionSchedule().instances
+          .some(item => item.sandboxId === sandboxId && item.eligible);
+        if (eligibleNow) await this.reclaim(sandboxId, "hibernate", "policy_hibernate");
         signal.throwIfAborted();
-        if (Number.isFinite(this.reconcileAtMs)) return;
+        if (Number.isFinite(this.reconcileAtMs) || this.scheduler.getRetentionSchedule().runtimeUnknown) return;
       }
 
       if (this.sampleAtMs > this.now() || !this.scheduler.getRetentionSchedule().observeMemory) return;
@@ -164,7 +167,7 @@ export class SandboxRetentionCoordinator {
         }
         attempted.add(target);
         const confirmed = await this.reclaim(target, "hibernate", "policy_pressure");
-        if (signal.aborted || Number.isFinite(this.reconcileAtMs)) return;
+        if (signal.aborted || Number.isFinite(this.reconcileAtMs) || this.scheduler.getRetentionSchedule().runtimeUnknown) return;
         if (confirmed) low = await this.sample();
       }
     } catch {
@@ -187,6 +190,7 @@ export class SandboxRetentionCoordinator {
   private async reclaim(sandboxId: string, action: Action, reason: Reason): Promise<boolean> {
     const { signal } = this.stop;
     if (signal.aborted || !this.canRetry(sandboxId)) return false;
+    const startedAtMs = this.now();
     try {
       if (action === "freeze") {
         await this.scheduler.freezeSandbox(sandboxId, { reason: "policy_idle", signal });
@@ -197,7 +201,7 @@ export class SandboxRetentionCoordinator {
       }
       if (signal.aborted) return false;
       this.retries.delete(sandboxId);
-      this.lastAction = { sandboxId, action, reason, atMs: this.now(), result: "confirmed" };
+      this.lastAction = { sandboxId, action, reason, startedAtMs, atMs: this.now(), result: "confirmed" };
       return true;
     } catch (err) {
       if (signal.aborted) return false;
@@ -206,8 +210,8 @@ export class SandboxRetentionCoordinator {
       if (err instanceof SandboxSchedulerError && code === "SANDBOX_RETENTION_DEFERRED") return false;
       const failures = (this.retries.get(sandboxId)?.failures ?? 0) + 1;
       const atMs = this.now();
-      this.retries.set(sandboxId, { sandboxId, failures, untilMs: atMs + retryDelay(failures) });
-      this.lastAction = { sandboxId, action, reason, atMs, result: "failed", errorCode: code };
+      this.retries.set(sandboxId, { sandboxId, failures, untilMs: atMs + retryDelay(failures), lastErrorCode: code });
+      this.lastAction = { sandboxId, action, reason, startedAtMs, atMs, result: "failed", errorCode: code };
       this.logs.write("WARN", "sandbox-scheduler", "沙盒自动回收失败，重试已退避。", {
         code, scope: sandboxId, stage: action,
       });
@@ -268,6 +272,8 @@ export class SandboxRetentionCoordinator {
       lastAction: this.lastAction ? { ...this.lastAction } : null,
       retry: [...this.retries.values()].map(entry => ({ ...entry })),
       reconcileAtMs: Number.isFinite(this.reconcileAtMs) ? this.reconcileAtMs : null,
+      reconcileFailures: this.reconcileFailures,
+      reconcileBackoffMs: this.reconcileFailures > 0 ? retryDelay(this.reconcileFailures) : 0,
     };
   }
 

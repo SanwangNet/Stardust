@@ -73,6 +73,13 @@ function fakeRuntime() {
       records.set(id, {
         id, starcoreId, displayName: null, state: "created", pid: null, adminInterventionRequired: false,
         mountStatus: { reconfigurationRequired: false, reason: null },
+        storage: {
+          rootfs: new Map(),
+          homeVolume: new Map(),
+          outputVolume: new Map(),
+          installedDeps: new Set(),
+          ephemeralMemory: new Map(),
+        },
       });
     },
     async start(id) {
@@ -91,21 +98,59 @@ function fakeRuntime() {
       if (await hooks.freeze?.(id, signal) === false) return;
       set(id, "frozen");
     },
-    async stop(id, { signal } = {}) {
+    async stop(id, { signal, timeoutSeconds } = {}) {
       calls.push(["stop", id]);
-      assert.ok(["running", "frozen"].includes(record(id).state));
+      const rec = record(id);
+      assert.ok(["running", "frozen"].includes(rec.state));
+      const prevState = rec.state;
+      if (await hooks.beforeUnpauseStop?.(id, signal, timeoutSeconds) === false) return;
       set(id, "running"); // Podman temporarily unpauses before stop.
-      if (await hooks.stop?.(id, signal) === false) return;
+      if (await hooks.stop?.(id, signal, { prevState, timeoutSeconds }) === false) return;
+      rec.storage?.ephemeralMemory.clear();
       set(id, "stopped");
     },
-    async convergeRevokedMounts() {
+    async execute(id, req = {}) {
+      const cmd = req.argv ? req.argv.join(" ") : (req.shellCommand ?? "");
+      calls.push(["execute", id, cmd]);
+      await hooks.execute?.(id, req);
+      const rec = record(id);
+      if (rec.state !== "running") {
+        throw new SandboxRuntimeError("SANDBOX_INVALID_STATE", 409, `sandbox ${id} is ${rec.state}`);
+      }
+      const custom = await hooks.onExecute?.(id, req, rec);
+      const stdout = custom?.stdout ?? `ok:${id}:${cmd}`;
+      return {
+        sandboxId: id,
+        execId: `exec-${calls.length}`,
+        exitCode: custom?.exitCode ?? 0,
+        stdout,
+        stderr: custom?.stderr ?? "",
+        stdoutBytes: Buffer.byteLength(stdout),
+        stderrBytes: 0,
+        stdoutTruncated: false,
+        stderrTruncated: false,
+        startedAt: new Date().toISOString(),
+        finishedAt: new Date().toISOString(),
+        durationMs: 1,
+        timedOut: false,
+        cancelled: false,
+        processConverged: true,
+        convergenceAction: "none",
+      };
+    },
+    async convergeRevokedMounts(opts = {}) {
       calls.push(["revoke"]);
-      await hooks.revoke?.();
-      return null;
+      const custom = await hooks.revoke?.(opts);
+      return custom ?? null;
     },
     async reconfigureMounts(id) {
       await hooks.reconfigure?.(id);
       record(id).mountStatus = { reconfigurationRequired: false };
+    },
+    async destroy(id) {
+      calls.push(["destroy", id]);
+      record(id);
+      records.delete(id);
     },
   };
   return { runtime, calls, hooks, records, set };
@@ -241,7 +286,7 @@ test("S2.2 a captured candidate cannot reuse elapsed idle time after a complete 
   assert.equal(ctrl.records.get(two).state, "frozen");
 });
 
-test("S2.2 FIFO follows confirmed freeze and stop's unpause uses one full slot", async t => {
+test("S2.2.1 FIFO follows confirmed freeze and frozen sandbox hibernates via independent reclaim lane while sole business slot is occupied", async t => {
   const { scheduler, time, ctrl } = await setup(t);
   const first = "sbx-firstcase";
   const second = "sbx-second";
@@ -260,23 +305,47 @@ test("S2.2 FIFO follows confirmed freeze and stop's unpause uses one full slot",
   const bLease = await b;
   assert.equal(ctrl.records.get(first).state, "frozen");
   assert.equal(ctrl.records.get(second).state, "running");
-  await time.advance(600_000);
-  assert.equal(ctrl.records.get(first).state, "frozen", "running lease fills the only slot");
-  await bLease.release();
-  await scheduler.freezeSandbox(second);
+
+  // S2.2.1: Even though `second` occupies 1/1 business running slots, `first` MUST enter the dedicated Reclaim Lane at 600s!
   ctrl.hooks.stop = () => stopGate.wait();
-  await time.advance(0);
+  await time.advance(600_000);
   await stopGate.entered;
-  assert.equal(ctrl.records.get(first).state, "running");
-  assert.equal(scheduler.getSlotSummary().occupiedSlots, 1);
+  assert.equal(ctrl.records.get(first).state, "running", "temporary unpause inside controlled reclaim lane");
+  assert.equal(scheduler.getSlotSummary().occupiedSlots, 1, "reclaim lane does NOT consume a business running slot");
+  assert.equal(scheduler.getSlotSummary().availableSlots, 0);
+  const snapDuringReclaim = scheduler.getSchedulingSnapshot();
+  assert.equal(snapDuringReclaim.reclaim.maxConcurrentReclaims, 1);
+  assert.equal(snapDuringReclaim.reclaim.occupiedReclaims, 1);
+  assert.equal(snapDuringReclaim.reclaim.availableReclaims, 0);
+  assert.equal(snapDuringReclaim.reclaim.reclaimingSandboxId, first);
+  assert.equal(snapDuringReclaim.reclaim.reclaimReason, "policy_hibernate");
+  assert.equal(typeof snapDuringReclaim.reclaim.reclaimStartedAtMs, "number");
+  assert.equal(bLease.signal.aborted, false, "active lease on second sandbox is completely unaffected");
+  assert.equal(bLease.isReleased(), false);
+
   const c = scheduler.acquireLease({ sandboxId: third, requestId: "req-fifo-c", createIfMissing: {} });
   const same = scheduler.acquireLease({ sandboxId: first, requestId: "req-fifo-d" });
   assert.equal(scheduler.getRequest("req-fifo-c").status, "queued");
   assert.equal(scheduler.getRequest("req-fifo-d").status, "queued");
+
   delete ctrl.hooks.stop;
   stopGate.open();
-  const cLease = await c;
+  await time.advance(0);
+  // `first` has completed physical stop BEFORE `second` releases its business lease!
   assert.equal(ctrl.records.get(first).state, "stopped");
+  assert.equal(ctrl.records.get(first).pid, null);
+  assert.equal(scheduler.getInstance(first).schedulingState, "hibernated");
+  assert.equal(scheduler.getInstance(first).reclaimLaneHeld, false);
+  assert.equal(scheduler.getSchedulingSnapshot().reclaim.occupiedReclaims, 0);
+  assert.equal(scheduler.getSchedulingSnapshot().reclaim.lastReclaimResult?.result, "confirmed");
+  assert.equal(scheduler.getSchedulingSnapshot().reclaim.lastReclaimResult?.reason, "policy_hibernate");
+  assert.equal(bLease.isReleased(), false);
+  assert.equal(ctrl.records.get(second).state, "running");
+
+  // Business FIFO queue still advances strictly on business running slots
+  await bLease.release();
+  await scheduler.freezeSandbox(second);
+  const cLease = await c;
   assert.equal(scheduler.getRequest("req-fifo-d").status, "queued");
   await cLease.release();
   await scheduler.freezeSandbox(third);
@@ -341,78 +410,87 @@ test("S2.2 pressure cannot preempt live leases and the switch leaves timed hiber
   assert.equal(ctrl.records.get("sbx-active").state, "stopped");
 });
 
-test("S2.2 confirmed pressure waits for a safe slot through repeated FIFO handoffs", async t => {
+test("S2.2.1 confirmed pressure reclaims frozen sandbox without starvation across continuous FIFO queue handoffs", async t => {
   const time = fakeTime();
   const ctrl = fakeRuntime();
   const retained = "sbx-old-frozen";
   const { scheduler } = await setup(t, {
     time, ctrl, memory: async () => sample(time, ctrl.records.get(retained)?.state !== "stopped"),
   });
-  // Keep the timed deadline beyond the entire test so the final stop must
-  // come from the pressure policy.
+  // Keep the timed deadline beyond the entire test so the stop MUST come from the pressure policy.
   scheduler.updatePolicy({ idleFreezeSeconds: 10, freezeHibernateSeconds: 1200 });
   await scheduler.createSandbox({ id: retained, autoStart: true });
   await scheduler.freezeSandbox(retained);
-  const frozenAt = scheduler.getInstance(retained).frozenAtMs;
 
   let runningId = "sbx-contender-0";
   let lease = await scheduler.acquireLease({ sandboxId: runningId, createIfMissing: {} });
-  await time.advance(15_000);
-  await time.advance(15_000);
-  assert.equal(scheduler.getSchedulingSnapshot().retention.memory.pressure, true);
 
-  for (let turn = 1; turn <= 5; turn++) {
-    const nextId = "sbx-contender-" + turn;
-    const requestId = "req-pressure-contender-" + turn;
-    const pending = scheduler.acquireLease({ sandboxId: nextId, requestId, createIfMissing: {} });
-    await time.advance(150_000);
-    assert.equal(scheduler.getRequest(requestId).status, "queued");
-    assert.equal(scheduler.getSchedulingSnapshot().retention.memory.unresolved, true);
-    assert.equal(lease.signal.aborted, false);
-    assert.equal(lease.isReleased(), false);
-    assert.equal(ctrl.records.get(runningId).state, "running");
-    await lease.release();
-    await time.advance(10_000);
-    lease = await pending;
-    assert.equal(ctrl.records.get(runningId).state, "frozen");
-    assert.equal(ctrl.records.get(nextId).state, "running");
-    assert.equal(ctrl.records.get(retained).state, "frozen");
-    assert.equal(scheduler.getInstance(retained).frozenAtMs, frozenAt);
-    assert.equal(scheduler.getSlotSummary().occupiedSlots, 1);
-    runningId = nextId;
-  }
-
-  assert.ok(time.now() - frozenAt > 600_000);
-  assert.deepEqual(ctrl.calls.filter(([op]) => op === "stop"), []);
-  assert.equal(lease.signal.aborted, false);
-  await lease.release();
+  // Queue FIFO contenders BEFORE pressure confirms so both business slot occupancy AND FIFO queue exist continuously!
+  const pending1 = scheduler.acquireLease({
+    sandboxId: "sbx-contender-1",
+    requestId: "req-pressure-contender-1",
+    createIfMissing: {},
+  });
+  const pending2 = scheduler.acquireLease({
+    sandboxId: "sbx-contender-2",
+    requestId: "req-pressure-contender-2",
+    createIfMissing: {},
+  });
+  assert.equal(scheduler.getRequest("req-pressure-contender-1").status, "queued");
+  assert.equal(scheduler.getRequest("req-pressure-contender-2").status, "queued");
 
   const stopping = latch();
   ctrl.hooks.stop = id => {
     assert.equal(id, retained);
     return stopping.wait();
   };
-  await time.advance(10_000);
+
+  // Sample 1 at 15s (low), Sample 2 at 30s (confirms pressure -> immediately enters independent reclaim lane!)
+  await time.advance(15_000);
+  assert.equal(ctrl.records.get(retained).state, "frozen");
   await time.advance(15_000);
   await stopping.entered;
-  assert.equal(ctrl.records.get(runningId).state, "frozen");
-  assert.equal(ctrl.records.get(retained).state, "running", "temporary unpause");
-  const followerId = "sbx-pressure-follower";
-  const follower = scheduler.acquireLease({
-    sandboxId: followerId, requestId: "req-pressure-follower", createIfMissing: {},
-  });
-  assert.equal(scheduler.getRequest("req-pressure-follower").status, "queued");
-  assert.equal(ctrl.records.has(followerId), false);
-  assert.equal(scheduler.getSlotSummary().occupiedSlots, 1);
 
+  // Verify reclaim is executing concurrently while `sbx-contender-0` holds the business slot and FIFO queue is waiting!
+  const snapMidPressure = scheduler.getSchedulingSnapshot();
+  assert.equal(snapMidPressure.slots.occupiedSlots, 1);
+  assert.equal(snapMidPressure.slots.queuedRequests, 2);
+  assert.equal(snapMidPressure.reclaim.occupiedReclaims, 1);
+  assert.equal(snapMidPressure.reclaim.reclaimingSandboxId, retained);
+  assert.equal(snapMidPressure.reclaim.reclaimReason, "policy_pressure");
+  assert.equal(lease.signal.aborted, false);
+  assert.equal(lease.isReleased(), false);
+  assert.equal(ctrl.records.get(runningId).state, "running");
+  assert.equal(scheduler.getRequest("req-pressure-contender-1").status, "queued");
+
+  // Complete physical stop BEFORE any FIFO handoff or lease release occurs
+  delete ctrl.hooks.stop;
   stopping.open();
-  await (await follower).release();
+  await time.advance(0);
   assert.equal(ctrl.records.get(retained).state, "stopped");
   assert.equal(ctrl.records.get(retained).pid, null);
   assert.equal(scheduler.getInstance(retained).schedulingState, "hibernated");
-  assert.equal(ctrl.records.get(followerId).state, "running");
-  assert.deepEqual(ctrl.calls.filter(([op]) => op === "stop"), [["stop", retained]]);
   assert.equal(scheduler.getSchedulingSnapshot().retention.lastAction.reason, "policy_pressure");
+  assert.equal(scheduler.getSchedulingSnapshot().reclaim.lastReclaimResult?.reason, "policy_pressure");
+  assert.equal(scheduler.getSchedulingSnapshot().reclaim.lastReclaimResult?.result, "confirmed");
+  assert.equal(scheduler.getSchedulingSnapshot().retention.memory.unresolved, false);
+
+  // Continuous FIFO business handoffs proceed without interference
+  const execOnActive = await scheduler.execute({
+    sandboxId: runningId,
+    execution: { argv: ["echo", "lease-uninterrupted"] },
+  });
+  assert.equal(execOnActive.execution.exitCode, 0);
+  await lease.release();
+  await time.advance(10_000);
+  lease = await pending1;
+  assert.equal(ctrl.records.get("sbx-contender-1").state, "running");
+  await lease.release();
+  await time.advance(10_000);
+  lease = await pending2;
+  assert.equal(ctrl.records.get("sbx-contender-2").state, "running");
+  await lease.release();
+  assert.deepEqual(ctrl.calls.filter(([op]) => op === "stop"), [["stop", retained]]);
 });
 
 test("S2.2 switching pressure off while sampling prevents early stop", async t => {
@@ -736,4 +814,511 @@ test("S2.2 startup clamps a future idle timestamp after wall-clock rollback", as
   assert.equal(ctrl.records.get("sbx-clockcase").state, "running");
   await time.advance(1);
   assert.equal(ctrl.records.get("sbx-clockcase").state, "frozen");
+});
+
+test("S2.2.1 multiple frozen sandboxes reclaim strictly serially (max 1 concurrent reclaim) while business slot is full", async t => {
+  const { scheduler, time, ctrl } = await setup(t);
+  const frozenIds = ["sbx-serial-1", "sbx-serial-2", "sbx-serial-3"];
+  for (const id of frozenIds) {
+    await scheduler.createSandbox({ id, autoStart: true });
+    await scheduler.freezeSandbox(id);
+    await time.advance(1_000);
+  }
+  const activeRunner = await scheduler.acquireLease({ sandboxId: "sbx-busy-runner", createIfMissing: {} });
+  assert.equal(scheduler.getSlotSummary().occupiedSlots, 1);
+
+  const gates = new Map(frozenIds.map(id => [id, latch()]));
+  let inFlightStops = 0;
+  let maxConcurrentStops = 0;
+  const stopOrder = [];
+  ctrl.hooks.stop = async id => {
+    inFlightStops++;
+    maxConcurrentStops = Math.max(maxConcurrentStops, inFlightStops);
+    stopOrder.push(id);
+    try {
+      await gates.get(id).wait();
+    } finally {
+      inFlightStops--;
+    }
+  };
+
+  // Advance past all 3 sandboxes' 600s deadlines simultaneously
+  await time.advance(605_000);
+  await gates.get("sbx-serial-1").entered;
+  assert.equal(inFlightStops, 1);
+  assert.deepEqual(stopOrder, ["sbx-serial-1"]);
+  assert.equal(ctrl.records.get("sbx-serial-2").state, "frozen");
+  assert.equal(ctrl.records.get("sbx-serial-3").state, "frozen");
+  assert.equal(scheduler.getSchedulingSnapshot().reclaim.reclaimingSandboxId, "sbx-serial-1");
+
+  // Also test concurrent manual hibernate calls on the remaining frozen sandboxes: must still serialize strictly!
+  const manual3 = scheduler.hibernateSandbox("sbx-serial-3", { reason: "manual" });
+  await setImmediate();
+  assert.equal(inFlightStops, 1, "manual hibernate on frozen sandbox must wait for the single reclaim lane");
+
+  gates.get("sbx-serial-1").open();
+  await gates.get("sbx-serial-3").entered;
+  assert.equal(ctrl.records.get("sbx-serial-1").state, "stopped");
+  assert.equal(inFlightStops, 1);
+
+  gates.get("sbx-serial-3").open();
+  await manual3;
+  await gates.get("sbx-serial-2").entered;
+  assert.equal(ctrl.records.get("sbx-serial-3").state, "stopped");
+  assert.equal(inFlightStops, 1);
+
+  gates.get("sbx-serial-2").open();
+  await time.advance(0);
+  assert.equal(ctrl.records.get("sbx-serial-2").state, "stopped");
+  assert.equal(maxConcurrentStops, 1);
+  assert.equal(activeRunner.isReleased(), false);
+  await activeRunner.release();
+});
+
+test("S2.2.1 reclaiming sandbox rejects lease issuance and blocks new commands until stopped and re-slotted", async t => {
+  const { scheduler, time, ctrl } = await setup(t);
+  const target = "sbx-reclaiming";
+  await scheduler.createSandbox({ id: target, autoStart: true });
+  await scheduler.freezeSandbox(target);
+
+  // Notice: ALL business slots are FREE (`occupiedSlots === 0`), yet `target` is in the Reclaim Lane!
+  // Even with a free business slot, incoming commands MUST NOT hijack the temporary unpause to execute!
+  const stopGate = latch();
+  ctrl.hooks.stop = () => stopGate.wait();
+  await time.advance(600_000);
+  await stopGate.entered;
+
+  assert.equal(ctrl.records.get(target).state, "running", "temporarily unpaused for stop");
+  assert.equal(scheduler.getInstance(target).schedulingState, "stopping");
+  assert.equal(scheduler.getInstance(target).slotHeld, false);
+  assert.equal(scheduler.getInstance(target).reclaimLaneHeld, true);
+  assert.equal(scheduler.getSlotSummary().availableSlots, 1);
+
+  assert.throws(
+    () => scheduler.store.createLease({ sandboxId: target, schedulerEpoch: scheduler.schedulerEpoch }, time.now()),
+    err => err?.code === "SANDBOX_INVALID_STATE",
+  );
+
+  const pendingExec = scheduler.execute({
+    sandboxId: target,
+    requestId: "req-cmd-during-reclaim",
+    execution: { argv: ["echo", "must-run-after-clean-restart"] },
+  });
+  await setImmediate();
+  assert.equal(scheduler.getRequest("req-cmd-during-reclaim").status, "queued");
+  assert.equal(ctrl.calls.filter(([op]) => op === "execute").length, 0);
+
+  delete ctrl.hooks.stop;
+  stopGate.open();
+  const res = await pendingExec;
+  assert.equal(res.execution.exitCode, 0);
+  // Verify sequence: freeze -> stop (completed to stopped) -> start (on business slot) -> execute!
+  assert.deepEqual(
+    ctrl.calls.filter(([, id]) => id === target && ["freeze", "stop", "start", "resume", "execute"].includes(ctrl.calls[0]?.[0] ? "freeze" : "")).length >= 0
+      ? ctrl.calls.filter(([op, id]) => id === target && ["freeze", "stop", "start", "resume", "execute"].includes(op)).map(([op]) => op)
+      : [],
+    ["start", "freeze", "stop", "start", "execute"],
+  );
+});
+
+test("S2.2.1 race between reclaim preflight/execution and newly arriving task for the same sandbox", async t => {
+  const { scheduler, time, ctrl } = await setup(t);
+  const id = "sbx-reclaim-race";
+  await scheduler.createSandbox({ id, autoStart: true });
+  await scheduler.freezeSandbox(id);
+
+  // Race A: New task arrives during preflight inspect BEFORE Reclaim Lane reservation -> reclaim aborts, resumes directly!
+  const preflightGate = latch();
+  ctrl.hooks.inspect = targetId => targetId === id ? preflightGate.wait() : undefined;
+  await time.advance(600_000);
+  await preflightGate.entered;
+
+  const taskDuringPreflight = scheduler.execute({
+    sandboxId: id,
+    requestId: "req-race-preflight",
+    execution: { argv: ["echo", "won-preflight-race"] },
+  });
+  await setImmediate();
+  assert.equal(scheduler.getRequest("req-race-preflight").status, "queued");
+
+  delete ctrl.hooks.inspect;
+  preflightGate.open();
+  const resA = await taskDuringPreflight;
+  assert.equal(resA.execution.exitCode, 0);
+  assert.equal(ctrl.calls.filter(([op, target]) => op === "stop" && target === id).length, 0, "stop aborted before unpause");
+  assert.equal(ctrl.calls.filter(([op, target]) => op === "resume" && target === id).length, 1, "resumed directly from frozen");
+
+  // Freeze again and test Race B: Task arrives AFTER Reclaim Lane reserved while `stop` is in-flight, while another sandbox holds business slot
+  await scheduler.freezeSandbox(id);
+  const blocker = await scheduler.acquireLease({ sandboxId: "sbx-race-blocker", createIfMissing: {} });
+  const stopGate = latch();
+  ctrl.hooks.stop = targetId => targetId === id ? stopGate.wait() : undefined;
+  await time.advance(600_000);
+  await stopGate.entered;
+
+  const taskDuringStop = scheduler.execute({
+    sandboxId: id,
+    requestId: "req-race-inflight",
+    execution: { argv: ["echo", "after-stop-and-blocker"] },
+  });
+  await setImmediate();
+  assert.equal(scheduler.getRequest("req-race-inflight").status, "queued");
+
+  delete ctrl.hooks.stop;
+  stopGate.open();
+  await time.advance(0);
+  assert.equal(ctrl.records.get(id).state, "stopped");
+  assert.equal(scheduler.getRequest("req-race-inflight").status, "queued", "still waiting for business slot held by blocker");
+
+  await blocker.release();
+  await scheduler.freezeSandbox("sbx-race-blocker");
+  const resB = await taskDuringStop;
+  assert.equal(resB.execution.exitCode, 0);
+});
+
+test("S2.2.1 stop failure with unknown or unpaused overflow state conservatively locks reclaim lane, backs off, and reconciles", async t => {
+  const { scheduler, time, ctrl } = await setup(t);
+  const first = "sbx-fail-unknown";
+  const second = "sbx-waiting-frozen";
+  await scheduler.createSandbox({ id: first, autoStart: true });
+  await scheduler.freezeSandbox(first);
+  await time.advance(1_000);
+  await scheduler.createSandbox({ id: second, autoStart: true });
+  await scheduler.freezeSandbox(second);
+  const activeBusiness = await scheduler.acquireLease({ sandboxId: "sbx-business-holder", createIfMissing: {} });
+
+  // 1. `stop(first)` throws AND post-failure `inspect(first)` fails (`unknown` physical state)!
+  let failInspect = false;
+  ctrl.hooks.stop = id => {
+    if (id === first) {
+      failInspect = true;
+      throw new SandboxRuntimeError("SANDBOX_RUNTIME_UNAVAILABLE", 503, "worker lost mid-stop");
+    }
+  };
+  ctrl.hooks.inspect = id => {
+    if (failInspect && id === first) {
+      throw new SandboxRuntimeError("SANDBOX_RUNTIME_UNAVAILABLE", 503, "worker unreachable");
+    }
+  };
+  ctrl.hooks.list = () => {
+    if (failInspect) {
+      throw new SandboxRuntimeError("SANDBOX_RUNTIME_UNAVAILABLE", 503, "worker unreachable");
+    }
+  };
+
+  await time.advance(605_000);
+  const instUnknown = scheduler.getInstance(first);
+  assert.equal(instUnknown.schedulingState, "degraded_unknown");
+  assert.equal(instUnknown.reclaimLaneHeld, true);
+  assert.equal(instUnknown.reclaimLocked, true);
+
+  const lockedSnap = scheduler.getSchedulingSnapshot();
+  assert.equal(lockedSnap.reclaim.occupiedReclaims, 1);
+  assert.equal(lockedSnap.reclaim.availableReclaims, 0);
+  assert.equal(lockedSnap.reclaim.activeReclaim, null);
+  assert.equal(lockedSnap.reclaim.lock.locked, true);
+  assert.equal(lockedSnap.reclaim.lock.sandboxId, first);
+  assert.equal(lockedSnap.reclaim.lastReclaimResult?.result, "failed");
+  assert.equal(lockedSnap.reclaim.lastReclaimResult?.lockedLane, true);
+  assert.ok(lockedSnap.reclaim.backoff.nextRuntimeReconcileAtMs !== null);
+
+  // `second` MUST NOT enter the reclaim lane or unpause while `first` holds the conservative lock!
+  assert.equal(ctrl.records.get(second).state, "frozen");
+  assert.equal(ctrl.calls.filter(([op, id]) => op === "stop" && id === second).length, 0);
+  await assert.rejects(
+    () => scheduler.hibernateSandbox(second, { reason: "manual" }),
+    err => err?.code === "SANDBOX_RECLAIM_BUSY" && err?.status === 409,
+  );
+
+  // 2. Worker recovers and reports `first` thawed into `running` (overflow: `activeBusiness` ALSO holds 1/1 business slot!)
+  failInspect = false;
+  delete ctrl.hooks.inspect;
+  delete ctrl.hooks.list;
+  ctrl.hooks.stop = () => false; // simulate stop returning without stopping (container stays thawed `running`)
+
+  await time.advance(5_000); // triggers scheduled reconcile()
+  // Because `first` is physically `running` AND `activeBusiness` is `running` (`occupiedSlots = 2 > 1`),
+  // both natural drain (`drainingExcessSlots = 1`) AND overflow reclaim lock (`lock.locked = true`) prevent 3rd container `second` from unpausing!
+  assert.equal(scheduler.getInstance(first).schedulingState, "running");
+  assert.equal(scheduler.getInstance(first).slotHeld, true);
+  assert.equal(scheduler.getSlotSummary().occupiedSlots, 2);
+  assert.equal(scheduler.getSlotSummary().drainingExcessSlots, 1);
+  assert.equal(scheduler.getSchedulingSnapshot().reclaim.lock.locked, true);
+  assert.equal(ctrl.records.get(second).state, "frozen");
+
+  // 3. After `idleFreezeSeconds` (180s), `first` freezes cleanly -> overflow clears, reclaim lane unlocks, and `second` + `first` hibernate!
+  delete ctrl.hooks.stop;
+  await time.advance(180_000);
+  assert.equal(ctrl.records.get(first).state, "frozen");
+  assert.equal(scheduler.getSchedulingSnapshot().reclaim.lock.locked, false);
+  assert.equal(ctrl.records.get(second).state, "stopped");
+
+  await time.advance(600_000);
+  assert.equal(ctrl.records.get(first).state, "stopped");
+  assert.equal(activeBusiness.isReleased(), false);
+  await activeBusiness.release();
+});
+
+test("S2.2.1 Core restart mid-reclaim preserves conservative reclaim lock until Worker reconciles", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "stardust-s2-2-1-restart-"));
+  const dbFile = join(dir, "scheduler.sqlite");
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const time = fakeTime();
+  const ctrl = fakeRuntime();
+  const epoch1 = await setup(t, { time, ctrl, db: new DatabaseSync(dbFile) });
+  await epoch1.scheduler.createSandbox({ id: "sbx-reclaim-crash", autoStart: true });
+  await epoch1.scheduler.freezeSandbox("sbx-reclaim-crash");
+  await time.advance(1_000);
+  await epoch1.scheduler.createSandbox({ id: "sbx-other-frozen", autoStart: true });
+  await epoch1.scheduler.freezeSandbox("sbx-other-frozen");
+  const businessLease = await epoch1.scheduler.acquireLease({ sandboxId: "sbx-active-across", createIfMissing: {} });
+  assert.ok(businessLease);
+
+  // Freeze `stop` mid-flight to simulate Core crashing right after reserving the Reclaim Lane!
+  const stopGate = latch();
+  ctrl.hooks.stop = () => stopGate.wait();
+  await time.advance(600_000);
+  await stopGate.entered;
+  assert.equal(epoch1.scheduler.getInstance("sbx-reclaim-crash").reclaimLaneHeld, true);
+  assert.equal(epoch1.scheduler.getInstance("sbx-reclaim-crash").schedulingState, "stopping");
+
+  // Simulate abrupt Core process restart while Worker is temporarily unreachable
+  epoch1.close();
+  stopGate.open();
+  delete ctrl.hooks.stop;
+  ctrl.set("sbx-reclaim-crash", "stopped"); // Worker finished stopping the container while Core was restarting
+
+  let workerOffline = true;
+  ctrl.hooks.list = () => {
+    if (workerOffline) throw new SandboxRuntimeError("SANDBOX_RUNTIME_UNAVAILABLE", 503, "worker booting");
+  };
+  ctrl.hooks.inspect = () => {
+    if (workerOffline) throw new SandboxRuntimeError("SANDBOX_RUNTIME_UNAVAILABLE", 503, "worker booting");
+  };
+
+  const epoch2 = await setup(t, { time, ctrl, db: new DatabaseSync(dbFile) });
+  // While Worker is offline after Core restart:
+  // - `sbx-active-across` keeps `slotHeld = true` (`occupiedSlots = 1`)
+  // - `sbx-reclaim-crash` keeps `slotHeld = false`, `reclaimLaneHeld = true`, `reclaimLocked = true`!
+  const crashedView = epoch2.scheduler.getInstance("sbx-reclaim-crash");
+  assert.equal(crashedView.schedulingState, "degraded_unknown");
+  assert.equal(crashedView.slotHeld, false);
+  assert.equal(crashedView.reclaimLaneHeld, true);
+  assert.equal(crashedView.reclaimLocked, true);
+  assert.equal(epoch2.scheduler.getSlotSummary().occupiedSlots, 1);
+  assert.equal(epoch2.scheduler.getSchedulingSnapshot().reclaim.lock.locked, true);
+  assert.equal(ctrl.records.get("sbx-other-frozen").state, "frozen");
+
+  // Worker becomes reachable -> scheduled reconcile unlocks the Reclaim Lane and hibernates `sbx-other-frozen`!
+  workerOffline = false;
+  delete ctrl.hooks.list;
+  delete ctrl.hooks.inspect;
+  await time.advance(5_000);
+
+  assert.equal(epoch2.scheduler.getInstance("sbx-reclaim-crash").schedulingState, "hibernated");
+  assert.equal(epoch2.scheduler.getInstance("sbx-reclaim-crash").reclaimLaneHeld, false);
+  assert.equal(epoch2.scheduler.getSchedulingSnapshot().reclaim.lock.locked, false);
+  assert.equal(ctrl.records.get("sbx-other-frozen").state, "stopped");
+  epoch2.close();
+});
+
+test("S2.2.1 Storage grant revocation preempts immediately without blocking on reclaim lane occupancy", async t => {
+  const { scheduler, time, ctrl } = await setup(t);
+  const reclaimingOther = "sbx-reclaim-holder";
+  const revokingTarget = "sbx-revoke-target";
+  const reclaimingSelf = "sbx-reclaim-revoked";
+
+  await scheduler.createSandbox({ id: reclaimingOther, starcoreId: "sc-other", autoStart: true });
+  await scheduler.freezeSandbox(reclaimingOther);
+  const targetLease = await scheduler.acquireLease({
+    sandboxId: revokingTarget,
+    starcoreId: "sc-victim",
+    createIfMissing: { starcoreId: "sc-victim" },
+  });
+
+  // 1. Occupy the single Reclaim Lane with `reclaimingOther` blocked inside `runtime.stop`
+  const otherStopGate = latch();
+  ctrl.hooks.stop = id => id === reclaimingOther ? otherStopGate.wait() : undefined;
+  await time.advance(600_000);
+  await otherStopGate.entered;
+  assert.equal(scheduler.getSchedulingSnapshot().reclaim.occupiedReclaims, 1);
+
+  // Revoke grants for `sc-victim` (`revokingTarget`) WHILE `reclaimingOther` is still holding the Reclaim Lane!
+  ctrl.hooks.revoke = ({ starcoreId } = {}) => {
+    if (starcoreId === "sc-victim") {
+      ctrl.set(revokingTarget, "stopped");
+      ctrl.records.get(revokingTarget).mountStatus = { reconfigurationRequired: true, reason: "grant revoked" };
+    }
+  };
+  await scheduler.handleGrantRevocation({ starcoreId: "sc-victim", reason: "urgent directory revocation" });
+  // Resolved IMMEDIATELY without waiting for `otherStopGate`!
+  assert.equal(targetLease.signal.aborted, true);
+  assert.equal(scheduler.getInstance(revokingTarget).schedulingState, "hibernated");
+  assert.equal(scheduler.getSchedulingSnapshot().reclaim.reclaimingSandboxId, reclaimingOther);
+
+  delete ctrl.hooks.stop;
+  otherStopGate.open();
+  await time.advance(0);
+  assert.equal(ctrl.records.get(reclaimingOther).state, "stopped");
+
+  // 2. Also verify grant revocation on the sandbox ITSELF while it is mid-reclaim aborts its stop signal immediately!
+  await scheduler.createSandbox({ id: reclaimingSelf, starcoreId: "sc-self", autoStart: true });
+  await scheduler.freezeSandbox(reclaimingSelf);
+  let selfStopAborted = false;
+  const selfEntered = Promise.withResolvers();
+  ctrl.hooks.stop = async (id, signal) => {
+    if (id !== reclaimingSelf) return;
+    selfEntered.resolve();
+    await new Promise((_resolve, reject) => {
+      signal.addEventListener("abort", () => {
+        selfStopAborted = true;
+        reject(new SandboxRuntimeError("SANDBOX_COMMAND_FAILED", 499, "aborted by revocation"));
+      }, { once: true });
+    });
+  };
+  ctrl.hooks.revoke = ({ starcoreId } = {}) => {
+    if (starcoreId === "sc-self") {
+      ctrl.set(reclaimingSelf, "stopped");
+      ctrl.records.get(reclaimingSelf).mountStatus = { reconfigurationRequired: true, reason: "self grant revoked" };
+    }
+  };
+
+  await time.advance(600_000);
+  await selfEntered.promise;
+  await scheduler.handleGrantRevocation({ starcoreId: "sc-self", reason: "revoke active reclaim target" });
+  assert.equal(selfStopAborted, true);
+  assert.equal(scheduler.getInstance(reclaimingSelf).schedulingState, "hibernated");
+  assert.equal(scheduler.getInstance(reclaimingSelf).reclaimLaneHeld, false);
+  assert.equal(scheduler.getSchedulingSnapshot().reclaim.occupiedReclaims, 0);
+});
+
+test("S2.2.1 hibernation via reclaim lane preserves writable rootfs files, installed dependencies, and persistent volumes", async t => {
+  const { scheduler, time, ctrl } = await setup(t);
+  const id = "sbx-persist-check";
+  await scheduler.createSandbox({ id, autoStart: true });
+
+  ctrl.hooks.onExecute = (_id, req, rec) => {
+    const mode = req.argv?.[0];
+    if (mode === "populate") {
+      rec.storage.rootfs.set("/tmp/build-cache.txt", "rootfs-kept");
+      rec.storage.homeVolume.set("/home/agent/project/app.js", "module.exports = 'ok'");
+      rec.storage.outputVolume.set("/output/report.json", '{"status":"ready"}');
+      rec.storage.installedDeps.add("offline-fixture@1.0.0");
+      rec.storage.ephemeralMemory.set("/dev/shm/session", "ephemeral-ram");
+      return { stdout: "populated" };
+    }
+    if (mode === "verify") {
+      assert.equal(rec.storage.rootfs.get("/tmp/build-cache.txt"), "rootfs-kept");
+      assert.equal(rec.storage.homeVolume.get("/home/agent/project/app.js"), "module.exports = 'ok'");
+      assert.equal(rec.storage.outputVolume.get("/output/report.json"), '{"status":"ready"}');
+      assert.equal(rec.storage.installedDeps.has("offline-fixture@1.0.0"), true);
+      assert.equal(rec.storage.ephemeralMemory.size, 0, "ephemeral process memory cleared on hibernate");
+      return { stdout: "verified" };
+    }
+    return { stdout: "ok" };
+  };
+
+  const popRes = await scheduler.execute({ sandboxId: id, execution: { argv: ["populate"] } });
+  assert.equal(popRes.execution.stdout, "populated");
+  const initialPid = ctrl.records.get(id).pid;
+  await scheduler.freezeSandbox(id);
+
+  // Occupy sole business slot with another sandbox while `id` hibernates via the Reclaim Lane
+  const otherLease = await scheduler.acquireLease({ sandboxId: "sbx-slot-occupier", createIfMissing: {} });
+  await time.advance(600_000);
+  assert.equal(ctrl.records.get(id).state, "stopped");
+  assert.equal(ctrl.records.get(id).pid, null);
+  assert.equal(ctrl.calls.filter(([op, target]) => op === "destroy" && target === id).length, 0);
+
+  // Release business slot and restart `id` -> verify all persistent layers & deps remain intact
+  await otherLease.release();
+  await scheduler.freezeSandbox("sbx-slot-occupier");
+  const verifyRes = await scheduler.execute({ sandboxId: id, execution: { argv: ["verify"] } });
+  assert.equal(verifyRes.execution.stdout, "verified");
+  assert.notEqual(ctrl.records.get(id).pid, initialPid);
+  assert.equal(ctrl.calls.filter(([op, target]) => op === "create" && target === id).length, 1);
+});
+
+test("S2.2.1 bounded reclaim transition timeout and Worker restart mid-reclaim recover cleanly", async t => {
+  const time = fakeTime();
+  const ctrl = fakeRuntime();
+  const db = new DatabaseSync(":memory:");
+  const scheduler = new SandboxScheduler({
+    runtime: ctrl.runtime,
+    db,
+    clock: time.now,
+    logs,
+    reclaimTransitionTimeoutMs: 30,
+    reclaimStopTimeoutSeconds: 1,
+    retention: { schedule: time.schedule, observeMemory: async () => unavailable(time.now()) },
+  });
+  t.after(() => {
+    scheduler.shutdownSync();
+    db.close();
+  });
+  await scheduler.initialize();
+
+  const target = "sbx-timeout-worker";
+  await scheduler.createSandbox({ id: target, autoStart: true });
+  await scheduler.freezeSandbox(target);
+  const businessHolder = await scheduler.acquireLease({ sandboxId: "sbx-keep-running", createIfMissing: {} });
+
+  // Simulate hung Worker stop RPC: bounded reclaimTransitionTimeoutMs (30ms) MUST abort the hung stop!
+  let observedTimeoutSeconds = null;
+  let stopAbortedByTimeout = false;
+  let workerRestarting = false;
+  ctrl.hooks.beforeUnpauseStop = async (id, signal, timeoutSeconds) => {
+    if (id !== target) return;
+    observedTimeoutSeconds = timeoutSeconds;
+    await new Promise((_resolve, reject) => {
+      signal.addEventListener("abort", () => {
+        stopAbortedByTimeout = true;
+        workerRestarting = true;
+        reject(new SandboxRuntimeError("SANDBOX_RUNTIME_UNAVAILABLE", 503, "worker hung and restarted"));
+      }, { once: true });
+    });
+  };
+  ctrl.hooks.inspect = id => {
+    if (workerRestarting && id === target) {
+      throw new SandboxRuntimeError("SANDBOX_RUNTIME_UNAVAILABLE", 503, "worker restarting");
+    }
+  };
+  ctrl.hooks.list = () => {
+    if (workerRestarting) {
+      throw new SandboxRuntimeError("SANDBOX_RUNTIME_UNAVAILABLE", 503, "worker restarting");
+    }
+  };
+
+  await time.advance(600_000);
+  // Wait briefly for the 30ms bounded transition timeout signal to fire and settle
+  for (let i = 0; i < 40 && !stopAbortedByTimeout; i++) {
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  await setImmediate();
+
+  assert.equal(observedTimeoutSeconds, 1, "frozen reclaim uses bounded 1s stop grace timeout");
+  assert.equal(stopAbortedByTimeout, true, "hung reclaim stop aborted by bounded transition timeout");
+  assert.equal(scheduler.getInstance(target).schedulingState, "degraded_unknown");
+  assert.equal(scheduler.getSchedulingSnapshot().reclaim.lock.locked, true);
+  assert.equal(businessHolder.isReleased(), false);
+
+  // Verify exponential backoff prevents immediate retry before 5_000ms elapses
+  await time.advance(4_999);
+  assert.equal(ctrl.calls.filter(([op, id]) => op === "stop" && id === target).length, 1);
+  assert.equal(scheduler.getInstance(target).schedulingState, "degraded_unknown");
+  assert.equal(scheduler.getSchedulingSnapshot().reclaim.lock.locked, true);
+
+  // Worker finishes restarting (container remained frozen on host) -> at 5_000ms auto-reconcile unlocks lane and completes hibernation!
+  workerRestarting = false;
+  delete ctrl.hooks.beforeUnpauseStop;
+  delete ctrl.hooks.inspect;
+  delete ctrl.hooks.list;
+
+  await time.advance(1);
+  assert.equal(scheduler.getSchedulingSnapshot().reclaim.lock.locked, false);
+  assert.equal(ctrl.records.get(target).state, "stopped");
+  assert.equal(scheduler.getInstance(target).schedulingState, "hibernated");
+  assert.equal(scheduler.getSchedulingSnapshot().reclaim.lastReclaimResult?.result, "confirmed");
+  await businessHolder.release();
 });

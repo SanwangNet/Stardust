@@ -61,7 +61,7 @@ Sandbox Runtime Worker (User=stardust-sandbox) -> Rootless Podman (cgroup v2 + U
 | `running` | `running` | **是（占用 1 槽位）** | 容器已确认运行，可持有 `0..N` 个并发执行租约。当 `activeLeaseCount === 0` 时开始累计 `idleSince`。 |
 | `freezing` | `running` -> `frozen` | **是（保持占用）** | 正在调用 `runtime.freeze()`；**必须在 `inspect` 确认 `paused === true` 后才释放槽位**。 |
 | `frozen` | `frozen` | **否（0 槽位）** | 真实 cgroup 冻结完成，释放运行槽位，记录 `frozenAt`，保留原进程与内存。 |
-| `stopping` | `running`/`frozen` -> `stopped` | **保持原槽位或为临时解冻预留槽位** | 正在停止容器转入休眠；**必须在 `inspect` 确认 `running === false && paused === false` 后才释放槽位**。 |
+| `stopping` | `running`/`frozen` -> `stopped` | **运行态停机保持原业务槽位；冻结态回收使用独立回收通道（0 业务槽位）** | 正在停止容器转入休眠；冻结沙盒停机占用全局唯一的独立资源回收通道（`reclaimLaneHeld = true`，上限固定为 `1`），**必须在 `inspect` 确认物理停机后才释放对应业务槽位或回收通道**。 |
 | `hibernated` | `created` 或 `stopped` | **否（0 槽位）** | **休眠态**：容器已停止，进程内存已释放，完整持久文件系统与已安装软件保留。不使用 CRIU，不承诺恢复原内存进程。 |
 | `destroying` | `*` -> `absent` | **原持有则保持占用** | 正在销毁沙盒；确认物理不存在后释放槽位。 |
 | `destroyed` | `absent` / `destroyed` | **否（0 槽位）** | 沙盒已销毁。 |
@@ -137,7 +137,8 @@ Sandbox Runtime Worker (User=stardust-sandbox) -> Rootless Podman (cgroup v2 + U
    - `starcore_id TEXT`, `display_name TEXT`
    - `physical_state TEXT NOT NULL`
    - `scheduling_state TEXT NOT NULL`
-   - `slot_held INTEGER NOT NULL CHECK(slot_held IN (0, 1))`
+   - `slot_held INTEGER NOT NULL CHECK(slot_held IN (0, 1))`（仅约束普通业务运行槽位 `maxConcurrentRunning`）
+   - `reclaim_lane_held INTEGER NOT NULL DEFAULT 0 CHECK(reclaim_lane_held IN (0, 1))`、`reclaim_locked INTEGER NOT NULL DEFAULT 0 CHECK(reclaim_locked IN (0, 1))`、`reclaim_reason TEXT`、`reclaim_started_at_ms INTEGER`、`reclaim_started_at TEXT`（独立冻结资源回收通道占用、原因、起始时间与未知态保守锁定标记）
    - `active_lease_count INTEGER NOT NULL DEFAULT 0 CHECK(active_lease_count >= 0)`
    - `reconfiguration_required INTEGER NOT NULL DEFAULT 0 CHECK(reconfiguration_required IN (0, 1))`
    - `admin_intervention_required INTEGER NOT NULL DEFAULT 0 CHECK(admin_intervention_required IN (0, 1))`
@@ -187,7 +188,7 @@ Sandbox Runtime Worker (User=stardust-sandbox) -> Rootless Podman (cgroup v2 + U
      - 物理实际 `frozen`（数据库原记录为 `running`）-> 更新为 `schedulingState = 'frozen'`、**`slot_held = 0`**、补齐 `frozenAt`；
      - 物理实际 `stopped` / `created`（数据库原记录为 `running` / `frozen`）-> 更新为 `schedulingState = 'hibernated'`、**`slot_held = 0`**；
      - 物理 `SANDBOX_NOT_FOUND` -> 更新为 `physicalState = 'absent'`、`schedulingState = 'destroyed'`、**`slot_held = 0`**；
-     - Worker 暂不可达 -> 原 `slot_held = 1` 的实例转入 `degraded_unknown` 并保守保留槽位占用，禁止盲目释放槽位引发宿主机过载。
+     - Worker 暂不可达 -> 原 `slot_held = 1` 或 `reclaim_lane_held = 1` 的实例转入 `degraded_unknown`，分别保守保留业务槽位占用或保守锁定独立回收通道（`reclaim_locked = 1`），禁止盲目释放预留引发宿主机并发扩张。
 
 ---
 
@@ -203,7 +204,12 @@ Core 在已配置 Runtime 的启动对账返回后启用单一回收协调器。
 
 候选查询只给出快照。Scheduler 在原有同沙盒串行转换链内，在 Runtime 前置检查前后核验当前策略、计时起点、活跃租约、待激活请求及授权状态。新的请求排队也能使尚未下发的回收放弃。Runtime 检查确认真实冻结之后立即释放运行槽位并调度 FIFO。冻结保留进程现场；休眠经物理停机确认后释放进程，保留容器可写层、依赖与数据卷。唤醒先申请槽位，再依据实际状态 resume 或 start。
 
-Podman 停止冻结容器前会短暂 unpause。Scheduler 在停止 RPC 前从现有槽位预算预留一个槽位，保持同沙盒转换标记直至停机核验。无空闲槽位时延后回收。若已有可调度的 FIFO 请求，先调度该请求。失败时以物理复查为准并保留诊断，状态未知时保守保留已预留槽位。独占标记按操作拥有者登记与释放，撤销先建立独占屏障，阻止后台策略继续下发。撤销优先于所有尚未下发的转换。对已下发的转换，先结束同沙盒在途 RPC，再进行 S1 安全收敛，避免撤销停机与 unpause 重叠。
+Podman（cgroup v2 freezer）停止冻结容器前需经受控临时 `unpause` 再投递终止信号并核验退出。S2.2.1 建立与业务运行槽位（`maxConcurrentRunning`）严格解耦的**独立资源回收通道**（全局最大同时回收数固定为 `1`）：
+
+- **职责与安全边界**：独立回收通道仅用于 `frozen` 沙盒的受控物理停机（默认有界过渡超时与短停机宽限，不放宽原有 CPU、内存与 PIDs cgroup 限制）；**严禁**用于创建沙盒、普通 `start` / `resume`、签发执行租约或执行任何用户/Agent 命令。
+- **消除运行槽位饥饿**：当 `maxConcurrentRunning = 1` 且其他沙盒长期持有有效执行租约或业务 FIFO 队列连续交接时，到期或处于内存压力下的冻结沙盒无需等待普通业务运行槽位空档，即可通过独立回收通道串行完成物理停机（至多额外允许 1 个处于受控停机转换中的容器，并非新增业务运行容量），且绝不中断其他沙盒的有效执行租约。
+- **并发互斥与失败保守锁定**：在临时解除冻结前，必须在同沙盒转换锁内重新核验真实容器物理状态、零有效租约、最新 `frozenAt`、无待激活请求、当前回收策略与授权隔离状态，并在 SQLite 事务中原子取得唯一回收通道。同沙盒停机期间禁止签发租约或执行新命令，并发到达的新请求安全进入 FIFO 队列等待物理停机完成后再按业务槽位启动。若停机失败且物理状态未知（或异常解冻后超出业务槽位上限），不得盲目释放回收通道继续扩大并发，而是将回收通道置为保守锁定（`reclaimLocked = true`）、记录诊断、指数退避并通过 `reconcile()` 对账恢复。
+- **授权撤销最高抢占优先级**：Storage 目录授权撤销不依赖也不等待独立回收通道；若目标沙盒自身正在回收或排队等待回收，立即中止在途回收信号并执行 S1 安全停机隔离收敛。
 
 未认领持久槽位票据自原始 queuedAt 起保留 FIFO 顺序最多 10 分钟。过期按 cancelled 审计，取消代码保持可查询。认领指活跃调用者成功绑定等待器，之后按普通 FIFO 等待；期限不作用于已认领等待者或执行租约。重启后无活跃认领者，沿用原票据时间。未来异常票据时间视为过期。未知命令结果按 S2.1 审计规则处理。
 
@@ -211,11 +217,11 @@ Podman 停止冻结容器前会短暂 unpause。Scheduler 在停止 RPC 前从�
 
 只读观测使用 /proc/self/cgroup 与 mountinfo 定位 cgroup v2。对现有 systemd 部署，Worker 位于 system.slice，Rootless 容器可能位于 Worker 子层级或其账户的 user.slice。观察覆盖这些分支的共同祖先及其可见上层。Core 叶级、单个容器配额和宿主机 MemAvailable 不参与共同预算计算。未知部署布局、视图上层缺失、控制文件无法读取、数据格式错误或采样过期时，压力观测不可用。正常定时回收继续运行。
 
-逐层读取 memory.max、memory.current、memory.stat、memory.high 与 memory.events。有限且有效的 memory.high 可先于 memory.max 限制预算。估算可回收缓存在 inactive_file 与扣除共享、脏页和正在回写页后的 file 余量中取较小值。按各层临界余量判定压力，同时保留最紧的上限与剩余预算供诊断。memory.events 计数用于观测内核回收与 OOM 信号。预留取 256 MiB 和上限 15% 的较大值，封顶为上限的 25%。默认每 15 秒采样，连续两次低于预留进入压力，连续两次达到预留加上限 5% 的恢复线后退出压力。当前样本达到安全水位即暂停进一步回收。压力期间只考虑最早冻结且没有有效租约或待激活请求的沙盒。每次确认一台物理停机后立即重新观测，再决定是否继续。失败目标指数退避上限 60 秒，容量不足时等待适宜的槽位。没有合格目标时记录压力未缓解，保留运行中的任务。当单个运行槽位持续被有效租约占用，或每次释放都立即交给下一位 FIFO 等待者时，冻结实例可能长期等待休眠。确定性竞争测试覆盖连续交接下的延后、槽位空闲后的压力回收，以及临时解冻期间新请求的等待。
+逐层读取 memory.max、memory.current、memory.stat、memory.high 与 memory.events。有限且有效的 memory.high 可先于 memory.max 限制预算。估算可回收缓存在 inactive_file 与扣除共享、脏页和正在回写页后的 file 余量中取较小值。按各层临界余量判定压力，同时保留最紧的上限与剩余预算供诊断。memory.events 计数用于观测内核回收与 OOM 信号。预留取 256 MiB 和上限 15% 的较大值，封顶为上限的 25%。默认每 15 秒采样，连续两次低于预留进入压力，连续两次达到预留加上限 5% 的恢复线后退出压力。当前样本达到安全水位即暂停进一步回收。压力期间只考虑最早冻结且没有有效租约或待激活请求的沙盒，通过全局上限为 1 的独立回收通道串行提前休眠，不受业务运行槽位满载或连续 FIFO 交接阻塞。每次确认一台物理停机后立即重新观测，达到恢复安全水位即刻停止进一步回收。失败目标按指数退避（上限 60 秒）抑制无限重试；回收通道处于异常未知态保守锁定时暂停后续回收直至完成对账。没有合格目标时记录压力未缓解，保留运行中的任务。
 
 ### 5.4 S2.3 与验收
 
-Core 通过 `SandboxScheduler.getSchedulingSnapshot()` 提供只读快照，包含有效策略、槽位、实例保留时钟与预计截止时间、内存观测与压力状态、最近回收动作以及重试时间。最近动作、采样和退避诊断保留在当前 Core 进程中。快照仅供 Core 内调用，内存观测结果不含宿主机路径。新增确定性测试与独立 Linux 验收，Linux 验收复用现有 Runtime 并检查冻结前后的 PID 与 starttime、休眠后的进程消失、唤醒后的文件与依赖和槽位 FIFO。S1 A–H 保留原有入口和断言。
+Core 通过 `SandboxScheduler.getSchedulingSnapshot()` 为 S2.3 准备进程内只读快照，包含有效策略、普通业务运行槽位使用情况（`slots`）、独立回收通道快照（`reclaim`：通道占用与可用容量、正在回收的沙盒、回收原因、回收开始时间、最近回收结果、异常保守锁定及重试/对账退避状态）、实例保留时钟与预计截止时间、内存观测与压力状态以及协调器诊断。快照仅供 Core 内调用，内存观测结果不含宿主机路径。新增确定性测试与独立 Linux 验收：Linux 验收在 `maxConcurrentRunning = 1` 且另一沙盒持有活跃执行租约期间，验证冻结沙盒到期无需等待业务租约释放即可完成物理停机，活跃沙盒任务与租约不受中断，原进程终止且不再占用活跃进程内存，回收期间无新业务命令进入，重启后持久文件与离线依赖完整保留。S1 A–H 保留原有入口和断言。
 
 在已经完成 S1 环境准备的 Linux 上，以非特权 Podman 用户从仓库根目录运行独立验收。脚本使用本地已有的 Stardust 基础镜像、临时 SQLite 和独立测试实例，验证完成后清理本次创建的实例。
 
