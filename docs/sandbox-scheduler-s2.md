@@ -1,9 +1,9 @@
-# Stardust Sandbox S2 — 持久化沙盒调度架构设计（S2.1 调度核心与 S2.2 自动资源回收）
+# Stardust Sandbox S2 — 持久化沙盒调度架构设计（S2.1～S2.3 与 S2-Final 收口）
 
-本文档定义 Stardust Sandbox **S2 阶段（Sandbox Scheduler）** 的总体架构与状态模型，并明确 **S2.1（持久化沙盒调度核心）** 的实现契约以及**S2.2（自动冻结、休眠与内存压力回收）** 的实施契约。
+本文档定义 Stardust Sandbox **S2 阶段（Sandbox Scheduler）** 的总体架构与状态模型，涵盖 **S2.1（持久化沙盒调度核心）**、**S2.2（自动冻结、休眠与内存压力回收）**、**S2.2.1（独立冻结资源回收通道）**、**S2.3（调度管理 API 与 WebUI）** 以及 **S2-Final（可靠性收口与跨平台/Linux 验收规范）**。
 
 > [!IMPORTANT]
-> S1 / S1.1 / S1.2 已完成底层 Rootless Podman 运行时、受控 Unix Socket Worker 桥接、跨账户最小 POSIX ACL 只读挂载、目录授权撤销收敛及 PVE 非特权 LXC 实机 A–H 验收。S2 将 S1 视为稳定的底层执行层：**`SandboxScheduler` 运行在 Stardust Core 内，仅负责调度决策、槽位控制、持久化排队、执行租约与状态对账，绝不直接调用 `podman` CLI，也不持有任何额外宿主机权限**。S2.1 不开放 Agent Sandbox Tool，不引入 Workspace，不新增外部数据库或消息队列，不修改 WebUI，也不启动后台自动回收定时器。
+> S1 / S1.1 / S1.2 已完成底层 Rootless Podman 运行时、受控 Unix Socket Worker 桥接、跨账户最小 POSIX ACL 只读挂载、目录授权撤销收敛及 PVE 非特权 LXC 实机 A–H 验收。S2 将 S1 视为稳定的底层执行层：**`SandboxScheduler` 作为 Stardust Core 内唯一的沙盒调度单例，统一负责槽位控制、独立回收通道、持久化 FIFO 队列、执行租约、管理 API 编排与状态对账，绝不直接调用 `podman` CLI，不允许 HTTP 路由绕过 Scheduler 操作 Runtime 或 SQLite，也不持有任何额外宿主机权限**。整个 S2 阶段保持 `agentExposureEnabled = false`（不向 Agent 暴露 Sandbox Tool，不进入 S3，不引入 Web Terminal 或容器文件浏览器）。
 
 ---
 
@@ -176,6 +176,8 @@ Sandbox Runtime Worker (User=stardust-sandbox) -> Rootless Podman (cgroup v2 + U
    - `released_at_ms INTEGER`, `released_at TEXT`
    - `release_reason TEXT`
 
+> **有界终态历史保留（S2-Final）**：为避免长期运行导致 SQLite 请求与租约历史无限增长，`SandboxSchedulerStore` 对已进入终态的记录执行有界裁剪（`MAX_RETAINED_TERMINAL_REQUESTS = 1000`、`MAX_RETAINED_TERMINAL_LEASES = 1000`）。活跃记录（`queued` / `preparing` / `executing` 请求及 `active` 租约）绝不参与裁剪；请求裁剪按 `queue_seq` 淘汰最早的常规终态记录，并优先保留 `unknown_outcome` 审计记录以供故障排查。
+
 ### 4.2 Core 与 Worker 重启对账协议（`reconcile()`）
 
 1. **Core 进程重启收敛（基于 `scheduler_epoch`）**：
@@ -219,26 +221,108 @@ Podman（cgroup v2 freezer）停止冻结容器前需经受控临时 `unpause` �
 
 逐层读取 memory.max、memory.current、memory.stat、memory.high 与 memory.events。有限且有效的 memory.high 可先于 memory.max 限制预算。估算可回收缓存在 inactive_file 与扣除共享、脏页和正在回写页后的 file 余量中取较小值。按各层临界余量判定压力，同时保留最紧的上限与剩余预算供诊断。memory.events 计数用于观测内核回收与 OOM 信号。预留取 256 MiB 和上限 15% 的较大值，封顶为上限的 25%。默认每 15 秒采样，连续两次低于预留进入压力，连续两次达到预留加上限 5% 的恢复线后退出压力。当前样本达到安全水位即暂停进一步回收。压力期间只考虑最早冻结且没有有效租约或待激活请求的沙盒，通过全局上限为 1 的独立回收通道串行提前休眠，不受业务运行槽位满载或连续 FIFO 交接阻塞。每次确认一台物理停机后立即重新观测，达到恢复安全水位即刻停止进一步回收。失败目标按指数退避（上限 60 秒）抑制无限重试；回收通道处于异常未知态保守锁定时暂停后续回收直至完成对账。没有合格目标时记录压力未缓解，保留运行中的任务。
 
-### 5.4 S2.3 与验收
+### 5.4 S2.2.1 快照与调度收口
 
-Core 通过 `SandboxScheduler.getSchedulingSnapshot()` 为 S2.3 准备进程内只读快照，包含有效策略、普通业务运行槽位使用情况（`slots`）、独立回收通道快照（`reclaim`：通道占用与可用容量、正在回收的沙盒、回收原因、回收开始时间、最近回收结果、异常保守锁定及重试/对账退避状态）、实例保留时钟与预计截止时间、内存观测与压力状态以及协调器诊断。快照仅供 Core 内调用，内存观测结果不含宿主机路径。新增确定性测试与独立 Linux 验收：Linux 验收在 `maxConcurrentRunning = 1` 且另一沙盒持有活跃执行租约期间，验证冻结沙盒到期无需等待业务租约释放即可完成物理停机，活跃沙盒任务与租约不受中断，原进程终止且不再占用活跃进程内存，回收期间无新业务命令进入，重启后持久文件与离线依赖完整保留。S1 A–H 保留原有入口和断言。
+Core 通过 `SandboxScheduler.getSchedulingSnapshot()` 提供进程内只读快照，包含有效策略、普通业务运行槽位使用情况（`slots`）、独立回收通道快照（`reclaim`：通道占用与可用容量、正在回收的沙盒、回收原因、回收开始时间、最近回收结果、异常保守锁定及重试/对账退避状态）、实例保留时钟与预计截止时间、内存观测与压力状态以及协调器诊断。快照仅供 Core 内只读调用，内存观测结果不含宿主机路径。
 
-在已经完成 S1 环境准备的 Linux 上，以非特权 Podman 用户从仓库根目录运行独立验收。脚本使用本地已有的 Stardust 基础镜像、临时 SQLite 和独立测试实例，验证完成后清理本次创建的实例。
+---
+
+## 六、S2.3 调度管理 API、WebUI 与 S2-Final 验收规范
+
+### 6.1 导航定位与职责边界
+
+在管理界面「沙盒」导航组下拆分为两个职责独立的子页面：
+
+- **沙盒运行时（`#/model/sandbox`）**：负责 S1.2 宿主机环境预检、安装、修复、卸载、基础镜像构建与 A–H 实机自检。
+- **调度管理（`#/model/sandbox/scheduler`）**：负责运行槽位与独立回收通道概览、cgroup v2 环境内存压力观测、沙盒实例列表与受控生命周期操作、调度策略配置、FIFO 请求队列与最近回收诊断。不提供任意容器创建、Web Terminal、文件管理或宿主机命令执行；`agentExposureEnabled` 保持 `false`。
+
+### 6.2 调度管理 HTTP API（8 个受控端点）
+
+所有管理接口严格复用 Core 唯一的 `SandboxScheduler` 单例（初始化并发调用经 `activeInitPromise` 与 `reconcileChain` 串行化去重；服务关闭竞态由 `serverClosing` 与 `shutdownSync()` 同步收敛）：
+
+| 方法与路径 | 状态码 | 行为与安全语义 |
+| :--- | :--- | :--- |
+| `GET /api/v1/sandbox/scheduler` | `200` | 只读返回调度器顶层状态（区分 `runtime_uninstalled`、`scheduler_initializing`、`worker_unreachable`、`degraded_or_quarantined`、`healthy_empty`、`healthy`）、策略与校验范围、业务槽位与自然排空、独立回收通道、cgroup v2 内存压力视图及实例计数。 |
+| `GET /api/v1/sandbox/scheduler/instances` | `200` | 只读分页查询实例列表（支持 `status=all\|running\|frozen\|hibernated\|abnormal`、`limit=1..100`、`offset=0..10000`）。 |
+| `GET /api/v1/sandbox/scheduler/instances/:id` | `200` / `404` | 只读查询单实例详情：严格区分配置资源配额上限与已缓存的实际观测用量（绝不伪造实时 CPU/RAM/磁盘数值）、持久卷与授权隔离状态、有效执行租约、脱敏诊断及最近关联请求。 |
+| `GET /api/v1/sandbox/scheduler/requests` | `200` | 只读分页查询调度请求队列与历史记录（支持显式 `status`、`sandboxId`、`limit`、`offset` 白名单过滤）。 |
+| `GET /api/v1/sandbox/scheduler/requests/:id` | `200` / `404` | 只读查询单条调度请求详情（对 `unknown_outcome` 明确标注禁止自动重放）。 |
+| `PUT /api/v1/sandbox/scheduler/policy` | `200` | 更新调度策略并立即生效；调低 `maxConcurrentRunning` 采用自然排空；Runtime 未安装时允许安全读写策略且不拉起 Worker 或调用 Podman。 |
+| `POST /api/v1/sandbox/scheduler/instances/:id/actions` | `200` / `202` | 受控实例动作（仅允许 `{"action": "freeze"\|"hibernate"\|"wake"\|"start"\|"destroy"}`，拒绝 `force` 等任何绕过参数）。活跃租约存在时拒绝冻结、休眠与销毁；销毁仅移除目标容器与专属命名卷，不影响 `Storage` 共享目录。 |
+| `POST /api/v1/sandbox/scheduler/requests/:id/cancel` | `200` / `409` | 仅允许取消 `queued` 状态请求；若请求在取消竞争中已进入 `preparing` / `executing` / 终态，返回真实 `409` 状态，绝不伪造取消成功或打断正在执行的租约。 |
+
+**统一安全与零副作用约束**：
+- 强制校验系统初始化状态（未初始化返回 `403 SETUP_REQUIRED`）、可信访问来源、`X-Stardust-Control-Token`、写接口 Same-Origin `Origin`、`Cache-Control: no-store`、`4096` 字节请求体上限、JSON 字段白名单、查询参数白名单与重复键拒绝（`400 INVALID_QUERY_PARAMS`）、非法 URL 百分号编码拒绝（`400 INVALID_INPUT`）。
+- 全部 `GET` 接口保持**零业务副作用**：不拉起 Worker、不执行 `podman`、不触发 `reconcile()` 或 `probe()`、不触发模型调用、不创建调度请求、不改变容器物理状态。
+- 所有错误消息、宿主机绝对路径（如 `/var/lib/stardust-sandbox/...`、`/run/stardust-sandbox/worker.sock`）与 64 位十六进制 IPC 凭据均经 `sanitizeSchedulerDiagnosticText` 严格脱敏。
+
+### 6.3 异步生命周期激活与内存压力滞回展示
+
+1. **受控异步激活（`submitLifecycleActivation()`）**：
+   - `wake`（冻结 -> 运行）与 `start`（休眠 -> 运行）可能因业务运行槽位满载而在 FIFO 队列中等待，HTTP 接口绝不挂起等待槽位，而是在持久化写入 `sandbox_scheduler_requests`（`kind = 'lifecycle'`）后立即返回 `202 Accepted` 与真实 `requestId`。
+   - 同实例存在排队或准备中的激活等待者时拒绝重复提交（`409 SANDBOX_REQUEST_INVALID_STATE`）；与后续同沙盒 `acquireLease` / `execute` 共享同一槽位时自动归并物理恢复操作，避免重复 `start` / `resume`。
+   - 物理容器确认为 `running` 后，在同一沙盒串行事务内调用 `completeLifecycleActivation()` 原子结算请求为 `succeeded` 并更新 `lastActivityAt` 与 `idleSince`，**不写入瞬态 `sandbox_scheduler_leases` 记录，也不产生阻塞后续手动冻结/销毁的幽灵租约窗口**。
+2. **内存压力二次采样滞回状态**：
+   - API 与 WebUI 严格对齐 `SandboxRetentionCoordinator` 的连续两次采样滞回语义：单次采样低于安全预留时展示 `low_headroom`（「低于安全预留 · 待二次确认」），连续两次低于安全预留确认进入压力后展示 `pressure_active`（「内存压力触发回收」）或 `pressure_unrelieved`（「内存压力未缓解」），连续两次达到恢复水位后恢复为 `normal`。
+3. **WebUI 轮询与草稿保护生命周期**：
+   - 仅当路由处于 `/model/sandbox/scheduler` 且页面可见时启用 `3000ms` 单飞轻量轮询，请求失败按指数退避（上限 `30s`）；离开路由、页面隐藏或实例销毁时立即 `abort()` 全部在途轮询及实例/请求详情请求并清理全部定时器。
+   - 策略表单存在未保存修改或「恢复默认」草稿期间，后台轮询绝不覆盖用户输入草稿；倒计时基于服务端截止时间做非负递减，归零后保持等待服务端真实状态确认。
+
+### 6.4 Debian 13 Linux 独立测试环境实机验收方案
+
+在具备以下前置条件的独立 Debian 13（或同级支持环境）测试机 / PVE 非特权 LXC 中执行最终实机验收（**严禁在生产宿主机上通过耗尽内存或停止生产服务进行破坏性测试**）：
+
+- **前置条件**：Linux 内核启用 cgroup v2 Unified Hierarchy（含 `cpu`、`memory`、`pids` 控制器及 `cgroup.freeze`）、`systemd`、Rootless Podman（`podman`、`crun`、`uidmap`、`fuse-overlayfs`、`passt`/`pasta`、`acl`）、Node.js 24（支持 `--experimental-sqlite`）、Python 3.9+，且已按 S1.2 为非特权账户（如 `stardust-sandbox`）完成 subuid/subgid 映射与 `localhost/stardust-sandbox-base:debian13-s1` 基础镜像构建。
+
+1. **构建与正式发布包冒烟验收**（可在仓库根目录以普通非特权用户执行，调用约定与 `.github/workflows/release.yml` 完全一致）：
 
 ```sh
+npm run check
 npm run build
+work_tmp=$(mktemp -d /tmp/stardust-s2-final-pkg.XXXXXX)
+stage="$work_tmp/stage"
+publish="$work_tmp/publish"
+unpacked="$work_tmp/unpacked"
+mkdir -p "$stage/apps/server" "$stage/apps/web" "$unpacked"
+cp -a apps/server/dist "$stage/apps/server/"
+cp -a apps/web/dist "$stage/apps/web/"
+cp package.json package-lock.json "$stage/"
+npm ci --prefix "$stage" --omit=dev
+GITHUB_SHA="$(git rev-parse HEAD)" GITHUB_RUN_NUMBER=1 \
+  node scripts/package-release.mjs "$stage" "$publish"
+python3 -I scripts/lifecycle/archive.py extract "$publish/stardust-linux-x64.tar.gz" "$unpacked" package
+node --experimental-sqlite scripts/smoke-release.mjs "$unpacked"
+rm -rf "$work_tmp"
+```
+
+2. **S1 A–H 真实 Rootless Podman 运行时自检**（仅操作隔离临时目录与当轮创建的测试容器）：
+
+```sh
+node --experimental-sqlite scripts/sandbox/verify-linux-runtime.mjs --confirm-linux-self-check
+```
+
+3. **S2 / S2.2.1 真实容器调度、cgroup v2 观测、压力回收、FIFO 排队、取消竞争与重启恢复验收**：
+
+```sh
 node --experimental-sqlite scripts/sandbox/verify-linux-scheduler.mjs --confirm-linux-scheduler-check
 ```
 
-Linux 发布流水线先解包正式归档，然后在 Rootless Podman OCI 验收中执行解包后的 S2.2 脚本。原有 S1 A–H 验收完成后，S2.2 复用该次构建的 OCI 镜像和隔离存储。S2.2 退出状态与完成标记共同决定发布门禁结果。
-
-PVE 可用正式发布包中的 `apps/server/dist/verify-linux-scheduler.mjs` 验收。默认安装路径示例使用现有 Worker 账户、已构建的基础镜像及对应 Podman 存储。自定义部署使用现有 Worker 服务的目录配置。
+4. **已部署独立测试节点（使用 `stardust-sandbox` 服务账户与打包产物）执行方式**：
 
 ```sh
 sandbox_uid=$(id -u stardust-sandbox)
 sandbox_xdg_dir="/run/user/$sandbox_uid"
 node_bin=/usr/local/lib/stardust-node24/bin/node
 [ -x "$node_bin" ] || node_bin="$(command -v node)"
+
+sudo runuser -u stardust-sandbox -- env \
+  TMPDIR=/tmp XDG_RUNTIME_DIR="$sandbox_xdg_dir" \
+  DBUS_SESSION_BUS_ADDRESS="unix:path=$sandbox_xdg_dir/bus" \
+  STARDUST_SANDBOX_RUNTIME_ROOT=/var/lib/stardust-sandbox \
+  STARDUST_SANDBOX_RUNROOT="$sandbox_xdg_dir/stardust-podman-runroot" \
+  "$node_bin" --experimental-sqlite \
+  /opt/stardust/current/apps/server/dist/sandbox/scripts/verify-linux-runtime.mjs --confirm-linux-self-check
+
 sudo runuser -u stardust-sandbox -- env \
   TMPDIR=/tmp XDG_RUNTIME_DIR="$sandbox_xdg_dir" \
   DBUS_SESSION_BUS_ADDRESS="unix:path=$sandbox_xdg_dir/bus" \
@@ -247,3 +331,5 @@ sudo runuser -u stardust-sandbox -- env \
   "$node_bin" --experimental-sqlite \
   /opt/stardust/current/apps/server/dist/verify-linux-scheduler.mjs --confirm-linux-scheduler-check
 ```
+
+全部命令退出码须为 `0`，其中 `verify-linux-runtime.mjs` 须通过 A–H 全部 8 个实机场景，`verify-linux-scheduler.mjs` 须确认在 `maxConcurrentRunning = 1` 且另一沙盒持有活跃执行租约期间，到期冻结沙盒通过独立回收通道完成物理停机且持久卷文件与离线依赖完整保留。

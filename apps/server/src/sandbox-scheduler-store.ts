@@ -14,6 +14,8 @@ export const DEFAULT_FREEZE_HIBERNATE_SECONDS = 600;
 export const MIN_FREEZE_HIBERNATE_SECONDS = 30;
 export const MAX_FREEZE_HIBERNATE_SECONDS = 604_800;
 export const MAX_SCHEDULER_QUEUE_DEPTH = 512;
+export const MAX_RETAINED_TERMINAL_REQUESTS = 1000;
+export const MAX_RETAINED_TERMINAL_LEASES = 1000;
 
 /**
  * Physical container state observed strictly from `SandboxRuntime.inspect()` / `list()`.
@@ -1131,10 +1133,33 @@ export class SandboxSchedulerStore {
     return row ? mapRequestRow(row) : null;
   }
 
+  countRequests(options?: {
+    sandboxId?: string;
+    status?: readonly SchedulerRequestStatus[];
+  }): number {
+    const clauses: string[] = [];
+    const params: (string | number)[] = [];
+    if (options?.sandboxId) {
+      clauses.push("sandbox_id = ?");
+      params.push(validateSandboxId(options.sandboxId));
+    }
+    if (options?.status && options.status.length > 0) {
+      clauses.push(`status IN (${options.status.map(() => "?").join(", ")})`);
+      params.push(...options.status);
+    }
+    const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const row = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM sandbox_scheduler_requests ${whereSql}`)
+      .get(...params) as { cnt: number } | undefined;
+    return Number(row?.cnt ?? 0);
+  }
+
   listRequests(options?: {
     sandboxId?: string;
     status?: readonly SchedulerRequestStatus[];
     limit?: number;
+    offset?: number;
+    order?: "fifo" | "management";
   }): SchedulerRequestView[] {
     const clauses: string[] = [];
     const params: (string | number)[] = [];
@@ -1151,9 +1176,17 @@ export class SandboxSchedulerStore {
       typeof options?.limit === "number" && Number.isSafeInteger(options.limit) && options.limit > 0
         ? Math.min(options.limit, 1000)
         : 500;
+    const offset =
+      typeof options?.offset === "number" && Number.isSafeInteger(options.offset) && options.offset > 0
+        ? Math.min(options.offset, 100_000)
+        : 0;
+    const orderSql =
+      options?.order === "management"
+        ? "ORDER BY CASE WHEN status IN ('queued', 'preparing', 'executing') THEN 0 ELSE 1 END ASC, CASE WHEN status IN ('queued', 'preparing', 'executing') THEN queue_seq ELSE -queue_seq END ASC"
+        : "ORDER BY queue_seq ASC";
     const rows = this.db
-      .prepare(`SELECT * FROM sandbox_scheduler_requests ${whereSql} ORDER BY queue_seq ASC LIMIT ?`)
-      .all(...params, limit) as RawRequestRow[];
+      .prepare(`SELECT * FROM sandbox_scheduler_requests ${whereSql} ${orderSql} LIMIT ? OFFSET ?`)
+      .all(...params, limit, offset) as RawRequestRow[];
     return rows.map(mapRequestRow);
   }
 
@@ -1238,8 +1271,106 @@ export class SandboxSchedulerStore {
            WHERE request_id = ?`,
         )
         .run(params.status, cleanCode, cleanReason, nowMs, nowIso, nowIso, requestId);
+      this.pruneTerminalRequestsIfNeeded();
       return this.getRequest(requestId)!;
     });
+  }
+
+  /**
+   * Atomically completes a pure `lifecycle` (`wake`/`start`) activation request once the container is confirmed
+   * physically `running` and holding its business slot, without creating a transient `sandbox_scheduler_leases` row.
+   */
+  completeLifecycleActivation(
+    params: { sandboxId: string; requestId: string },
+    nowMs: number,
+  ): SchedulerRequestView {
+    const validSandboxId = validateSandboxId(params.sandboxId);
+    const nowIso = new Date(nowMs).toISOString();
+    return this.inTransaction(() => {
+      const inst = this.getInstance(validSandboxId);
+      if (!inst || !inst.slotHeld || inst.reclaimLaneHeld || inst.schedulingState !== "running") {
+        throw new SandboxSchedulerError(
+          "SANDBOX_INVALID_STATE",
+          409,
+          `沙盒 ${validSandboxId} 在完成唤醒/启动前状态已变更（${inst?.schedulingState ?? "absent"}）。`,
+        );
+      }
+
+      const activeCount = this.countActiveLeasesForSandbox(validSandboxId);
+      const nextIdleMs = activeCount === 0 ? (inst.idleSinceMs ?? nowMs) : null;
+      const nextIdleIso = nextIdleMs !== null ? new Date(nextIdleMs).toISOString() : null;
+      this.db
+        .prepare(
+          `UPDATE sandbox_scheduler_instances
+           SET active_lease_count = ?, last_activity_at_ms = ?, last_activity_at = ?,
+               idle_since_ms = ?, idle_since = ?, updated_at = ?
+           WHERE sandbox_id = ?`,
+        )
+        .run(activeCount, nowMs, nowIso, nextIdleMs, nextIdleIso, nowIso, validSandboxId);
+
+      this.db
+        .prepare(
+          `UPDATE sandbox_scheduler_requests
+           SET started_at_ms = COALESCE(started_at_ms, ?), started_at = COALESCE(started_at, ?), updated_at = ?
+           WHERE request_id = ?`,
+        )
+        .run(nowMs, nowIso, nowIso, params.requestId);
+
+      return this.finalizeRequest(params.requestId, { status: "succeeded" }, nowMs);
+    });
+  }
+
+  private pruneTerminalRequestsIfNeeded(maxRetained = MAX_RETAINED_TERMINAL_REQUESTS): void {
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt
+         FROM sandbox_scheduler_requests
+         WHERE status IN ('succeeded', 'failed', 'cancelled', 'interrupted', 'unknown_outcome')`,
+      )
+      .get() as { cnt: number } | undefined;
+    const count = Number(row?.cnt ?? 0);
+    const excess = count - maxRetained;
+    if (excess <= 0) return;
+
+    // Never touch active ('queued' | 'preparing' | 'executing') rows, and prioritize keeping 'unknown_outcome' audit rows.
+    this.db
+      .prepare(
+        `DELETE FROM sandbox_scheduler_requests
+         WHERE request_id IN (
+           SELECT request_id
+           FROM sandbox_scheduler_requests
+           WHERE status IN ('succeeded', 'failed', 'cancelled', 'interrupted', 'unknown_outcome')
+           ORDER BY CASE WHEN status = 'unknown_outcome' THEN 1 ELSE 0 END ASC, queue_seq ASC
+           LIMIT ?
+         )`,
+      )
+      .run(excess);
+  }
+
+  private pruneTerminalLeasesIfNeeded(maxRetained = MAX_RETAINED_TERMINAL_LEASES): void {
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt
+         FROM sandbox_scheduler_leases
+         WHERE status IN ('released', 'revoked', 'interrupted')`,
+      )
+      .get() as { cnt: number } | undefined;
+    const count = Number(row?.cnt ?? 0);
+    const excess = count - maxRetained;
+    if (excess <= 0) return;
+
+    this.db
+      .prepare(
+        `DELETE FROM sandbox_scheduler_leases
+         WHERE lease_id IN (
+           SELECT lease_id
+           FROM sandbox_scheduler_leases
+           WHERE status IN ('released', 'revoked', 'interrupted')
+           ORDER BY COALESCE(released_at_ms, acquired_at_ms) ASC, lease_id ASC
+           LIMIT ?
+         )`,
+      )
+      .run(excess);
   }
 
   countActiveLeasesForSandbox(sandboxId: string): number {
@@ -1385,6 +1516,7 @@ export class SandboxSchedulerStore {
           .run(remaining, nextActivityMs, nextActivityIso, nextIdleMs, nextIdleIso, nowIso, existing.sandboxId);
       }
 
+      this.pruneTerminalLeasesIfNeeded();
       return {
         lease: this.getLease(leaseId)!,
         remainingActiveLeases: remaining,
@@ -1546,6 +1678,8 @@ export class SandboxSchedulerStore {
         }
       }
 
+      this.pruneTerminalLeasesIfNeeded();
+      this.pruneTerminalRequestsIfNeeded();
       return {
         interruptedLeaseCount: staleLeases.length,
         unknownOutcomeRequestIds,

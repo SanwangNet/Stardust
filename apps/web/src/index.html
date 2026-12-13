@@ -48,7 +48,12 @@
                 <button id="storage-refresh" class="setup-primary context-header-btn" type="button">刷新</button>
               </div>
               <div id="sandbox-header-actions" class="context-header-actions" hidden>
+                <a class="setup-secondary context-header-btn" href="#/model/sandbox/scheduler">调度管理</a>
                 <button id="sandbox-refresh" class="setup-secondary context-header-btn" type="button">刷新</button>
+              </div>
+              <div id="sandbox-scheduler-header-actions" class="context-header-actions" hidden>
+                <a class="setup-secondary context-header-btn" href="#/model/sandbox">沙盒运行时</a>
+                <button id="sandbox-scheduler-refresh" class="setup-primary context-header-btn" type="button">刷新</button>
               </div>
             </div>
           </div>
@@ -871,6 +876,225 @@
                 <div class="context-dialog-body">
                   <div id="sandbox-confirm-body"></div>
                 </div>
+              </dialog>
+            </div>
+          </section>
+
+          <section class="nav-page content-section context-page sandbox-scheduler-page" data-page="/model/sandbox/scheduler" aria-label="调度管理" hidden>
+            <div class="global-context-panel" id="sandbox-scheduler-content">
+              <p id="sandbox-scheduler-feedback" class="context-feedback" role="status" aria-live="polite" hidden></p>
+
+              <!-- 1. 调度概览 -->
+              <section class="sd-runtime-module sbx-sched-module" id="sbx-sched-overview" aria-labelledby="sbx-sched-overview-title">
+                <header class="sd-runtime-head">
+                  <div class="sd-runtime-title">
+                    <h2 id="sbx-sched-overview-title">沙盒调度</h2>
+                  </div>
+                  <div id="sbx-sched-top-badge" class="sbx-sched-head-meta"></div>
+                </header>
+
+                <p id="sbx-sched-status-notice" class="sbx-sched-status-notice" role="status" hidden></p>
+
+                <div class="sbx-sched-kpi-grid" aria-label="核心调度容量指标">
+                  <div class="sbx-sched-kpi-cell" data-sbx-kpi="slots">
+                    <span class="sbx-sched-kpi-label">运行槽位</span>
+                    <div class="sbx-sched-kpi-main">
+                      <strong id="sbx-kpi-slots-value" class="sandbox-num sbx-sched-kpi-value">—</strong>
+                      <span id="sbx-kpi-slots-badge"></span>
+                    </div>
+                    <small id="sbx-kpi-slots-note" class="sbx-sched-kpi-note">正在读取业务运行槽位…</small>
+                  </div>
+
+                  <div class="sbx-sched-kpi-cell" data-sbx-kpi="queue">
+                    <span class="sbx-sched-kpi-label">等待请求</span>
+                    <div class="sbx-sched-kpi-main">
+                      <strong id="sbx-kpi-queue-value" class="sandbox-num sbx-sched-kpi-value">—</strong>
+                    </div>
+                    <small id="sbx-kpi-queue-note" class="sbx-sched-kpi-note">正在读取队列状态…</small>
+                  </div>
+
+                  <div class="sbx-sched-kpi-cell" data-sbx-kpi="reclaim">
+                    <span class="sbx-sched-kpi-label">回收通道</span>
+                    <div class="sbx-sched-kpi-main">
+                      <strong id="sbx-kpi-reclaim-value" class="sandbox-num sbx-sched-kpi-value">—</strong>
+                      <span id="sbx-kpi-reclaim-badge"></span>
+                    </div>
+                    <small id="sbx-kpi-reclaim-note" class="sbx-sched-kpi-note">独立于业务运行槽位</small>
+                  </div>
+                </div>
+
+                <div id="sbx-sched-memory-section" class="sbx-sched-memory-section" aria-label="环境内存预算与压力"></div>
+
+                <div id="sbx-sched-counts-strip" class="sbx-sched-counts-strip" aria-label="实例状态统计"></div>
+              </section>
+
+              <!-- 2. 沙盒实例列表 -->
+              <section class="sd-runtime-module sbx-sched-module" id="sbx-sched-instances-module" aria-labelledby="sbx-sched-instances-title">
+                <header class="sd-runtime-head">
+                  <div class="sd-runtime-title">
+                    <h2 id="sbx-sched-instances-title">沙盒实例</h2>
+                  </div>
+                  <div class="sbx-sched-head-meta">
+                    <span id="sbx-sched-instances-count" class="sandbox-num sbx-sched-count-label">0 个实例</span>
+                  </div>
+                </header>
+
+                <div id="sbx-sched-instance-filters" class="sbx-sched-filter-bar" role="group" aria-label="实例状态筛选">
+                  <button type="button" class="sbx-filter-btn is-active" data-sbx-inst-filter="all" aria-pressed="true">全部</button>
+                  <button type="button" class="sbx-filter-btn" data-sbx-inst-filter="running" aria-pressed="false">运行</button>
+                  <button type="button" class="sbx-filter-btn" data-sbx-inst-filter="frozen" aria-pressed="false">冻结</button>
+                  <button type="button" class="sbx-filter-btn" data-sbx-inst-filter="hibernated" aria-pressed="false">休眠</button>
+                  <button type="button" class="sbx-filter-btn" data-sbx-inst-filter="abnormal" aria-pressed="false">异常</button>
+                </div>
+
+                <div id="sbx-sched-instances-body" class="sbx-sched-table-region"></div>
+              </section>
+
+              <!-- 3. 调度策略 -->
+              <section class="sd-runtime-module sbx-sched-module" id="sbx-sched-policy-module" aria-labelledby="sbx-sched-policy-title">
+                <header class="sd-runtime-head">
+                  <div class="sd-runtime-title">
+                    <h2 id="sbx-sched-policy-title">调度策略</h2>
+                  </div>
+                  <div class="sbx-sched-head-meta">
+                    <span id="sbx-policy-dirty-badge" class="sd-tag" data-tone="warn" hidden>未保存修改</span>
+                  </div>
+                </header>
+
+                <form id="sbx-sched-policy-form" class="sbx-sched-policy-form" novalidate>
+                  <div class="sandbox-settings-list sbx-policy-list">
+                    <div class="sandbox-setting-row">
+                      <div class="sandbox-setting-copy">
+                        <label for="sbx-policy-max-running" class="sandbox-setting-title">最大运行槽位</label>
+                        <small class="sandbox-setting-desc">同时处于业务运行态的沙盒上限（1–64，默认 1）。下调后采用自然排空，不强制中断正在执行的任务。</small>
+                      </div>
+                      <div class="sbx-policy-control">
+                        <input id="sbx-policy-max-running" name="maxConcurrentRunning" class="sbx-num-input sandbox-num" type="number" min="1" max="64" step="1" required>
+                      </div>
+                    </div>
+
+                    <div class="sandbox-setting-row">
+                      <div class="sandbox-setting-copy">
+                        <label for="sbx-policy-idle-freeze" class="sandbox-setting-title">空闲冻结</label>
+                        <small class="sandbox-setting-desc">运行态沙盒释放全部执行租约后自动冻结的等待时间（10–86,400 秒，默认 180 秒）。</small>
+                      </div>
+                      <div class="sbx-policy-control sbx-input-with-unit">
+                        <input id="sbx-policy-idle-freeze" name="idleFreezeSeconds" class="sbx-num-input sandbox-num" type="number" min="10" max="86400" step="1" required>
+                        <span class="sbx-unit-label">秒</span>
+                      </div>
+                    </div>
+
+                    <div class="sandbox-setting-row">
+                      <div class="sandbox-setting-copy">
+                        <label for="sbx-policy-freeze-hibernate" class="sandbox-setting-title">冻结后休眠</label>
+                        <small class="sandbox-setting-desc">冻结沙盒触发受控物理停机的阈值时间（30–604,800 秒，默认 600 秒）。</small>
+                      </div>
+                      <div class="sbx-policy-control sbx-input-with-unit">
+                        <input id="sbx-policy-freeze-hibernate" name="freezeHibernateSeconds" class="sbx-num-input sandbox-num" type="number" min="30" max="604800" step="1" required>
+                        <span class="sbx-unit-label">秒</span>
+                      </div>
+                    </div>
+
+                    <div class="sandbox-setting-row">
+                      <div class="sandbox-setting-copy">
+                        <label for="sbx-policy-pressure-reclaim" class="sandbox-setting-title">内存压力回收</label>
+                        <small class="sandbox-setting-desc">持续检测到 cgroup 内存压力时，按最早冻结优先策略提前休眠无租约冻结沙盒；关闭不影响正常定时休眠。</small>
+                      </div>
+                      <div class="sbx-policy-control">
+                        <label class="sbx-toggle-label">
+                          <input id="sbx-policy-pressure-reclaim" name="memoryPressureReclaimEnabled" type="checkbox">
+                          <span id="sbx-policy-pressure-text">已启用</span>
+                        </label>
+                      </div>
+                    </div>
+
+                    <div class="sandbox-setting-row sbx-setting-readonly">
+                      <div class="sandbox-setting-copy">
+                        <span class="sandbox-setting-title">独立回收通道</span>
+                        <small class="sandbox-setting-desc">仅用于冻结沙盒受控物理停机，不占用业务运行槽位，不可创建沙盒或执行命令。冻结保留进程内存；休眠释放内存，但原进程不能恢复。</small>
+                      </div>
+                      <div class="sbx-policy-control">
+                        <span class="sandbox-num sbx-readonly-pill">固定 1 通道</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <footer class="sbx-sched-policy-foot">
+                    <p id="sbx-policy-feedback" class="sbx-policy-feedback" role="status" aria-live="polite"></p>
+                    <div class="sbx-policy-actions">
+                      <button id="sbx-policy-reset" class="setup-secondary" type="button">恢复默认</button>
+                      <button id="sbx-policy-save" class="setup-primary" type="submit">保存</button>
+                    </div>
+                  </footer>
+                </form>
+              </section>
+
+              <!-- 4. 调度请求与记录 -->
+              <section class="sd-runtime-module sbx-sched-module" id="sbx-sched-requests-module" aria-labelledby="sbx-sched-requests-title">
+                <header class="sd-runtime-head">
+                  <div class="sd-runtime-title">
+                    <h2 id="sbx-sched-requests-title">调度请求与记录</h2>
+                  </div>
+                  <div class="sbx-sched-head-meta">
+                    <a class="text-link sbx-logs-link" href="#/model/logs">查看运行日志 ↗</a>
+                  </div>
+                </header>
+
+                <div id="sbx-sched-retention-summary" class="sbx-sched-retention-summary" aria-label="最近自动回收与退避诊断"></div>
+
+                <div id="sbx-sched-request-filters" class="sbx-sched-filter-bar" role="group" aria-label="调度请求状态筛选">
+                  <button type="button" class="sbx-filter-btn is-active" data-sbx-req-filter="all" aria-pressed="true">全部</button>
+                  <button type="button" class="sbx-filter-btn" data-sbx-req-filter="queued" aria-pressed="false">排队中</button>
+                  <button type="button" class="sbx-filter-btn" data-sbx-req-filter="active" aria-pressed="false">执行中</button>
+                  <button type="button" class="sbx-filter-btn" data-sbx-req-filter="succeeded" aria-pressed="false">已完成</button>
+                  <button type="button" class="sbx-filter-btn" data-sbx-req-filter="failed" aria-pressed="false">失败与中断</button>
+                  <button type="button" class="sbx-filter-btn" data-sbx-req-filter="unknown_outcome" aria-pressed="false">结果未知</button>
+                  <button type="button" class="sbx-filter-btn" data-sbx-req-filter="cancelled" aria-pressed="false">已取消</button>
+                </div>
+
+                <div id="sbx-sched-requests-body" class="sbx-sched-table-region"></div>
+                <div id="sbx-sched-requests-pagination" class="sbx-sched-pagination" hidden></div>
+              </section>
+
+              <!-- 实例详情弹窗 -->
+              <dialog id="sbx-instance-detail-dialog" class="context-dialog sd-dialog-preview" aria-labelledby="sbx-instance-detail-title">
+                <header class="context-dialog-head">
+                  <div class="sd-preview-head-group">
+                    <div class="sd-preview-title-row">
+                      <h2 id="sbx-instance-detail-title">沙盒实例详情</h2>
+                      <span id="sbx-instance-detail-badge"></span>
+                    </div>
+                    <p id="sbx-instance-detail-subtitle" class="sd-preview-subtitle" hidden></p>
+                  </div>
+                  <button class="setup-secondary" type="button" data-sbx-sched-close="sbx-instance-detail-dialog">关闭</button>
+                </header>
+                <p id="sbx-instance-detail-feedback" class="context-dialog-feedback" role="status"></p>
+                <div id="sbx-instance-detail-body" class="context-dialog-body"></div>
+              </dialog>
+
+              <!-- 销毁二次确认弹窗 -->
+              <dialog id="sbx-destroy-confirm-dialog" class="context-dialog sd-dialog-sm" aria-labelledby="sbx-destroy-confirm-title">
+                <header class="context-dialog-head">
+                  <h2 id="sbx-destroy-confirm-title">确认销毁沙盒实例</h2>
+                  <button class="setup-secondary" type="button" data-sbx-sched-close="sbx-destroy-confirm-dialog">关闭</button>
+                </header>
+                <p id="sbx-destroy-confirm-feedback" class="context-dialog-feedback" role="status"></p>
+                <div id="sbx-destroy-confirm-body" class="context-dialog-body"></div>
+              </dialog>
+
+              <!-- 调度请求详情弹窗 -->
+              <dialog id="sbx-request-detail-dialog" class="context-dialog sd-dialog-sm" aria-labelledby="sbx-request-detail-title">
+                <header class="context-dialog-head">
+                  <div class="sd-preview-head-group">
+                    <div class="sd-preview-title-row">
+                      <h2 id="sbx-request-detail-title">调度请求详情</h2>
+                      <span id="sbx-request-detail-badge"></span>
+                    </div>
+                  </div>
+                  <button class="setup-secondary" type="button" data-sbx-sched-close="sbx-request-detail-dialog">关闭</button>
+                </header>
+                <p id="sbx-request-detail-feedback" class="context-dialog-feedback" role="status"></p>
+                <div id="sbx-request-detail-body" class="context-dialog-body"></div>
               </dialog>
             </div>
           </section>

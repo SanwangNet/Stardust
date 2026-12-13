@@ -26,7 +26,9 @@ for (const [srcRel, dstRel] of sandboxAssets) {
   const text = (await readFile(join(root, srcRel), "utf8")).replaceAll("\r\n", "\n");
   await writeFile(dstPath, text, "utf8");
 }
-await copyFile(join(root, "scripts", "sandbox", "verify-linux-scheduler.mjs"),
-  join(serverDistRoot, "verify-linux-scheduler.mjs"));
+const schedulerVerifyText = (
+  await readFile(join(root, "scripts", "sandbox", "verify-linux-scheduler.mjs"), "utf8")
+).replaceAll("\r\n", "\n");
+await writeFile(join(serverDistRoot, "verify-linux-scheduler.mjs"), schedulerVerifyText, "utf8");
 
 console.log("[Stardust] 前端静态文件已准备好");

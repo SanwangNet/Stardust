@@ -6,6 +6,8 @@ export type SandboxMemoryBudget = {
   remainingBytes: number;
   reserveBytes: number;
   recoveryBytes: number;
+  currentBytes?: number;
+  reclaimableCacheBytes?: number;
 };
 
 export type SandboxMemoryObservation = { sampledAtMs: number } & (
@@ -142,6 +144,8 @@ export function createSandboxMemoryObserver(options: {
             remainingBytes: Math.max(0, budget - (current - cache)),
             reserveBytes,
             recoveryBytes: Math.min(budget, reserveBytes + Math.ceil(budget * 0.05)),
+            currentBytes: current,
+            reclaimableCacheBytes: cache,
           });
         } else if (budget === 0) {
           throw new SyntaxError("Zero cgroup budget");

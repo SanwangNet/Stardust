@@ -8,6 +8,7 @@ import { initializeMemoryUI } from "./memory-ui.js";
 import { initializeLifecycleUI } from "./lifecycle-ui.js";
 import { createStarcoreStoragePermissionsPanel, initializeStorageUI } from "./storage-ui.js";
 import { initializeSandboxUI } from "./sandbox-ui.js";
+import { initializeSandboxSchedulerUI } from "./sandbox-scheduler-ui.js";
 import { initializeFlowBoard } from "./flow-board.js";
 import { categoryForNavigation, deferredNavigationOrigin, usesRootPageTransition, waitsForExtensionRoutes } from "./navigation-transition.js";
 import { createNavigationDiagnostics } from "./navigation-diagnostics.js";
@@ -37,6 +38,7 @@ const memoryHeaderActions = document.getElementById("memory-header-actions");
 const lifecycleHeaderActions = document.getElementById("lifecycle-header-actions");
 const storageHeaderActions = document.getElementById("storage-header-actions");
 const sandboxHeaderActions = document.getElementById("sandbox-header-actions");
+const sandboxSchedulerHeaderActions = document.getElementById("sandbox-scheduler-header-actions");
 const statusLabel = getElement<HTMLElement>("connection-label");
 const statusDot = getElement<HTMLElement>("connection-dot");
 const serverVersion = getElement<HTMLElement>("server-version");
@@ -67,7 +69,10 @@ const menu: MenuCategory[] = [
       { label: "记忆", path: "/model/memory" },
       { label: "生命周期", path: "/model/lifecycle" },
       { label: "存储", path: "/model/storage" },
-      { label: "沙盒", path: "/model/sandbox" },
+      { label: "沙盒", id: "sandbox", children: [
+        { label: "沙盒运行时", path: "/model/sandbox" },
+        { label: "调度管理", path: "/model/sandbox/scheduler" },
+      ] },
       { label: "日志", path: "/model/logs" },
     ],
   },
@@ -91,6 +96,7 @@ const pageDescriptions: Record<string, string> = {
   "/model/lifecycle": "查看与管理各星核注册的持久化定时任务、主 Agent 唤起状态与执行诊断。",
   "/model/storage": "管理持久资源目录、文件系统与配额占用、星核访问权限及未来沙盒只读挂载计划。",
   "/model/sandbox": "独立、持久化的 Linux 执行环境。",
+  "/model/sandbox/scheduler": "查看与管理运行槽位、实例状态、环境内存压力、调度策略与请求队列。",
   "/model/service/config": "连接模型，调整请求方式与访问凭证。",
   "/model/service/test": "确认当前模型配置可以正常响应。",
   "/model/logs": "观察服务、模型与扩展的实时运行记录。",
@@ -225,7 +231,7 @@ function animateRootPage(snapshot: HTMLElement, direction: number): void {
 function spaceLevels(path: string): string[] {
   const modelServicePath = "/model/service";
   const extensions = { path: "/extensions/installed", label: "星核中心", icon: "⊞" };
-  if (path === modelServicePath || path === "/model/chat" || path === "/model/people" || path === "/model/flow" || path === "/model/context" || path === "/model/memory" || path === "/model/lifecycle" || path === "/model/storage" || path === "/model/sandbox" || path === "/model/logs") return [path];
+  if (path === modelServicePath || path === "/model/chat" || path === "/model/people" || path === "/model/flow" || path === "/model/context" || path === "/model/memory" || path === "/model/lifecycle" || path === "/model/storage" || path === "/model/sandbox" || path === "/model/sandbox/scheduler" || path === "/model/logs") return [path];
   if (path === "/model/service/config" || path === "/model/service/test") {
     return [modelServicePath, path];
   }
@@ -958,6 +964,7 @@ function renderNavigation(origin: "click" | "history" | "programmatic" | "initia
   if (lifecycleHeaderActions) lifecycleHeaderActions.hidden = path !== "/model/lifecycle";
   if (storageHeaderActions) storageHeaderActions.hidden = path !== "/model/storage";
   if (sandboxHeaderActions) sandboxHeaderActions.hidden = path !== "/model/sandbox";
+  if (sandboxSchedulerHeaderActions) sandboxSchedulerHeaderActions.hidden = path !== "/model/sandbox/scheduler";
   primaryLinks.forEach((link, item) => {
     const targetPath = lastVisited.get(item.label) ?? pages(item)[0]!.path;
     link.href = `#${targetPath}`;
@@ -1588,6 +1595,7 @@ initializeMemoryUI();
 initializeLifecycleUI();
 initializeStorageUI();
 initializeSandboxUI();
+initializeSandboxSchedulerUI();
 initializeFlowBoard();
 
 type ExtensionFieldView = { key: string; label: string; sensitive: boolean; required: boolean; configured: boolean; value?: string };

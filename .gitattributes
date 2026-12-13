@@ -1,0 +1,7 @@
+# Enforce LF line endings for Linux shell scripts, container assets, and executable shebang scripts
+# even when checked out on Windows with core.autocrlf=true.
+*.sh text eol=lf
+containers/sandbox-base/* text eol=lf
+scripts/sandbox/*.mjs text eol=lf
+scripts/lifecycle/*.mjs text eol=lf
+scripts/lifecycle/*.py text eol=lf

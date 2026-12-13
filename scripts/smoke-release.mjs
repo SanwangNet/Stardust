@@ -19,6 +19,7 @@ for(const required of [
   'apps/server/dist/sandbox-worker.js',
   'apps/server/dist/sandbox-preflight.js',
   'apps/web/dist/sandbox-ui.js',
+  'apps/web/dist/sandbox-scheduler-ui.js',
   'apps/server/dist/sandbox/scripts/install-linux-runtime.sh',
   'apps/server/dist/sandbox/scripts/build-base-image.sh',
   'apps/server/dist/sandbox/scripts/verify-linux-runtime.mjs',
@@ -49,6 +50,7 @@ try{
   assert.match(await (await fetch(base)).text(),/Stardust/);
   assert.equal((await fetch(base+'/management-ui.js')).status,200);
   assert.equal((await fetch(base+'/sandbox-ui.js')).status,200);
+  assert.equal((await fetch(base+'/sandbox-scheduler-ui.js')).status,200);
   const setup=await fetch(base+'/api/v1/setup/complete',{method:'POST',headers:{Origin:base,'Content-Type':'application/json'},body:'{}'});
   assert.equal(setup.status,200,await setup.text());
   const setupState=/** @type {{ initialized?: boolean }} */(await (await fetch(base+'/api/v1/setup/state')).json());
@@ -58,6 +60,8 @@ try{
   assert.equal(sbxOverview.status,200);
   const overviewBody=/** @type {import('../apps/server/src/sandbox-api.js').SandboxOverviewResponse} */(await sbxOverview.json());
   assert.equal(overviewBody.agentExposureEnabled,false);
+  const sbxScheduler=await fetch(base+'/api/v1/sandbox/scheduler',{headers:{'X-Stardust-Control-Token':token}});
+  assert.equal(sbxScheduler.status,200);
   assert.ok((await readdir(storage)).includes('config.toml'));
   if(process.platform==='linux'&&process.getuid?.()!==0){
     const unixBase=(await access('/tmp').then(()=>'/tmp',()=>tmpdir()));

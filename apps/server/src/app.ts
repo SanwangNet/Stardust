@@ -42,6 +42,7 @@ import { buildFlowOverview } from "./flow-overview.js";
 import { createStorageDownloadTicketStore, handleStorageApi } from "./storage-api.js";
 import { StorageService } from "./storage-service.js";
 import { handleSandboxRuntimeApi } from "./sandbox-api.js";
+import { handleSandboxSchedulerApi } from "./sandbox-scheduler-api.js";
 import { PodmanRuntime } from "./podman-runtime.js";
 import {
   DEFAULT_SANDBOX_WORKER_SOCKET_PATH,
@@ -211,6 +212,7 @@ const staticFiles: Readonly<Record<string, { filename: string; contentType: stri
   "/lifecycle-ui.js": { filename: "lifecycle-ui.js", contentType: "text/javascript; charset=utf-8" },
   "/storage-ui.js": { filename: "storage-ui.js", contentType: "text/javascript; charset=utf-8" },
   "/sandbox-ui.js": { filename: "sandbox-ui.js", contentType: "text/javascript; charset=utf-8" },
+  "/sandbox-scheduler-ui.js": { filename: "sandbox-scheduler-ui.js", contentType: "text/javascript; charset=utf-8" },
   "/flow-board.js": { filename: "flow-board.js", contentType: "text/javascript; charset=utf-8" },
   "/flow-project-board.js": { filename: "flow-project-board.js", contentType: "text/javascript; charset=utf-8" },
   "/flow-project.js": { filename: "flow-project.js", contentType: "text/javascript; charset=utf-8" },
@@ -243,6 +245,9 @@ export function createStardustServer(options: AppOptions = {}): Server {
   let lifecycleCoordinator: LifecycleCoordinator | undefined;
   let sandboxScheduler: SandboxScheduler | undefined;
   let sandboxSchedulerInit: Promise<void> | undefined;
+  let resolveSchedulerConstructed: ((scheduler: SandboxScheduler) => void) | undefined;
+  let rejectSchedulerConstructed: ((err: unknown) => void) | undefined;
+  let schedulerConstructedPromise: Promise<SandboxScheduler> | undefined;
   let conversationOpening: Promise<ConversationService> | undefined;
   const conversationRuns = new Map<string, string>();
   const conversationOwner = (id: string) => `web:${id}`;
@@ -285,48 +290,97 @@ export function createStardustServer(options: AppOptions = {}): Server {
       active: { context: contextSwitch, tools: toolSwitch || executionSwitch, execution: executionSwitch, skill: skillSwitch } };
   }
   async function openConversations(): Promise<ConversationService> {
-    if (!conversations) {
-      conversationOpening ??= import("./conversation.js").then(({ ConversationService }) => new ConversationService(model));
-      try { conversations = await conversationOpening; }
-      catch (error) { conversationOpening = undefined; throw error; }
+    if (serverClosing && !conversations) {
+      throw new Error("SERVER_CLOSING");
     }
-    if (typeof (extensions as { channelContextContracts?: unknown }).channelContextContracts === "function") {
-      conversations.library.registerStarcoreContracts((extensions as { channelContextContracts: () => readonly StarcoreContextContract[] }).channelContextContracts());
-    }
-    conversations.startContext();
-    if (!contextService) { contextService = conversations.context; contextService.setHistorySearch(scopedHistory); }
-    if (!lifecycleCoordinator) {
-      lifecycleCoordinator = new LifecycleCoordinator(conversations, extensions, model, logs, options.lifecycleClock);
-      lifecycleCoordinator.start();
-      options.onLifecycleReady?.(lifecycleCoordinator);
-    }
-    if (!sandboxScheduler) {
-      const scheduler = new SandboxScheduler({
-        db: conversations["db"],
-        runtime: sandboxRuntime,
-        ...(hasActiveSandboxRuntime ? { storageService: storage } : {}),
-        ...(options.sandboxRetention ? { retention: options.sandboxRetention } : {}),
-        ...(options.sandboxSchedulerClock ? { clock: options.sandboxSchedulerClock } : {}),
-        logs,
+    if (!sandboxScheduler && !schedulerConstructedPromise) {
+      schedulerConstructedPromise = new Promise<SandboxScheduler>((resolve, reject) => {
+        resolveSchedulerConstructed = resolve;
+        rejectSchedulerConstructed = reject;
       });
-      sandboxScheduler = scheduler;
-      sandboxSchedulerInit = (async () => {
-        if (hasActiveSandboxRuntime) {
-          await scheduler.initialize().catch(() => {
-            logs.write("WARN", "sandbox-scheduler", "启动阶段沙盒调度状态与 Runtime 对账未完成。");
-          });
-        } else {
-          scheduler.recoverEpochRecordsOnly();
-        }
-        if (!serverClosing) {
+    }
+    try {
+      if (!conversations) {
+        conversationOpening ??= import("./conversation.js").then(({ ConversationService }) => new ConversationService(model));
+        try { conversations = await conversationOpening; }
+        catch (error) { conversationOpening = undefined; throw error; }
+      }
+      if (serverClosing) {
+        try { conversations.close(); } catch { /* Best-effort close during concurrent server shutdown. */ }
+        throw new Error("SERVER_CLOSING");
+      }
+      if (typeof (extensions as { channelContextContracts?: unknown }).channelContextContracts === "function") {
+        conversations.library.registerStarcoreContracts((extensions as { channelContextContracts: () => readonly StarcoreContextContract[] }).channelContextContracts());
+      }
+      conversations.startContext();
+      if (!contextService) { contextService = conversations.context; contextService.setHistorySearch(scopedHistory); }
+      if (!lifecycleCoordinator) {
+        lifecycleCoordinator = new LifecycleCoordinator(conversations, extensions, model, logs, options.lifecycleClock);
+        lifecycleCoordinator.start();
+        options.onLifecycleReady?.(lifecycleCoordinator);
+      }
+      if (!sandboxScheduler) {
+        const scheduler = new SandboxScheduler({
+          db: conversations["db"],
+          runtime: sandboxRuntime,
+          runtimeConfigured: hasActiveSandboxRuntime,
+          ...(hasActiveSandboxRuntime ? { storageService: storage } : {}),
+          ...(options.sandboxRetention ? { retention: options.sandboxRetention } : {}),
+          ...(options.sandboxSchedulerClock ? { clock: options.sandboxSchedulerClock } : {}),
+          logs,
+        });
+        sandboxScheduler = scheduler;
+        resolveSchedulerConstructed?.(scheduler);
+        sandboxSchedulerInit = (async () => {
+          if (hasActiveSandboxRuntime) {
+            await scheduler.initialize().catch(() => {
+              logs.write("WARN", "sandbox-scheduler", "启动阶段沙盒调度状态与 Runtime 对账未完成。");
+            });
+          } else {
+            scheduler.recoverEpochRecordsOnly();
+          }
+          if (serverClosing) {
+            scheduler.shutdownSync();
+            return;
+          }
           options.onSandboxSchedulerReady?.(scheduler);
-        }
-      })();
+        })();
+      }
+    } catch (err) {
+      const rejectFn = rejectSchedulerConstructed;
+      schedulerConstructedPromise = undefined;
+      resolveSchedulerConstructed = undefined;
+      rejectSchedulerConstructed = undefined;
+      rejectFn?.(err);
+      throw err;
     }
     if (sandboxSchedulerInit) {
       await sandboxSchedulerInit;
     }
     return conversations;
+  }
+
+  async function ensureSandboxScheduler(opts?: { waitForFullInit?: boolean }): Promise<SandboxScheduler> {
+    if (!sandboxScheduler) {
+      const opening = openConversations();
+      opening.catch(() => {});
+      if (schedulerConstructedPromise) {
+        await schedulerConstructedPromise;
+      } else {
+        await opening;
+      }
+    }
+    if (sandboxSchedulerInit) {
+      if (opts?.waitForFullInit) {
+        await sandboxSchedulerInit;
+      } else {
+        await Promise.race([
+          sandboxSchedulerInit,
+          new Promise<void>((resolve) => setTimeout(resolve, 250)),
+        ]);
+      }
+    }
+    return sandboxScheduler!;
   }
   const peopleObserver = new PeopleObserver(async () => (await openConversations()).databasePath, logs);
   const peopleReader = new PeopleManagementReader();
@@ -796,6 +850,18 @@ export function createStardustServer(options: AppOptions = {}): Server {
       const isRead = request.method === "GET";
       if (!trusted(!isRead) || !isSameOrigin(request) || (!isRead && !request.headers.origin)) {
         sendJson(response, 403, { error: "INVALID_ORIGIN", message: "请求来源未通过校验。" });
+        return;
+      }
+      if (pathname === "/api/v1/sandbox/scheduler" || pathname.startsWith("/api/v1/sandbox/scheduler/")) {
+        await handleSandboxSchedulerApi({
+          request,
+          response,
+          pathname,
+          ensureScheduler: ensureSandboxScheduler,
+          controlAuthorized,
+          readJsonBody: (limit) => readSetupBody(request, limit),
+          sendJson: (statusCode, body) => sendJson(response, statusCode, body),
+        });
         return;
       }
       await handleSandboxRuntimeApi({
@@ -1476,6 +1542,6 @@ export function createStardustServer(options: AppOptions = {}): Server {
   });
   server.on("close", () => { serverClosing = true; lifecycleCoordinator?.stopSync(); sandboxScheduler?.shutdownSync(); peopleObserver.shutdown(); peopleReader.shutdown(); scopedHistory.shutdown(); contextService?.shutdown(); qqRuns.shutdown(); toolRuns.shutdown(); if (hasActiveSandboxRuntime) { void sandboxRuntime.stopAllActiveSandboxes?.({ reason: "Core 服务停止，同步停止活跃沙盒容器。" }).catch(() => {}); } void extensions.shutdown(); try { conversations?.close(); } catch { logs.write("ERROR", "server", "会话数据库关闭失败。"); } });
   const closeServer = server.close.bind(server);
-  server.close = ((callback?: (error?: Error) => void) => { for (const stream of streams) stream.end(); return closeServer(callback); }) as typeof server.close;
+  server.close = ((callback?: (error?: Error) => void) => { serverClosing = true; for (const stream of streams) stream.end(); return closeServer(callback); }) as typeof server.close;
   return server;
 }

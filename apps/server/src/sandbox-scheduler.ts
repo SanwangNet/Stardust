@@ -6,9 +6,12 @@ import { logger, type LogService } from "./logger.js";
 import {
   SandboxRuntimeError,
   validateSandboxId,
+  type RootfsPreservationMode,
+  type RuntimeCapabilities,
   type SandboxCreateRequest,
   type SandboxExecuteRequest,
   type SandboxExecuteResult,
+  type SandboxResourceLimits,
   type SandboxRevocationConvergenceReport,
   type SandboxRuntime,
   type SandboxRuntimeState,
@@ -39,6 +42,8 @@ import type { SandboxGrantChangeEvent, StorageService } from "./storage-service.
 export interface SandboxSchedulerOptions {
   db: DatabaseSync;
   runtime: SandboxRuntime;
+  /** Whether an active Sandbox Runtime / Worker is configured on this host (defaults to true). */
+  runtimeConfigured?: boolean;
   storageService?: StorageService;
   clock?: () => number;
   logs?: LogService;
@@ -51,6 +56,34 @@ export interface SandboxSchedulerOptions {
   reclaimTransitionTimeoutMs?: number;
   /** Container stop grace timeout in seconds passed to `runtime.stop` during frozen-sandbox reclaim (default 1 s). */
   reclaimStopTimeoutSeconds?: number;
+}
+
+export interface SandboxCachedInstanceRuntimeDetail {
+  observedAtMs: number;
+  observedAt: string;
+  resources: SandboxResourceLimits | null;
+  networkMode: "none" | "unknown";
+  rootfsPreservationMode: RootfsPreservationMode | null;
+  mounts: readonly {
+    directory: string;
+    mountPath: string;
+    mode: "ro";
+  }[];
+  mountReason: string | null;
+  oomKilled: boolean;
+  memoryUsageBytes: number | null;
+  writableLayerBytes: number | null;
+  homeVolumeBytes: number | null;
+  outputVolumeBytes: number | null;
+}
+
+export interface SandboxSchedulerRuntimeHealthSnapshot {
+  runtimeConfigured: boolean;
+  initialized: boolean;
+  initializing: boolean;
+  lastRuntimeReachable: boolean | null;
+  lastRuntimeError: { code: string; message: string } | null;
+  runtimeCapabilities: RuntimeCapabilities | null;
 }
 
 export interface SandboxSlotSummary {
@@ -223,6 +256,7 @@ type LiveQueuedWaiter = {
   createIfMissing?: Omit<SandboxCreateRequest, "id" | "signal">;
   autoReconfigureMounts: boolean;
   allowDegradedForAdminVerify: boolean;
+  releaseImmediatelyOnReady?: boolean;
   callerSignal?: AbortSignal;
   onCallerAbort?: () => void;
   abortController: AbortController;
@@ -278,12 +312,20 @@ export class SandboxScheduler {
   readonly schedulerEpoch: string;
 
   private readonly runtime: SandboxRuntime;
+  private readonly runtimeConfigured: boolean;
   private readonly storageService: StorageService | undefined;
   private readonly now: () => number;
   private readonly logs: LogService;
   private readonly memoryPressureStrategy: SandboxMemoryPressureStrategy;
 
   private epochRecovered = false;
+  private initialized = false;
+  private initializing = false;
+  private activeInitPromise: Promise<SandboxReconciliationReport> | null = null;
+  private reconcileChain: Promise<void> = Promise.resolve();
+  private lastRuntimeReachable: boolean | null = null;
+  private lastRuntimeError: { code: string; message: string } | null = null;
+  private readonly cachedRuntimeDetails = new Map<string, SandboxCachedInstanceRuntimeDetail>();
   private closed = false;
   private readonly shutdownController = new AbortController();
   private unregisterGrantListener: (() => void) | null = null;
@@ -333,6 +375,7 @@ export class SandboxScheduler {
         : DEFAULT_RECLAIM_STOP_TIMEOUT_SECONDS;
     this.logs = options.logs ?? logger;
     this.runtime = options.runtime;
+    this.runtimeConfigured = options.runtimeConfigured ?? true;
     this.storageService = options.storageService;
     this.schedulerEpoch = options.schedulerEpoch ?? `epoch-${randomUUID()}`;
     this.memoryPressureStrategy = options.memoryPressureStrategy ?? defaultOldestFrozenFirstPressureStrategy;
@@ -384,6 +427,44 @@ export class SandboxScheduler {
     };
   }
 
+  nowMs(): number {
+    return this.now();
+  }
+
+  isInitialized(): boolean {
+    return this.initialized;
+  }
+
+  getRuntimeHealthSnapshot(): SandboxSchedulerRuntimeHealthSnapshot {
+    return {
+      runtimeConfigured: this.runtimeConfigured,
+      initialized: this.initialized,
+      initializing: this.initializing,
+      lastRuntimeReachable: this.lastRuntimeReachable,
+      lastRuntimeError: this.lastRuntimeError ? { ...this.lastRuntimeError } : null,
+      runtimeCapabilities:
+        typeof this.runtime.getCachedCapabilities === "function" ? this.runtime.getCachedCapabilities() : null,
+    };
+  }
+
+  getCachedInstanceRuntimeDetail(sandboxId: string): SandboxCachedInstanceRuntimeDetail | null {
+    const detail = this.cachedRuntimeDetails.get(sandboxId);
+    if (!detail) return null;
+    return {
+      ...detail,
+      resources: detail.resources ? { ...detail.resources } : null,
+      mounts: detail.mounts.map((m) => ({ ...m })),
+    };
+  }
+
+  getActiveTransitions(
+    sandboxId: string,
+  ): readonly ("freezing" | "stopping" | "destroying" | "reconfiguring" | "revoking")[] {
+    const set = this.exclusiveTransitionBySandbox.get(sandboxId);
+    if (!set || set.size === 0) return [];
+    return [...new Set([...set].map((entry) => entry.kind))];
+  }
+
   getInstance(sandboxId: string): SandboxScheduledInstanceView | null {
     return this.store.getInstance(sandboxId);
   }
@@ -396,10 +477,19 @@ export class SandboxScheduler {
     return this.store.getRequest(requestId);
   }
 
+  countRequests(options?: {
+    sandboxId?: string;
+    status?: readonly SchedulerRequestView["status"][];
+  }): number {
+    return this.store.countRequests(options);
+  }
+
   listRequests(options?: {
     sandboxId?: string;
     status?: readonly SchedulerRequestView["status"][];
     limit?: number;
+    offset?: number;
+    order?: "fifo" | "management";
   }): SchedulerRequestView[] {
     return this.store.listRequests(options);
   }
@@ -702,6 +792,9 @@ export class SandboxScheduler {
    */
   recoverEpochRecordsOnly(): EpochCrashReconciliationSummary | null {
     this.assertOpen();
+    if (!this.runtimeConfigured) {
+      this.initialized = true;
+    }
     if (this.epochRecovered) return null;
     const epochRecovery = this.store.reconcileStaleEpochRecords(this.schedulerEpoch, this.now());
     this.epochRecovered = true;
@@ -721,14 +814,37 @@ export class SandboxScheduler {
    */
   async initialize(options?: { signal?: AbortSignal }): Promise<SandboxReconciliationReport> {
     this.assertOpen();
-    const epochRecovery = this.recoverEpochRecordsOnly();
-    const signal = options?.signal
-      ? AbortSignal.any([this.shutdownController.signal, options.signal]) : this.shutdownController.signal;
-    const report = await this.reconcileInternal(epochRecovery, signal);
-    this.assertOpen();
-    this.retention ??= new SandboxRetentionCoordinator(this, this.now, this.logs, this.retentionOptions);
-    this.retention.runtimeReconciled(report.runtimeReachable);
-    return report;
+    if (this.activeInitPromise && !options?.signal) {
+      return await this.activeInitPromise;
+    }
+    const runInit = async (): Promise<SandboxReconciliationReport> => {
+      this.assertOpen();
+      this.initializing = true;
+      try {
+        const epochRecovery = this.recoverEpochRecordsOnly();
+        const signal = options?.signal
+          ? AbortSignal.any([this.shutdownController.signal, options.signal])
+          : this.shutdownController.signal;
+        const report = await this.runSerializedReconcile(() => this.reconcileInternal(epochRecovery, signal));
+        this.assertOpen();
+        this.initialized = true;
+        this.retention ??= new SandboxRetentionCoordinator(this, this.now, this.logs, this.retentionOptions);
+        this.retention.runtimeReconciled(report.runtimeReachable);
+        return report;
+      } finally {
+        this.initializing = false;
+      }
+    };
+    if (options?.signal) {
+      return await runInit();
+    }
+    const promise = runInit().finally(() => {
+      if (this.activeInitPromise === promise) {
+        this.activeInitPromise = null;
+      }
+    });
+    this.activeInitPromise = promise;
+    return await promise;
   }
 
   /**
@@ -741,10 +857,27 @@ export class SandboxScheduler {
       return await this.initialize(options);
     }
     const signal = options?.signal
-      ? AbortSignal.any([this.shutdownController.signal, options.signal]) : this.shutdownController.signal;
-    const report = await this.reconcileInternal(null, signal);
+      ? AbortSignal.any([this.shutdownController.signal, options.signal])
+      : this.shutdownController.signal;
+    const report = await this.runSerializedReconcile(() => this.reconcileInternal(null, signal));
     this.retention?.runtimeReconciled(report.runtimeReachable);
     return report;
+  }
+
+  private async runSerializedReconcile<T>(task: () => Promise<T>): Promise<T> {
+    const prev = this.reconcileChain;
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    this.reconcileChain = prev.then(() => gate, () => gate);
+    try {
+      await prev.catch(() => {});
+      this.assertOpen();
+      return await task();
+    } finally {
+      release();
+    }
   }
 
   private async reconcileInternal(
@@ -762,8 +895,13 @@ export class SandboxScheduler {
     try {
       const listed = await this.runtime.list({ ...(signal ? { signal } : {}) });
       listedIds = listed.map((item) => item.id);
-    } catch {
+      this.lastRuntimeReachable = true;
+      this.lastRuntimeError = null;
+    } catch (err) {
       runtimeReachable = false;
+      this.lastRuntimeReachable = false;
+      const diag = toErrorCodeAndReason(err);
+      this.lastRuntimeError = { code: diag.code, message: diag.message };
     }
 
     this.assertOpen();
@@ -857,6 +995,7 @@ export class SandboxScheduler {
       signal?.throwIfAborted();
       if (preserveQuarantine && existing?.adminInterventionRequired) return existing;
       if (err instanceof SandboxRuntimeError && err.code === "SANDBOX_NOT_FOUND") {
+        this.cachedRuntimeDetails.delete(validId);
         // Container confirmed physically absent -> release any stale slot or reclaim lane reservation!
         const destroyed = this.store.upsertInstance(
           {
@@ -884,6 +1023,10 @@ export class SandboxScheduler {
       const keepSlot = Boolean(existing?.slotHeld);
       const keepReclaim = Boolean(existing?.reclaimLaneHeld);
       const diag = toErrorCodeAndReason(err);
+      const prevCached = this.cachedRuntimeDetails.get(validId);
+      if (prevCached) {
+        this.cachedRuntimeDetails.set(validId, { ...prevCached, memoryUsageBytes: null });
+      }
       if (keepReclaim && !existing?.reclaimLocked) {
         this.logs.write(
           "WARN",
@@ -957,6 +1100,30 @@ export class SandboxScheduler {
   ): SandboxScheduledInstanceView {
     const nowMs = this.now();
     const activeLeases = this.store.countActiveLeasesForSandbox(validId);
+    const stoppedNow = isPhysicallyStoppedSnapshot(snap);
+    const hasCompleteResources = Boolean(
+      snap.resources &&
+        typeof snap.resources.cpus === "number" &&
+        typeof snap.resources.memoryBytes === "number",
+    );
+    this.cachedRuntimeDetails.set(validId, {
+      observedAtMs: nowMs,
+      observedAt: new Date(nowMs).toISOString(),
+      resources: hasCompleteResources ? { ...snap.resources } : null,
+      networkMode: snap.networkMode ?? "none",
+      rootfsPreservationMode: snap.rootfsPreservationMode ?? null,
+      mounts: (snap.mountStatus?.mounts ?? []).map((m) => ({
+        directory: m.directory,
+        mountPath: m.mountPath,
+        mode: "ro" as const,
+      })),
+      mountReason: snap.mountStatus?.reason ?? null,
+      oomKilled: Boolean(snap.oomKilled),
+      memoryUsageBytes: stoppedNow ? null : (snap.memoryUsageBytes ?? null),
+      writableLayerBytes: snap.diskUsage?.writableLayerBytes ?? null,
+      homeVolumeBytes: snap.diskUsage?.homeVolumeBytes ?? null,
+      outputVolumeBytes: snap.diskUsage?.outputVolumeBytes ?? null,
+    });
 
     if (snap.adminInterventionRequired || (preserveQuarantine && existing?.adminInterventionRequired)) {
       const stillOccupyingResources = Boolean(snap.running || snap.paused || snap.state === "unknown");
@@ -1253,6 +1420,128 @@ export class SandboxScheduler {
     });
     await lease.release({ outcome: "succeeded" });
     return this.store.getInstance(validId)!;
+  }
+
+  /**
+   * Controlled non-blocking submission of a manual `wake` (frozen -> running) or `start` (hibernated -> running)
+   * request onto the existing persistent FIFO queue. Returns immediately with the persisted `SchedulerRequestView`
+   * so management HTTP endpoints never hang waiting for a business running slot.
+   */
+  submitLifecycleActivation(
+    sandboxId: string,
+    options: {
+      action: "wake" | "start";
+      requestId?: string;
+    },
+  ): { request: SchedulerRequestView; instance: SandboxScheduledInstanceView } {
+    this.assertOpen();
+    if (!this.runtimeConfigured) {
+      throw new SandboxSchedulerError(
+        "SANDBOX_RUNTIME_UNAVAILABLE",
+        503,
+        "沙盒运行时未安装或未启用，无法执行唤醒或启动。",
+      );
+    }
+    const validId = validateSandboxId(sandboxId);
+    const inst = this.store.getInstance(validId);
+    if (!inst || inst.schedulingState === "destroyed" || inst.physicalState === "absent") {
+      throw new SandboxSchedulerError("SANDBOX_NOT_FOUND", 404, `未找到沙盒实例 ${validId}。`);
+    }
+    if (inst.adminInterventionRequired || inst.schedulingState === "quarantined") {
+      throw new SandboxSchedulerError(
+        "SANDBOX_ADMIN_INTERVENTION_REQUIRED",
+        423,
+        inst.lastErrorMessage ?? `沙盒 ${validId} 当前处于安全隔离状态，禁止普通唤醒或启动。`,
+      );
+    }
+    if (inst.schedulingState === "degraded_unknown" || inst.physicalState === "unknown") {
+      throw new SandboxSchedulerError(
+        "SANDBOX_INVALID_STATE",
+        409,
+        `沙盒 ${validId} 当前运行时物理状态未知，请等待对账恢复后再操作。`,
+      );
+    }
+    this.assertNotRevoking(validId);
+    if (inst.reclaimLaneHeld || inst.reclaimLocked || inst.schedulingState === "stopping") {
+      throw new SandboxSchedulerError(
+        "SANDBOX_RECLAIM_BUSY",
+        409,
+        `沙盒 ${validId} 当前正在回收停机或处于回收通道异常锁定状态，禁止唤醒或启动。`,
+      );
+    }
+    if (
+      this.exclusiveTransitionBySandbox.has(validId) ||
+      inst.schedulingState === "provisioning" ||
+      inst.schedulingState === "activating" ||
+      inst.schedulingState === "freezing" ||
+      inst.schedulingState === "destroying"
+    ) {
+      throw new SandboxSchedulerError(
+        "SANDBOX_INVALID_STATE",
+        409,
+        `沙盒 ${validId} 当前正在进行状态转换（${inst.schedulingState}），请等待完成后再操作。`,
+      );
+    }
+
+    if (options.action === "wake" && inst.schedulingState !== "frozen") {
+      throw new SandboxSchedulerError(
+        "SANDBOX_INVALID_STATE",
+        409,
+        `沙盒 ${validId} 当前状态为 ${inst.schedulingState}，仅冻结（frozen）实例可申请唤醒。`,
+      );
+    }
+    if (options.action === "start" && inst.schedulingState !== "hibernated") {
+      throw new SandboxSchedulerError(
+        "SANDBOX_INVALID_STATE",
+        409,
+        `沙盒 ${validId} 当前状态为 ${inst.schedulingState}，仅休眠（hibernated）实例可申请启动。`,
+      );
+    }
+
+    const existingPending = this.store
+      .listRequests({ sandboxId: validId, status: ["queued", "preparing"], limit: 1000 })
+      .some((r) => !r.durableTicket || this.liveWaiters.has(r.requestId) || this.preparingWaiters.has(r.requestId));
+    if (existingPending) {
+      throw new SandboxSchedulerError(
+        "SANDBOX_REQUEST_INVALID_STATE",
+        409,
+        `沙盒 ${validId} 已有等待中的唤醒或启动请求，请勿重复提交。`,
+      );
+    }
+
+    const operation = options.action === "wake" ? "resume" : "start";
+    const purpose = options.action === "wake" ? "lifecycle_resume" : "lifecycle_start";
+    const reqView = this.store.enqueueRequest(
+      {
+        ...(options.requestId ? { requestId: options.requestId } : {}),
+        sandboxId: validId,
+        starcoreId: inst.starcoreId,
+        kind: "lifecycle",
+        operation,
+        durableTicket: false,
+        schedulerEpoch: this.schedulerEpoch,
+      },
+      this.now(),
+    );
+
+    void this.attachWaiterAndPump(
+      reqView,
+      {
+        sandboxId: validId,
+        ...(inst.starcoreId ? { starcoreId: inst.starcoreId } : {}),
+        ...(inst.displayName ? { displayName: inst.displayName } : {}),
+        purpose,
+        autoReconfigureMounts: Boolean(inst.reconfigurationRequired),
+      },
+      { releaseImmediatelyOnReady: true },
+    ).catch(() => {
+      // Request failure/cancellation is already persisted by activateAndGrantLease / cancelRequest.
+    });
+
+    return {
+      request: this.store.getRequest(reqView.requestId) ?? reqView,
+      instance: this.store.getInstance(validId) ?? inst,
+    };
   }
 
   /**
@@ -2184,7 +2473,7 @@ export class SandboxScheduler {
   private attachWaiterAndPump(
     reqView: SchedulerRequestView,
     request: SandboxAcquireLeaseRequest,
-    opts?: { deferRequestCompletionToCaller?: boolean },
+    opts?: { deferRequestCompletionToCaller?: boolean; releaseImmediatelyOnReady?: boolean },
   ): Promise<SandboxLeaseHandle> {
     if (request.signal?.aborted) {
       this.cancelRequest(reqView.requestId, "请求入队时已被调用方信号取消。");
@@ -2204,6 +2493,7 @@ export class SandboxScheduler {
         ...(request.createIfMissing ? { createIfMissing: request.createIfMissing } : {}),
         autoReconfigureMounts: Boolean(request.autoReconfigureMounts),
         allowDegradedForAdminVerify: Boolean(request.allowDegradedForAdminVerify),
+        ...(opts?.releaseImmediatelyOnReady ? { releaseImmediatelyOnReady: true } : {}),
         ...(request.signal ? { callerSignal: request.signal } : {}),
         abortController,
         resolveLease: (handle) => {
@@ -2420,6 +2710,7 @@ export class SandboxScheduler {
       }
 
       // Issue persisted & live execution lease inside a serialized check so no `freeze`/`stop` can race between activation and lease creation!
+      // For pure `lifecycle` (`wake`/`start`) requests (`releaseImmediatelyOnReady`), complete the request atomically without creating a phantom active lease!
       const leaseHandle = await this.runSerializedOnSandbox(waiter.sandboxId, async () => {
         if (waiter.abortController.signal.aborted || waiter.callerSignal?.aborted || this.closed) {
           throw new SandboxSchedulerError("SANDBOX_REQUEST_CANCELLED", 499, "签发执行租约前请求已取消。");
@@ -2434,6 +2725,18 @@ export class SandboxScheduler {
           );
         }
 
+        if (waiter.releaseImmediatelyOnReady) {
+          this.store.completeLifecycleActivation(
+            {
+              sandboxId: waiter.sandboxId,
+              requestId: reqView.requestId,
+            },
+            this.now(),
+          );
+          this.retention?.changed();
+          return null as unknown as SandboxLeaseHandle;
+        }
+
         const dbLease = this.store.createLease(
           {
             sandboxId: waiter.sandboxId,
@@ -2444,7 +2747,7 @@ export class SandboxScheduler {
           this.now(),
         );
 
-        // For pure `lease` / `slot_ticket` / `lifecycle` requests (not `execute`), `execDispatched` stays `false`!
+        // For pure `lease` / `slot_ticket` requests (not `execute`), `execDispatched` stays `false`!
         if (reqView.kind !== "execute") {
           this.store.markRequestExecuting(
             reqView.requestId,
@@ -2778,6 +3081,22 @@ export class SandboxScheduler {
       this.cleanupWaiterListeners(waiter);
       this.preparingWaiters.delete(reqId);
       waiter.abortController.abort(new SandboxSchedulerError("SANDBOX_SCHEDULER_CLOSED", 503, "沙盒调度服务已关闭。"));
+      try {
+        const req = this.store.getRequest(reqId);
+        if (req && (req.status === "queued" || req.status === "preparing")) {
+          this.store.finalizeRequest(
+            reqId,
+            {
+              status: "interrupted",
+              failureCode: "SANDBOX_SCHEDULER_CLOSED",
+              failureReason: "Core 服务关闭，容器准备阶段已安全中断（命令尚未下发执行）。",
+            },
+            nowMs,
+          );
+        }
+      } catch {
+        // Ignore if SQLite handle is already closing.
+      }
     }
 
     for (const [leaseId, live] of [...this.liveLeases.entries()]) {
@@ -2790,6 +3109,27 @@ export class SandboxScheduler {
           { terminalStatus: "interrupted", reason: "SANDBOX_SCHEDULER_CLOSED" },
           nowMs,
         );
+        if (live.requestId) {
+          const req = this.store.getRequest(live.requestId);
+          if (req && (req.status === "queued" || req.status === "preparing" || req.status === "executing")) {
+            this.store.finalizeRequest(
+              live.requestId,
+              req.execDispatched
+                ? {
+                    status: "unknown_outcome",
+                    failureCode: "EXECUTION_OUTCOME_UNKNOWN_ON_SHUTDOWN",
+                    failureReason:
+                      "Core 服务关闭前命令已下发至沙盒运行时，实际执行结果未知；为防止重复副作用，不会自动重放。",
+                  }
+                : {
+                    status: "interrupted",
+                    failureCode: "SANDBOX_SCHEDULER_CLOSED",
+                    failureReason: "Core 服务关闭，执行租约已安全中断。",
+                  },
+              nowMs,
+            );
+          }
+        }
       } catch {
         // Ignore if SQLite handle is already closing.
       }

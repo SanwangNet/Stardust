@@ -589,15 +589,18 @@ show_status() {
 # NEVER reads Core files/env, redacts tokens/credentials, and enforces strict line/byte caps).
 summarize_sandbox_worker_unit_state() {
   python3 - "$token_file" <<'PYUNITBRIEF' 2>/dev/null || :
-import subprocess, sys
+import shutil, subprocess, sys
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 FIXED_SERVICE = "stardust-sandbox-worker.service"
 FIXED_SOCKET = "stardust-sandbox-worker.socket"
+SYSTEMCTL_BIN = shutil.which("systemctl") or "systemctl"
 
 def show_props(unit, keys):
     try:
         res = subprocess.run(
-            ["systemctl", "show", unit, f"--property={','.join(keys)}"],
+            [SYSTEMCTL_BIN, "show", unit, f"--property={','.join(keys)}"],
             capture_output=True,
             text=True,
             timeout=4,
@@ -631,7 +634,9 @@ PYUNITBRIEF
 
 dump_sandbox_worker_systemd_diagnostics() {
   python3 - "$token_file" "$socket_dir" "$socket_path" <<'PYWORKERDIAG' >&2 || true
-import os, re, stat, subprocess, sys
+import os, re, shutil, stat, subprocess, sys
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 try:
     import pwd, grp
 except ImportError:
@@ -646,6 +651,8 @@ sock_file = sys.argv[3] if len(sys.argv) > 3 else "/run/stardust-sandbox/worker.
 FIXED_SERVICE = "stardust-sandbox-worker.service"
 FIXED_SOCKET = "stardust-sandbox-worker.socket"
 FIXED_GUARD = "stardust-sandbox-stop-guard.service"
+SYSTEMCTL_BIN = shutil.which("systemctl") or "systemctl"
+JOURNALCTL_BIN = shutil.which("journalctl") or "journalctl"
 
 secrets = []
 if tok_path and os.path.isfile(tok_path) and not os.path.islink(tok_path):
@@ -685,7 +692,7 @@ def query_unit(unit: str) -> dict:
     props = "ActiveState,SubState,Result,ExecMainCode,ExecMainStatus,NRestarts"
     try:
         res = subprocess.run(
-            ["systemctl", "show", unit, f"--property={props}"],
+            [SYSTEMCTL_BIN, "show", unit, f"--property={props}"],
             capture_output=True,
             text=True,
             timeout=4,
@@ -734,7 +741,7 @@ lines = [
 try:
     jres = subprocess.run(
         [
-            "journalctl",
+            JOURNALCTL_BIN,
             "-u",
             FIXED_SERVICE,
             "-u",
