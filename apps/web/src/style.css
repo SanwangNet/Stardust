@@ -1066,6 +1066,24 @@ input::placeholder, textarea::placeholder { color: var(--muted); opacity: .85; f
 .extension-card-copy { display: grid; gap: 6px; min-width: 0; }
 .extension-card h2 { margin: 0; font-size: 20px; font-weight: 640; line-height: 1.25; letter-spacing: -.018em; color: var(--sd-ink-primary); }
 .extension-card p { margin: 0; color: var(--sd-ink-secondary); font-size: 13px; line-height: 1.6; }
+.starcore-cap-strip {
+  display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px;
+}
+.starcore-cap-chip {
+  display: inline-flex; align-items: center; gap: 5px; padding: 2px 7px;
+  border: 1px solid var(--sd-border-subtle); background: var(--sd-surface-inset);
+  color: var(--sd-ink-secondary); font-family: var(--sd-font-mono); font-size: 11px; line-height: 1.4;
+}
+.starcore-cap-chip[data-state="available"] {
+  border-color: color-mix(in srgb, var(--sd-status-ok) 45%, var(--sd-border-subtle));
+  color: var(--sd-ink-primary);
+}
+.starcore-cap-chip[data-state="degraded"] {
+  border-color: color-mix(in srgb, var(--sd-accent) 45%, var(--sd-border-subtle));
+}
+.starcore-cap-chip[data-state="unavailable"] {
+  color: var(--sd-ink-muted);
+}
 
 .starcore-card-foot {
   display: flex; justify-content: space-between; align-items: center; gap: 12px;

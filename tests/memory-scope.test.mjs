@@ -89,7 +89,7 @@ test('real Web model request loads only entries in its authorized conversation',
  const root=mkdtempSync(join(tmpdir(),'memory-web-')),path=join(root,'db.sqlite'),calls=[];
  const model={chatContext:async()=> '答复',chatWithTools:async messages=>{calls.push(structuredClone(messages));return {content:'答复',toolCalls:[]};},compressContext:async(_model,_prompt,xml)=>{const sources=[...xml.matchAll(/<message\b[^>]*\bid="([^"]+)"/g)].map(match=>match[1]);return JSON.stringify({operations:[{type:'create',sources,content:'猫的私有会话内容'}]});}};
  const store=new ConversationService(model,path),src=store.create(),target=store.create();await store.submit(src.id,randomUUID(),'猫的来源');store.library.configure({...store.library.settings(),modelId:'test',capacity:2,autoOrganize:false});store.startContext();await until(()=>store.library.entriesForConversation(src.id).length===1);store.library.configure({...store.library.settings(),modelId:''});
- const extensions={restore:async()=>{},shutdown:async()=>{},availableTools:()=>[],availableTargets:()=>[]};
+ const extensions={restore:async()=>{},shutdown:async()=>{},availableTools:()=>[]};
  const server=createStardustServer({setupService:{getInitializationState:()=>({initialized:true})},extensionManager:extensions,modelService:model,conversationService:store});
  server.listen(0,'127.0.0.1');await once(server,'listening');
  t.after(async()=>{server.closeAllConnections();await new Promise(r=>server.close(r));rmSync(root,{recursive:true,force:true});});

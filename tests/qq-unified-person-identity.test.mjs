@@ -233,7 +233,7 @@ async function setupHarness(t, opts = {}) {
   await extensions.install("qq-bot");
   await extensions.saveConfig("qq-bot", { appId: APP_ID, appSecret: APP_SECRET });
   await extensions.enable("qq-bot");
-  await until(() => handlers.has("message") && extensions.list()[0]?.state === "connected");
+  await until(() => handlers.has("message") && extensions.list()[0]?.state === "running");
 
   const origin = `http://127.0.0.1:${server.address().port}`;
   const controlToken = (await (await fetch(`${origin}/api/v1/control-session`)).json()).token;
@@ -420,7 +420,7 @@ test("QQ -> Core -> Context -> Agent: pre-merge isolation, post-merge unified Pe
   );
   assert.equal(toolModelCalls.length, 1);
   const preGroupMsgs = toolModelCalls[0].messages;
-  assert.deepEqual(preGroupMsgs.map(m => m.role), ["system", "system", "user", "user", "user", "user"]);
+  assert.deepEqual(preGroupMsgs.map(m => m.role), ["system", "user", "user", "user", "user"]);
   assert.equal(
     preGroupMsgs.at(-2).content,
     `<trigger-environment channel="qq-bot" conversation="${contextConversationId(groupConvId)}" type="group" sender="${groupSenderAliasA}" person="${refPersonA}" name="尘柒喵"/>`,

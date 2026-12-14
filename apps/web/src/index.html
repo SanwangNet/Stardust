@@ -71,7 +71,7 @@
             <div class="workspace-heading"><h2>工作空间</h2><span>配置、连接与观察</span></div>
             <div class="workspace-cards">
               <a class="workspace-card" href="#/model/service"><div class="card-topline"><span class="card-number">01 / MODEL</span><span class="card-arrow" aria-hidden="true">↗</span></div><span class="workspace-icon" aria-hidden="true">◇</span><h3>模型服务</h3><p>连接模型，配置你的智能核心。</p><div class="card-bottom"><span id="overview-model">正在读取配置</span><span aria-hidden="true">→</span></div></a>
-              <a class="workspace-card" href="#/extensions/installed"><div class="card-topline"><span class="card-number">02 / EXTENSIONS</span><span class="card-arrow" aria-hidden="true">↗</span></div><span class="workspace-icon extension-glyph" aria-hidden="true">⊞</span><h3>星核中心</h3><p>接入消息渠道，拓展服务能力。</p><div class="card-bottom"><span id="overview-extensions">正在读取扩展</span><span aria-hidden="true">→</span></div></a>
+              <a class="workspace-card" href="#/extensions/installed"><div class="card-topline"><span class="card-number">02 / STARCORES</span><span class="card-arrow" aria-hidden="true">↗</span></div><span class="workspace-icon extension-glyph" aria-hidden="true">⊞</span><h3>星核中心</h3><p>管理通用星核模块与组合能力。</p><div class="card-bottom"><span id="overview-extensions">正在读取星核</span><span aria-hidden="true">→</span></div></a>
               <a class="workspace-card" href="#/model/logs"><div class="card-topline"><span class="card-number">03 / OBSERVE</span><span class="card-arrow" aria-hidden="true">↗</span></div><span class="workspace-icon log-glyph" aria-hidden="true">≡</span><h3>运行日志</h3><p>查看实时记录，追踪服务运行。</p><div class="card-bottom"><span>打开日志面板</span><span aria-hidden="true">→</span></div></a>
             </div>
             <a class="overview-prompt" href="#/model/chat"><span><strong>准备好开始了吗？</strong><span>发送一条消息，试试你的模型。</span></span><span>进入模型对话 <span aria-hidden="true">↗</span></span></a>
@@ -1175,9 +1175,9 @@
           <section class="nav-page extensions-section" data-page="/extensions/installed" hidden>
             <div class="starcore-summary-bar" aria-label="星核工作台概览">
               <dl class="starcore-metrics">
-                <div class="starcore-metric"><dt>已装载模块</dt><dd id="starcore-count-installed">—</dd></div>
-                <div class="starcore-metric"><dt>已启用模块</dt><dd id="starcore-count-enabled">—</dd></div>
-                <div class="starcore-metric"><dt>通道在线</dt><dd id="starcore-count-connected">—</dd></div>
+                <div class="starcore-metric"><dt>已装载星核</dt><dd id="starcore-count-installed">—</dd></div>
+                <div class="starcore-metric"><dt>已启用星核</dt><dd id="starcore-count-enabled">—</dd></div>
+                <div class="starcore-metric"><dt>运行就绪</dt><dd id="starcore-count-connected">—</dd></div>
                 <div class="starcore-metric"><dt>可装载槽位</dt><dd id="starcore-count-available">—</dd></div>
               </dl>
               <p id="extension-feedback" class="starcore-feedback" role="status" aria-live="polite"></p>
@@ -1185,7 +1185,7 @@
             <div class="starcore-group">
               <div class="starcore-group-header">
                 <div class="starcore-group-title"><i class="label-square" aria-hidden="true"></i><h2>已装载星核</h2></div>
-                <span class="starcore-group-meta">MOUNTED MODULES · 渠道与能力单元</span>
+                <span class="starcore-group-meta">MOUNTED STARCORES · 通用能力组合单元</span>
               </div>
               <div id="extension-list" class="extension-list"></div>
             </div>

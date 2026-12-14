@@ -40,7 +40,7 @@ test("authorized Web publish changes next request but not draft or in-flight req
   const entries=store.library.access.entries.bind(store.library.access);
   store.library.access.entries=(...args)=>{globalReads++;return entries(...args);};
   store.searchHistory = () => { searches.push(true); return []; };
-  const extensions = { restore: async () => {}, shutdown: async () => {}, availableTools: () => [], availableTargets: () => [] };
+  const extensions = { restore: async () => {}, shutdown: async () => {}, availableTools: () => [] };
   const server = createStardustServer({ setupService: { getInitializationState: () => ({ initialized: true }) }, extensionManager: extensions, modelService: model, conversationService: store, flowPublication: flow });
   server.listen(0, "127.0.0.1"); await once(server, "listening");
   t.after(async () => { server.closeAllConnections(); await new Promise(r => server.close(r)); env.forEach((k, i) => previous[i] === undefined ? delete process.env[k] : process.env[k] = previous[i]); const rel = relative(tmpdir(), dir); assert.ok(rel && rel !== ".." && !rel.startsWith(`..${process.platform === "win32" ? "\\" : "/"}`) && !isAbsolute(rel)); rmSync(dir, { recursive: true, force: true }); });

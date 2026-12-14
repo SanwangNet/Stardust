@@ -29,7 +29,7 @@ async function fixture(t, options = {}) {
   server.listen(0, "127.0.0.1"); await once(server, "listening");
   t.after(async () => { if (server.listening) { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); } await manager.shutdown(); if (!options.root) await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); });
   await manager.install("qq-bot"); await manager.saveConfig("qq-bot", { appId: options.appId ?? "123", appSecret: "mock-secret" }); await manager.enable("qq-bot");
-  await until(() => handlers.has("message") && manager.list()[0].state === "connected");
+  await until(() => handlers.has("message") && manager.list()[0].state === "running");
   const identity = (type, externalId, scope = { kind: "account" }) => store.people.findIdentity({ providerId: "qq", accountId: options.appId ?? "123", identityType: type, scope, externalId });
   return { root, database, bot, handlers, store, manager, logs, model, sent, identity, setFail(value) { failModel = value; } };
 }

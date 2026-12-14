@@ -53,6 +53,7 @@ export type LifecycleCognitionInput = {
   scheduledAt: string;
   executedAt: string;
   taskData: Record<string, unknown>;
+  starcorePromptBlock?: string;
   personId?: string | null;
   conversationId?: string | null;
   prepareSkills?: (
@@ -69,7 +70,7 @@ export interface WebContextHandle {
   shortTerm(current: string): ConversationContextMessage[];
   prepare(
     current: string,
-    options?: { signal?: AbortSignal; flowDefinition?: ExecutableFlow; excludeMessageId?: string },
+    options?: { signal?: AbortSignal; flowDefinition?: ExecutableFlow; excludeMessageId?: string; starcorePromptBlock?: string },
   ): (ContextSnapshot & { selectedEntryIds: string[] }) | Promise<ContextSnapshot & { selectedEntryIds: string[] }>;
   search(input: unknown, onResult?: (evidence: HistoryEvidence) => void): HistoryResult[];
   submit(
@@ -255,7 +256,7 @@ export class ContextService {
     });
 
     const systemInstructions = [
-      this.store.agent.instructions("lifecycle"),
+      this.store.agent.instructions("lifecycle", input.starcorePromptBlock),
       `\n生命周期专用指令（所属星核：${input.starcoreName} · 生命周期定义：${input.definitionName}）：\n${input.lifecyclePrompt}`,
       personNote,
     ]
@@ -378,7 +379,7 @@ export class ContextService {
         const settings = this.store.webContextSettings();
         return assembleLibraryContext(this.store.library.records(id).map(sharedContextRecord), [], current, settings.budgetBytes).messages;
       },
-      prepare: (current: string, options: { signal?: AbortSignal; flowDefinition?: ExecutableFlow; excludeMessageId?: string } = {}) => {
+      prepare: (current: string, options: { signal?: AbortSignal; flowDefinition?: ExecutableFlow; excludeMessageId?: string; starcorePromptBlock?: string } = {}) => {
         check();
         const config = this.store.webContextSettings();
         const graphEnabled = config.flowEnabled ?? process.env.STARDUST_WEB_CONTEXT_FLOW === "1";
@@ -414,7 +415,7 @@ export class ContextService {
             .map(entry => withGroupName(entry, nameFor))
             .sort((a, b) => a.firstSequence - b.firstSequence);
         };
-        const instructions = this.store.agent.instructions(),
+        const instructions = this.store.agent.instructions("web", options.starcorePromptBlock),
           budgetBytes = config.budgetBytes;
         const triggerEnvironment: TriggerEnvironment = {
           channelId: "web",

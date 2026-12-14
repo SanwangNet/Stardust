@@ -25,7 +25,8 @@ test("real Web tool requests obey graph, approval, denial and availability", asy
   const flow = builtInWebToolExecutionFlow(), availability = builtInWebToolFlow(), sent = [], modelCalls = [], controller = new AbortController();
   const tool = { name: "send_message", description: "mock", parameters: {}, validate: value => value?.content === "ok" ? value : null,
     prepare: input => ({ approval: { operation: "mock", targetDescription: "mock", content: input.content, channel: "mock", risk: "mock" } }) };
-  const extensions = { restore: async () => {}, shutdown: async () => {}, availableTools: () => [tool], availableTargets: () => [], toolHost: () => ({}),
+  const extensions = { restore: async () => {}, shutdown: async () => {}, availableTools: () => [tool],
+    prepareTool: (name, raw) => { if (name !== "send_message") return { error: "TOOL_UNAVAILABLE" }; const input = tool.validate(raw); return input ? { input, ...tool.prepare(input) } : { error: "INVALID_ARGUMENTS" }; },
     toolSignal: () => controller.signal, channelSignal: () => controller.signal, executeTool: async (_name, input) => { sent.push(input.content); return { status: "sent" }; } };
   const model = { chatContext: async () => "unused", chatWithTools: async (messages, tools) => {
     modelCalls.push(structuredClone({ messages, tools }));

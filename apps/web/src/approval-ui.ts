@@ -1,4 +1,4 @@
-type Approval = { source: "web" | "qq"; scope?: "private" | "group"; conversationId?: string; requestId?: string; runId: string; callId: string; name: string; providerId: string; operation: string; targetDescription: string; content?: string; risk: string; expiresAt?: string; canApprove: boolean };
+type Approval = { source: "web" | "qq"; scope?: "private" | "group"; conversationId?: string; requestId?: string; runId: string; callId: string; name: string; providerId: string; operation: string; targetDescription: string; content?: string; fields?: { label: string; value: string }[]; risk: string; expiresAt?: string; canApprove: boolean };
 
 /** One bounded poller serves the active conversation and the independent QQ queue. */
 export function initializeApprovals(currentConversation: () => string): { refresh(): void } {
@@ -30,7 +30,7 @@ export function initializeApprovals(currentConversation: () => string): { refres
         if (checked.ok) {
           const result = ((await checked.json()) as { result: { status: string; code?: string } }).result;
           if (current !== revision || conversation !== currentConversation()) return;
-          const labels: Record<string, string> = { executing: "正在执行…", sent: "Tool 已完成。", denied: "已拒绝本次操作。", feedback: "说明已交给对应的 Agent。", expired: "审批已过期。", cancelled: "请求已取消。", unavailable: "Tool 不可用。", rejected: "平台拒绝了操作。", failed: "Tool 执行失败。", unknown_outcome: "执行结果未知，未自动重试。" };
+          const labels: Record<string, string> = { executing: "正在执行…", sent: "Tool 已完成。", completed: "Tool 已完成。", denied: "已拒绝本次操作。", feedback: "说明已交给对应的 Agent。", expired: "审批已过期。", cancelled: "请求已取消。", unavailable: "Tool 不可用。", rejected: "平台拒绝了操作。", failed: "Tool 执行失败。", unknown_outcome: "执行结果未知，未自动重试。" };
           status.textContent = `${labels[result.status] ?? "正在处理…"}${result.code ? `（${result.code}）` : ""}`;
           if (result.status !== "executing" && result.status !== "waiting") tracking = undefined;
         } else { status.textContent = "无法确认操作结果，请查看对应会话。"; tracking = undefined; }
@@ -53,7 +53,8 @@ export function initializeApprovals(currentConversation: () => string): { refres
     root.replaceChildren(); const item = items[selected]; if (!item) return;
     const card = element("section", "", "approval-card"); card.setAttribute("aria-label", "待审批 Tool 请求");
     card.append(element("strong", item.source === "web" ? "当前 Web 会话的 Tool 请求" : `来自 QQ ${item.scope === "group" ? "群聊" : "私聊"}的 Tool 请求`));
-    card.append(element("p", `Tool：${item.name} · 提供者：${item.providerId}\n操作：${item.operation}\n目标：${item.targetDescription}${item.content !== undefined ? `\n消息内容：\n${item.content}` : ""}\n${item.risk}${item.expiresAt ? `\n有效至：${new Date(item.expiresAt).toLocaleString()}` : ""}`, "approval-details"));
+    const fieldsBlock = item.fields?.length ? `\n参数摘要：\n${item.fields.map(f => `${f.label}：${f.value}`).join("\n")}` : "";
+    card.append(element("p", `Tool：${item.name} · 提供者：${item.providerId}\n操作：${item.operation}\n目标：${item.targetDescription}${fieldsBlock}${item.content !== undefined ? `\n消息内容：\n${item.content}` : ""}\n${item.risk}${item.expiresAt ? `\n有效至：${new Date(item.expiresAt).toLocaleString()}` : ""}`, "approval-details"));
     if (items.length > 1) {
       const nav = element("div", "", "approval-actions"); nav.append(element("span", `第 ${selected + 1} / ${items.length} 项待审批`));
       nav.append(button("上一项", () => { selected = (selected + items.length - 1) % items.length; render(); }), button("下一项", () => { selected = (selected + 1) % items.length; render(); })); card.append(nav);

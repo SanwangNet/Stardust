@@ -29,7 +29,7 @@ test("Web context survives streamed model output without storing partial replies
   };
   const model=new ModelService(config,secrets,request,new LogService(100,()=>{}));
   const store=new ConversationService(model,join(root,"db.sqlite"));
-  const extensions={restore:async()=>{},shutdown:async()=>{},availableTools:()=>[],availableTargets:()=>[]};
+  const extensions={restore:async()=>{},shutdown:async()=>{},availableTools:()=>[]};
   const server=createStardustServer({setupService:{getInitializationState:()=>({initialized:true})},modelService:model,conversationService:store,extensionManager:extensions});
   server.listen(0,"127.0.0.1");await once(server,"listening");
   t.after(async()=>{server.closeAllConnections();await new Promise(resolve=>server.close(resolve));await rm(root,{recursive:true,force:true,maxRetries:10,retryDelay:100})});

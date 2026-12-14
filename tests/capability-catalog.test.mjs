@@ -18,7 +18,42 @@ function fixture(t) {
   const root = mkdtempSync(join(tmpdir(), "stardust-capabilities-")), hosts = new Map(), counts = { execute: 0, load: 0 };
   const a = skill("alpha", "one", "PRIVATE_SKILL_BODY"), b = skill("beta", "two", "OTHER_BODY"), untrusted = skill("beta", "untrusted", "UNTRUSTED_BODY");
   const mkTool = name => ({ name, description: `Tool ${name}`, parameters: { type: "object" }, validate: input => input, prepare: () => ({ approval: { operation: "test", targetDescription: "test", risk: "test" } }), async execute() { counts.execute++; return { status: "sent" }; } });
-  const pkg = (id, skills) => ({ manifest: { id, name: id, version: "1", description: "fixture", type: "channel", fields: [{ key: "secret", env: "SECRET", label: "Secret", sensitive: true, required: false }], skills }, tools: [mkTool(`${id}_tool`)], create(_config, host) { hosts.set(id, host); return { start() { host.status("connected"); }, stop() {} }; } });
+  const pkg = (id, skills) => ({
+    manifest: {
+      id,
+      name: id,
+      version: "1",
+      description: "fixture",
+      fields: [{ key: "secret", env: "SECRET", label: "Secret", sensitive: true, required: false }],
+      capabilities: {
+        channel: { channelId: id, name: id, description: `Channel ${id}` },
+        tools: [{ name: `${id}_tool`, description: `Tool ${id}_tool`, parameters: { type: "object" } }],
+        skills,
+      },
+    },
+    bindings: {
+      tools: [mkTool(`${id}_tool`)],
+      createInstance(ctx) {
+        hosts.set(id, {
+          status(next) {
+            if (next === "connected") {
+              ctx.setCapabilityAvailability("channel", { available: true, channelState: "connected" });
+              ctx.setCapabilityAvailability(`tool:${id}_tool`, { available: true });
+              for (const s of skills) ctx.setCapabilityAvailability(`skill:${s.id}`, { available: true });
+              ctx.setRuntimeState("running");
+            } else {
+              ctx.setRuntimeState("starting");
+              ctx.setCapabilityAvailability("channel", { available: false, reason: "channel_disconnected", channelState: "disconnected" });
+              ctx.setCapabilityAvailability(`tool:${id}_tool`, { available: false, reason: "channel_disconnected" });
+              for (const s of skills) ctx.setCapabilityAvailability(`skill:${s.id}`, { available: false, reason: "channel_disconnected" });
+              ctx.setRuntimeState("degraded");
+            }
+          },
+        });
+        return { start() { hosts.get(id).status("connected"); }, stop() {} };
+      },
+    },
+  });
   const packages = [pkg("alpha", [a]), pkg("beta", [b, untrusted])];
   const firstBinding = binding(a, "PRIVATE_SKILL_BODY"), secondBinding = binding(b, "OTHER_BODY");
   firstBinding.load = () => { counts.load++; return "PRIVATE_SKILL_BODY"; };
@@ -31,12 +66,12 @@ const webPolicy = { channel: "web", allowTool: name => name === "alpha_tool", al
 
 test("catalog combines providers, declarations and current lifecycle without exposing execution data", async t => {
   const f = fixture(t), before = f.manager.capabilityCatalog();
-  assert.equal(before.providers.length, 2); assert.equal(before.capabilities.length, 5);
+  assert.equal(before.providers.length, 2); assert.equal(before.capabilities.length, 7);
   assert.ok(before.capabilities.every(item => !item.available && item.unavailableReason === "uninstalled"));
   await f.setup();
   const catalog = f.manager.capabilityCatalog(), byId = id => catalog.capabilities.find(item => item.id === id);
-  assert.equal(new Set(catalog.capabilities.map(item => item.id)).size, 5);
-  assert.deepEqual(catalog.providers.map(item => [item.id, item.installed, item.enabled, item.state]), [["alpha", true, true, "connected"], ["beta", true, true, "connected"]]);
+  assert.equal(new Set(catalog.capabilities.map(item => item.id)).size, 7);
+  assert.deepEqual(catalog.providers.map(item => [item.id, item.installed, item.enabled, item.state]), [["alpha", true, true, "running"], ["beta", true, true, "running"]]);
   assert.equal(byId("tool:alpha:alpha_tool").providerId, "alpha"); assert.equal(byId("tool:beta:beta_tool").available, true);
   assert.equal(byId("skill:alpha:one").available, true); assert.equal(byId("skill:beta:two").providerId, "beta");
   assert.equal(byId("skill:beta:untrusted").unavailableReason, "untrusted");
@@ -109,14 +144,18 @@ test("a pending approval cannot survive a disconnect and reconnect", async t => 
 
 test("duplicate tools are rejected and duplicate or incompatible skills are not loadable", async t => {
   const f = fixture(t); await f.setup();
-  const duplicate = { ...f.packages[1], tools: [f.packages[0].tools[0]] };
+  const duplicate = {
+    ...f.packages[1],
+    manifest: { ...f.packages[1].manifest, capabilities: { ...f.packages[1].manifest.capabilities, tools: f.packages[0].manifest.capabilities.tools } },
+    bindings: { ...f.packages[1].bindings, tools: f.packages[0].bindings.tools },
+  };
   assert.throws(() => new ExtensionManager(tmpdir(), undefined, [f.packages[0], duplicate]), /DUPLICATE_TOOL/);
   const previous = f.manager.skillSnapshot().find(item => item.declaration.id === "alpha:one");
-  f.packages[0].manifest.skills.push({ ...f.packages[0].manifest.skills[0] });
+  f.packages[0].manifest.capabilities.skills.push({ ...f.packages[0].manifest.capabilities.skills[0] });
   assert.equal(previous.isAvailable(), false);
   assert.ok(f.manager.skillWarnings().includes("alpha:SKILL_CONTRACT_INVALID"));
   assert.ok(!f.manager.capabilityCatalog().capabilities.some(item => item.id === "skill:alpha:one"));
-  f.packages[1].manifest.skills[0] = { ...f.packages[1].manifest.skills[0], keywords: ["modified"] };
+  f.packages[1].manifest.capabilities.skills[0] = { ...f.packages[1].manifest.capabilities.skills[0], keywords: ["modified"] };
   const item = f.manager.skillSnapshot().find(value => value.declaration.id === "beta:two");
   assert.equal(item.available, false); assert.equal(item.load, undefined); assert.equal(item.isAvailable(), false);
   const result = await runSkillFlow(builtInSkillFlow([item]), [item], "task", [{ role: "user", content: "task" }], 48000);
@@ -130,7 +169,7 @@ test("local catalog endpoint exposes metadata only", async t => {
   t.after(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); });
   const origin = `http://127.0.0.1:${server.address().port}`;
   const response = await fetch(`${origin}/api/v1/capabilities`); const body = await response.json();
-  assert.equal(response.status, 200); assert.equal(body.capabilities.length, 5);
+  assert.equal(response.status, 200); assert.equal(body.capabilities.length, 7);
   assert.doesNotMatch(JSON.stringify(body), /SECRET_TOKEN_123|PRIVATE_SKILL_BODY/);
   assert.equal((await fetch(`${origin}/api/v1/capabilities`, { headers: { origin: "https://evil.example" } })).status, 403);
 });

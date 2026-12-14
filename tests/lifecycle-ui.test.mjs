@@ -24,20 +24,24 @@ test("HTTP Management API (/api/v1/lifecycle): enforces setup & same-origin guar
       name: "HTTP 测试星核",
       version: "1.0.0",
       description: "测试管理 API",
-      type: "channel",
       fields: [],
-      lifecycles: [
-        {
-          id: "eval",
-          name: "定时资源检查",
-          description: "管理端路由测试",
-          prompt: "检查状态并输出摘要。",
-        },
-      ],
+      services: [{ service: "lifecycle", permissions: ["task_management"] }],
+      capabilities: {
+        lifecycles: [
+          {
+            id: "eval",
+            name: "定时资源检查",
+            description: "管理端路由测试",
+            prompt: "检查状态并输出摘要。",
+          },
+        ],
+      },
     },
-    create(_cfg, host) {
-      starcoreHost = host;
-      return { start() { host.status("connected"); }, stop() { host.status("disconnected"); } };
+    bindings: {
+      createInstance(ctx) {
+        starcoreHost = ctx.services;
+        return { start() { ctx.setRuntimeState("running"); }, stop() {} };
+      },
     },
   };
 
@@ -200,20 +204,24 @@ test("Lifecycle Web UI consumes canonical Web UI Refinement II ui-primitives (sd
       name: "DOM 测试星核",
       version: "1.0.0",
       description: "验证 ui-primitives 集成",
-      type: "channel",
       fields: [],
-      lifecycles: [
-        {
-          id: "check",
-          name: "周期巡检",
-          description: "验证主从诊断工作台",
-          prompt: "检查当前上下文并生成结论。",
-        },
-      ],
+      services: [{ service: "lifecycle", permissions: ["task_management"] }],
+      capabilities: {
+        lifecycles: [
+          {
+            id: "check",
+            name: "周期巡检",
+            description: "验证主从诊断工作台",
+            prompt: "检查当前上下文并生成结论。",
+          },
+        ],
+      },
     },
-    create(_cfg, host) {
-      starcoreHost = host;
-      return { start() { host.status("connected"); }, stop() { host.status("disconnected"); } };
+    bindings: {
+      createInstance(ctx) {
+        starcoreHost = ctx.services;
+        return { start() { ctx.setRuntimeState("running"); }, stop() {} };
+      },
     },
   };
 

@@ -38,7 +38,7 @@ test("Web model list and dispatch follow graph and retain Core policy", async t 
   const store = new ConversationService(model, ":memory:");
   const original = store.searchHistory.bind(store);
   store.searchHistory = (...args) => { searches.push(args[0]); return original(...args); };
-  const extensions = { restore: async () => {}, shutdown: async () => {}, availableTools: () => [], availableTargets: () => [] };
+  const extensions = { restore: async () => {}, shutdown: async () => {}, availableTools: () => [] };
   const server = createStardustServer({ setupService: { getInitializationState: () => ({ initialized: true }) }, extensionManager: extensions, modelService: model, conversationService: store, toolAvailabilityFlow: { enabled: true, definition: graph } });
   server.listen(0, "127.0.0.1"); await once(server, "listening");
   t.after(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); });
@@ -65,7 +65,7 @@ test("disabled development switch retains the existing Web tool path", async t =
   const graph = builtInWebToolFlow(); graph.graphs[1].nodes.push({ id: "bad", type: "unknown" });
   const offered = [], model = { chatContext: async () => "unused", chatWithTools: async (_messages, tools) => { offered.push(tools); return { content: "答复", toolCalls: [] }; } };
   const store = new ConversationService(model, ":memory:");
-  const extensions = { restore: async () => {}, shutdown: async () => {}, availableTools: () => [], availableTargets: () => [] };
+  const extensions = { restore: async () => {}, shutdown: async () => {}, availableTools: () => [] };
   const server = createStardustServer({ setupService: { getInitializationState: () => ({ initialized: true }) }, extensionManager: extensions, modelService: model, conversationService: store, toolAvailabilityFlow: { enabled: false, definition: graph } });
   server.listen(0, "127.0.0.1"); await once(server, "listening");
   t.after(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); });

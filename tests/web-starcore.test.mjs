@@ -36,7 +36,7 @@ test("built-in Web starcore is present, persistent, independently enabled and pr
 test("revoking a Web Tool while confirmation is pending prevents the external action",async()=>{
  const root=mkdtempSync(join(tmpdir(),"stardust-web-policy-"));let sends=0,allowed=true,turn=0;
  const tool={name:"send_test",description:"test",parameters:{type:"object"},validate:()=>({}),prepare:()=>({approval:{operation:"发送",targetDescription:"测试",risk:"外部操作"}}),execute:async()=>{sends++;return {status:"sent"};}};
- const channel={manifest:{id:"test-channel",name:"Test",version:"1",description:"",type:"channel",fields:[]},tools:[tool],create(_config,host){return {start(){host.status("connected")},stop(){}}}};
+ const channel={manifest:{id:"test-channel",name:"Test",version:"1",description:"",fields:[],capabilities:{tools:[{name:"send_test",description:"test",parameters:{type:"object"}}]}},bindings:{tools:[tool]}};
  const extensions=new ExtensionManager(root,fakeModel,[channel]);await extensions.install("test-channel");await extensions.enable("test-channel");await extensions.setToolEnabled("test-channel","send_test",true);
  const model={chatWithTools:async()=>++turn===1?{content:"",toolCalls:[{id:"one",name:"send_test",arguments:"{}"}]}:{content:"完成",toolCalls:[]}};
  const runs=new ToolRuns(model,extensions);const id=runs.start("local","hello",undefined,{searchHistory:()=>[],activity:()=>{},allowTool:()=>allowed});
@@ -51,7 +51,7 @@ test("revoking a Web Tool while confirmation is pending prevents the external ac
 
 test("channel host routes a non-Web message through the same main Agent prompt",async(t)=>{
  const root=mkdtempSync(join(tmpdir(),"stardust-channel-core-"));let host;const calls=[];
- const channel={manifest:{id:"sample-channel",name:"Channel",version:"1",description:"",type:"channel",fields:[]},create(_config,value){host=value;return {start(){value.status("connected")},stop(){}}}};
+ const channel={manifest:{id:"sample-channel",name:"Channel",version:"1",description:"",fields:[],capabilities:{channel:{channelId:"sample-channel",name:"Channel",description:""}},services:[{service:"channel",permissions:["inbound_dispatch"]}]},bindings:{createInstance(ctx){host=ctx.services.channel;return {start(){ctx.setRuntimeState("running")},stop(){}};}}};
  const extensions=new ExtensionManager(root,fakeModel,[webChatExtension,channel]);
  await extensions.install("sample-channel");await extensions.enable("sample-channel");
  const model={chatContext:async(messages,_signal,context)=>{calls.push(structuredClone({messages,context}));return "统一回复";},chat:async()=>{throw Error("unexpected legacy path");}};
@@ -59,7 +59,7 @@ test("channel host routes a non-Web message through the same main Agent prompt",
  const app=createStardustServer({setupService:{getInitializationState:()=>({initialized:true})},extensionManager:extensions,conversationService:store,modelService:model});
  app.listen(0,"127.0.0.1");await once(app,"listening");
  t.after(async()=>{app.closeAllConnections();await new Promise(resolve=>app.close(resolve));await extensions.shutdown();rmSync(root,{recursive:true,force:true});});
- assert.equal(await host.message({channelId:"sample-channel",messageId:"1",senderId:"p",conversationId:"c",conversationType:"private",content:"你好",eventId:"event-1",timestamp:new Date().toISOString()},new AbortController().signal),"统一回复");
+ assert.equal(await host.dispatchInbound({channelId:"sample-channel",messageId:"1",senderId:"p",conversationId:"c",conversationType:"private",content:"你好",eventId:"event-1",timestamp:new Date().toISOString()},new AbortController().signal),"统一回复");
  assert.match(calls[0].messages[0].content,/跨渠道共同主体/);assert.doesNotMatch(calls[0].messages[0].content,/只用于 Web/);
  assert.deepEqual(calls[0].messages.at(-1),{role:"user",content:"你好"});assert.equal(calls[0].context.eventId,"event-1");assert.equal(store.list().length,0);
 });

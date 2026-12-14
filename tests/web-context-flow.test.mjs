@@ -38,7 +38,7 @@ test("invalid required connection, provider errors and cancellation never fall b
 
 test("actual Web flow respects scoped sources, forged scope rejection and graph errors",async t=>{
  const calls=[],flow=builtInWebContextFlow(),model={chatContext:async messages=>{calls.push(structuredClone(messages));return "答复";}},store=new ConversationService(model,":memory:",48000,50,{contextFlow:{enabled:true,definition:flow}});
- const server=createStardustServer({setupService:{getInitializationState:()=>({initialized:true})},extensionManager:{restore:async()=>{},shutdown:async()=>{},availableTools:()=>[],availableTargets:()=>[]},modelService:model,conversationService:store});server.listen(0,"127.0.0.1");await once(server,"listening");t.after(async()=>{server.closeAllConnections();await new Promise(resolve=>server.close(resolve));});
+ const server=createStardustServer({setupService:{getInitializationState:()=>({initialized:true})},extensionManager:{restore:async()=>{},shutdown:async()=>{},availableTools:()=>[]},modelService:model,conversationService:store});server.listen(0,"127.0.0.1");await once(server,"listening");t.after(async()=>{server.closeAllConnections();await new Promise(resolve=>server.close(resolve));});
  const origin=`http://127.0.0.1:${server.address().port}`,post=(path,body)=>fetch(origin+path,{method:"POST",headers:{origin,"content-type":"application/json"},body:JSON.stringify(body)});
  const a=(await (await post("/api/v1/conversations",{title:"A"})).json()).conversation.id,b=(await (await post("/api/v1/conversations",{title:"B"})).json()).conversation.id;
  const send=async(id,content)=>{const result=await post(`/api/v1/conversations/${id}/messages`,{requestId:randomUUID(),content});assert.equal(result.status,200);};

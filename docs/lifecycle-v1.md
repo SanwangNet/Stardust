@@ -36,7 +36,7 @@ Lifecycle 是 Stardust Core 内的**独立基础模块**，为已安装、已启
 
 ## 3. 星核声明接口
 
-星核在 `ExtensionManifest.lifecycles` 中声明可被调度的生命周期定义（声明本身不会自动创建定时任务，同一定义可实例化任意多个按业务键区分的任务）：
+星核在 `StarcoreManifest.capabilities.lifecycles` 中声明可被调度的生命周期定义（声明本身不会自动创建定时任务，同一定义可实例化任意多个按业务键区分的任务；详见 [星核统一架构规范 S3.0](starcore-architecture-s3.md)）：
 
 ```ts
 export interface LifecycleDefinition {
@@ -61,7 +61,7 @@ export interface LifecycleDefinition {
 
 ## 4. 星核 Host 接口与任务实例
 
-`ExtensionManager` 在启动受信任星核运行实例时，向 `ChannelHost` 注入绑定了真实 `starcoreId` 与非敏感账号实例指纹（`instanceFingerprint`）的 `host.lifecycle`：
+`ExtensionManager` 在启动显式声明了 `services: [{ service: "lifecycle", permissions: ["task_management"] }]` 的受信任星核运行世代时，通过 Core Service Broker 向 `StarcoreRuntimeContext.services.lifecycle` 注入绑定了真实 `starcoreId`、活跃世代信号与非敏感账号实例指纹（`instanceFingerprint`）的 `LifecycleHost`（结果推送回调位于 `StarcoreBindings.lifecycle.onResult`；处于 `pending_migration` 的星核任务自动安全阻塞为 `STARCORE_PENDING_MIGRATION`）：
 
 ```ts
 export interface LifecycleHost {

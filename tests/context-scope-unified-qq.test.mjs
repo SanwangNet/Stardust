@@ -67,8 +67,11 @@ test("Items 1, 2, 3, 11: Default scope fallback, dynamic Host scope registration
       name: "Matrix 桥接星核",
       version: "1.0.0",
       description: "测试动态申请独立上下文域的星核。",
-      type: "channel",
       fields: [{ key: "accountId", env: "MATRIX_ACCOUNT_ID", label: "Account", sensitive: false, required: true }],
+      capabilities: {
+        channel: { channelId: "matrix-bridge", name: "Matrix", description: "Matrix" },
+      },
+      services: [{ service: "channel", permissions: ["context_scope"] }],
       context: {
         channelId: "matrix-bridge",
         displayName: "Matrix",
@@ -77,14 +80,16 @@ test("Items 1, 2, 3, 11: Default scope fallback, dynamic Host scope registration
         longTermCapacity: 14000,
       },
     },
-    create(_config, host) {
-      capturedHost = host;
-      return {
-        start() {
-          host.status("connected");
-        },
-        stop() {},
-      };
+    bindings: {
+      createInstance(ctx) {
+        capturedHost = ctx.services.channel;
+        return {
+          start() {
+            ctx.setRuntimeState("running");
+          },
+          stop() {},
+        };
+      },
     },
   };
 
@@ -94,16 +99,20 @@ test("Items 1, 2, 3, 11: Default scope fallback, dynamic Host scope registration
       name: "备忘渠道星核",
       version: "1.0.0",
       description: "未申请独立域、使用默认上下文域的星核。",
-      type: "channel",
       fields: [],
+      capabilities: {
+        channel: { channelId: "memo-channel", name: "备忘渠道星核", description: "" },
+      },
     },
-    create(_config, host) {
-      return {
-        start() {
-          host.status("connected");
-        },
-        stop() {},
-      };
+    bindings: {
+      createInstance(ctx) {
+        return {
+          start() {
+            ctx.setRuntimeState("running");
+          },
+          stop() {},
+        };
+      },
     },
   };
 

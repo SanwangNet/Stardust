@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { createFlowRegistry, FlowRegistry, validateExecutableFlow, type ExecutableFlow, type NodeContract, type Port } from "./executable-flow.js";
 import { builtInWebContextFlow, createWebContextRegistry } from "./web-context-flow.js";
-import type { ExtensionManifest } from "./channel.js";
+import type { StarcoreManifest } from "./starcore.js";
 
 /** Declarations are metadata, never executable code or authority. */
 export type StarcoreFlowNode = {
@@ -27,7 +27,7 @@ function canonical(value: unknown): unknown {
 }
 
 /** Uses the same port, graph, interface, type and recursive-group validation as the runtime. */
-export function validateStarcoreFlow(manifest: ExtensionManifest, declaration: StarcoreFlowContract, toolNames: string[]): { fingerprint: string; warnings: string[] } {
+export function validateStarcoreFlow(manifest: StarcoreManifest, declaration: StarcoreFlowContract, toolNames: string[]): { fingerprint: string; warnings: string[] } {
   if (!declaration || declaration.protocol !== 1 || declaration.owner !== manifest.id || declaration.packageVersion !== manifest.version || !Array.isArray(declaration.nodes) || !Array.isArray(declaration.groups) || declaration.nodes.length > 100 || declaration.groups.length > 50) throw new Error("FLOW_CONTRACT_INCOMPATIBLE");
   const registry = new FlowRegistry(), core = createFlowRegistry();
   for (const type of ["input", "output", "pass"]) registry.register(type, core.get(type)!);
@@ -35,8 +35,18 @@ export function validateStarcoreFlow(manifest: ExtensionManifest, declaration: S
   for (const node of declaration.nodes) {
     if (!node || !localId(manifest.id, node.id) || node.owner !== manifest.id || ids.has(node.id) || !text(node.name) || !text(node.description) || !["channel", "tool", "context", "note"].includes(node.category) || typeof node.executable !== "boolean") throw new Error("INVALID_FLOW_NODE");
     ids.add(node.id);
-    if (node.capability !== undefined && node.capability !== "channel" && !(node.capability.startsWith("tool:") && toolNames.includes(node.capability.slice(5)))) throw new Error("FLOW_CAPABILITY_UNAVAILABLE");
-    if (node.capability === "channel" && manifest.type !== "channel") throw new Error("FLOW_CAPABILITY_UNAVAILABLE");
+    const declaredSkillIds = new Set((manifest.capabilities?.skills ?? []).map(s => s.id));
+    const declaredPromptIds = new Set((manifest.capabilities?.prompts ?? []).map(p => p.id));
+    const declaredLifecycleIds = new Set((manifest.capabilities?.lifecycles ?? []).map(l => `${manifest.id}:${l.id}`));
+    if (node.capability !== undefined) {
+      const validCapability =
+        (node.capability === "channel" && Boolean(manifest.capabilities?.channel)) ||
+        (node.capability.startsWith("tool:") && toolNames.includes(node.capability.slice(5))) ||
+        (node.capability.startsWith("skill:") && declaredSkillIds.has(node.capability.slice(6))) ||
+        (node.capability.startsWith("prompt:") && declaredPromptIds.has(node.capability.slice(7))) ||
+        (node.capability.startsWith("lifecycle:") && declaredLifecycleIds.has(node.capability.slice(10)));
+      if (!validCapability) throw new Error("FLOW_CAPABILITY_UNAVAILABLE");
+    }
     if (manifest.id === "qq-bot" && ["qq-bot:accept", "qq-bot:diagnostic"].includes(node.id) && (!node.executable || node.adapter !== "core:qq-input" || node.capability !== "channel")) throw new Error("FLOW_ADAPTER_UNTRUSTED");
     if (node.executable) {
       const binding = node.adapter && trustedBindings[node.adapter];
@@ -90,7 +100,7 @@ export function resolveStarcoreInterfaces(declaration: StarcoreFlowContract): Re
 /** A declaration registry cannot execute. Adapters require a separate Core-owned runtime. */
 export class StarcoreFlowRegistry {
   private readonly contracts = new Map<string, StarcoreFlowContract>();
-  register(manifest: ExtensionManifest, declaration: StarcoreFlowContract, toolNames: string[] = []): void {
+  register(manifest: StarcoreManifest, declaration: StarcoreFlowContract, toolNames: string[] = []): void {
     if (this.contracts.has(manifest.id)) throw new Error("DUPLICATE_FLOW_OWNER");
     validateStarcoreFlow(manifest, declaration, toolNames);
     this.contracts.set(manifest.id, structuredClone(declaration));

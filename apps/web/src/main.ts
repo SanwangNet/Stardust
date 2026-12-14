@@ -1599,9 +1599,40 @@ initializeSandboxSchedulerUI();
 initializeFlowBoard();
 
 type ExtensionFieldView = { key: string; label: string; sensitive: boolean; required: boolean; configured: boolean; value?: string };
-type ExtensionToolView = { name: string; description: string; parameters: Record<string, unknown>; enabled: boolean; available: boolean };
+type ExtensionToolView = { id?: string; name: string; title?: string; description: string; parameters: Record<string, unknown>; trusted?: boolean; enabled: boolean; available: boolean; unavailableReason?: string };
+type ExtensionSkillView = { id: string; name: string; description: string; channels?: string[]; enabled: boolean; available: boolean; trusted: boolean; status?: string; unavailableReason?: string };
+type ExtensionPromptView = { id: string; name: string; description: string; version: string; scopes: string[]; order: number; maxBytes: number; enabled: boolean; available: boolean; trusted: boolean; status?: string; unavailableReason?: string };
+type ExtensionLifecycleView = { id: string; qualifiedId: string; name: string; description: string; available: boolean; unavailableReason?: string };
+type ExtensionChannelView = { id: string; channelId: string; name: string; description: string; enabled: boolean; available: boolean; state: string; unavailableReason?: string };
+type ExtensionCapabilityDescriptor = { id: string; kind: "channel" | "tool" | "skill" | "prompt" | "lifecycle"; name: string; enabled: boolean; available: boolean; unavailableReason?: string };
 type ExtensionPageView = { pageId: string; title: string; description: string; pageKind: string };
-type ExtensionView = { id: string; name: string; version: string; description: string; type: string; builtin?: boolean; installed: boolean; enabled: boolean; state: string; error?: string; fields: ExtensionFieldView[]; managementPages: ExtensionPageView[]; skills: { id: string; name: string; description: string; enabled: boolean; available: boolean; trusted: boolean; status: string }[]; skillWarnings?: string[]; tools: ExtensionToolView[] };
+type ExtensionView = {
+  id: string;
+  name: string;
+  version: string;
+  contractVersion?: number;
+  description: string;
+  bundled?: boolean;
+  builtin?: boolean;
+  installed: boolean;
+  enabled: boolean;
+  loaded?: boolean;
+  configured?: boolean;
+  state: string;
+  error?: string;
+  migration?: { status: "pending_migration"; reason: string };
+  capabilityKinds?: ("channel" | "tool" | "skill" | "prompt" | "lifecycle")[];
+  capabilities?: ExtensionCapabilityDescriptor[];
+  channel?: ExtensionChannelView;
+  fields: ExtensionFieldView[];
+  managementPages: ExtensionPageView[];
+  skills: ExtensionSkillView[];
+  prompts?: ExtensionPromptView[];
+  lifecycles?: ExtensionLifecycleView[];
+  skillWarnings?: string[];
+  promptWarnings?: string[];
+  tools: ExtensionToolView[];
+};
 const extensionList = getElement<HTMLElement>("extension-list");
 const extensionAvailableGroup = getElement<HTMLElement>("extension-available-group");
 const extensionAvailableList = getElement<HTMLElement>("extension-available-list");
@@ -1623,10 +1654,11 @@ type ExtensionUI = {
   enables: HTMLButtonElement[];
   disables: HTMLButtonElement[];
   tools: Map<string, { status: StatusBadgeHandle; toggle: HTMLButtonElement }>;
+  prompts: Map<string, { status: StatusBadgeHandle; toggle: HTMLButtonElement }>;
   syncCallbacks: ((item: ExtensionView) => void)[];
 };
 const extensionPages = new Map<string, ExtensionUI>();
-const extensionListCards = new Map<string, { card: HTMLAnchorElement; status: StatusBadgeHandle }>();
+const extensionListCards = new Map<string, { card: HTMLAnchorElement; status: StatusBadgeHandle; capStrip: HTMLElement; kindNode: HTMLElement }>();
 let extensionsLoaded = false;
 let extensionsBusy = false;
 let extensionSignature = "";
@@ -1636,7 +1668,21 @@ async function extensionRequest(path: string, body?: unknown): Promise<unknown> 
   catch { throw new Error("无法连接 Stardust 服务端。"); }
   const data = await response.json() as { error?: string };
   if (!response.ok) {
-    const messages: Record<string, string> = { NOT_CONFIGURED: "请先保存必填配置。", INVALID_INPUT: "输入无效，请检查。", SAVE_FAILED: "保存失败，请重试。", DELETE_CONFIG_FAILED: "删除配置失败，请重试。", NOT_INSTALLED: "扩展尚未安装。", ALREADY_INSTALLED: "扩展已安装。", EXTENSION_NOT_CONNECTED: "请先启用并连接 QQ 扩展。", INVALID_TARGET: "目标不可用，请刷新测试目标。", TEST_IN_PROGRESS: "另一项测试正在进行。", TEST_LIMIT_REACHED: "本次运行的测试记录已达上限。" };
+    const messages: Record<string, string> = {
+      NOT_CONFIGURED: "请先保存必填配置。",
+      INVALID_INPUT: "输入无效，请检查。",
+      SAVE_FAILED: "保存失败，请重试。",
+      DELETE_CONFIG_FAILED: "删除配置失败，请重试。",
+      NOT_INSTALLED: "星核尚未安装。",
+      ALREADY_INSTALLED: "星核已安装。",
+      EXTENSION_NOT_CONNECTED: "星核当前未就绪或渠道未连接。",
+      STARCORE_PENDING_MIGRATION: "此星核处于待迁移状态，禁止启动旧运行实例。",
+      FLOW_CONTRACT_INVALID: "星核流程契约无效，已阻止启用。",
+      FLOW_CONTRACT_INCOMPATIBLE: "星核流程契约不兼容，已阻止启用。",
+      INVALID_TARGET: "目标不可用，请刷新测试目标。",
+      TEST_IN_PROGRESS: "另一项测试正在进行。",
+      TEST_LIMIT_REACHED: "本次运行的测试记录已达上限。",
+    };
     throw new Error(messages[data.error ?? ""] ?? `操作失败（HTTP ${response.status}）。`);
   }
   return data;
@@ -1969,26 +2015,127 @@ function createStatusBadge(initial: StatusSpec): StatusBadgeHandle {
 }
 
 function resolveExtensionStatus(item: ExtensionView): StatusSpec {
-  if (!item.installed) return { tone: "unconfigured", label: "未装载", detail: "待添加至工作台" };
+  if (item.state === "pending_migration" || item.migration?.status === "pending_migration") {
+    return { tone: "unconfigured", label: "待迁移", detail: "已暂停旧运行实例" };
+  }
+  if (!item.installed) {
+    return { tone: "unconfigured", label: "未装载", detail: item.bundled ? "随发行包分发" : "可安装星核" };
+  }
   const missingRequired = item.fields.some((field) => field.required && !field.configured);
   if (!item.enabled) {
     return missingRequired
-      ? { tone: "unconfigured", label: "已停用", detail: "待配置凭据" }
-      : { tone: "disabled", label: "已停用", detail: "已断开" };
+      ? { tone: "unconfigured", label: "已停用", detail: "待配置参数" }
+      : { tone: "disabled", label: "已停用", detail: "未启动" };
   }
-  if (item.state === "connected") {
-    return item.error
-      ? { tone: "pending", label: "已连接", detail: "存在运行告警" }
-      : { tone: "connected", label: "运行中", detail: "已连接" };
+  if (item.state === "error") {
+    return { tone: "error", label: "运行异常", detail: "请检查配置或诊断" };
   }
-  if (item.state === "connecting") return { tone: "pending", label: "已启用", detail: "正在连接" };
-  if (item.state === "error") return { tone: "error", label: "连接异常", detail: "需检查凭据或网络" };
-  return { tone: "disabled", label: "已启用", detail: "已断开" };
+  if (item.state === "starting") {
+    return { tone: "pending", label: "启动中", detail: item.channel ? "正在初始化网关" : "正在加载运行实例" };
+  }
+  if (item.state === "degraded") {
+    const detail = item.channel && !item.channel.available
+      ? (item.channel.state === "connecting" ? "渠道重连中" : "渠道未连接")
+      : "部分能力受限";
+    return { tone: "pending", label: "受限运行", detail };
+  }
+  if (item.state === "running") {
+    if (item.channel && !item.channel.available) {
+      return { tone: "pending", label: "已加载", detail: item.channel.state === "connecting" ? "渠道连接中" : "渠道不可用" };
+    }
+    if (item.error) {
+      return { tone: "pending", label: "运行中", detail: "存在运行告警" };
+    }
+    return { tone: "connected", label: "运行中", detail: item.channel?.available ? "渠道在线" : "能力就绪" };
+  }
+  return { tone: "disabled", label: "已停止", detail: "未加载" };
 }
 
-function extensionTypeLabel(item: Pick<ExtensionView, "type" | "builtin">): string {
-  const kind = item.type === "channel" ? "渠道星核" : item.type === "tool" ? "工具星核" : "扩展星核";
-  return `${kind} · ${item.builtin ? "核心内置" : "可选模块"}`;
+function inferredCapabilityKinds(item: ExtensionView): ("channel" | "tool" | "skill" | "prompt" | "lifecycle")[] {
+  if (item.capabilityKinds?.length) return item.capabilityKinds;
+  const kinds: ("channel" | "tool" | "skill" | "prompt" | "lifecycle")[] = [];
+  if (item.channel) kinds.push("channel");
+  if (item.tools.length) kinds.push("tool");
+  if (item.skills.length) kinds.push("skill");
+  if (item.prompts?.length) kinds.push("prompt");
+  if (item.lifecycles?.length) kinds.push("lifecycle");
+  return kinds;
+}
+
+const CAPABILITY_KIND_LABELS: Record<string, string> = {
+  channel: "Channel",
+  tool: "Tool",
+  skill: "Skill",
+  prompt: "Prompt",
+  lifecycle: "Lifecycle",
+};
+
+function starcoreCompositionLabel(item: ExtensionView): string {
+  const kinds = inferredCapabilityKinds(item);
+  const comp = kinds.length
+    ? kinds.map((k) => CAPABILITY_KIND_LABELS[k] ?? k).join(" + ")
+    : "基础星核";
+  const origin = item.builtin ? "核心内置" : item.bundled ? "随包分发" : "扩展星核";
+  return `${comp} · ${origin}`;
+}
+
+function renderCapabilityStrip(container: HTMLElement, item: ExtensionView): void {
+  container.replaceChildren();
+  const chips: { text: string; state: "available" | "degraded" | "unavailable" }[] = [];
+  if (item.channel) {
+    const state = item.channel.available
+      ? "available"
+      : item.enabled && item.installed
+        ? "degraded"
+        : "unavailable";
+    const statusText = item.channel.available
+      ? "可用"
+      : item.state === "pending_migration"
+        ? "待迁移"
+        : item.channel.state === "connecting"
+          ? "连接中"
+          : item.enabled
+            ? "未连接"
+            : "停用";
+    chips.push({ text: `Channel · ${statusText}`, state });
+  }
+  if (item.tools.length) {
+    const availCount = item.tools.filter((t) => t.available).length;
+    const enCount = item.tools.filter((t) => t.enabled).length;
+    chips.push({
+      text: `Tool ${availCount}/${item.tools.length} 可用`,
+      state: availCount > 0 ? "available" : enCount > 0 && item.enabled ? "degraded" : "unavailable",
+    });
+  }
+  if (item.skills.length) {
+    const availCount = item.skills.filter((s) => s.available).length;
+    chips.push({
+      text: `Skill ${availCount}/${item.skills.length} 可用`,
+      state: availCount > 0 ? "available" : item.enabled ? "degraded" : "unavailable",
+    });
+  }
+  if (item.prompts?.length) {
+    const availCount = item.prompts.filter((p) => p.available).length;
+    chips.push({
+      text: `Prompt ${availCount}/${item.prompts.length} 可用`,
+      state: availCount > 0 ? "available" : item.enabled ? "degraded" : "unavailable",
+    });
+  }
+  if (item.lifecycles?.length) {
+    const availCount = item.lifecycles.filter((l) => l.available).length;
+    chips.push({
+      text: `Lifecycle ${availCount}/${item.lifecycles.length}`,
+      state: availCount > 0 ? "available" : "unavailable",
+    });
+  }
+  container.hidden = chips.length === 0;
+  for (const chip of chips) {
+    const span = document.createElement("span");
+    span.className = "starcore-cap-chip";
+    span.dataset.state = chip.state;
+    span.textContent = chip.text;
+    container.append(span);
+  }
 }
 
 function extensionPath(id: string): string { return `/extensions/installed/${id}`; }
@@ -2011,6 +2158,7 @@ function extensionIcon(kind: string): SVGSVGElement {
     "context-scopes": ["M4 6h16v5H4zM4 13h10v5H4z", "M17 13.5v4M15 15.5h4"],
     storage: ["M4 5.5h16v5.5H4zM4 13h16v5.5H4z", "M7.5 8.2h.01M7.5 15.7h.01M11 8.2h6M11 15.7h6"],
     "web-prompt": ["M5 4h14v16H5z", "M8 9h8M8 13h8M8 17h5"],
+    prompts: ["M5 4h14v16H5z", "M8 9h8M8 13h8M8 17h5"],
   };
   const icon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
   icon.setAttribute("viewBox", "0 0 24 24"); icon.setAttribute("aria-hidden", "true"); icon.classList.add("extension-icon");
@@ -2053,8 +2201,12 @@ function configPage(item: ExtensionView, ui: ExtensionUI): HTMLElement {
 
   const runtimeSection = createPanelSection(
     "01 / RUNTIME",
-    "运行状态与连接控制",
-    item.type === "channel" ? "保存必填凭据后可启用或停用渠道网关连接。" : "控制此星核模块的运行与停用状态。",
+    "运行状态与实例控制",
+    item.state === "pending_migration"
+      ? "此星核当前处于待迁移状态，历史配置与持久数据完整保留，旧运行实例已安全隔离。"
+      : item.channel
+        ? "控制此星核运行实例及其所声明的能力生命周期。"
+        : "控制此无渠道能力星核的加载、运行世代与停用撤销状态。",
   );
   const statusBadge = createStatusBadge(resolveExtensionStatus(item));
   ui.statuses.push(statusBadge);
@@ -2187,6 +2339,66 @@ function configPage(item: ExtensionView, ui: ExtensionUI): HTMLElement {
   return stack;
 }
 
+function toolUnavailableDetail(tool: ExtensionToolView): string {
+  if (tool.available) return "可用";
+  if (tool.trusted === false || tool.unavailableReason === "untrusted") return "未绑定可信实现";
+  if (!tool.enabled) return "已独立停用";
+  if (tool.unavailableReason === "pending_migration") return "所属星核待迁移";
+  if (tool.unavailableReason === "extension_disabled") return "需先启用星核";
+  if (tool.unavailableReason === "channel_disconnected") return "依赖渠道未连接";
+  if (tool.unavailableReason === "runtime_uninstalled") return "底层运行时未安装";
+  if (tool.unavailableReason === "starcore_error") return "星核运行异常";
+  return "星核未就绪";
+}
+
+function promptsPage(item: ExtensionView, ui: ExtensionUI): HTMLElement {
+  const container = document.createElement("div");
+  container.className = "sd-module-list";
+  const feedback = document.createElement("p");
+  feedback.className = "starcore-feedback";
+  feedback.setAttribute("role", "status");
+  feedback.setAttribute("aria-live", "polite");
+  if (item.promptWarnings?.length) {
+    const warning = document.createElement("p");
+    warning.className = "sd-alert-banner";
+    warning.textContent = "Prompt 能力声明无效或 ID 重复，已阻止加载。";
+    container.append(warning);
+  }
+  for (const prompt of item.prompts ?? []) {
+    const row = document.createElement("article"); row.className = "extension-item";
+    const head = document.createElement("div"); head.className = "sd-module-head";
+    const titleGroup = document.createElement("div"); titleGroup.className = "sd-module-title-group";
+    const heading = document.createElement("h2"); heading.textContent = prompt.name;
+    titleGroup.append(heading);
+
+    const resolvePromptSpec = (p: ExtensionPromptView): StatusSpec => {
+      if (p.status === "incompatible") return { tone: "error", label: "契约不兼容", detail: "不能加载" };
+      if (!p.trusted) return { tone: "unconfigured", label: "已声明", detail: "未绑定可信正文" };
+      if (p.available) return { tone: "connected", label: "已启用", detail: "按范围注入" };
+      if (p.enabled) return { tone: "pending", label: "已启用", detail: "等待星核运行" };
+      return { tone: "disabled", label: "已停用" };
+    };
+    const status = createStatusBadge(resolvePromptSpec(prompt));
+    const toggle = extensionButton(prompt.enabled ? "停用" : "启用");
+    toggle.dataset.enabled = String(prompt.enabled);
+    toggle.disabled = !item.installed || item.state === "pending_migration";
+    toggle.addEventListener("click", () => {
+      void extensionAction(item.id, "prompt", { id: prompt.id, enabled: toggle.dataset.enabled !== "true" }, feedback);
+    });
+    const controls = document.createElement("div"); controls.className = "sd-module-controls";
+    controls.append(status.element, toggle);
+    head.append(titleGroup, controls);
+
+    const description = document.createElement("p");
+    description.textContent = `${prompt.description} · ${prompt.id} · 生效范围：${prompt.scopes.join(" / ")} · 上限 ${prompt.maxBytes} B`;
+    row.append(head, description);
+    container.append(row);
+    ui.prompts.set(prompt.id, { status, toggle });
+  }
+  container.append(feedback);
+  return container;
+}
+
 function toolsPage(item: ExtensionView, ui: ExtensionUI): HTMLElement {
   const container = document.createElement("div");
   container.className = "sd-module-list";
@@ -2209,17 +2421,18 @@ function toolsPage(item: ExtensionView, ui: ExtensionUI): HTMLElement {
 
     const controls = document.createElement("div"); controls.className = "sd-module-controls";
     const status = createStatusBadge({
-      tone: tool.available ? "connected" : tool.enabled ? "pending" : "disabled",
+      tone: tool.available ? "connected" : tool.trusted === false ? "unconfigured" : tool.enabled ? "pending" : "disabled",
       label: tool.enabled ? "已启用" : "已停用",
-      detail: tool.available ? "可用" : tool.enabled ? "需星核已连接" : "不可用",
+      detail: toolUnavailableDetail(tool),
     });
     const toggle = extensionButton(tool.enabled ? "停用" : "启用");
     toggle.dataset.enabled = String(tool.enabled);
+    toggle.disabled = item.state === "pending_migration";
     toggle.addEventListener("click", () => { void extensionAction(item.id, "tool", { name: tool.name, enabled: toggle.dataset.enabled !== "true" }, feedback); });
     controls.append(status.element, toggle);
     head.append(titleGroup, controls);
 
-    const description = document.createElement("p"); description.textContent = tool.description;
+    const description = document.createElement("p"); description.textContent = tool.id ? `${tool.description} · ${tool.id}` : tool.description;
     const schema = document.createElement("details"); schema.className = "sd-disclosure";
     const summary = document.createElement("summary"); summary.textContent = "参数 Schema";
     const pre = document.createElement("pre"); pre.className = "extension-schema"; pre.textContent = JSON.stringify(tool.parameters, null, 2);
@@ -2840,18 +3053,20 @@ const extensionPageFactories: Record<string, (item: ExtensionView, ui: Extension
   "qq-capabilities": (item) => buildQQCapabilityTests(item.id),
   tools: toolsPage,
   skills: (item) => skillsPage(item),
+  prompts: promptsPage,
   "web-prompt": () => promptSettings("webPrompt"),
   "web-tools": () => webToolsPage(),
 };
 
 function subsystemCategoryLabel(pageKind: string): string {
   const map: Record<string, string> = {
-    config: "CREDENTIALS & STATE",
+    config: "RUNTIME & CONFIG",
     "context-scopes": "CONTEXT SCOPES",
     storage: "STORAGE & SANDBOX",
     "qq-capabilities": "PROTOCOL DIAGNOSTICS",
     tools: "TOOL CAPABILITIES",
-    skills: "SKILL MODULES",
+    skills: "SKILL CAPABILITIES",
+    prompts: "PROMPT CAPABILITIES",
     "web-prompt": "CHANNEL PROMPT",
     "web-tools": "CHANNEL TOOLS",
   };
@@ -2860,29 +3075,49 @@ function subsystemCategoryLabel(pageKind: string): string {
 
 function subsystemLiveSummary(item: ExtensionView, pageKind: string): string {
   if (pageKind === "config") {
-    if (!item.fields.length) return item.enabled ? "运行中" : "已停用";
+    if (item.state === "pending_migration") return "待迁移 · 已隔离";
+    if (!item.fields.length) return item.enabled ? "已启用" : "已停用";
     const configured = item.fields.filter((f) => f.configured).length;
-    return `凭据 ${configured}/${item.fields.length} 已配置`;
+    return `参数 ${configured}/${item.fields.length} 已配置`;
   }
   if (pageKind === "context-scopes") {
     return item.id === "qq-bot" ? "群聊独立域 · 策略继承" : "上下文域策略";
   }
   if (pageKind === "storage") return "目录权限 · 挂载计划";
-  if (pageKind === "qq-capabilities") return item.state === "connected" ? "网关在线 · 12 项测试" : "需连接网关 · 12 项测试";
+  if (pageKind === "qq-capabilities") return item.channel?.available ? "渠道在线 · 12 项测试" : "需连接渠道 · 12 项测试";
   if (pageKind === "tools") {
+    const availCount = item.tools.filter((t) => t.available).length;
     const enabledCount = item.tools.filter((t) => t.enabled).length;
-    return `${enabledCount}/${item.tools.length} 项已启用`;
+    return `${availCount} 可用 · ${enabledCount}/${item.tools.length} 已启用`;
   }
-  if (pageKind === "skills") return item.skills.length ? `${item.skills.length} 项已声明` : "0 项声明";
+  if (pageKind === "skills") {
+    const availCount = item.skills.filter((s) => s.available).length;
+    return `${availCount}/${item.skills.length} 项可用`;
+  }
+  if (pageKind === "prompts") {
+    const list = item.prompts ?? [];
+    const availCount = list.filter((p) => p.available).length;
+    return `${availCount}/${list.length} 项可用`;
+  }
   return "实时生效";
 }
 
+function shouldShowManagementPage(item: ExtensionView, page: ExtensionPageView): boolean {
+  if (page.pageKind === "tools") return item.tools.length > 0;
+  if (page.pageKind === "skills") return item.skills.length > 0 || Boolean(item.skillWarnings?.length);
+  if (page.pageKind === "prompts") return Boolean(item.prompts?.length) || Boolean(item.promptWarnings?.length);
+  if (page.pageKind === "web-prompt" || page.pageKind === "qq-capabilities" || page.pageKind === "context-scopes") {
+    return Boolean(item.channel);
+  }
+  return true;
+}
+
 function registerExtensionPages(item: ExtensionView): void {
-  const ui: ExtensionUI = { sections: [], statuses: [], errors: [], fields: new Map(), enables: [], disables: [], tools: new Map(), syncCallbacks: [] };
+  const ui: ExtensionUI = { sections: [], statuses: [], errors: [], fields: new Map(), enables: [], disables: [], tools: new Map(), prompts: new Map(), syncCallbacks: [] };
   extensionPages.set(item.id, ui);
   const rootPath = extensionPath(item.id);
   dynamicDescriptions.set(rootPath, item.description);
-  dynamicEyebrows.set(rootPath, `${extensionTypeLabel(item)} · ${item.id} · v${item.version}`);
+  dynamicEyebrows.set(rootPath, `${starcoreCompositionLabel(item)} · ${item.id} · v${item.version}`);
 
   const register = (path: string, title: string, content: HTMLElement): void => {
     const section = document.createElement("section"); section.className = "nav-page content-section extension-detail"; section.dataset.page = path; section.hidden = true; section.inert = true;
@@ -2908,10 +3143,10 @@ function registerExtensionPages(item: ExtensionView): void {
   };
   const overviewStatus = createStatusBadge(resolveExtensionStatus(item));
   ui.statuses.push(overviewStatus);
-  makeSpecCell("运行与连接", overviewStatus.element);
+  makeSpecCell("运行状态", overviewStatus.element);
   makeSpecCell("星核标识与版本", `${item.id} · v${item.version}`, true);
-  const credentialDd = makeSpecCell("接入凭据状态", "—");
-  const capabilityDd = makeSpecCell("能力模块概况", "—");
+  const credentialDd = makeSpecCell("配置与安装", "—");
+  const capabilityDd = makeSpecCell("声明能力组合", "—");
 
   const errorBanner = document.createElement("p");
   errorBanner.className = "sd-alert-banner";
@@ -2931,14 +3166,14 @@ function registerExtensionPages(item: ExtensionView): void {
   const quickFeedback = document.createElement("p");
   quickFeedback.className = "starcore-feedback";
   quickFeedback.setAttribute("role", "status");
-  const quickEnable = extensionButton("启用连接");
-  const quickDisable = extensionButton("停用连接");
+  const quickEnable = extensionButton("启用星核");
+  const quickDisable = extensionButton("停用星核");
   ui.enables.push(quickEnable);
   ui.disables.push(quickDisable);
   quickEnable.addEventListener("click", () => { void extensionAction(item.id, "enable", {}, quickFeedback); });
   quickDisable.addEventListener("click", () => { void extensionAction(item.id, "disable", {}, quickFeedback); });
   const configSubpage = item.managementPages.find((p) => p.pageKind === "config");
-  const quickConfigLink = configSubpage && item.fields.length ? extensionLink("配置凭据 →", `${rootPath}/${configSubpage.pageId}`, "setup-secondary") : undefined;
+  const quickConfigLink = configSubpage && item.fields.length ? extensionLink("配置参数 →", `${rootPath}/${configSubpage.pageId}`, "setup-secondary") : undefined;
   if (quickConfigLink) quickActions.append(quickConfigLink);
   quickActions.append(quickEnable, quickDisable);
   quickBar.append(quickCopy, quickActions);
@@ -2955,10 +3190,21 @@ function registerExtensionPages(item: ExtensionView): void {
   const subsystemMeta = document.createElement("span"); subsystemMeta.className = "starcore-group-meta"; subsystemMeta.textContent = "SUBSYSTEM PANELS · 选择模块展开下级工作面";
   subsystemHeader.append(subsystemTitleWrap, subsystemMeta);
 
-  const effectiveManagementPages = item.managementPages.some((p) => p.pageKind === "storage")
+  const basePages = item.managementPages.some((p) => p.pageKind === "prompts") || !(item.prompts?.length || item.promptWarnings?.length)
     ? item.managementPages
     : [
         ...item.managementPages,
+        {
+          pageId: "prompts",
+          pageKind: "prompts",
+          title: "Prompt 管理",
+          description: "独立启停此星核提供的补充行为指引。",
+        },
+      ];
+  const withStoragePages = basePages.some((p) => p.pageKind === "storage")
+    ? basePages
+    : [
+        ...basePages,
         {
           pageId: "storage",
           pageKind: "storage",
@@ -2966,6 +3212,7 @@ function registerExtensionPages(item: ExtensionView): void {
           description: "管理此星核的资源目录读写权限与未来沙盒 /mnt 只读挂载计划。",
         },
       ];
+  const effectiveManagementPages = withStoragePages.filter((page) => shouldShowManagementPage(item, page));
 
   const links = document.createElement("div");
   links.className = "extension-page-links";
@@ -3000,29 +3247,51 @@ function registerExtensionPages(item: ExtensionView): void {
   register(rootPath, item.name, root);
 
   ui.syncCallbacks.push((latest) => {
+    const installTag = latest.builtin ? "核心内置" : latest.installed ? "已装载" : "未装载";
     if (!latest.fields.length) {
-      credentialDd.textContent = latest.builtin ? "内置通道 · 无需外部凭据" : "无需凭据";
+      credentialDd.textContent = `${installTag} · 无需外部凭据`;
     } else {
       const configuredCount = latest.fields.filter((f) => f.configured).length;
       const missing = latest.fields.filter((f) => f.required && !f.configured).map((f) => f.label);
-      credentialDd.textContent = missing.length ? `待配置 (${configuredCount}/${latest.fields.length} · 缺 ${missing.join("、")})` : `已就绪 (${configuredCount}/${latest.fields.length})`;
+      credentialDd.textContent = missing.length
+        ? `${installTag} · 待配置 (${configuredCount}/${latest.fields.length} · 缺 ${missing.join("、")})`
+        : `${installTag} · 参数就绪 (${configuredCount}/${latest.fields.length})`;
     }
-    const enabledTools = latest.tools.filter((t) => t.enabled).length;
-    capabilityDd.textContent = `Tool ${enabledTools}/${latest.tools.length} 启用 · Skill ${latest.skills.length} 项`;
+    const parts: string[] = [];
+    if (latest.channel) parts.push(`Channel(${latest.channel.available ? "可用" : "未连接"})`);
+    if (latest.tools.length) parts.push(`Tool ${latest.tools.filter((t) => t.available).length}/${latest.tools.length}`);
+    if (latest.skills.length) parts.push(`Skill ${latest.skills.filter((s) => s.available).length}/${latest.skills.length}`);
+    if (latest.prompts?.length) parts.push(`Prompt ${latest.prompts.filter((p) => p.available).length}/${latest.prompts.length}`);
+    if (latest.lifecycles?.length) parts.push(`Lifecycle ${latest.lifecycles.length}`);
+    capabilityDd.textContent = parts.length ? parts.join(" · ") : "无声明能力";
 
     const missingRequired = latest.fields.some((f) => f.required && !f.configured);
-    if (!latest.enabled && missingRequired) {
-      quickSummary.textContent = "尚未完成必填凭据配置；请先前往「机器人信息配置」保存 AppID 与密钥后再启用连接。";
+    if (latest.state === "pending_migration" || latest.migration?.status === "pending_migration") {
+      quickSummary.textContent = latest.migration?.reason ?? "此星核处于待迁移状态，历史配置与持久数据均已保留，旧运行实例不会自动启动。";
+    } else if (!latest.enabled && missingRequired) {
+      quickSummary.textContent = "尚未完成必填配置参数；请先进入配置子面板填写并保存必填项后再启用星核。";
     } else if (!latest.enabled) {
-      quickSummary.textContent = "模块当前处于停用状态，保存的本地配置仍受保留，可随时启用连接。";
-    } else if (latest.state === "connected") {
-      quickSummary.textContent = latest.id === "qq-bot" ? "QQ Gateway 通道在线，正在按入站过滤策略接收私聊与群聊 @消息。" : "星核通道在线并正常工作。";
-    } else if (latest.state === "connecting") {
-      quickSummary.textContent = "正在建立平台网关连接，请稍候观察状态变化。";
+      quickSummary.textContent = "星核当前处于停用状态，所有关联能力租约已撤销；本地配置仍受保留，可随时重新启用。";
+    } else if (latest.state === "running") {
+      if (latest.channel) {
+        quickSummary.textContent = latest.channel.available
+          ? (latest.id === "qq-bot"
+              ? "星核运行中 · QQ 渠道在线，正按入站过滤策略处理消息并维护可用能力。"
+              : "星核运行中 · 渠道与已启用能力处于就绪状态。")
+          : "星核运行实例已加载，渠道正在建立连接。";
+      } else {
+        quickSummary.textContent = "无渠道能力星核运行实例已加载，已启用且绑定可信实现的能力当前可按权限调用。";
+      }
+    } else if (latest.state === "starting") {
+      quickSummary.textContent = "正在启动星核运行世代，请稍候观察能力就绪状态。";
+    } else if (latest.state === "degraded") {
+      quickSummary.textContent = latest.channel && !latest.channel.available
+        ? "星核运行实例在线，但外部渠道连接暂不可用，依赖该渠道的能力已自动暂停。"
+        : "星核处于受限运行状态，部分能力因依赖不可用而暂未就绪。";
     } else {
-      quickSummary.textContent = "星核已启用但尚未建立活动连接，请检查凭据、网络或运行日志。";
+      quickSummary.textContent = "星核运行异常，所有能力租约已安全撤销；请检查配置参数或查看运行日志。";
     }
-    quickEnable.className = !latest.enabled && !missingRequired ? "setup-primary" : "setup-secondary";
+    quickEnable.className = !latest.enabled && !missingRequired && latest.state !== "pending_migration" ? "setup-primary" : "setup-secondary";
     for (const sub of subpageStatusSpans) sub.node.textContent = subsystemLiveSummary(latest, sub.pageKind);
   });
 
@@ -3054,7 +3323,7 @@ function buildInstalledStarcoreCard(item: ExtensionView): HTMLAnchorElement {
   card.dataset.tone = spec.tone;
 
   const top = document.createElement("span"); top.className = "starcore-card-top";
-  const kind = document.createElement("span"); kind.className = "starcore-card-kind"; kind.textContent = extensionTypeLabel(item);
+  const kind = document.createElement("span"); kind.className = "starcore-card-kind"; kind.textContent = starcoreCompositionLabel(item);
   const meta = document.createElement("span"); meta.className = "starcore-card-spec"; meta.textContent = `${item.id} · v${item.version}`;
   top.append(kind, meta);
 
@@ -3064,7 +3333,9 @@ function buildInstalledStarcoreCard(item: ExtensionView): HTMLAnchorElement {
   // Keep <h2> with the exact item.name so FLIP title transitions match the child page h1 text.
   const title = document.createElement("h2"); title.textContent = item.name;
   const description = document.createElement("p"); description.textContent = item.description;
-  copy.append(title, description);
+  const capStrip = document.createElement("span"); capStrip.className = "starcore-cap-strip";
+  renderCapabilityStrip(capStrip, item);
+  copy.append(title, description, capStrip);
   body.append(icon, copy);
 
   const foot = document.createElement("span"); foot.className = "starcore-card-foot";
@@ -3073,14 +3344,14 @@ function buildInstalledStarcoreCard(item: ExtensionView): HTMLAnchorElement {
   foot.append(status.element, action);
 
   card.append(top, body, foot);
-  extensionListCards.set(item.id, { card, status });
+  extensionListCards.set(item.id, { card, status, capStrip, kindNode: kind });
   return card;
 }
 
 function buildAvailableBayCard(item: ExtensionView): HTMLElement {
   const bay = document.createElement("article"); bay.className = "extension-bay-card";
   const top = document.createElement("div"); top.className = "starcore-card-top";
-  const kind = document.createElement("span"); kind.className = "starcore-card-kind"; kind.textContent = extensionTypeLabel(item);
+  const kind = document.createElement("span"); kind.className = "starcore-card-kind"; kind.textContent = starcoreCompositionLabel(item);
   const meta = document.createElement("span"); meta.className = "starcore-card-spec"; meta.textContent = `${item.id} · v${item.version}`;
   top.append(kind, meta);
 
@@ -3089,11 +3360,18 @@ function buildAvailableBayCard(item: ExtensionView): HTMLElement {
   const copy = document.createElement("div"); copy.className = "extension-card-copy";
   const title = document.createElement("h3"); title.textContent = item.name;
   const description = document.createElement("p"); description.textContent = item.description;
-  copy.append(title, description);
+  const capStrip = document.createElement("div"); capStrip.className = "starcore-cap-strip";
+  renderCapabilityStrip(capStrip, item);
+  copy.append(title, description, capStrip);
   body.append(icon, copy);
 
+  const isPendingMigration = item.state === "pending_migration" || item.migration?.status === "pending_migration";
   const foot = document.createElement("div"); foot.className = "extension-bay-foot";
-  const status = createStatusBadge({ tone: "unconfigured", label: "未装载", detail: "受信任内置包" });
+  const status = createStatusBadge(
+    isPendingMigration
+      ? { tone: "unconfigured", label: "待迁移", detail: "契约升级中" }
+      : { tone: "unconfigured", label: "未装载", detail: item.bundled ? "随发行包分发" : "受信任星核包" },
+  );
   const install = document.createElement("button");
   install.type = "button";
   install.className = "setup-primary";
@@ -3222,14 +3500,14 @@ async function refreshExtensions(): Promise<void> {
     if (!Array.isArray(data.extensions)) throw new Error("扩展状态不可用。");
     const installed = data.extensions.filter((item) => item.installed);
     const enabledCount = installed.filter((item) => item.enabled).length;
-    const connectedCount = installed.filter((item) => item.enabled && item.state === "connected").length;
+    const readyCount = installed.filter((item) => item.enabled && item.state === "running" && (!item.channel || item.channel.available)).length;
     const availableCount = data.extensions.length - installed.length;
     starcoreCountInstalled.textContent = String(installed.length).padStart(2, "0");
     starcoreCountEnabled.textContent = String(enabledCount).padStart(2, "0");
-    starcoreCountConnected.textContent = String(connectedCount).padStart(2, "0");
+    starcoreCountConnected.textContent = String(readyCount).padStart(2, "0");
     starcoreCountAvailable.textContent = String(availableCount).padStart(2, "0");
-    getElement<HTMLElement>("overview-extensions").textContent = installed.length ? `${installed.length} 个已安装 · ${enabledCount} 个已启用` : "尚未安装扩展";
-    const signature = data.extensions.map((item) => `${item.id}:${item.installed}`).join("|");
+    getElement<HTMLElement>("overview-extensions").textContent = installed.length ? `${installed.length} 个已装载 · ${readyCount} 个运行就绪` : "尚未装载星核";
+    const signature = data.extensions.map((item) => `${item.id}:${item.installed}:${item.tools.length}:${item.skills.length}:${item.prompts?.length ?? 0}`).join("|");
     if (signature !== extensionSignature) { buildExtensionList(data.extensions); extensionSignature = signature; }
     for (const id of extensionPages.keys()) if (!data.extensions.some((item) => item.id === id && item.installed)) removeExtensionPages(id);
     for (const item of data.extensions) if (item.installed && !extensionPages.has(item.id)) registerExtensionPages(item);
@@ -3239,7 +3517,7 @@ async function refreshExtensions(): Promise<void> {
       const eyebrowText = dynamicEyebrows.get(currentPath) ?? "";
       pageEyebrow.textContent = eyebrowText;
       pageEyebrow.hidden = !eyebrowText;
-      pageDescription.textContent = dynamicDescriptions.get(currentPath) ?? pageDescriptions[currentPath] ?? "管理模块的连接参数、状态与服务能力。";
+      pageDescription.textContent = dynamicDescriptions.get(currentPath) ?? pageDescriptions[currentPath] ?? "管理星核运行状态、参数与组合能力。";
     }
     for (const item of data.extensions) {
       const spec = resolveExtensionStatus(item);
@@ -3247,14 +3525,18 @@ async function refreshExtensions(): Promise<void> {
       if (cardRef) {
         cardRef.card.dataset.tone = spec.tone;
         cardRef.status.update(spec);
+        cardRef.kindNode.textContent = starcoreCompositionLabel(item);
+        renderCapabilityStrip(cardRef.capStrip, item);
       }
       const ui = extensionPages.get(item.id); if (!ui) continue;
       for (const badge of ui.statuses) badge.update(spec);
+      const errMsg = item.error ?? (item.state === "pending_migration" ? item.migration?.reason : undefined) ?? "";
       for (const node of ui.errors) {
-        node.textContent = item.error ?? "";
-        node.hidden = !item.error;
+        node.textContent = errMsg;
+        node.hidden = !errMsg;
       }
-      for (const btn of ui.enables) btn.disabled = item.enabled;
+      const pendingMigration = item.state === "pending_migration" || item.migration?.status === "pending_migration";
+      for (const btn of ui.enables) btn.disabled = item.enabled || pendingMigration;
       for (const btn of ui.disables) btn.disabled = !item.enabled;
       for (const field of item.fields) {
         const entry = ui.fields.get(field.key);
@@ -3267,12 +3549,31 @@ async function refreshExtensions(): Promise<void> {
         const entry = ui.tools.get(tool.name);
         if (!entry) continue;
         entry.status.update({
-          tone: tool.available ? "connected" : tool.enabled ? "pending" : "disabled",
+          tone: tool.available ? "connected" : tool.trusted === false ? "unconfigured" : tool.enabled ? "pending" : "disabled",
           label: tool.enabled ? "已启用" : "已停用",
-          detail: tool.available ? "可用" : tool.enabled ? "需星核已连接" : "不可用",
+          detail: toolUnavailableDetail(tool),
         });
         entry.toggle.textContent = tool.enabled ? "停用" : "启用";
         entry.toggle.dataset.enabled = String(tool.enabled);
+        entry.toggle.disabled = pendingMigration;
+      }
+      for (const prompt of item.prompts ?? []) {
+        const entry = ui.prompts.get(prompt.id);
+        if (!entry) continue;
+        entry.status.update(
+          prompt.status === "incompatible"
+            ? { tone: "error", label: "契约不兼容", detail: "不能加载" }
+            : !prompt.trusted
+              ? { tone: "unconfigured", label: "已声明", detail: "未绑定可信正文" }
+              : prompt.available
+                ? { tone: "connected", label: "已启用", detail: "按范围注入" }
+                : prompt.enabled
+                  ? { tone: "pending", label: "已启用", detail: "等待星核运行" }
+                  : { tone: "disabled", label: "已停用" },
+        );
+        entry.toggle.textContent = prompt.enabled ? "停用" : "启用";
+        entry.toggle.dataset.enabled = String(prompt.enabled);
+        entry.toggle.disabled = pendingMigration;
       }
       for (const sync of ui.syncCallbacks) sync(item);
     }

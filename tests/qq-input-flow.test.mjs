@@ -34,7 +34,7 @@ test("disconnected optional diagnostic is not called; required filter cannot be 
 });
 
 test("untrusted node types, ports, declarations and incompatible interfaces fail closed", async () => {
-  const item = createQQBotExtension(), validate = flow => validateStarcoreFlow(item.manifest, flow, item.tools.map(t => t.name));
+  const item = createQQBotExtension(), validate = flow => validateStarcoreFlow(item.manifest, flow, (item.manifest.capabilities?.tools ?? []).map(t => t.name));
   const forged = structuredClone(item.flow); forged.nodes[0].id = "qq-bot:fake"; assert.throws(() => validate(forged), /FLOW_ADAPTER_UNTRUSTED/);
   const altered = structuredClone(item.flow); altered.nodes[0].inputs.value.type = "json"; assert.throws(() => validate(altered), /FLOW_ADAPTER_UNTRUSTED/);
   const fakePort = graph(); fakePort.graphs[1].edges[0].to.port = "fake"; await assert.rejects(run(fakePort), /QQ_FLOW_INVALID/);
@@ -61,14 +61,14 @@ const event = (kind, id, extra = {}) => ({ kind, rawEventType: kind === "c2c" ? 
 async function fixture(enabled) {
   process.env.STARDUST_QQ_INPUT_FLOW = enabled ? "1" : "0";
   const root = await mkdtemp(join(tmpdir(), "stardust-qq-flow-")), bot = mockBot(), item = createQQBotExtension(async () => bot);
-  const create = item.create; let retainedAdapter;
-  item.create = (config, host) => { retainedAdapter = host.qqInputFlow; return create(config, host); };
+  const createInstance = item.bindings.createInstance; let retainedAdapter;
+  item.bindings = { ...item.bindings, createInstance(ctx) { retainedAdapter = req => ctx.services.channel.runInputFlow(req); return createInstance(ctx); } };
   const model = { calls: [], async chat(content) { this.calls.push(content); return "mock reply"; } };
   const manager = new ExtensionManager(root, model, [item]); const received = [];
   manager.setChannelChat(async (message, signal) => { received.push({ ...message, eventId: undefined, targetRef: undefined }); return model.chat(message.content, signal); });
   await manager.install("qq-bot"); await manager.saveConfig("qq-bot", { appId: "123", appSecret: "secret" }); await manager.enable("qq-bot");
-  for (let i = 0; i < 50 && manager.list()[0].state !== "connected"; i++) await new Promise(resolve => setImmediate(resolve));
-  assert.equal(manager.list()[0].state, "connected");
+  for (let i = 0; i < 50 && manager.list()[0].state !== "running"; i++) await new Promise(resolve => setImmediate(resolve));
+  assert.equal(manager.list()[0].state, "running");
   return { root, manager, model, received, bot, item, retainedAdapter, async close() { await manager.shutdown(); await rm(root, { recursive: true, force: true }); } };
 }
 
@@ -93,7 +93,7 @@ test("mock QQ gateway follows legacy and flow paths equivalently and obeys lifec
     await flow.manager.disable("qq-bot"); assert.equal(flow.manager.flowCatalog()[0].requestChain, false);
     await flow.bot.emit(event("c2c", "after-disable")); assert.equal(flow.model.calls.length, 2);
     await flow.manager.uninstall("qq-bot", false); await flow.bot.emit(event("c2c", "after-uninstall")); assert.equal(flow.model.calls.length, 2);
-    let called = false; await assert.rejects(flow.retainedAdapter(request({ filter() { called = true; return true; } })), /QQ_FLOW_UNAVAILABLE/); assert.equal(called, false);
+    let called = false; await assert.rejects(flow.retainedAdapter(request({ filter() { called = true; return true; } })), { code: "STARCORE_GENERATION_INVALID" }); assert.equal(called, false);
   } finally { await legacy?.close(); await flow?.close(); if (old === undefined) delete process.env.STARDUST_QQ_INPUT_FLOW; else process.env.STARDUST_QQ_INPUT_FLOW = old; }
 });
 
@@ -102,12 +102,12 @@ test("the known C1 QQ fingerprint migrates on restore; incompatible contracts st
   try {
     f = await fixture(true); await f.manager.shutdown();
     const path = join(f.root, "data", "extensions.json"), state = JSON.parse(await readFile(path, "utf8"));
-    state["qq-bot"].flowFingerprint = "3080cab4a372fa8fd07e295d458d1d6d59a9368adcb927c2b6ad4341a0b975cd";
+    state.starcores["qq-bot"].flowFingerprint = "3080cab4a372fa8fd07e295d458d1d6d59a9368adcb927c2b6ad4341a0b975cd";
     await writeFile(path, JSON.stringify(state));
     restored = new ExtensionManager(f.root, f.model, [f.item]); await restored.restore();
-    for (let i = 0; i < 50 && restored.list()[0].state !== "connected"; i++) await new Promise(resolve => setImmediate(resolve));
+    for (let i = 0; i < 50 && restored.list()[0].state !== "running"; i++) await new Promise(resolve => setImmediate(resolve));
     assert.equal(restored.flowCatalog()[0].requestChain, true);
-    assert.notEqual(JSON.parse(await readFile(path, "utf8"))["qq-bot"].flowFingerprint, state["qq-bot"].flowFingerprint);
+    assert.notEqual(JSON.parse(await readFile(path, "utf8")).starcores["qq-bot"].flowFingerprint, state.starcores["qq-bot"].flowFingerprint);
     await restored.shutdown(); restored = undefined;
     const incompatible = structuredClone(f.item.flow); incompatible.nodes[0].inputs.value.required = false; f.item.flow = incompatible;
     restored = new ExtensionManager(f.root, f.model, [f.item]); await restored.restore();

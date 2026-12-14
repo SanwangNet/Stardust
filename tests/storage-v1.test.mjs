@@ -727,19 +727,21 @@ test("5. Starcore Host permissions, declaration != grant, anti-spoofing, write !
       name: "媒体测试星核",
       version: "1.0.0",
       description: "测试 Storage Host 权限边界",
-      type: "channel",
       fields: [],
+      services: [{ service: "storage", permissions: ["storage_access"] }],
       storage: [
         { directory: "memes", operations: ["list", "read", "write", "delete"] },
         { directory: "resources", operations: ["list", "read"] },
       ],
     },
-    create(_config, host) {
-      capturedHost = host.storage;
-      return {
-        start() { host.status("connected"); },
-        stop() { host.status("disconnected"); },
-      };
+    bindings: {
+      createInstance(ctx) {
+        capturedHost = ctx.services.storage;
+        return {
+          start() { ctx.setRuntimeState("running"); },
+          stop() {},
+        };
+      },
     },
   };
 
@@ -841,13 +843,13 @@ test("5. Starcore Host permissions, declaration != grant, anti-spoofing, write !
   // 5.7 Disabling starcore immediately revokes capturedHost while keeping saved files intact
   const oldCapturedHost = capturedHost;
   await extensions.disable("media-star");
-  await assert.rejects(oldCapturedHost.list("memes"), { code: "STORAGE_PERMISSION_DENIED" });
+  await assert.rejects(oldCapturedHost.list("memes"), { code: "STARCORE_GENERATION_INVALID" });
   // Saved file in memes still exists
   assert.equal((await storage.statItem("memes/pack-1/happy.png")).size, 8);
 
   // Re-enabling gives a new host lease, while oldCapturedHost stays permanently dead, and revoking permission blocks new host too
   await extensions.enable("media-star");
-  await assert.rejects(oldCapturedHost.list("memes"), { code: "STORAGE_PERMISSION_DENIED" });
+  await assert.rejects(oldCapturedHost.list("memes"), { code: "STARCORE_GENERATION_INVALID" });
   assert.equal((await capturedHost.stat("memes/pack-1/happy.png")).size, 8);
 
   await storage.updateStarcorePermissions("media-star", { starcorePermissions: {} });
@@ -1135,16 +1137,18 @@ test("9. Backup restore directory dev/ino/birthtimeMs change suspends custom dir
       name: "归档星核",
       version: "1.0.0",
       description: "测试备份恢复后的自定义目录授权挂起与重确认",
-      type: "channel",
       fields: [],
+      services: [{ service: "storage", permissions: ["storage_access"] }],
       storage: [{ directory: "resources", operations: ["list", "read"] }],
     },
-    create(_cfg, host) {
-      hostRef = host.storage;
-      return {
-        start() { host.status("connected"); },
-        stop() { host.status("disconnected"); },
-      };
+    bindings: {
+      createInstance(ctx) {
+        hostRef = ctx.services.storage;
+        return {
+          start() { ctx.setRuntimeState("running"); },
+          stop() {},
+        };
+      },
     },
   };
 
@@ -1188,12 +1192,14 @@ test("9. Backup restore directory dev/ino/birthtimeMs change suspends custom dir
   let restoredHost = null;
   const restoredPkg = {
     ...starcorePkg,
-    create(_cfg, host) {
-      restoredHost = host.storage;
-      return {
-        start() { host.status("connected"); },
-        stop() { host.status("disconnected"); },
-      };
+    bindings: {
+      createInstance(ctx) {
+        restoredHost = ctx.services.storage;
+        return {
+          start() { ctx.setRuntimeState("running"); },
+          stop() {},
+        };
+      },
     },
   };
   const dstLogs = new LogService(100, () => {});
@@ -1302,26 +1308,35 @@ test("10. ExtensionManager & StorageService release AbortSignal / AbortControlle
           name: "GC 测试星核",
           version: "1.0.0",
           description: "验证信号释放",
-          type: "channel",
           fields: [{ key: "endpoint", env: "GC_STAR_ENDPOINT", label: "Endpoint", sensitive: false, required: false }],
-          skills: [rawSkill],
+          services: [{ service: "storage", permissions: ["storage_access"] }],
+          capabilities: {
+            channel: { channelId: "gc-star", name: "GC 测试星核", description: "" },
+            tools: [{
+              name: "gc_ping",
+              description: "Ping",
+              parameters: { type: "object", properties: {}, additionalProperties: false },
+            }],
+            skills: [rawSkill],
+          },
           storage: [{ directory: "resources", operations: ["list", "read", "write"] }],
         },
-        tools: [{
-          name: "gc_ping",
-          description: "Ping",
-          parameters: { type: "object", properties: {}, additionalProperties: false },
-          validate: (v) => (v && typeof v === "object" ? {} : null),
-          execute: async () => ({ status: "completed", output: "pong" }),
-        }],
-        create(_cfg, host) {
-          const inst = {
-            hostStorage: host.storage,
-            start() { host.status("connected"); },
-            stop() {},
-          };
-          instanceRefs.push(new WeakRef(inst));
-          return inst;
+        bindings: {
+          tools: [{
+            name: "gc_ping",
+            validate: (v) => (v && typeof v === "object" ? {} : null),
+            prepare: () => ({ approval: { operation: "ping", targetDescription: "gc", risk: "none" } }),
+            execute: async () => ({ status: "completed", message: "pong" }),
+          }],
+          createInstance(ctx) {
+            const inst = {
+              hostStorage: ctx.services.storage,
+              start() { ctx.setRuntimeState("running"); },
+              stop() {},
+            };
+            instanceRefs.push(new WeakRef(inst));
+            return inst;
+          },
         },
       };
 
@@ -1408,19 +1423,21 @@ test("11. Cross-directory move of files & directories enforces source (read + de
       name: "跨目录移动测试星核",
       version: "1.0.0",
       description: "验证跨目录移动源与目标权限",
-      type: "channel",
       fields: [],
+      services: [{ service: "storage", permissions: ["storage_access"] }],
       storage: [
         { directory: "attachments", operations: ["list", "read", "write", "delete"] },
         { directory: "resources", operations: ["list", "read", "write", "delete"] },
       ],
     },
-    create(_cfg, host) {
-      hostRef = host.storage;
-      return {
-        start() { host.status("connected"); },
-        stop() { host.status("disconnected"); },
-      };
+    bindings: {
+      createInstance(ctx) {
+        hostRef = ctx.services.storage;
+        return {
+          start() { ctx.setRuntimeState("running"); },
+          stop() {},
+        };
+      },
     },
   };
 

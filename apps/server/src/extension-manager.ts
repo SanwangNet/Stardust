@@ -1,17 +1,9 @@
-import fs from "node:fs";
 import { randomUUID } from "node:crypto";
+import fs from "node:fs";
 import { isAbsolute, join, relative } from "node:path";
-import { parseEnv } from "node:util";
-import { createEnvLoader, projectConfigRoot } from "./env.js";
-import { ModelError, modelService, type ModelService } from "./model.js";
-import type { CapabilityDescriptor, CapabilityPolicy, CapabilityTestInput, ChannelInstance, ChannelMessage, ChannelDeliver, ChannelResponse, ChannelObservation, ContextScopeHandle, ContextScopeRequest, ExtensionPackage, ExtensionStatus, StarcoreStorageHost, StorageOperation, StoragePermissionDeclaration, ToolDefinition, ToolHost, MessageTarget, ChannelSendResult, ToolInput, ToolResult } from "./channel.js";
-import { validateStorageEntryName } from "./storage-security.js";
-import type { StarcoreDescriptor } from "./storage-service.js";
-import { logger, type LogService } from "./logger.js";
 import { WEB_STARCORE_ID } from "./agent-core.js";
-import { qqInputDeclaration, resolveStarcoreInterfaces, StarcoreFlowRegistry, validateStarcoreFlow } from "./starcore-flow.js";
-import { runQQInputFlow } from "./qq-input-flow.js";
-import { skillContractHash, validSkill, type SkillBinding, type SkillSnapshot } from "./skill-flow.js";
+import type { AgentSource } from "./agent-orchestrator.js";
+import { createEnvLoader, projectConfigRoot } from "./env.js";
 import {
   computeStarcoreInstanceFingerprint,
   normalizeLifecycleDefinition,
@@ -20,28 +12,180 @@ import {
   type LifecycleHost,
   type NormalizedLifecycleDefinition,
 } from "./lifecycle-store.js";
+import { logger, type LogService } from "./logger.js";
+import { ModelError, modelService, type ModelService } from "./model.js";
+import {
+  composeAuthorizedPrompts,
+  isValidPromptDeclaration,
+  MAX_SINGLE_PROMPT_BYTES,
+  promptContractHash,
+  promptMatchesScope,
+  type PromptBinding,
+  type PromptCompositionResult,
+  type PromptDeclaration,
+  type PromptSnapshot,
+} from "./prompt-capability.js";
+import { runQQInputFlow, type QQInputRequest } from "./qq-input-flow.js";
+import {
+  skillContractHash,
+  validSkill,
+  type SkillBinding,
+  type SkillDeclaration,
+  type SkillSnapshot,
+} from "./skill-flow.js";
+import {
+  ExtensionError,
+  STARCORE_CONTRACT_VERSION,
+  type CapabilityAvailabilityOverride,
+  type CapabilityCatalog,
+  type CapabilityDescriptor,
+  type CapabilityKind,
+  type CapabilityRequestPolicy,
+  type CapabilityRequestSnapshot,
+  type ChannelCapabilityView,
+  type ChannelConnectionState,
+  type ChannelDeliver,
+  type ChannelMessage,
+  type ChannelObservation,
+  type ChannelResponse,
+  type ContextScopeHandle,
+  type ContextScopeRequest,
+  type LifecycleCapabilityView,
+  type ManagementPage,
+  type PromptCapabilityView,
+  type SkillCapabilityView,
+  type StarcoreAuthorizedServices,
+  type StarcoreDefinition,
+  type StarcoreInstance,
+  type StarcoreManifest,
+  type StarcoreRuntimeContext,
+  type StarcoreRuntimeState,
+  type StarcoreStorageHost,
+  type StarcoreView,
+  type StorageOperation,
+  type StoragePermissionDeclaration,
+  type ToolApproval,
+  type ToolCapabilityBinding,
+  type ToolCapabilityDeclaration,
+  type ToolCapabilityView,
+  type ToolInput,
+  type ToolInvocationContext,
+  type ToolResult,
+} from "./starcore.js";
+import {
+  qqInputDeclaration,
+  resolveStarcoreInterfaces,
+  StarcoreFlowRegistry,
+  validateStarcoreFlow,
+} from "./starcore-flow.js";
+import {
+  createStarcoreServiceBroker,
+  validateServiceRequirements,
+} from "./starcore-services.js";
+import { validateStorageEntryName } from "./storage-security.js";
+import type { StarcoreDescriptor } from "./storage-service.js";
 
-type InstalledEntry = { enabled: boolean; installed?: boolean; tools?: Record<string, boolean>; skills?: Record<string, boolean>; [key: string]: unknown };
-type Installed = Record<string, InstalledEntry>;
-const isInstalled = (entry: InstalledEntry | undefined): boolean => Boolean(entry && entry.installed !== false);
-type Runtime = { state: ExtensionStatus; error?: string; instance?: ChannelInstance; controller?: AbortController; qqFlowEnabled?: boolean; instanceFingerprint?: string };
-export class ExtensionError extends Error {
-  constructor(readonly code: string, readonly status = 400) { super(code); }
+export { ExtensionError };
+
+export const STARCORE_STATE_SCHEMA_VERSION = 2;
+
+export type PersistedStarcoreRecord = {
+  installed?: boolean;
+  enabled: boolean;
+  tools?: Record<string, boolean>;
+  skills?: Record<string, boolean>;
+  prompts?: Record<string, boolean>;
+  flowFingerprint?: string;
+  [extraKey: string]: unknown;
+};
+
+export type PersistedStarcoreStateFile = {
+  schemaVersion: 2;
+  starcores: Record<string, PersistedStarcoreRecord>;
+};
+
+const isInstalledRecord = (entry: PersistedStarcoreRecord | undefined): boolean =>
+  Boolean(entry && entry.installed !== false);
+
+type RegisteredTool = {
+  capabilityId: string;
+  starcoreId: string;
+  declaration: ToolCapabilityDeclaration;
+  binding?: ToolCapabilityBinding;
+  trusted: boolean;
+};
+
+type RuntimeGeneration = {
+  readonly generationId: string;
+  readonly instanceFingerprint: string;
+  readonly controller: AbortController;
+  readonly pendingWork: Set<Promise<unknown>>;
+  readonly leases: Map<string, AbortController>;
+  readonly capabilityOverrides: Map<string, CapabilityAvailabilityOverride>;
+  readonly configByKey: Readonly<Record<string, string>>;
+  services: StarcoreAuthorizedServices;
+  instance?: StarcoreInstance;
+  state: Exclude<StarcoreRuntimeState, "stopped" | "pending_migration">;
+  error?: string;
+  active: boolean;
+};
+
+export type ToolExecutionMetadata = {
+  agentId?: string;
+  source?: AgentSource;
+  requestId?: string;
+  runId?: string;
+  toolCallId?: string;
+  deadlineMs?: number;
+  isCapabilityAuthorized?: (capabilityId: string) => boolean;
+};
+
+const KNOWN_C1_QQ_FINGERPRINT =
+  "3080cab4a372fa8fd07e295d458d1d6d59a9368adcb927c2b6ad4341a0b975cd";
+const STARCORE_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/;
+const TOOL_NAME_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
+const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/;
+
+function defaultSourceFor(starcoreId: string): AgentSource {
+  return Object.freeze({
+    starcoreId,
+    channelId: starcoreId === WEB_STARCORE_ID ? "web" : starcoreId,
+    conversationId: `${starcoreId}:direct`,
+  });
 }
 
 export class ExtensionManager {
-  private readonly packages: Map<string, ExtensionPackage>;
-  private readonly runtimes = new Map<string, Runtime>();
-  private readonly toolControllers = new Map<string, AbortController>();
-  private readonly skillControllers = new Map<string, AbortController>();
-  private readonly channelControllers = new Map<string, AbortController>();
-  private readonly retainedSignals = new WeakMap<AbortController, AbortSignal>();
-  private readonly dependentSignals = new WeakMap<AbortController, Set<WeakRef<AbortSignal>>>();
+  private readonly packages: Map<string, StarcoreDefinition>;
+  private readonly bundledIds: ReadonlySet<string>;
+  private readonly runtimes = new Map<string, RuntimeGeneration>();
+  private readonly toolsByName = new Map<string, RegisteredTool>();
+  private readonly toolsByCapabilityId = new Map<string, RegisteredTool>();
+  private readonly toolsByStarcore = new Map<string, RegisteredTool[]>();
   private readonly skillBindings = new Map<string, SkillBinding>();
+  private readonly promptBindings = new Map<string, PromptBinding>();
+  private readonly lifecycleDefinitions = new Map<
+    string,
+    Map<string, NormalizedLifecycleDefinition>
+  >();
+  private readonly storageDeclarations = new Map<string, StoragePermissionDeclaration[]>();
+  private readonly retainedSignals = new WeakMap<AbortController, AbortSignal>();
+  private readonly dependentSignals = new WeakMap<
+    AbortController,
+    Set<WeakRef<AbortSignal>>
+  >();
+
   private queue: Promise<unknown> = Promise.resolve();
   private closed = false;
-  private channelChat?: (message: ChannelMessage, signal: AbortSignal, deliver?: ChannelDeliver) => Promise<ChannelResponse>;
-  private channelContextObservation?: (message: ChannelMessage, signal: AbortSignal) => Promise<void>;
+
+  private channelChat?: (
+    message: ChannelMessage,
+    signal: AbortSignal,
+    deliver?: ChannelDeliver,
+  ) => Promise<ChannelResponse>;
+  private channelContextObservation?: (
+    message: ChannelMessage,
+    signal: AbortSignal,
+  ) => Promise<void>;
   private channelContextScope?: (
     starcoreId: string,
     channelId: string,
@@ -59,36 +203,74 @@ export class ExtensionManager {
     starcoreId: string,
     event: "connected" | "disconnected" | "disabled" | "uninstalled" | "reconfigured",
   ) => void;
-  private storageHostBinder?: (starcoreId: string, getSignal: () => AbortSignal | undefined) => StarcoreStorageHost;
-  private readonly lifecycleDefinitions = new Map<string, Map<string, NormalizedLifecycleDefinition>>();
-  private readonly storageDeclarations = new Map<string, StoragePermissionDeclaration[]>();
-  constructor(private readonly root = projectConfigRoot, private readonly model: Pick<ModelService, "chat"> = modelService, packages: ExtensionPackage[] = [], private readonly logs: LogService = logger, bindings: readonly SkillBinding[] = []) {
+  private storageHostBinder?: (
+    starcoreId: string,
+    getSignal: () => AbortSignal | undefined,
+  ) => StarcoreStorageHost;
+  private sandboxExposureProvider?: () => {
+    agentExposureEnabled: boolean;
+    available: boolean;
+    reason: string;
+  };
+
+  constructor(
+    private readonly root = projectConfigRoot,
+    private readonly model: Pick<ModelService, "chat"> = modelService,
+    packages: readonly StarcoreDefinition[] = [],
+    private readonly logs: LogService = logger,
+    extraSkillBindings: readonly SkillBinding[] = [],
+    extraPromptBindings: readonly PromptBinding[] = [],
+    options?: { bundledIds?: Iterable<string> },
+  ) {
     if (!isAbsolute(root)) throw new Error("INVALID_ROOT");
-    if (new Set(packages.map(item => item.manifest.id)).size !== packages.length) throw new Error("DUPLICATE_EXTENSION");
-    this.packages = new Map(packages.map((item) => [item.manifest.id, item]));
-    for (const binding of bindings) {
-      if (!binding || this.skillBindings.has(binding.id) || typeof binding.load !== "function" || !binding.id.startsWith(`${binding.owner}:`) || !/^[a-f0-9]{64}$/.test(binding.contentHash) || !/^[a-f0-9]{64}$/.test(binding.contractHash)) throw new Error("INVALID_SKILL_BINDING");
-      this.skillBindings.set(binding.id, Object.freeze({ ...binding }));
+    if (new Set(packages.map(item => item?.manifest?.id)).size !== packages.length) {
+      throw new Error("DUPLICATE_EXTENSION");
     }
+    this.packages = new Map(packages.map(item => [item.manifest.id, item]));
+    this.bundledIds = new Set(options?.bundledIds ?? packages.map(pkg => pkg.manifest.id));
+
+    for (const binding of extraSkillBindings) {
+      this.registerSkillBinding(binding);
+    }
+    for (const binding of extraPromptBindings) {
+      this.registerPromptBinding(binding);
+    }
+
     for (const [id, pkg] of this.packages.entries()) {
       this.validateId(id);
-      if (pkg.manifest.lifecycles !== undefined) {
-        if (!Array.isArray(pkg.manifest.lifecycles)) throw new Error("INVALID_LIFECYCLE_DEFINITION");
+      if (
+        pkg.manifest.contractVersion !== undefined &&
+        pkg.manifest.contractVersion !== STARCORE_CONTRACT_VERSION
+      ) {
+        throw new Error("STARCORE_CONTRACT_INCOMPATIBLE");
+      }
+
+      validateServiceRequirements(pkg.manifest.services);
+
+      const rawLifecycles = pkg.manifest.capabilities?.lifecycles;
+      if (rawLifecycles !== undefined) {
+        if (!Array.isArray(rawLifecycles)) throw new Error("INVALID_LIFECYCLE_DEFINITION");
         const defs = new Map<string, NormalizedLifecycleDefinition>();
-        for (const rawDef of pkg.manifest.lifecycles) {
+        for (const rawDef of rawLifecycles) {
           const normalized = normalizeLifecycleDefinition(id, rawDef);
           if (defs.has(normalized.id)) throw new Error("DUPLICATE_LIFECYCLE_DEFINITION");
           defs.set(normalized.id, Object.freeze(normalized));
         }
         this.lifecycleDefinitions.set(id, defs);
       }
+
       if (pkg.manifest.storage !== undefined) {
         if (!Array.isArray(pkg.manifest.storage)) throw new Error("INVALID_STORAGE_DECLARATION");
         const seenDirs = new Set<string>();
         const validOps = new Set<StorageOperation>(["list", "read", "write", "delete"]);
         const normalizedDecls: StoragePermissionDeclaration[] = [];
         for (const decl of pkg.manifest.storage) {
-          if (!decl || typeof decl !== "object" || !Array.isArray(decl.operations) || decl.operations.length === 0) {
+          if (
+            !decl ||
+            typeof decl !== "object" ||
+            !Array.isArray(decl.operations) ||
+            decl.operations.length === 0
+          ) {
             throw new Error("INVALID_STORAGE_DECLARATION");
           }
           let dirName: string;
@@ -101,7 +283,9 @@ export class ExtensionManager {
           seenDirs.add(dirName);
           const seenOps = new Set<StorageOperation>();
           for (const op of decl.operations) {
-            if (!validOps.has(op) || seenOps.has(op)) throw new Error("INVALID_STORAGE_DECLARATION");
+            if (!validOps.has(op) || seenOps.has(op)) {
+              throw new Error("INVALID_STORAGE_DECLARATION");
+            }
             seenOps.add(op);
           }
           normalizedDecls.push({
@@ -114,256 +298,165 @@ export class ExtensionManager {
         }
         this.storageDeclarations.set(id, normalizedDecls);
       }
+
+      for (const binding of pkg.bindings?.skills ?? []) {
+        if (!binding || binding.owner !== id) throw new Error("INVALID_SKILL_BINDING");
+        this.registerSkillBinding(binding);
+      }
+      for (const binding of pkg.bindings?.prompts ?? []) {
+        if (!binding || binding.owner !== id) throw new Error("INVALID_PROMPT_BINDING");
+        this.registerPromptBinding(binding);
+      }
+
+      const declaredTools = pkg.manifest.capabilities?.tools ?? [];
+      const bindingByName = new Map<string, ToolCapabilityBinding>();
+      for (const toolBinding of pkg.bindings?.tools ?? []) {
+        if (
+          !toolBinding ||
+          typeof toolBinding.name !== "string" ||
+          !TOOL_NAME_PATTERN.test(toolBinding.name)
+        ) {
+          throw new Error("INVALID_TOOL_BINDING");
+        }
+        if (bindingByName.has(toolBinding.name)) {
+          throw new Error("DUPLICATE_TOOL_BINDING");
+        }
+        bindingByName.set(toolBinding.name, toolBinding);
+      }
+
+      const starcoreTools: RegisteredTool[] = [];
+      for (const decl of declaredTools) {
+        if (!decl || typeof decl.name !== "string" || !TOOL_NAME_PATTERN.test(decl.name)) {
+          throw new Error("INVALID_TOOL_DECLARATION");
+        }
+        const localId = decl.id ?? decl.name;
+        if (!TOOL_NAME_PATTERN.test(localId)) {
+          throw new Error("INVALID_TOOL_DECLARATION");
+        }
+        const capabilityId = `tool:${id}:${localId}`;
+        if (this.toolsByCapabilityId.has(capabilityId)) {
+          throw new Error("DUPLICATE_CAPABILITY_ID");
+        }
+        if (this.toolsByName.has(decl.name)) {
+          throw new Error("DUPLICATE_TOOL");
+        }
+        const bound = bindingByName.get(decl.name);
+        const trusted = Boolean(
+          bound &&
+            typeof bound.validate === "function" &&
+            typeof bound.prepare === "function" &&
+            typeof bound.execute === "function" &&
+            (bound.id === undefined || bound.id === localId || bound.id === capabilityId),
+        );
+        const reg: RegisteredTool = {
+          capabilityId,
+          starcoreId: id,
+          declaration: decl,
+          ...(trusted && bound ? { binding: bound } : {}),
+          trusted,
+        };
+        this.toolsByName.set(decl.name, reg);
+        this.toolsByCapabilityId.set(capabilityId, reg);
+        starcoreTools.push(reg);
+      }
+      for (const boundName of bindingByName.keys()) {
+        if (!declaredTools.some(d => d.name === boundName)) {
+          throw new Error("UNDECLARED_TOOL_BINDING");
+        }
+      }
+      this.toolsByStarcore.set(id, starcoreTools);
     }
-    const names = new Set<string>();
-    for (const item of this.packages.values()) for (const tool of this.packageTools(item)) {
-      if (names.has(tool.name)) throw new Error("DUPLICATE_TOOL");
-      names.add(tool.name);
+  }
+
+  private registerSkillBinding(binding: SkillBinding): void {
+    if (
+      !binding ||
+      this.skillBindings.has(binding.id) ||
+      typeof binding.load !== "function" ||
+      typeof binding.id !== "string" ||
+      typeof binding.owner !== "string" ||
+      !binding.id.startsWith(`${binding.owner}:`) ||
+      !SHA256_HEX_PATTERN.test(binding.contentHash) ||
+      !SHA256_HEX_PATTERN.test(binding.contractHash)
+    ) {
+      throw new Error("INVALID_SKILL_BINDING");
     }
+    this.skillBindings.set(binding.id, Object.freeze({ ...binding }));
   }
-  private packageTools(item: ExtensionPackage): ToolDefinition[] { return item.tools ?? (item.tool ? [item.tool] : []); }
-  /** One known C1-to-C2 upgrade preserves the public QQ group interface; arbitrary changes still fail closed. */
-  private compatibleFlow(item: ExtensionPackage, previous: unknown, fingerprint: string): boolean {
-    if (previous === undefined || previous === fingerprint) return true;
-    if (item.manifest.id !== "qq-bot" || previous !== "3080cab4a372fa8fd07e295d458d1d6d59a9368adcb927c2b6ad4341a0b975cd") return false;
-    return fingerprint === validateStarcoreFlow(item.manifest, qqInputDeclaration(item.manifest.version), this.packageTools(item).map(tool => tool.name)).fingerprint;
+
+  private registerPromptBinding(binding: PromptBinding): void {
+    if (
+      !binding ||
+      this.promptBindings.has(binding.id) ||
+      typeof binding.load !== "function" ||
+      typeof binding.id !== "string" ||
+      typeof binding.owner !== "string" ||
+      !binding.id.startsWith(`${binding.owner}:`) ||
+      !SHA256_HEX_PATTERN.test(binding.contentHash) ||
+      !SHA256_HEX_PATTERN.test(binding.contractHash)
+    ) {
+      throw new Error("INVALID_PROMPT_BINDING");
+    }
+    this.promptBindings.set(binding.id, Object.freeze({ ...binding }));
   }
-  private ownerOfTool(name: string): ExtensionPackage | undefined { return [...this.packages.values()].find((item) => this.packageTools(item).some((tool) => tool.name === name)); }
-  private toolEnabled(item: ExtensionPackage, tool: ToolDefinition, state: Installed): boolean {
-    const entry = state[item.manifest.id];
-    return isInstalled(entry) && Boolean(entry?.enabled) && (item.manifest.type === "tool" ? true : entry?.tools?.[tool.name] === true);
-  }
+
   private validateId(id: string): void {
-    if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(id) || id.length > 64 || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/.test(id)) throw new ExtensionError("INVALID_EXTENSION_ID");
-  }
-  private directory(parent: string, name: string, create: boolean): string | undefined {
-    const path = join(parent, name);
-    try { if (create) fs.mkdirSync(path); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
-    try {
-      const stat = fs.lstatSync(path);
-      if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error("INVALID_DIRECTORY");
-      const actual = fs.realpathSync(path);
-      const rel = relative(fs.realpathSync(parent), actual);
-      if (!rel || rel === ".." || rel.startsWith(`..${process.platform === "win32" ? "\\" : "/"}`) || isAbsolute(rel)) throw new Error("INVALID_DIRECTORY");
-      return actual;
-    } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT" && !create) return undefined; throw error; }
-  }
-  private safeFile(path: string): void {
-    try { if (fs.lstatSync(path).isSymbolicLink()) throw new Error("INVALID_FILE"); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
-  }
-  private writeAtomic(directory: string, name: string, contents: string): void {
-    const path = join(directory, name);
-    this.safeFile(path);
-    const temporary = join(directory, `.${name}.${randomUUID()}.tmp`);
-    let fd: number | undefined;
-    try {
-      fd = fs.openSync(temporary, "wx", 0o600);
-      fs.writeFileSync(fd, contents, "utf8"); fs.fsyncSync(fd); fs.closeSync(fd); fd = undefined;
-      this.safeFile(path);
-      fs.renameSync(temporary, path);
-    } finally {
-      if (fd !== undefined) try { fs.closeSync(fd); } catch {}
-      try { fs.unlinkSync(temporary); } catch {}
+    if (!STARCORE_ID_PATTERN.test(id)) {
+      throw new ExtensionError("INVALID_EXTENSION_ID", 400);
     }
   }
-  private readInstalled(): Installed {
-    const defaults = (state: Installed): Installed => {
-      for (const item of this.packages.values()) if (item.manifest.builtin || item.manifest.id === WEB_STARCORE_ID) state[item.manifest.id] = { ...state[item.manifest.id], installed: true, enabled: state[item.manifest.id]?.enabled ?? true };
-      return state;
-    };
-    const data = this.directory(this.root, "data", false);
-    if (!data) return defaults(Object.create(null) as Installed);
-    const path = join(data, "extensions.json");
-    try {
-      this.safeFile(path);
-      const parsed: unknown = JSON.parse(fs.readFileSync(path, "utf8"));
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error();
-      const result: Installed = Object.create(null) as Installed;
-      for (const [id, entry] of Object.entries(parsed)) {
-        this.validateId(id);
-        if (!entry || typeof entry !== "object" || Array.isArray(entry) || typeof (entry as { enabled?: unknown }).enabled !== "boolean") throw new Error();
-        const value = entry as InstalledEntry;
-        if (value.installed !== undefined && typeof value.installed !== "boolean") throw new Error();
-        if (value.tools !== undefined && (!value.tools || typeof value.tools !== "object" || Array.isArray(value.tools) || Object.values(value.tools).some((flag) => typeof flag !== "boolean"))) throw new Error();
-        if (value.skills !== undefined && (!value.skills || typeof value.skills !== "object" || Array.isArray(value.skills) || Object.values(value.skills).some(flag => typeof flag !== "boolean"))) throw new Error();
-        result[id] = { ...value, ...(value.tools ? { tools: { ...value.tools } } : {}) };
-      }
-      let migrated = false;
-      for (const item of this.packages.values()) for (const tool of this.packageTools(item)) {
-        const legacyId = tool.legacyExtensionId;
-        if (!legacyId || legacyId === item.manifest.id || !result[legacyId]) continue;
-        const owner = result[item.manifest.id] ?? { enabled: false, installed: false };
-        const tools = { ...owner.tools };
-        if (tools[tool.name] === undefined) tools[tool.name] = result[legacyId]!.enabled;
-        result[item.manifest.id] = { ...owner, tools };
-        delete result[legacyId]; migrated = true;
-      }
-      if (migrated) this.writeInstalled(result);
-      return defaults(result);
-    } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return defaults(Object.create(null) as Installed); throw new ExtensionError("STATE_UNAVAILABLE", 500); }
+
+  private isBuiltin(manifest: StarcoreManifest): boolean {
+    return manifest.builtin === true || manifest.id === WEB_STARCORE_ID;
   }
-  private writeInstalled(state: Installed): void {
-    try { this.writeAtomic(this.directory(this.root, "data", true)!, "extensions.json", `${JSON.stringify(state, null, 2)}\n`); }
-    catch { throw new ExtensionError("SAVE_FAILED", 500); }
+
+  private isBundled(id: string): boolean {
+    return this.bundledIds.has(id);
   }
-  private item(id: string): ExtensionPackage {
-    this.validateId(id);
-    const item = this.packages.get(id);
-    if (!item) throw new ExtensionError("EXTENSION_NOT_FOUND", 404);
-    return item;
+
+  private isPendingMigration(manifest: StarcoreManifest): boolean {
+    return manifest.migration?.status === "pending_migration";
   }
-  private values(id: string): Record<string, string> {
-    const env = createEnvLoader(this.root).loadExtensionEnv(id);
-    return env.configured ? env.values : {};
+
+  private compatibleFlow(
+    pkg: StarcoreDefinition,
+    previous: unknown,
+    fingerprint: string,
+  ): boolean {
+    if (previous === undefined || previous === fingerprint) return true;
+    if (pkg.manifest.id !== "qq-bot" || previous !== KNOWN_C1_QQ_FINGERPRINT) return false;
+    return (
+      fingerprint ===
+      validateStarcoreFlow(
+        pkg.manifest,
+        qqInputDeclaration(pkg.manifest.version),
+        (pkg.manifest.capabilities?.tools ?? []).map(t => t.name),
+      ).fingerprint
+    );
   }
-  private serializeEnv(values: Record<string, string>): string {
-    return Object.entries(values).map(([key, value]) => {
-      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) || value.length > 4096 || /[^\x20-\x7e]/.test(value)) throw new ExtensionError("INVALID_INPUT");
-      const encoded = [value, `'${value}'`, `"${value}"`].find((part) => parseEnv(`${key}=${part}`)[key] === value);
-      if (encoded === undefined) throw new ExtensionError("INVALID_INPUT");
-      return `${key}=${encoded}\n`;
-    }).join("");
+
+  // ===================== Core Service Setters =====================
+
+  get storageDataRoot(): string {
+    return this.root;
   }
-  /** Request snapshot contains metadata and Core-bound loaders, never arbitrary paths or frontend callbacks. */
-  skillWarnings(): string[] {
-    const warnings: string[] = [];
-    const counts = new Map<string, number>();
-    for (const item of this.packages.values()) for (const skill of item.manifest.skills ?? []) if (typeof skill?.id === "string") counts.set(skill.id, (counts.get(skill.id) ?? 0) + 1);
-    for (const item of this.packages.values()) {
-      const seen = new Set<string>();
-      for (const skill of item.manifest.skills ?? []) {
-        if (!validSkill(item.manifest.id, skill) || seen.has(skill.id) || counts.get(skill.id) !== 1) { warnings.push(`${item.manifest.id}:SKILL_CONTRACT_INVALID`); continue; }
-        seen.add(skill.id);
-      }
-    }
-    return [...new Set(warnings)];
+
+  setChannelChat(
+    handler: (
+      message: ChannelMessage,
+      signal: AbortSignal,
+      deliver?: ChannelDeliver,
+    ) => Promise<ChannelResponse>,
+  ): void {
+    this.channelChat = handler;
   }
-  skillSnapshot(channel: "web" | "qq" | "lifecycle" = "web"): SkillSnapshot[] {
-    const state = this.readInstalled(), result: SkillSnapshot[] = [], counts = new Map<string, number>();
-    for (const item of this.packages.values()) for (const skill of item.manifest.skills ?? []) if (skill && typeof skill.id === "string") counts.set(skill.id, (counts.get(skill.id) ?? 0) + 1);
-    for (const item of this.packages.values()) for (const raw of item.manifest.skills ?? []) {
-      const owner = item.manifest.id;
-      if (!validSkill(owner, raw) || counts.get(raw.id) !== 1) continue;
-      const declaration = structuredClone(raw), runtime = this.runtimes.get(owner), binding = this.skillBindings.get(raw.id), entry = state[owner];
-      const enabled = entry?.skills?.[raw.id] ?? raw.defaultEnabled;
-      const compatible = binding?.owner === owner && binding.contentHash === raw.contentHash && binding.contractHash === skillContractHash(raw);
-      const available = Boolean(!this.closed && isInstalled(entry) && entry?.enabled && runtime?.state === "connected" && !runtime.controller?.signal.aborted && enabled && compatible && raw.channels.includes(channel) && raw.requiredCapabilities.length === 0);
-      let controller = this.skillControllers.get(raw.id);
-      if (!controller || controller.signal.aborted) {
-        if (controller) this.abortControllerAndLatch(controller);
-        controller = new AbortController();
-        this.retainedSignals.set(controller, controller.signal);
-        this.skillControllers.set(raw.id, controller);
-      }
-      const identity = JSON.stringify(raw), capturedController = controller;
-      const status = !binding ? "untrusted" : !compatible ? "incompatible" : !enabled ? "disabled" : available ? "available" : "unavailable";
-      const skillSignal = runtime?.controller
-        ? this.registerDependentSignal([runtime.controller, controller], AbortSignal.any([runtime.controller.signal, controller.signal]))
-        : controller.signal;
-      result.push({ declaration, enabled, available, status, ...(compatible ? { load: binding!.load } : {}), signal: skillSignal,
-        isAvailable: () => {
-          const current = this.readInstalled()[owner], latest = this.packages.get(owner)?.manifest.skills?.find(skill => skill.id === declaration.id);
-          const unique = [...this.packages.values()].flatMap(item => item.manifest.skills ?? []).filter(skill => skill?.id === declaration.id).length === 1;
-          return unique && !!compatible && declaration.channels.includes(channel) && declaration.requiredCapabilities.length === 0 && !this.closed && !capturedController.signal.aborted && this.runtimes.get(owner) === runtime && runtime?.state === "connected" && !runtime.controller?.signal.aborted && isInstalled(current) && !!current?.enabled && (current.skills?.[declaration.id] ?? declaration.defaultEnabled) && !!latest && JSON.stringify(latest) === identity;
-        } });
-    }
-    return result;
+
+  setChannelContextObservation(
+    handler: (message: ChannelMessage, signal: AbortSignal) => Promise<void>,
+  ): void {
+    this.channelContextObservation = handler;
   }
-  /** Computed from ExtensionManager state; contains metadata, never executable objects. */
-  capabilityCatalog(): { providers: { id: string; name: string; version: string; installed: boolean; enabled: boolean; state: ExtensionStatus }[]; capabilities: CapabilityDescriptor[] } {
-    const state = this.readInstalled(), skills = this.skillSnapshot(), capabilities: CapabilityDescriptor[] = [];
-    const providers = [...this.packages.values()].map(item => {
-      const id = item.manifest.id, entry = state[id], runtime = this.runtimes.get(id);
-      const installed = isInstalled(entry), enabled = installed && !!entry?.enabled;
-      const connected = !this.closed && runtime?.state === "connected" && !runtime.controller?.signal.aborted;
-      const reason = !installed ? "uninstalled" : !enabled ? "extension_disabled" : !connected ? "disconnected" : undefined;
-      for (const tool of this.packageTools(item)) {
-        const toolEnabled = item.manifest.type === "tool" || entry?.tools?.[tool.name] === true;
-        const unavailableReason = reason ?? (!toolEnabled ? "disabled" : undefined);
-        capabilities.push({ id: `tool:${id}:${encodeURIComponent(tool.name)}`, providerId: id, kind: "tool", name: tool.name, description: tool.description, version: item.manifest.version, enabled: toolEnabled, available: !unavailableReason, ...(unavailableReason ? { unavailableReason } : {}) });
-      }
-      for (const skill of skills.filter(value => value.declaration.owner === id)) {
-        const d = skill.declaration, unavailableReason = skill.available ? undefined : reason ?? skill.status ?? "unavailable";
-        capabilities.push({ id: `skill:${d.id}`, providerId: id, kind: "skill", name: d.name, description: d.description, version: d.version, channels: [...d.channels], enabled: skill.enabled, available: skill.available, ...(unavailableReason ? { unavailableReason } : {}) });
-      }
-      return { id, name: item.manifest.name, version: item.manifest.version, installed, enabled, state: this.closed ? "disconnected" as const : runtime?.state ?? "disconnected" };
-    });
-    return { providers, capabilities };
-  }
-  /** Visibility is a request-time ceiling; eligibility is rechecked against current state and policy.
-   * Eligibility permits an attempt only: ToolRuns still validates and obtains approval. */
-  requestCapabilities(policy: CapabilityPolicy): { visible: CapabilityDescriptor[]; isEligible(id: string): boolean } {
-    const permitted = (item: CapabilityDescriptor) => item.available && (item.kind === "tool" ? policy.allowTool(item.name) : !!item.channels?.includes(policy.channel) && policy.allowSkill(item.id.slice("skill:".length)));
-    const visible = this.capabilityCatalog().capabilities.filter(permitted);
-    const ids = new Set(visible.map(item => item.id));
-    // A request must not regain an old grant after its provider reconnects or its Tool is re-enabled.
-    const toolLeases = new Map(visible.filter(item => item.kind === "tool").map(item => [item.id, this.toolSignal(item.name)]));
-    return { visible, isEligible: id => ids.has(id) && (!toolLeases.has(id) || !!toolLeases.get(id) && !toolLeases.get(id)!.aborted) && this.capabilityCatalog().capabilities.some(item => item.id === id && permitted(item)) };
-  }
-  list() {
-    const installed = this.readInstalled();
-    return [...this.packages.values()].map(({ manifest }) => {
-      const entry = isInstalled(installed[manifest.id]) ? installed[manifest.id] : undefined;
-      const values = entry ? this.values(manifest.id) : {};
-      const secrets = manifest.fields.filter((field) => field.sensitive).map((field) => values[field.env]).filter((value): value is string => Boolean(value));
-      const fields = manifest.fields.map((field) => ({ key: field.key, label: field.label, sensitive: field.sensitive, required: field.required, configured: Boolean(values[field.env]), ...(!field.sensitive ? { value: secrets.some((secret) => values[field.env]?.includes(secret)) ? "" : values[field.env] ?? "" } : {}) }));
-      const runtime = this.runtimes.get(manifest.id);
-      const item = this.packages.get(manifest.id)!;
-      const tools = this.packageTools(item).map((tool) => ({ name: tool.name, description: tool.description, parameters: tool.parameters, enabled: Boolean(entry && (manifest.type === "tool" || entry.tools?.[tool.name] === true)), available: Boolean(!this.closed && this.toolEnabled(item, tool, installed) && runtime?.state === "connected" && !runtime.controller?.signal.aborted) }));
-      const skills = this.skillSnapshot().filter(skill => skill.declaration.owner === manifest.id).map(skill => ({ ...skill.declaration, enabled: skill.enabled, available: skill.available, trusted: !!skill.load, status: skill.status }));
-      return { id: manifest.id, name: manifest.name, version: manifest.version, description: manifest.description, type: manifest.type, builtin: manifest.builtin === true || manifest.id === WEB_STARCORE_ID, installed: Boolean(entry), enabled: entry?.enabled ?? false, state: runtime?.state ?? "disconnected", ...(runtime?.error ? { error: runtime.error } : {}), fields, managementPages: manifest.managementPages ?? [], skills, skillWarnings: this.skillWarnings().filter(warning => warning.startsWith(`${manifest.id}:`)), tools };
-    });
-  }
-  channelContextContracts() {
-    const installed = this.readInstalled();
-    return [...this.packages.values()].filter(({ manifest }) => manifest.type === "channel").map(({ manifest }) => {
-      const entry = installed[manifest.id];
-      const ctx = manifest.context;
-      return {
-        starcoreId: manifest.id,
-        channelId: ctx?.channelId ?? manifest.id,
-        name: ctx?.displayName ?? manifest.name,
-        scopeStrategy: ctx?.scopeStrategy ?? ("channel" as const),
-        ...(typeof ctx?.shortTermCapacity === "number" ? { shortTermCapacity: ctx.shortTermCapacity } : {}),
-        ...(ctx?.synthesisTrigger ? { synthesisTrigger: ctx.synthesisTrigger } : {}),
-        ...(typeof ctx?.synthesisTriggerRatio === "number" ? { synthesisTriggerRatio: ctx.synthesisTriggerRatio } : {}),
-        ...(typeof ctx?.longTermCapacity === "number" ? { longTermCapacity: ctx.longTermCapacity } : {}),
-        installed: Boolean(manifest.builtin === true || manifest.id === WEB_STARCORE_ID || isInstalled(entry)),
-      };
-    });
-  }
-  /** Retains disabled/uninstalled metadata for existing references; never returns an executable adapter. */
-  flowCatalog() {
-    const state = this.readInstalled();
-    const registry = new StarcoreFlowRegistry();
-    return [...this.packages.values()].filter(item => item.flow).map(item => {
-      const entry = state[item.manifest.id];
-      try {
-        const checked = validateStarcoreFlow(item.manifest, item.flow!, this.packageTools(item).map(tool => tool.name));
-        const compatible = this.compatibleFlow(item, entry?.flowFingerprint, checked.fingerprint);
-        const status = !isInstalled(entry) ? "uninstalled" : !entry?.enabled ? "disabled" : !compatible ? "incompatible" : "enabled";
-        if (status === "enabled") registry.register(item.manifest, item.flow!, this.packageTools(item).map(tool => tool.name));
-        const running = this.runtimes.get(item.manifest.id), runtime = running?.state ?? "disconnected";
-        const executable = status === "enabled" && runtime === "connected" && item.flow!.nodes.some(node => node.executable);
-        const flowSwitch = running?.qqFlowEnabled ?? (process.env.STARDUST_QQ_INPUT_FLOW === "1");
-        const requestChain = item.manifest.id === "qq-bot" && flowSwitch && executable;
-        return { owner: item.manifest.id, name: item.manifest.name, status, runtime, executable, requestChain, flowSwitch: item.manifest.id === "qq-bot" ? flowSwitch : undefined, warnings: checked.warnings, interfaces: resolveStarcoreInterfaces(item.flow!), contract: status === "enabled" ? registry.get(item.manifest.id)! : structuredClone(item.flow!) };
-      } catch { return { owner: item.manifest.id, name: item.manifest.name, status: "incompatible", runtime: this.runtimes.get(item.manifest.id)?.state ?? "disconnected", warnings: ["FLOW_CONTRACT_INVALID"], interfaces: [], contract: null }; }
-    });
-  }
-  capabilityTargets(id: string) {
-    this.item(id);
-    if (!isInstalled(this.readInstalled()[id])) throw new ExtensionError("NOT_INSTALLED", 404);
-    return this.runtimes.get(id)?.instance?.getCapabilityTargets?.() ?? [];
-  }
-  availableTools(): ToolDefinition[] {
-    const state = this.readInstalled();
-    return [...this.packages.values()].flatMap((item) => !this.closed && this.runtimes.get(item.manifest.id)?.state === "connected" && !this.runtimes.get(item.manifest.id)?.controller?.signal.aborted ? this.packageTools(item).filter((tool) => this.toolEnabled(item, tool, state)) : []);
-  }
-  channelEnabled(id: string): boolean { const item = this.item(id); const entry = this.readInstalled()[id]; return item.manifest.type === "channel" && isInstalled(entry) && Boolean(entry?.enabled); }
-  setChannelChat(handler: (message: ChannelMessage, signal: AbortSignal, deliver?: ChannelDeliver) => Promise<ChannelResponse>): void { this.channelChat = handler; }
-  setChannelContextObservation(handler: (message: ChannelMessage, signal: AbortSignal) => Promise<void>): void { this.channelContextObservation = handler; }
+
   setChannelContextScope(
     handler: (
       starcoreId: string,
@@ -375,7 +468,13 @@ export class ExtensionManager {
   ): void {
     this.channelContextScope = handler;
   }
-  setChannelObserver(handler: (observation: ChannelObservation, signal: AbortSignal) => void): void { this.channelObserver = handler; }
+
+  setChannelObserver(
+    handler: (observation: ChannelObservation, signal: AbortSignal) => void,
+  ): void {
+    this.channelObserver = handler;
+  }
+
   setLifecycleHost(
     binder: (
       starcoreId: string,
@@ -385,40 +484,7 @@ export class ExtensionManager {
   ): void {
     this.lifecycleHostBinder = binder;
   }
-  get storageDataRoot(): string {
-    return this.root;
-  }
-  setStorageHost(binder: (starcoreId: string, getSignal: () => AbortSignal | undefined) => StarcoreStorageHost): void {
-    this.storageHostBinder = binder;
-  }
-  isStarcoreStorageActive(starcoreId: string): boolean {
-    if (this.closed) return false;
-    const pkg = this.packages.get(starcoreId);
-    if (!pkg) return false;
-    const state = this.readInstalled();
-    const entry = state[starcoreId];
-    const installed = pkg.manifest.builtin === true || starcoreId === WEB_STARCORE_ID || isInstalled(entry);
-    if (!installed || !entry?.enabled) return false;
-    const runtime = this.runtimes.get(starcoreId);
-    if (runtime?.controller?.signal.aborted) return false;
-    return true;
-  }
-  starcoreStorageDescriptors(): StarcoreDescriptor[] {
-    const state = this.readInstalled();
-    return [...this.packages.values()].map(({ manifest }) => {
-      const entry = state[manifest.id];
-      const installed = manifest.builtin === true || manifest.id === WEB_STARCORE_ID || isInstalled(entry);
-      const enabled = installed && Boolean(entry?.enabled);
-      return {
-        id: manifest.id,
-        name: manifest.name,
-        installed,
-        enabled,
-        builtin: manifest.builtin === true || manifest.id === WEB_STARCORE_ID,
-        declaredStorage: structuredClone(this.storageDeclarations.get(manifest.id) ?? []),
-      };
-    });
-  }
+
   setLifecycleStateListener(
     listener: (
       starcoreId: string,
@@ -427,143 +493,261 @@ export class ExtensionManager {
   ): void {
     this.lifecycleStateListener = listener;
   }
-  starcoreLifecycleState(starcoreId: string): {
-    exists: boolean;
-    name: string;
-    installed: boolean;
-    enabled: boolean;
-    connected: boolean;
-    instanceFingerprint: string | null;
-    definitions: ReadonlyMap<string, NormalizedLifecycleDefinition>;
-    secrets: string[];
-  } {
-    const pkg = this.packages.get(starcoreId);
-    if (!pkg) {
-      return {
-        exists: false,
-        name: starcoreId,
-        installed: false,
-        enabled: false,
-        connected: false,
-        instanceFingerprint: null,
-        definitions: new Map(),
-        secrets: [],
-      };
-    }
-    const state = this.readInstalled();
-    const entry = state[starcoreId];
-    const installed = pkg.manifest.builtin === true || starcoreId === WEB_STARCORE_ID || isInstalled(entry);
-    const enabled = installed && Boolean(entry?.enabled);
-    const runtime = this.runtimes.get(starcoreId);
-    const connected = !this.closed && enabled && runtime?.state === "connected" && !runtime.controller?.signal.aborted;
-    let values: Record<string, string> = {};
-    if (installed) {
-      try { values = this.values(starcoreId); } catch {}
-    }
-    const nonSensitive = Object.fromEntries(
-      pkg.manifest.fields.filter(f => !f.sensitive).map(f => [f.key, values[f.env] ?? ""]),
-    );
-    const secrets = pkg.manifest.fields
-      .filter(f => f.sensitive)
-      .map(f => values[f.env])
-      .filter((v): v is string => Boolean(v));
-    const instanceFingerprint =
-      runtime?.instanceFingerprint ?? (installed ? computeStarcoreInstanceFingerprint(starcoreId, nonSensitive) : null);
-    return {
-      exists: true,
-      name: pkg.manifest.name,
-      installed,
-      enabled,
-      connected,
-      instanceFingerprint,
-      definitions: this.lifecycleDefinitions.get(starcoreId) ?? new Map(),
-      secrets,
-    };
+
+  setStorageHost(
+    binder: (
+      starcoreId: string,
+      getSignal: () => AbortSignal | undefined,
+    ) => StarcoreStorageHost,
+  ): void {
+    this.storageHostBinder = binder;
   }
-  inspectLifecycleTool(
-    starcoreId: string,
-    toolName: string,
-  ): {
-    definition?: ToolDefinition;
-    available: boolean;
-    reason?: string;
-  } {
-    const owner = this.ownerOfTool(toolName);
-    const tool = owner && this.packageTools(owner).find(candidate => candidate.name === toolName);
-    if (!owner || !tool) return { available: false, reason: "TOOL_NOT_INSTALLED" };
-    if (owner.manifest.id !== starcoreId && owner.manifest.type !== "tool") {
-      return { available: false, reason: "STARCORE_TOOL_FORBIDDEN" };
-    }
-    const state = this.readInstalled();
-    const entry = state[owner.manifest.id];
-    if (!isInstalled(entry)) return { available: false, reason: "TOOL_UNINSTALLED" };
-    if (!entry?.enabled || !this.toolEnabled(owner, tool, state)) return { available: false, reason: "TOOL_DISABLED" };
-    const runtime = this.runtimes.get(owner.manifest.id);
-    if (this.closed || runtime?.state !== "connected" || runtime.controller?.signal.aborted) {
-      return { available: false, reason: "TOOL_DISCONNECTED" };
-    }
-    if (typeof tool.prepareLifecycle !== "function") {
-      return { definition: tool, available: false, reason: "APPROVAL_REQUIRED_UNSUPPORTED" };
-    }
-    return { definition: tool, available: true };
+
+  setSandboxExposureProvider(
+    provider: () => { agentExposureEnabled: boolean; available: boolean; reason: string },
+  ): void {
+    this.sandboxExposureProvider = provider;
   }
-  async executeLifecycleTool(
-    starcoreId: string,
-    toolName: string,
-    input: Readonly<ToolInput>,
-    signal: AbortSignal,
-    onBeforeSideEffect?: () => void,
-  ): Promise<ToolResult> {
-    const check = this.inspectLifecycleTool(starcoreId, toolName);
-    if (!check.available || !check.definition) {
-      return { status: "unavailable", code: check.reason ?? "TOOL_UNAVAILABLE" };
-    }
-    const lease = this.toolSignal(toolName);
-    if (!lease || lease.aborted) return { status: "unavailable", code: "TOOL_DISABLED" };
-    const validated = check.definition.validate(input);
-    if (!validated) return { status: "unavailable", code: "INVALID_ARGUMENTS" };
-    const prepared = check.definition.prepareLifecycle!(validated, this.toolHost());
-    if ("error" in prepared) return { status: "unavailable", code: prepared.error };
-    if (prepared.externalSideEffect) onBeforeSideEffect?.();
-    return check.definition.execute(validated, this.toolHost(), AbortSignal.any([signal, lease]));
-  }
-  async deliverLifecycleResult(
-    starcoreId: string,
-    expectedFingerprint: string,
-    result: LifecycleExecutionResult,
-    signal: AbortSignal,
-  ): Promise<"acknowledged" | "no_handler" | "unavailable" | { failed: string }> {
-    const pkg = this.packages.get(starcoreId);
-    const entry = this.readInstalled()[starcoreId];
-    const runtime = this.runtimes.get(starcoreId);
-    if (
-      this.closed ||
-      !pkg ||
-      !(pkg.manifest.builtin === true || starcoreId === WEB_STARCORE_ID || isInstalled(entry)) ||
-      !entry?.enabled ||
-      runtime?.state !== "connected" ||
-      !runtime.controller ||
-      runtime.controller.signal.aborted ||
-      runtime.instanceFingerprint !== expectedFingerprint
-    ) {
-      return "unavailable";
-    }
-    if (typeof runtime.instance?.onLifecycleResult !== "function") {
-      return "no_handler";
-    }
-    const secrets = this.starcoreLifecycleState(starcoreId).secrets;
+
+  // ===================== Filesystem & Deterministic V1 -> V2 State Migration =====================
+
+  private directory(parent: string, name: string, create: boolean): string | undefined {
+    const path = join(parent, name);
     try {
-      await runtime.instance.onLifecycleResult(
-        structuredClone(result),
-        AbortSignal.any([runtime.controller.signal, signal]),
-      );
-      return "acknowledged";
+      if (create) fs.mkdirSync(path);
     } catch (error) {
-      const rawMessage = error instanceof Error ? error.message : "RESULT_HANDLER_FAILED";
-      return { failed: scrubSecrets(rawMessage.slice(0, 500), secrets) };
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+    try {
+      const stat = fs.lstatSync(path);
+      if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error("INVALID_DIRECTORY");
+      const actual = fs.realpathSync(path);
+      const rel = relative(fs.realpathSync(parent), actual);
+      if (
+        !rel ||
+        rel === ".." ||
+        rel.startsWith(`..${process.platform === "win32" ? "\\" : "/"}`) ||
+        isAbsolute(rel)
+      ) {
+        throw new Error("INVALID_DIRECTORY");
+      }
+      return actual;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT" && !create) return undefined;
+      throw error;
     }
   }
-  private registerDependentSignal(controllers: readonly AbortController[], composite: AbortSignal): AbortSignal {
+
+  private safeFile(path: string): void {
+    try {
+      if (fs.lstatSync(path).isSymbolicLink()) throw new Error("INVALID_FILE");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+  }
+
+  private writeAtomic(directory: string, name: string, contents: string): void {
+    const path = join(directory, name);
+    this.safeFile(path);
+    const temporary = join(directory, `.${name}.${randomUUID()}.tmp`);
+    let fd: number | undefined;
+    try {
+      fd = fs.openSync(temporary, "wx", 0o600);
+      fs.writeFileSync(fd, contents, "utf8");
+      fs.fsyncSync(fd);
+      fs.closeSync(fd);
+      fd = undefined;
+      this.safeFile(path);
+      fs.renameSync(temporary, path);
+    } finally {
+      if (fd !== undefined) {
+        try {
+          fs.closeSync(fd);
+        } catch {}
+      }
+      try {
+        fs.unlinkSync(temporary);
+      } catch {}
+    }
+  }
+
+  private serializeEnv(values: Record<string, string>): string {
+    return Object.entries(values)
+      .map(([key, value]) => {
+        if (!/^[A-Z0-9_]+$/.test(key) || /[\r\n\0]/.test(value)) {
+          throw new ExtensionError("INVALID_FIELD", 400);
+        }
+        return `${key}=${JSON.stringify(value)}`;
+      })
+      .join("\n")
+      .concat(Object.keys(values).length ? "\n" : "");
+  }
+
+  private readInstalled(): Record<string, PersistedStarcoreRecord> {
+    const applyBuiltinDefaults = (
+      state: Record<string, PersistedStarcoreRecord>,
+    ): Record<string, PersistedStarcoreRecord> => {
+      for (const pkg of this.packages.values()) {
+        if (this.isBuiltin(pkg.manifest)) {
+          state[pkg.manifest.id] = {
+            ...state[pkg.manifest.id],
+            installed: true,
+            enabled: state[pkg.manifest.id]?.enabled ?? true,
+          };
+        }
+      }
+      return state;
+    };
+
+    const dataDir = this.directory(this.root, "data", false);
+    if (!dataDir) {
+      return applyBuiltinDefaults(Object.create(null) as Record<string, PersistedStarcoreRecord>);
+    }
+    const path = join(dataDir, "extensions.json");
+    try {
+      this.safeFile(path);
+      const rawContent = fs.readFileSync(path, "utf8");
+      const parsed: unknown = JSON.parse(rawContent);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error("INVALID_STATE_ROOT");
+      }
+      const record = parsed as Record<string, unknown>;
+      let sourceEntries: Record<string, unknown>;
+      let fromV1 = false;
+
+      if ("schemaVersion" in record) {
+        if (
+          record.schemaVersion !== STARCORE_STATE_SCHEMA_VERSION ||
+          !record.starcores ||
+          typeof record.starcores !== "object" ||
+          Array.isArray(record.starcores)
+        ) {
+          throw new Error("UNSUPPORTED_SCHEMA_VERSION");
+        }
+        sourceEntries = record.starcores as Record<string, unknown>;
+      } else {
+        fromV1 = true;
+        sourceEntries = record;
+      }
+
+      const result: Record<string, PersistedStarcoreRecord> = Object.create(
+        null,
+      ) as Record<string, PersistedStarcoreRecord>;
+      for (const [id, rawEntry] of Object.entries(sourceEntries)) {
+        this.validateId(id);
+        if (
+          !rawEntry ||
+          typeof rawEntry !== "object" ||
+          Array.isArray(rawEntry) ||
+          typeof (rawEntry as { enabled?: unknown }).enabled !== "boolean"
+        ) {
+          throw new Error("INVALID_STARCORE_RECORD");
+        }
+        const value = rawEntry as PersistedStarcoreRecord;
+        if (value.installed !== undefined && typeof value.installed !== "boolean") {
+          throw new Error("INVALID_INSTALLED_FLAG");
+        }
+        for (const mapKey of ["tools", "skills", "prompts"] as const) {
+          const capMap = value[mapKey];
+          if (
+            capMap !== undefined &&
+            (!capMap ||
+              typeof capMap !== "object" ||
+              Array.isArray(capMap) ||
+              Object.values(capMap).some(flag => typeof flag !== "boolean"))
+          ) {
+            throw new Error(`INVALID_${mapKey.toUpperCase()}_MAP`);
+          }
+        }
+        result[id] = {
+          ...value,
+          ...(value.tools ? { tools: { ...value.tools } } : {}),
+          ...(value.skills ? { skills: { ...value.skills } } : {}),
+          ...(value.prompts ? { prompts: { ...value.prompts } } : {}),
+        };
+      }
+
+      let migratedLegacyTool = false;
+      for (const reg of this.toolsByName.values()) {
+        const legacyId = reg.declaration.legacyExtensionId;
+        if (!legacyId || legacyId === reg.starcoreId || !result[legacyId]) continue;
+        const owner = result[reg.starcoreId] ?? { enabled: false, installed: false };
+        const tools = { ...owner.tools };
+        if (tools[reg.declaration.name] === undefined) {
+          tools[reg.declaration.name] = result[legacyId]!.enabled;
+        }
+        result[reg.starcoreId] = { ...owner, tools };
+        delete result[legacyId];
+        migratedLegacyTool = true;
+      }
+
+      if (fromV1 || migratedLegacyTool) {
+        if (fromV1) {
+          const backupPath = join(dataDir, "extensions.v1.backup.json");
+          if (!fs.existsSync(backupPath)) {
+            this.writeAtomic(dataDir, "extensions.v1.backup.json", rawContent);
+          }
+        }
+        this.writeStatePayload(dataDir, result);
+      }
+
+      return applyBuiltinDefaults(result);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        return applyBuiltinDefaults(
+          Object.create(null) as Record<string, PersistedStarcoreRecord>,
+        );
+      }
+      throw new ExtensionError("STATE_UNAVAILABLE", 500);
+    }
+  }
+
+  private writeStatePayload(
+    dataDir: string,
+    starcores: Record<string, PersistedStarcoreRecord>,
+  ): void {
+    const payload: PersistedStarcoreStateFile = {
+      schemaVersion: STARCORE_STATE_SCHEMA_VERSION,
+      starcores,
+    };
+    this.writeAtomic(dataDir, "extensions.json", `${JSON.stringify(payload, null, 2)}\n`);
+  }
+
+  private writeInstalled(state: Record<string, PersistedStarcoreRecord>): void {
+    try {
+      this.writeStatePayload(this.directory(this.root, "data", true)!, state);
+    } catch {
+      throw new ExtensionError("SAVE_FAILED", 500);
+    }
+  }
+
+  private getPackage(id: string): StarcoreDefinition {
+    this.validateId(id);
+    const pkg = this.packages.get(id);
+    if (!pkg) throw new ExtensionError("EXTENSION_NOT_FOUND", 404);
+    return pkg;
+  }
+
+  private values(id: string): Record<string, string> {
+    const env = createEnvLoader(this.root).loadExtensionEnv(id);
+    return env.configured ? env.values : {};
+  }
+
+  private exclusive<T>(fn: () => T | Promise<T>): Promise<T> {
+    const next = this.queue.then(fn, fn);
+    this.queue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
+  // ===================== Signal Latching & Capability Leases =====================
+
+  private registerDependentSignal(
+    controllers: readonly AbortController[],
+    composite: AbortSignal,
+  ): AbortSignal {
     const ref = new WeakRef(composite);
     for (const ctrl of controllers) {
       this.retainedSignals.set(ctrl, ctrl.signal);
@@ -580,6 +764,7 @@ export class ExtensionManager {
     }
     return composite;
   }
+
   private abortControllerAndLatch(ctrl: AbortController | undefined): void {
     if (!ctrl) return;
     ctrl.abort();
@@ -594,314 +779,2727 @@ export class ExtensionManager {
     }
     this.retainedSignals.delete(ctrl);
   }
-  toolSignal(name: string): AbortSignal | undefined {
-    const item = this.ownerOfTool(name);
-    const tool = item && this.packageTools(item).find((candidate) => candidate.name === name);
-    if (!item || !tool || !this.toolEnabled(item, tool, this.readInstalled())) return undefined;
-    const runtime = this.runtimes.get(item.manifest.id);
-    if (this.closed || runtime?.state !== "connected" || !runtime.controller || runtime.controller.signal.aborted) return undefined;
-    const key = `${item.manifest.id}:${name}`;
-    let controller = this.toolControllers.get(key);
+
+  private ensureLease(runtime: RuntimeGeneration, capabilityId: string): AbortSignal {
+    let controller = runtime.leases.get(capabilityId);
     if (!controller || controller.signal.aborted) {
       if (controller) this.abortControllerAndLatch(controller);
       controller = new AbortController();
       this.retainedSignals.set(controller, controller.signal);
-      this.toolControllers.set(key, controller);
+      runtime.leases.set(capabilityId, controller);
     }
     return this.registerDependentSignal(
       [runtime.controller, controller],
       AbortSignal.any([runtime.controller.signal, controller.signal]),
     );
   }
-  channelSignal(id: string): AbortSignal | undefined {
-    const item = this.packages.get(id);
-    const entry = this.readInstalled()[id];
-    if (!item || item.manifest.type !== "channel" || !isInstalled(entry) || !entry?.enabled) return undefined;
-    const runtime = this.runtimes.get(id);
-    if (this.closed || runtime?.state !== "connected" || !runtime.controller || runtime.controller.signal.aborted) return undefined;
-    let controller = this.channelControllers.get(id);
-    if (!controller || controller.signal.aborted) {
-      if (controller) this.abortControllerAndLatch(controller);
-      controller = new AbortController();
-      this.retainedSignals.set(controller, controller.signal);
-      this.channelControllers.set(id, controller);
+
+  private revokeLease(runtime: RuntimeGeneration | undefined, capabilityId: string): void {
+    if (!runtime) return;
+    const existing = runtime.leases.get(capabilityId);
+    if (existing) {
+      this.abortControllerAndLatch(existing);
+      runtime.leases.delete(capabilityId);
     }
-    return this.registerDependentSignal(
-      [runtime.controller, controller],
-      AbortSignal.any([runtime.controller.signal, controller.signal]),
+    const tool = this.toolsByCapabilityId.get(capabilityId);
+    const shorthand = tool ? `tool:${tool.declaration.name}` : undefined;
+    for (const pkg of this.packages.values()) {
+      const ownerRt = this.runtimes.get(pkg.manifest.id);
+      if (!ownerRt) continue;
+      for (const rawSkill of pkg.manifest.capabilities?.skills ?? []) {
+        if (
+          Array.isArray(rawSkill?.requiredCapabilities) &&
+          rawSkill.requiredCapabilities.some(
+            dep => dep === capabilityId || (shorthand !== undefined && dep === shorthand),
+          )
+        ) {
+          const depCapId = `skill:${rawSkill.id}`;
+          const depCtrl = ownerRt.leases.get(depCapId);
+          if (depCtrl) {
+            this.abortControllerAndLatch(depCtrl);
+            ownerRt.leases.delete(depCapId);
+          }
+        }
+      }
+    }
+  }
+
+  private revokeAllRuntimeLeases(runtime: RuntimeGeneration): void {
+    for (const ctrl of runtime.leases.values()) {
+      this.abortControllerAndLatch(ctrl);
+    }
+    runtime.leases.clear();
+  }
+
+  private isRuntimeLoaded(runtime: RuntimeGeneration | undefined): runtime is RuntimeGeneration {
+    return Boolean(
+      !this.closed &&
+        runtime &&
+        runtime.active &&
+        !runtime.controller.signal.aborted &&
+        (runtime.state === "running" || runtime.state === "degraded"),
     );
   }
-  async executeTool(name: string, input: Readonly<ToolInput>, signal: AbortSignal): Promise<ToolResult> {
-    const item = this.ownerOfTool(name);
-    const tool = item && this.packageTools(item).find((candidate) => candidate.name === name);
-    const lease = this.toolSignal(name);
-    if (!tool || !lease || lease.aborted) return { status: "unavailable", code: "TOOL_DISABLED" };
-    const validated = tool.validate(input);
-    if (!validated) return { status: "unavailable", code: "INVALID_ARGUMENTS" };
-    return tool.execute(validated, this.toolHost(), AbortSignal.any([signal, lease]));
-  }
-  availableTargets(): { channel: string; targets: MessageTarget[] }[] {
-    const state = this.readInstalled();
-    return [...this.packages.values()].filter((item) => item.manifest.type === "channel" && isInstalled(state[item.manifest.id]) && state[item.manifest.id]?.enabled && this.runtimes.get(item.manifest.id)?.state === "connected").map((item) => ({ channel: item.manifest.id, targets: this.runtimes.get(item.manifest.id)?.instance?.listMessageTargets?.() ?? [] })).filter((item) => item.targets.length > 0);
-  }
-  toolHost(): ToolHost {
-    return {
-      targets: (channel) => this.availableTargets().find((item) => item.channel === channel)?.targets ?? [],
-      send: async (channel, target, content, signal): Promise<ChannelSendResult> => {
-        const state = this.readInstalled()[channel];
-        const runtime = this.runtimes.get(channel);
-        if (!isInstalled(state) || !state?.enabled || runtime?.state !== "connected" || !runtime.instance?.sendMessage || signal.aborted) return { status: "unavailable", code: "CHANNEL_UNAVAILABLE" };
-        const targets = runtime.instance.listMessageTargets?.() ?? [];
-        const selected = targets.find((item) => item.id === target);
-        if (!selected || Date.parse(selected.expiresAt) <= Date.now()) return { status: "unavailable", code: "TARGET_UNAVAILABLE" };
-        if (targets.filter((item) => item.scope === selected.scope).length !== 1) return { status: "unavailable", code: "TARGET_AMBIGUOUS" };
-        return runtime.instance.sendMessage(target, content, signal);
+
+  private ensureBuiltinStaticRuntime(pkg: StarcoreDefinition): RuntimeGeneration {
+    const existing = this.runtimes.get(pkg.manifest.id);
+    if (existing && existing.active && !existing.controller.signal.aborted) {
+      return existing;
+    }
+    const generationId = randomUUID();
+    const instanceFingerprint = computeStarcoreInstanceFingerprint(pkg.manifest.id, {});
+    const controller = new AbortController();
+    const runtime: RuntimeGeneration = {
+      generationId,
+      instanceFingerprint,
+      controller,
+      pendingWork: new Set(),
+      leases: new Map(),
+      capabilityOverrides: new Map(),
+      configByKey: Object.freeze({}),
+      services: undefined as unknown as StarcoreAuthorizedServices,
+      state: "running",
+      active: true,
+    };
+    runtime.services = createStarcoreServiceBroker(
+      {
+        starcoreId: pkg.manifest.id,
+        generationId,
+        instanceFingerprint,
+        declarations: pkg.manifest.services ?? [],
+        isGenerationActive: () =>
+          !this.closed && this.runtimes.get(pkg.manifest.id) === runtime && runtime.active,
+        getSignal: () =>
+          !this.closed && this.runtimes.get(pkg.manifest.id) === runtime
+            ? runtime.controller.signal
+            : undefined,
       },
+      this.brokerProviders(),
+    );
+    this.runtimes.set(pkg.manifest.id, runtime);
+    return runtime;
+  }
+
+  private activeRuntimeFor(
+    pkg: StarcoreDefinition,
+    installed: boolean,
+    enabled: boolean,
+  ): RuntimeGeneration | undefined {
+    const rt = this.runtimes.get(pkg.manifest.id);
+    if (rt) return rt;
+    if (
+      !this.closed &&
+      installed &&
+      enabled &&
+      !this.isPendingMigration(pkg.manifest) &&
+      this.isBuiltin(pkg.manifest) &&
+      !pkg.bindings?.createInstance
+    ) {
+      return this.ensureBuiltinStaticRuntime(pkg);
+    }
+    return undefined;
+  }
+
+  // ===================== Capability State Helpers =====================
+
+  private isToolEnabled(
+    reg: RegisteredTool,
+    entry: PersistedStarcoreRecord | undefined,
+  ): boolean {
+    const explicit = entry?.tools?.[reg.declaration.name];
+    if (explicit !== undefined) return explicit;
+    return Boolean(reg.declaration.defaultEnabled);
+  }
+
+  private isSkillEnabled(
+    decl: SkillDeclaration,
+    entry: PersistedStarcoreRecord | undefined,
+  ): boolean {
+    const explicit = entry?.skills?.[decl.id];
+    if (explicit !== undefined) return explicit;
+    return decl.defaultEnabled;
+  }
+
+  private isPromptEnabled(
+    decl: PromptDeclaration,
+    entry: PersistedStarcoreRecord | undefined,
+  ): boolean {
+    const explicit = entry?.prompts?.[decl.id];
+    if (explicit !== undefined) return explicit;
+    return decl.defaultEnabled;
+  }
+
+  private channelCapabilityId(manifest: StarcoreManifest): string | undefined {
+    const chan = manifest.capabilities?.channel;
+    if (!chan) return undefined;
+    return chan.id ?? `channel:${manifest.id}:${chan.channelId}`;
+  }
+
+  private evaluateBaseCapabilityAvailability(options: {
+    pkg: StarcoreDefinition;
+    installed: boolean;
+    enabled: boolean;
+    runtime: RuntimeGeneration | undefined;
+    capabilityId: string;
+    trusted: boolean;
+    capabilityEnabled: boolean;
+  }): { available: boolean; unavailableReason?: string } {
+    const { pkg, installed, enabled, runtime, capabilityId, trusted, capabilityEnabled } = options;
+    if (this.isPendingMigration(pkg.manifest)) {
+      return { available: false, unavailableReason: "pending_migration" };
+    }
+    if (!installed) {
+      return { available: false, unavailableReason: "uninstalled" };
+    }
+    if (!trusted) {
+      return { available: false, unavailableReason: "untrusted" };
+    }
+    if (!enabled) {
+      return { available: false, unavailableReason: "extension_disabled" };
+    }
+    if (!capabilityEnabled) {
+      return { available: false, unavailableReason: "disabled" };
+    }
+    if (this.closed || !runtime || !runtime.active || runtime.controller.signal.aborted) {
+      return { available: false, unavailableReason: "starcore_stopped" };
+    }
+    if (runtime.state === "error") {
+      return { available: false, unavailableReason: "starcore_error" };
+    }
+    if (runtime.state === "starting") {
+      return { available: false, unavailableReason: "starcore_stopped" };
+    }
+    const override = runtime.capabilityOverrides.get(capabilityId);
+    if (override && !override.available) {
+      return {
+        available: false,
+        unavailableReason: override.reason ?? "dependency_unavailable",
+      };
+    }
+    return { available: true };
+  }
+
+  private evaluateChannelView(
+    pkg: StarcoreDefinition,
+    installed: boolean,
+    enabled: boolean,
+    runtime: RuntimeGeneration | undefined,
+  ): ChannelCapabilityView | undefined {
+    const decl = pkg.manifest.capabilities?.channel;
+    if (!decl) return undefined;
+    const id = this.channelCapabilityId(pkg.manifest)!;
+    const trusted =
+      this.isBuiltin(pkg.manifest) || typeof pkg.bindings?.createInstance === "function";
+
+    if (this.isPendingMigration(pkg.manifest)) {
+      return {
+        id,
+        channelId: decl.channelId,
+        name: decl.name,
+        description: decl.description,
+        trusted,
+        enabled: false,
+        available: false,
+        state: "disabled",
+        unavailableReason: "pending_migration",
+      };
+    }
+
+    const base = this.evaluateBaseCapabilityAvailability({
+      pkg,
+      installed,
+      enabled,
+      runtime,
+      capabilityId: id,
+      trusted,
+      capabilityEnabled: enabled,
+    });
+
+    let channelState: ChannelConnectionState = "disabled";
+    if (installed && enabled) {
+      const override = runtime?.capabilityOverrides.get(id);
+      if (override?.channelState) {
+        channelState = override.channelState;
+      } else if (runtime?.state === "error") {
+        channelState = "error";
+      } else if (runtime?.state === "starting") {
+        channelState = "connecting";
+      } else if (base.available) {
+        channelState = "connected";
+      } else {
+        channelState = "disconnected";
+      }
+    }
+
+    return {
+      id,
+      channelId: decl.channelId,
+      name: decl.name,
+      description: decl.description,
+      trusted,
+      enabled: installed && enabled,
+      available: base.available,
+      state: channelState,
+      ...(base.unavailableReason ? { unavailableReason: base.unavailableReason } : {}),
     };
   }
-  runCapabilityTest(id: string, input: CapabilityTestInput) {
-    this.item(id);
-    const state = this.readInstalled()[id];
-    if (!isInstalled(state)) throw new ExtensionError("NOT_INSTALLED", 404);
-    const runtime = this.runtimes.get(id);
-    if (!state?.enabled || runtime?.state !== "connected" || !runtime.instance?.runCapabilityTest) throw new ExtensionError("EXTENSION_NOT_CONNECTED", 409);
-    return runtime.instance.runCapabilityTest(input);
-  }
-  setToolEnabled(id: string, name: string, enabled: boolean): Promise<void> { return this.operation(id, "Tool 设置", () => {
-    const item = this.item(id); const state = this.readInstalled(); const entry = state[id];
-    if (!isInstalled(entry)) throw new ExtensionError("NOT_INSTALLED", 404);
-    if (!this.packageTools(item).some((tool) => tool.name === name)) throw new ExtensionError("TOOL_NOT_FOUND", 404);
-    entry!.tools = { ...entry!.tools, [name]: enabled }; this.writeInstalled(state);
-    if (!enabled) { const key = `${id}:${name}`; const ctrl = this.toolControllers.get(key); if (ctrl) { this.abortControllerAndLatch(ctrl); this.toolControllers.delete(key); } }
-    this.lifecycleStateListener?.(id, "reconfigured");
-  }); }
-  setSkillEnabled(id: string, skillId: string, enabled: boolean): Promise<void> { return this.operation(id, "Skill 设置", () => {
-    const item = this.item(id), state = this.readInstalled(), entry = state[id];
-    if (!isInstalled(entry)) throw new ExtensionError("NOT_INSTALLED", 404);
-    if (!item.manifest.skills?.some(skill => validSkill(id, skill) && skill.id === skillId)) throw new ExtensionError("SKILL_NOT_FOUND", 404);
-    entry!.skills = { ...entry!.skills, [skillId]: enabled }; this.writeInstalled(state);
-    if (!enabled) { const ctrl = this.skillControllers.get(skillId); if (ctrl) { this.abortControllerAndLatch(ctrl); this.skillControllers.delete(skillId); } }
-    this.lifecycleStateListener?.(id, "reconfigured");
-  }); }
-  private exclusive<T>(action: () => T | Promise<T>): Promise<T> {
-    const next = this.queue.then(() => { if (this.closed) throw new ExtensionError("SHUTTING_DOWN", 503); return action(); });
-    this.queue = next.catch(() => undefined);
-    return next;
-  }
-  private operation<T>(id: string, operation: string, action: () => T | Promise<T>): Promise<T> {
-    return this.exclusive(action).then((result) => { this.logs.write("INFO", "extensions", `扩展${operation}成功。`, { code: this.packages.has(id) ? id : undefined }); return result; }, (error: unknown) => { this.logs.write("ERROR", "extensions", `扩展${operation}失败。`, { code: error instanceof ExtensionError ? error.code : "EXTENSION_FAILED" }); throw error; });
-  }
-  install(id: string): Promise<void> { return this.operation(id, "安装", () => { this.item(id); const state = this.readInstalled(); if (isInstalled(state[id])) throw new ExtensionError("ALREADY_INSTALLED", 409); state[id] = { ...state[id], installed: true, enabled: false }; this.writeInstalled(state); }); }
-  saveConfig(id: string, input: unknown): Promise<void> { return this.operation(id, "配置保存", async () => {
-    const item = this.item(id); const state = this.readInstalled(); if (!isInstalled(state[id])) throw new ExtensionError("NOT_INSTALLED", 404);
-    if (!input || typeof input !== "object" || Array.isArray(input)) throw new ExtensionError("INVALID_INPUT");
-    const fields = input as Record<string, unknown>;
-    if (Object.keys(fields).some((key) => !item.manifest.fields.some((field) => field.key === key))) throw new ExtensionError("INVALID_INPUT");
-    const values = this.values(id);
-    for (const field of item.manifest.fields) {
-      const value = fields[field.key];
-      if (value === undefined) continue;
-      if (value === null || value === "") delete values[field.env];
-      else if (typeof value === "string" && value.trim() && value.length <= 4096 && /^[\x20-\x7e]+$/.test(value)) values[field.env] = value.trim();
-      else throw new ExtensionError("INVALID_INPUT");
+
+  private resolveNonSkillCapabilityAvailable(
+    reqCap: string,
+    stateMap: Record<string, PersistedStarcoreRecord>,
+  ): boolean {
+    if (reqCap.startsWith("tool:")) {
+      const rest = reqCap.slice(5);
+      const reg = rest.includes(":")
+        ? this.toolsByCapabilityId.get(reqCap)
+        : this.toolsByName.get(rest);
+      if (!reg) return false;
+      const pkg = this.packages.get(reg.starcoreId);
+      if (!pkg) return false;
+      const entry = stateMap[pkg.manifest.id];
+      const installed = this.isBuiltin(pkg.manifest) || isInstalledRecord(entry);
+      const enabled = installed && Boolean(entry?.enabled);
+      const rt = this.activeRuntimeFor(pkg, installed, enabled);
+      return this.evaluateBaseCapabilityAvailability({
+        pkg,
+        installed,
+        enabled,
+        runtime: rt,
+        capabilityId: reg.capabilityId,
+        trusted: reg.trusted,
+        capabilityEnabled: this.isToolEnabled(reg, entry),
+      }).available;
     }
-    const contents = this.serializeEnv(values);
-    try { const env = this.directory(this.root, "env", true)!; const dir = this.directory(env, id, true)!; this.writeAtomic(dir, ".env", contents); }
-    catch (error) { if (error instanceof ExtensionError) throw error; throw new ExtensionError("SAVE_FAILED", 500); }
-    if (state[id]!.enabled) { await this.stop(id); if (!this.closed) this.launch(item); }
-    this.lifecycleStateListener?.(id, "reconfigured");
-  }); }
-  enable(id: string): Promise<void> { return this.operation(id, "启用", () => {
-    const item = this.item(id); const state = this.readInstalled(); if (!isInstalled(state[id])) throw new ExtensionError("NOT_INSTALLED", 404);
-    if (item.flow) {
-      let fingerprint: string;
-      try { fingerprint = validateStarcoreFlow(item.manifest, item.flow, this.packageTools(item).map(tool => tool.name)).fingerprint; }
-      catch { throw new ExtensionError("FLOW_CONTRACT_INVALID", 409); }
-      if (!this.compatibleFlow(item, state[id]!.flowFingerprint, fingerprint)) throw new ExtensionError("FLOW_CONTRACT_INCOMPATIBLE", 409);
-      state[id]!.flowFingerprint = fingerprint;
-    }
-    const values = this.values(id); if (item.manifest.fields.some((field) => field.required && !values[field.env])) throw new ExtensionError("NOT_CONFIGURED");
-    if (!state[id]!.enabled || item.flow) { state[id]!.enabled = true; this.writeInstalled(state); }
-    if (!this.runtimes.get(id)?.instance) this.launch(item);
-  }); }
-  disable(id: string): Promise<void> { return this.operation(id, "停用", async () => { this.item(id); const state = this.readInstalled(); if (!isInstalled(state[id])) throw new ExtensionError("NOT_INSTALLED", 404); state[id]!.enabled = false; this.writeInstalled(state); await this.stop(id); this.lifecycleStateListener?.(id, "disabled"); }); }
-  uninstall(id: string, deleteConfig: boolean): Promise<void> { return this.operation(id, "卸载", async () => {
-    const item = this.item(id); if (item.manifest.builtin || id === WEB_STARCORE_ID) throw new ExtensionError("BUILTIN_UNINSTALL_FORBIDDEN", 403);
-    const state = this.readInstalled(); if (!isInstalled(state[id])) throw new ExtensionError("NOT_INSTALLED", 404);
-    if (deleteConfig) {
-      try { const env = this.directory(this.root, "env", false); const dir = env && this.directory(env, id, false); if (dir) { const path = join(dir, ".env"); this.safeFile(path); try { fs.unlinkSync(path); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; } try { fs.rmdirSync(dir); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOTEMPTY") throw error; } } }
-      catch { throw new ExtensionError("DELETE_CONFIG_FAILED", 500); }
-    }
-    if (deleteConfig) delete state[id]; else state[id] = { ...state[id]!, installed: false, enabled: false };
-    this.writeInstalled(state); await this.stop(id); this.runtimes.delete(id);
-    this.lifecycleStateListener?.(id, "uninstalled");
-  }); }
-  restore(): Promise<void> { return this.exclusive(() => {
-    const state = this.readInstalled(); let changed = false;
-    for (const item of this.packages.values()) {
-      const id = item.manifest.id, entry = state[id];
-      if (!isInstalled(entry) || !entry?.enabled || this.runtimes.get(id)?.instance) continue;
-      if (item.flow) {
-        try {
-          const fingerprint = validateStarcoreFlow(item.manifest, item.flow, this.packageTools(item).map(tool => tool.name)).fingerprint;
-          if (!this.compatibleFlow(item, entry.flowFingerprint, fingerprint)) throw new Error("FLOW_CONTRACT_INCOMPATIBLE");
-          if (entry.flowFingerprint !== fingerprint) { entry.flowFingerprint = fingerprint; changed = true; }
-        } catch { this.runtimes.set(id, { state: "error", error: "星核流程契约不兼容，未启动。" }); continue; }
+    if (reqCap.startsWith("channel:")) {
+      for (const pkg of this.packages.values()) {
+        const chanId = this.channelCapabilityId(pkg.manifest);
+        if (chanId === reqCap || `channel:${pkg.manifest.id}` === reqCap) {
+          const entry = stateMap[pkg.manifest.id];
+          const installed = this.isBuiltin(pkg.manifest) || isInstalledRecord(entry);
+          const enabled = installed && Boolean(entry?.enabled);
+          const rt = this.activeRuntimeFor(pkg, installed, enabled);
+          return Boolean(this.evaluateChannelView(pkg, installed, enabled, rt)?.available);
+        }
       }
-      this.launch(item);
+      return false;
     }
-    if (changed) this.writeInstalled(state);
-  }); }
-  private launch(item: ExtensionPackage): void {
-    const id = item.manifest.id;
-    this.logs.write("INFO", "extensions", "扩展启动中。", { code: id });
-    let values: Record<string, string>;
-    try { values = this.values(id); } catch { this.logs.write("ERROR", "extensions", "扩展配置读取失败。", { code: id }); this.runtimes.set(id, { state: "error", error: "无法读取扩展配置。" }); return; }
-    if (item.manifest.fields.some((field) => field.required && !values[field.env])) { this.logs.write("WARN", "extensions", "扩展配置不完整，未启动。", { code: id }); this.runtimes.set(id, { state: "error", error: "扩展配置不完整。" }); return; }
-    const config = Object.fromEntries(item.manifest.fields.map((field) => [field.key, values[field.env] ?? ""]));
-    const nonSensitive = Object.fromEntries(item.manifest.fields.filter((field) => !field.sensitive).map((field) => [field.key, values[field.env] ?? ""]));
-    const instanceFingerprint = computeStarcoreInstanceFingerprint(id, nonSensitive);
-    const controller = new AbortController();
-    const runtime: Runtime = { state: "connecting", controller, qqFlowEnabled: id === "qq-bot" && process.env.STARDUST_QQ_INPUT_FLOW === "1", instanceFingerprint };
-    this.runtimes.set(id, runtime);
-    try {
-      const getLifecycleSignal = () =>
-        !this.closed && this.runtimes.get(id) === runtime && !controller.signal.aborted ? controller.signal : undefined;
-      runtime.instance = item.create(config, {
-        ...(this.lifecycleHostBinder ? { lifecycle: this.lifecycleHostBinder(id, instanceFingerprint, getLifecycleSignal) } : {}),
-        ...(this.storageHostBinder ? { storage: this.storageHostBinder(id, getLifecycleSignal) } : {}),
-        observe: (observation, signal) => {
-          try {
-            if (this.closed || this.runtimes.get(id) !== runtime || runtime.state !== "connected" || controller.signal.aborted || signal.aborted || !this.channelObserver) return;
-            const lease = this.channelSignal(id);
-            if (lease && !lease.aborted) this.channelObserver(observation, AbortSignal.any([controller.signal, signal, lease]));
-          } catch { this.logs.write("WARN", "people", "人物观察未完成。", { code: "OBSERVATION_FAILED" }); }
-        },
-        ...(runtime.qqFlowEnabled ? { qqInputFlow: async (request: import("./qq-input-flow.js").QQInputRequest) => {
-          const state = this.readInstalled()[id];
-          if (this.closed || this.runtimes.get(id) !== runtime || runtime.state !== "connected" || controller.signal.aborted || !isInstalled(state) || !state?.enabled || !item.flow) throw new Error("QQ_FLOW_UNAVAILABLE");
-          const declaration = structuredClone(item.flow);
-          const checked = validateStarcoreFlow(item.manifest, declaration, this.packageTools(item).map(tool => tool.name));
-          if (state.flowFingerprint !== checked.fingerprint) throw new Error("QQ_FLOW_INCOMPATIBLE");
-          const group = declaration.groups.find(group => group.id === "qq-bot:input");
-          if (!group) throw new Error("QQ_FLOW_INVALID");
-          return runQQInputFlow(group.flow, request, controller.signal);
-        } } : {}),
-        status: (state, error) => { if (this.runtimes.get(id) === runtime && !controller.signal.aborted) {
-          const wasConnected = runtime.state === "connected";
-          if (wasConnected && state !== "connected") {
-            this.releaseSubControllers(id);
+    if (reqCap.startsWith("prompt:")) {
+      const promptId = reqCap.slice(7);
+      const ownerId = promptId.split(":")[0] ?? "";
+      const pkg = this.packages.get(ownerId);
+      if (!pkg) return false;
+      const entry = stateMap[ownerId];
+      const installed = this.isBuiltin(pkg.manifest) || isInstalledRecord(entry);
+      const enabled = installed && Boolean(entry?.enabled);
+      const rt = this.activeRuntimeFor(pkg, installed, enabled);
+      const prompts = this.inspectRawPrompts(pkg, entry, installed, enabled, rt);
+      return Boolean(prompts.entries.find(p => p.declaration.id === promptId)?.available);
+    }
+    return false;
+  }
+
+  private inspectRawSkills(
+    pkg: StarcoreDefinition,
+    entry: PersistedStarcoreRecord | undefined,
+    installed: boolean,
+    enabled: boolean,
+    runtime: RuntimeGeneration | undefined,
+    isDependencyAvailable?: (reqCap: string) => boolean,
+  ): { entries: SkillSnapshot[]; views: SkillCapabilityView[]; warnings: string[] } {
+    const rawList = pkg.manifest.capabilities?.skills ?? [];
+    if (!rawList.length) return { entries: [], views: [], warnings: [] };
+    const seen = new Set<string>();
+    for (const raw of rawList) {
+      if (!validSkill(pkg.manifest.id, raw) || seen.has(raw.id)) {
+        if (runtime) {
+          for (const [key, ctrl] of [...runtime.leases.entries()]) {
+            if (key.startsWith("skill:")) {
+              this.abortControllerAndLatch(ctrl);
+              runtime.leases.delete(key);
+            }
           }
-          runtime.state = state; if (error) runtime.error = "扩展连接失败，请检查配置、网络和平台权限。";
-          if (!wasConnected && state === "connected") this.lifecycleStateListener?.(id, "connected");
-          else if (wasConnected && state !== "connected") this.lifecycleStateListener?.(id, "disconnected");
-        } },
-        log: (level, message, details) => { if (this.runtimes.get(id) === runtime && !controller.signal.aborted) this.logs.write(level, id, message, details, item.manifest.fields.filter((field) => field.sensitive).map((field) => config[field.key] ?? "")); },
-        reportError: (code) => { if (this.runtimes.get(id) === runtime && !controller.signal.aborted) runtime.error = code === "MODEL_FAILED" ? runtime.error ?? "模型请求失败，请检查模型配置和服务状态。" : "渠道发送失败，请检查平台权限和连接状态。"; },
-        ...(item.manifest.type === "channel" && this.channelContextScope
+        }
+        return {
+          entries: [],
+          views: [],
+          warnings: [`${pkg.manifest.id}:SKILL_CONTRACT_INVALID`],
+        };
+      }
+      seen.add(raw.id);
+    }
+
+    const entries: SkillSnapshot[] = [];
+    const views: SkillCapabilityView[] = [];
+
+    for (const raw of rawList) {
+      const declaration = structuredClone(raw);
+      const capId = `skill:${declaration.id}`;
+      const binding = this.skillBindings.get(declaration.id);
+      const incompatible = Boolean(
+        binding &&
+          (binding.owner !== pkg.manifest.id ||
+            binding.contentHash !== declaration.contentHash ||
+            binding.contractHash !== skillContractHash(declaration)),
+      );
+      if (incompatible && runtime) {
+        const ctrl = runtime.leases.get(capId);
+        if (ctrl) {
+          this.abortControllerAndLatch(ctrl);
+          runtime.leases.delete(capId);
+        }
+      }
+      const trusted = Boolean(binding && !incompatible);
+      const skillEnabled = this.isSkillEnabled(declaration, entry);
+
+      let available = false;
+      let unavailableReason: string | undefined;
+      if (incompatible) {
+        unavailableReason = "incompatible";
+      } else {
+        const base = this.evaluateBaseCapabilityAvailability({
+          pkg,
+          installed,
+          enabled,
+          runtime,
+          capabilityId: capId,
+          trusted,
+          capabilityEnabled: skillEnabled,
+        });
+        available = base.available;
+        unavailableReason = base.unavailableReason;
+        if (available && declaration.requiredCapabilities.length > 0) {
+          const depsOk = isDependencyAvailable
+            ? declaration.requiredCapabilities.every(dep => isDependencyAvailable(dep))
+            : false;
+          if (!depsOk) {
+            available = false;
+            unavailableReason = "dependency_unavailable";
+          }
+        }
+      }
+
+      const signal =
+        available && runtime ? this.ensureLease(runtime, capId) : AbortSignal.abort();
+      const status: SkillSnapshot["status"] = incompatible
+        ? "incompatible"
+        : !trusted
+          ? "untrusted"
+          : available
+            ? "available"
+            : !skillEnabled
+              ? "disabled"
+              : "unavailable";
+
+      const isAvailable = (): boolean => {
+        if (this.closed || !available || signal.aborted) return false;
+        const latestState = this.readInstalled();
+        const latestEntry = latestState[pkg.manifest.id];
+        const latestInstalled =
+          this.isBuiltin(pkg.manifest) || isInstalledRecord(latestEntry);
+        const latestEnabled = latestInstalled && Boolean(latestEntry?.enabled);
+        const currentRt = this.activeRuntimeFor(pkg, latestInstalled, latestEnabled);
+        if (!currentRt || currentRt !== runtime || !this.isRuntimeLoaded(currentRt)) {
+          return false;
+        }
+        const latestList = pkg.manifest.capabilities?.skills ?? [];
+        const latest = latestList.find(item => item?.id === declaration.id);
+        if (
+          !latest ||
+          latestList.filter(item => item?.id === declaration.id).length !== 1 ||
+          !validSkill(pkg.manifest.id, latest) ||
+          skillContractHash(latest) !== binding?.contractHash
+        ) {
+          return false;
+        }
+        if (
+          !latestInstalled ||
+          !latestEnabled ||
+          !this.isSkillEnabled(latest, latestEntry)
+        ) {
+          return false;
+        }
+        if (latest.requiredCapabilities.length > 0) {
+          const check =
+            isDependencyAvailable ??
+            ((dep: string) => this.resolveNonSkillCapabilityAvailable(dep, latestState));
+          if (!latest.requiredCapabilities.every(dep => check(dep))) return false;
+        }
+        return true;
+      };
+
+      entries.push({
+        declaration,
+        enabled: skillEnabled,
+        available,
+        status,
+        signal,
+        isAvailable,
+        ...(available && binding ? { load: binding.load } : {}),
+      });
+
+      views.push({
+        id: declaration.id,
+        owner: declaration.owner,
+        name: declaration.name,
+        description: declaration.description,
+        version: declaration.version,
+        channels: [...declaration.channels],
+        keywords: [...declaration.keywords],
+        defaultEnabled: declaration.defaultEnabled,
+        requiredCapabilities: [...declaration.requiredCapabilities],
+        trusted,
+        enabled: skillEnabled,
+        available,
+        status,
+        ...(unavailableReason ? { unavailableReason } : {}),
+      });
+    }
+
+    return { entries, views, warnings: [] };
+  }
+
+  private inspectRawPrompts(
+    pkg: StarcoreDefinition,
+    entry: PersistedStarcoreRecord | undefined,
+    installed: boolean,
+    enabled: boolean,
+    runtime: RuntimeGeneration | undefined,
+  ): { entries: PromptSnapshot[]; views: PromptCapabilityView[]; warnings: string[] } {
+    const rawList = pkg.manifest.capabilities?.prompts ?? [];
+    if (!rawList.length) return { entries: [], views: [], warnings: [] };
+    const seen = new Set<string>();
+    for (const raw of rawList) {
+      if (!isValidPromptDeclaration(pkg.manifest.id, raw) || seen.has(raw.id)) {
+        if (runtime) {
+          for (const [key, ctrl] of [...runtime.leases.entries()]) {
+            if (key.startsWith("prompt:")) {
+              this.abortControllerAndLatch(ctrl);
+              runtime.leases.delete(key);
+            }
+          }
+        }
+        return {
+          entries: [],
+          views: [],
+          warnings: [`${pkg.manifest.id}:PROMPT_CONTRACT_INVALID`],
+        };
+      }
+      seen.add(raw.id);
+    }
+
+    const entries: PromptSnapshot[] = [];
+    const views: PromptCapabilityView[] = [];
+
+    for (const raw of rawList) {
+      const declaration: PromptDeclaration = {
+        ...raw,
+        scopes: [...raw.scopes],
+      };
+      const capId = `prompt:${declaration.id}`;
+      const binding = this.promptBindings.get(declaration.id);
+      const incompatible = Boolean(
+        binding &&
+          (binding.owner !== pkg.manifest.id ||
+            binding.contentHash !== declaration.contentHash ||
+            binding.contractHash !== promptContractHash(declaration)),
+      );
+      if (incompatible && runtime) {
+        const ctrl = runtime.leases.get(capId);
+        if (ctrl) {
+          this.abortControllerAndLatch(ctrl);
+          runtime.leases.delete(capId);
+        }
+      }
+      const trusted = Boolean(binding && !incompatible);
+      const promptEnabled = this.isPromptEnabled(declaration, entry);
+
+      let available = false;
+      let unavailableReason: string | undefined;
+      if (incompatible) {
+        unavailableReason = "incompatible";
+      } else {
+        const base = this.evaluateBaseCapabilityAvailability({
+          pkg,
+          installed,
+          enabled,
+          runtime,
+          capabilityId: capId,
+          trusted,
+          capabilityEnabled: promptEnabled,
+        });
+        available = base.available;
+        unavailableReason = base.unavailableReason;
+      }
+
+      const signal =
+        available && runtime ? this.ensureLease(runtime, capId) : AbortSignal.abort();
+
+      const isAvailable = (): boolean => {
+        if (this.closed || !available || signal.aborted) return false;
+        const latestState = this.readInstalled();
+        const latestEntry = latestState[pkg.manifest.id];
+        const latestInstalled =
+          this.isBuiltin(pkg.manifest) || isInstalledRecord(latestEntry);
+        const latestEnabled = latestInstalled && Boolean(latestEntry?.enabled);
+        const currentRt = this.activeRuntimeFor(pkg, latestInstalled, latestEnabled);
+        if (!currentRt || currentRt !== runtime || !this.isRuntimeLoaded(currentRt)) {
+          return false;
+        }
+        const latestList = pkg.manifest.capabilities?.prompts ?? [];
+        const latest = latestList.find(item => item?.id === declaration.id);
+        if (
+          !latest ||
+          latestList.filter(item => item?.id === declaration.id).length !== 1 ||
+          !isValidPromptDeclaration(pkg.manifest.id, latest) ||
+          promptContractHash(latest) !== binding?.contractHash
+        ) {
+          return false;
+        }
+        return (
+          latestInstalled &&
+          latestEnabled &&
+          this.isPromptEnabled(latest, latestEntry)
+        );
+      };
+
+      entries.push({
+        declaration,
+        enabled: promptEnabled,
+        available,
+        trusted,
+        ...(incompatible ? { status: "incompatible" as const } : {}),
+        ...(unavailableReason ? { unavailableReason } : {}),
+        ...(available && binding ? { load: binding.load } : {}),
+        signal,
+        isAvailable,
+      });
+
+      views.push({
+        id: declaration.id,
+        owner: declaration.owner,
+        name: declaration.name,
+        description: declaration.description,
+        version: declaration.version,
+        scopes: [...declaration.scopes],
+        order: declaration.order ?? 100,
+        maxBytes: declaration.maxBytes ?? MAX_SINGLE_PROMPT_BYTES,
+        defaultEnabled: declaration.defaultEnabled,
+        trusted,
+        enabled: promptEnabled,
+        available,
+        ...(incompatible ? { status: "incompatible" as const } : {}),
+        ...(unavailableReason ? { unavailableReason } : {}),
+      });
+    }
+
+    return { entries, views, warnings: [] };
+  }
+
+  // ===================== Public Views & Unified Capability Catalog =====================
+
+  private declaredCapabilityKinds(manifest: StarcoreManifest): CapabilityKind[] {
+    const kinds: CapabilityKind[] = [];
+    if (manifest.capabilities?.channel) kinds.push("channel");
+    if ((manifest.capabilities?.tools ?? []).length > 0) kinds.push("tool");
+    if ((manifest.capabilities?.skills ?? []).length > 0) kinds.push("skill");
+    if ((manifest.capabilities?.prompts ?? []).length > 0) kinds.push("prompt");
+    if ((manifest.capabilities?.lifecycles ?? []).length > 0) kinds.push("lifecycle");
+    return kinds;
+  }
+
+  private resolveManagementPages(pkg: StarcoreDefinition): ManagementPage[] {
+    if (pkg.manifest.managementPages) {
+      return [...pkg.manifest.managementPages];
+    }
+    const pages: ManagementPage[] = [
+      {
+        pageId: "config",
+        title: "运行与配置",
+        description: "管理此星核的运行状态、配置参数与安装生命周期。",
+        pageKind: "config",
+      },
+    ];
+    if (pkg.manifest.context || pkg.manifest.capabilities?.channel) {
+      pages.push({
+        pageId: "context",
+        title: "上下文管理",
+        description: "管理此星核的上下文容量策略与作用域。",
+        pageKind: "context-scopes",
+      });
+    }
+    if ((pkg.manifest.capabilities?.tools ?? []).length > 0) {
+      pages.push({
+        pageId: "tools",
+        title: "Tool",
+        description: "独立启停此星核提供的 Tool 能力并查看参数 Schema。",
+        pageKind: "tools",
+      });
+    }
+    if ((pkg.manifest.capabilities?.skills ?? []).length > 0) {
+      pages.push({
+        pageId: "skills",
+        title: "Skill",
+        description: "独立启停此星核声明的可信任务知识与操作指南。",
+        pageKind: "skills",
+      });
+    }
+    if ((pkg.manifest.capabilities?.prompts ?? []).length > 0) {
+      pages.push({
+        pageId: "prompts",
+        title: "Prompt",
+        description: "独立启停此星核提供的补充行为指导。",
+        pageKind: "prompts",
+      });
+    }
+    return pages;
+  }
+
+  list(): StarcoreView[] {
+    const stateMap = this.readInstalled();
+    const isDepAvailable = (reqCap: string) =>
+      this.resolveNonSkillCapabilityAvailable(reqCap, stateMap);
+
+    return [...this.packages.values()].map(pkg => {
+      const { manifest } = pkg;
+      const builtin = this.isBuiltin(manifest);
+      const entry = stateMap[manifest.id];
+      const installed = builtin || isInstalledRecord(entry);
+      const enabled = installed && Boolean(entry?.enabled);
+      const envValues = installed ? this.values(manifest.id) : {};
+      const secrets = manifest.fields
+        .filter(field => field.sensitive)
+        .map(field => envValues[field.env])
+        .filter((v): v is string => Boolean(v));
+      const configured = manifest.fields.every(
+        field => !field.required || Boolean(envValues[field.env]),
+      );
+
+      const fields = manifest.fields.map(field => ({
+        key: field.key,
+        label: field.label,
+        sensitive: field.sensitive,
+        required: field.required,
+        configured: Boolean(envValues[field.env]),
+        ...(!field.sensitive
           ? {
-              ensureContextScope: async (request: ContextScopeRequest, signal?: AbortSignal) => {
-                if (this.closed || controller.signal.aborted || signal?.aborted) throw new Error("STOPPED");
-                const channelId = item.manifest.context?.channelId ?? id;
-                const trustedInstanceId = id === "qq-bot" ? config.appId : config.accountId || config.appId || undefined;
-                return this.channelContextScope!(
-                  id,
-                  channelId,
-                  trustedInstanceId,
-                  request,
-                  signal ? AbortSignal.any([controller.signal, signal]) : controller.signal,
-                );
-              },
+              value: secrets.some(secret => envValues[field.env]?.includes(secret))
+                ? ""
+                : (envValues[field.env] ?? ""),
             }
           : {}),
-        ...(id === "qq-bot" && this.channelContextObservation ? { observeMessage: async (message:ChannelMessage, signal:AbortSignal) => {
-          if (controller.signal.aborted || signal.aborted || message.channelId !== id) throw new Error("STOPPED");
-          await this.channelContextObservation!({ ...message, identityAccountId:config.appId },AbortSignal.any([controller.signal,signal]));
-        } } : {}),
-        message: async (message: ChannelMessage, signal: AbortSignal, deliver?: ChannelDeliver) => {
-          if (controller.signal.aborted || signal.aborted || message.channelId !== id) throw new Error("STOPPED");
-          runtime.error = undefined;
-          try { const cancellation = AbortSignal.any([controller.signal, signal]); return this.channelChat ? await this.channelChat({ ...message, identityAccountId: id === "qq-bot" ? config.appId : undefined }, cancellation, deliver) : await this.model.chat(message.content, cancellation, { eventId: message.eventId }); }
-          catch (error) {
-            if (controller.signal.aborted || signal.aborted || (error instanceof ModelError && error.code === "REQUEST_CANCELLED")) throw new Error("REQUEST_CANCELLED");
-            if (!controller.signal.aborted && !signal.aborted) {
-              const categories: Record<string, string> = { NOT_CONFIGURED: "模型未配置。", AUTH_FAILED: "模型认证失败。", MODEL_NOT_FOUND: "模型不存在。", RATE_LIMITED: "模型请求受到限流。", TIMEOUT: "模型请求超时。" };
-              runtime.error = error instanceof ModelError ? categories[error.code] ?? "模型请求失败，请检查模型服务状态。" : "模型请求失败，请检查模型服务状态。";
-            }
-            throw new Error("MODEL_FAILED");
-          }
-        },
+      }));
+
+      const runtime = this.activeRuntimeFor(pkg, installed, enabled);
+      let state: StarcoreRuntimeState;
+      let error: string | undefined;
+
+      if (this.isPendingMigration(manifest)) {
+        state = "pending_migration";
+        error = manifest.migration?.reason;
+      } else if (runtime && runtime.state === "error") {
+        state = "error";
+        error = runtime.error;
+      } else if (!installed || !enabled) {
+        state = "stopped";
+      } else if (runtime) {
+        state = runtime.state;
+        error = runtime.error;
+      } else {
+        state = "stopped";
+      }
+
+      const loaded =
+        installed &&
+        enabled &&
+        !this.isPendingMigration(manifest) &&
+        this.isRuntimeLoaded(runtime);
+
+      const channelView = this.evaluateChannelView(pkg, installed, enabled, runtime);
+
+      const registeredTools = this.toolsByStarcore.get(manifest.id) ?? [];
+      const toolViews: ToolCapabilityView[] = registeredTools.map(reg => {
+        const toolEnabled = Boolean(installed && this.isToolEnabled(reg, entry));
+        const avail = this.evaluateBaseCapabilityAvailability({
+          pkg,
+          installed,
+          enabled,
+          runtime,
+          capabilityId: reg.capabilityId,
+          trusted: reg.trusted,
+          capabilityEnabled: toolEnabled,
+        });
+        return {
+          id: reg.capabilityId,
+          name: reg.declaration.name,
+          title: reg.declaration.title ?? reg.declaration.name,
+          description: reg.declaration.description,
+          version: reg.declaration.version ?? manifest.version,
+          parameters: structuredClone(reg.declaration.parameters),
+          trusted: reg.trusted,
+          enabled: toolEnabled,
+          available: avail.available,
+          ...(avail.unavailableReason ? { unavailableReason: avail.unavailableReason } : {}),
+        };
       });
-      runtime.instance.start();
-    } catch {
-      this.logs.write("ERROR", "extensions", "扩展启动异常。", { code: id });
-      this.abortControllerAndLatch(controller);
-      this.releaseSubControllers(id);
-      runtime.controller = undefined;
-      runtime.instance = undefined;
-      runtime.state = "error";
-      runtime.error = "扩展启动失败，请检查配置。";
+
+      const skillsInspected = this.inspectRawSkills(
+        pkg,
+        entry,
+        installed,
+        enabled,
+        runtime,
+        isDepAvailable,
+      );
+      const promptsInspected = this.inspectRawPrompts(
+        pkg,
+        entry,
+        installed,
+        enabled,
+        runtime,
+      );
+
+      const lifecycleDefs = this.lifecycleDefinitions.get(manifest.id) ?? new Map();
+      const lifecycleViews: LifecycleCapabilityView[] = [...lifecycleDefs.values()].map(def => {
+        const capId = `lifecycle:${def.qualifiedId}`;
+        const avail = this.evaluateBaseCapabilityAvailability({
+          pkg,
+          installed,
+          enabled,
+          runtime,
+          capabilityId: capId,
+          trusted: true,
+          capabilityEnabled: enabled,
+        });
+        return {
+          id: def.id,
+          qualifiedId: def.qualifiedId,
+          name: def.name,
+          description: def.description,
+          trusted: true,
+          available: avail.available,
+          ...(avail.unavailableReason ? { unavailableReason: avail.unavailableReason } : {}),
+        };
+      });
+
+      const contractVersion = manifest.contractVersion ?? STARCORE_CONTRACT_VERSION;
+      const capabilities: CapabilityDescriptor[] = [];
+
+      if (channelView) {
+        capabilities.push({
+          id: channelView.id,
+          starcoreId: manifest.id,
+          providerId: manifest.id,
+          kind: "channel",
+          name: channelView.name,
+          description: channelView.description,
+          version: manifest.version,
+          contractVersion,
+          trusted: channelView.trusted,
+          enabled: channelView.enabled,
+          available: channelView.available,
+          ...(channelView.unavailableReason
+            ? { unavailableReason: channelView.unavailableReason }
+            : {}),
+          channels: [channelView.channelId],
+          scopes: [channelView.channelId],
+        });
+      }
+
+      for (const tool of toolViews) {
+        capabilities.push({
+          id: tool.id,
+          starcoreId: manifest.id,
+          providerId: manifest.id,
+          kind: "tool",
+          name: tool.name,
+          toolName: tool.name,
+          description: tool.description,
+          version: tool.version,
+          contractVersion,
+          trusted: tool.trusted,
+          enabled: tool.enabled,
+          available: tool.available,
+          ...(tool.unavailableReason ? { unavailableReason: tool.unavailableReason } : {}),
+          channels: ["web", "qq", "lifecycle"],
+          scopes: ["web", "channel", "lifecycle"],
+        });
+      }
+
+      for (const skill of skillsInspected.views) {
+        if (skill.status === "incompatible") continue;
+        capabilities.push({
+          id: `skill:${skill.id}`,
+          starcoreId: manifest.id,
+          providerId: manifest.id,
+          kind: "skill",
+          name: skill.name,
+          description: skill.description,
+          version: skill.version,
+          contractVersion,
+          trusted: skill.trusted,
+          enabled: skill.enabled,
+          available: skill.available,
+          ...(skill.unavailableReason ? { unavailableReason: skill.unavailableReason } : {}),
+          channels: [...skill.channels],
+          scopes: [...skill.channels],
+        });
+      }
+
+      for (const prompt of promptsInspected.views) {
+        if (prompt.status === "incompatible") continue;
+        capabilities.push({
+          id: `prompt:${prompt.id}`,
+          starcoreId: manifest.id,
+          providerId: manifest.id,
+          kind: "prompt",
+          name: prompt.name,
+          description: prompt.description,
+          version: prompt.version,
+          contractVersion,
+          trusted: prompt.trusted,
+          enabled: prompt.enabled,
+          available: prompt.available,
+          ...(prompt.unavailableReason ? { unavailableReason: prompt.unavailableReason } : {}),
+          channels: [...prompt.scopes],
+          scopes: [...prompt.scopes],
+        });
+      }
+
+      for (const lf of lifecycleViews) {
+        capabilities.push({
+          id: `lifecycle:${lf.qualifiedId}`,
+          starcoreId: manifest.id,
+          providerId: manifest.id,
+          kind: "lifecycle",
+          name: lf.name,
+          description: lf.description,
+          version: manifest.version,
+          contractVersion,
+          trusted: lf.trusted,
+          enabled,
+          available: lf.available,
+          ...(lf.unavailableReason ? { unavailableReason: lf.unavailableReason } : {}),
+          channels: ["lifecycle"],
+          scopes: ["lifecycle"],
+        });
+      }
+
+      return {
+        id: manifest.id,
+        name: manifest.name,
+        version: manifest.version,
+        contractVersion,
+        description: manifest.description,
+        bundled: this.isBundled(manifest.id),
+        builtin,
+        installed,
+        enabled,
+        loaded,
+        configured,
+        state,
+        ...(runtime ? { generationId: runtime.generationId } : {}),
+        ...(error ? { error } : {}),
+        ...(manifest.migration ? { migration: structuredClone(manifest.migration) } : {}),
+        capabilityKinds: this.declaredCapabilityKinds(manifest),
+        capabilities,
+        ...(channelView ? { channel: channelView } : {}),
+        fields,
+        managementPages: this.resolveManagementPages(pkg),
+        tools: toolViews,
+        skills: skillsInspected.views,
+        prompts: promptsInspected.views,
+        lifecycles: lifecycleViews,
+        skillWarnings: skillsInspected.warnings,
+        promptWarnings: promptsInspected.warnings,
+      };
+    });
+  }
+
+  capabilityCatalog(): CapabilityCatalog {
+    const views = this.list();
+    return {
+      providers: views.map(view => ({
+        id: view.id,
+        name: view.name,
+        version: view.version,
+        contractVersion: view.contractVersion,
+        bundled: view.bundled,
+        builtin: view.builtin,
+        installed: view.installed,
+        enabled: view.enabled,
+        loaded: view.loaded,
+        state: view.state,
+        capabilityKinds: [...view.capabilityKinds],
+      })),
+      capabilities: views.flatMap(view =>
+        view.capabilities.map(cap => {
+          const publicCopy: CapabilityDescriptor = {
+            id: cap.id,
+            starcoreId: cap.starcoreId,
+            providerId: cap.providerId,
+            kind: cap.kind,
+            name: cap.name,
+            ...(cap.toolName ? { toolName: cap.toolName } : {}),
+            description: cap.description,
+            version: cap.version,
+            contractVersion: cap.contractVersion,
+            trusted: cap.trusted,
+            enabled: cap.enabled,
+            available: cap.available,
+            ...(cap.unavailableReason ? { unavailableReason: cap.unavailableReason } : {}),
+            channels: [...cap.channels],
+            scopes: [...cap.scopes],
+          };
+          return publicCopy;
+        }),
+      ),
+    };
+  }
+
+  requestCapabilities(policy: CapabilityRequestPolicy): CapabilityRequestSnapshot {
+    const channelMatches = (descriptor: CapabilityDescriptor): boolean => {
+      if (descriptor.kind === "prompt") {
+        return descriptor.scopes.some(
+          s =>
+            s === "all" ||
+            s === policy.channel ||
+            (policy.source?.channelId &&
+              (s === policy.source.channelId || s === `channel:${policy.source.channelId}`)) ||
+            (policy.channel !== "web" && policy.channel !== "lifecycle" && s === "channel"),
+        );
+      }
+      return (
+        descriptor.channels.includes(policy.channel) ||
+        (policy.channel === "qq" && descriptor.channels.includes("qq-bot")) ||
+        (policy.channel === "web" && descriptor.channels.includes("web-chat"))
+      );
+    };
+
+    const allowedByPolicy = (descriptor: CapabilityDescriptor): boolean => {
+      if (!channelMatches(descriptor)) return false;
+      if (descriptor.kind === "tool") {
+        return policy.allowTool
+          ? policy.allowTool(descriptor.toolName ?? descriptor.name, descriptor)
+          : true;
+      }
+      if (descriptor.kind === "skill") {
+        return policy.allowSkill
+          ? policy.allowSkill(descriptor.id.slice(6), descriptor)
+          : true;
+      }
+      if (descriptor.kind === "prompt") {
+        return policy.allowPrompt
+          ? policy.allowPrompt(descriptor.id.slice(7), descriptor)
+          : true;
+      }
+      return false;
+    };
+
+    const stateMap = this.readInstalled();
+    const initialCatalog = this.capabilityCatalog();
+    const visible = initialCatalog.capabilities.filter(
+      item => item.available && allowedByPolicy(item),
+    );
+
+    const grantLeases = new Map<string, AbortSignal>();
+    const shorthandToCanonical = new Map<string, string>();
+    for (const item of visible) {
+      const pkg = this.packages.get(item.starcoreId);
+      if (!pkg) continue;
+      const entry = stateMap[pkg.manifest.id];
+      const installed = this.isBuiltin(pkg.manifest) || isInstalledRecord(entry);
+      const enabled = installed && Boolean(entry?.enabled);
+      const runtime = this.activeRuntimeFor(pkg, installed, enabled);
+      if (!runtime) continue;
+      grantLeases.set(item.id, this.ensureLease(runtime, item.id));
+      if (item.kind === "tool" && item.toolName) {
+        shorthandToCanonical.set(`tool:${item.toolName}`, item.id);
+      }
+    }
+
+    const isEligible = (rawCapabilityId: string): boolean => {
+      const canonicalId = grantLeases.has(rawCapabilityId)
+        ? rawCapabilityId
+        : shorthandToCanonical.get(rawCapabilityId);
+      if (!canonicalId) return false;
+      const lease = grantLeases.get(canonicalId);
+      if (!lease || lease.aborted) return false;
+      const current = this.capabilityCatalog().capabilities.find(c => c.id === canonicalId);
+      if (!current || !current.available || !allowedByPolicy(current)) return false;
+      return true;
+    };
+
+    return Object.freeze({
+      visible,
+      isEligible,
+    });
+  }
+
+  skillSnapshot(
+    channel?: string,
+    isCapabilityAuthorized?: (capabilityId: string) => boolean,
+  ): SkillSnapshot[] {
+    const stateMap = this.readInstalled();
+    const checkDep =
+      isCapabilityAuthorized ??
+      ((reqCap: string) => this.resolveNonSkillCapabilityAvailable(reqCap, stateMap));
+
+    return [...this.packages.values()].flatMap(pkg => {
+      const entry = stateMap[pkg.manifest.id];
+      const installed = this.isBuiltin(pkg.manifest) || isInstalledRecord(entry);
+      const enabled = installed && Boolean(entry?.enabled);
+      const runtime = this.activeRuntimeFor(pkg, installed, enabled);
+      const entries = this.inspectRawSkills(
+        pkg,
+        entry,
+        installed,
+        enabled,
+        runtime,
+        checkDep,
+      ).entries;
+      return channel ? entries.filter(s => s.declaration.channels.includes(channel)) : entries;
+    });
+  }
+
+  skillWarnings(): string[] {
+    const stateMap = this.readInstalled();
+    return [...this.packages.values()].flatMap(pkg => {
+      const entry = stateMap[pkg.manifest.id];
+      const installed = this.isBuiltin(pkg.manifest) || isInstalledRecord(entry);
+      const enabled = installed && Boolean(entry?.enabled);
+      const runtime = this.activeRuntimeFor(pkg, installed, enabled);
+      return this.inspectRawSkills(pkg, entry, installed, enabled, runtime).warnings;
+    });
+  }
+
+  promptSnapshot(scope?: string, channelId?: string): PromptSnapshot[] {
+    const stateMap = this.readInstalled();
+    return [...this.packages.values()].flatMap(pkg => {
+      const entry = stateMap[pkg.manifest.id];
+      const installed = this.isBuiltin(pkg.manifest) || isInstalledRecord(entry);
+      const enabled = installed && Boolean(entry?.enabled);
+      const runtime = this.activeRuntimeFor(pkg, installed, enabled);
+      const entries = this.inspectRawPrompts(pkg, entry, installed, enabled, runtime).entries;
+      return scope
+        ? entries.filter(p => promptMatchesScope(p.declaration, scope, channelId))
+        : entries;
+    });
+  }
+
+  promptWarnings(): string[] {
+    const stateMap = this.readInstalled();
+    return [...this.packages.values()].flatMap(pkg => {
+      const entry = stateMap[pkg.manifest.id];
+      const installed = this.isBuiltin(pkg.manifest) || isInstalledRecord(entry);
+      const enabled = installed && Boolean(entry?.enabled);
+      const runtime = this.activeRuntimeFor(pkg, installed, enabled);
+      return this.inspectRawPrompts(pkg, entry, installed, enabled, runtime).warnings;
+    });
+  }
+
+  async composePrompts(options: {
+    scope: string;
+    channelId?: string;
+    budgetBytes?: number;
+    signal?: AbortSignal;
+    isEligible?: (capabilityId: string) => boolean;
+  }): Promise<PromptCompositionResult> {
+    return composeAuthorizedPrompts({
+      snapshots: this.promptSnapshot(options.scope, options.channelId),
+      scope: options.scope,
+      channelId: options.channelId,
+      budgetBytes: options.budgetBytes,
+      signal: options.signal,
+      isEligible: options.isEligible,
+    });
+  }
+
+  flowCatalog() {
+    const stateMap = this.readInstalled();
+    const registry = new StarcoreFlowRegistry();
+    return [...this.packages.values()]
+      .filter(pkg => Boolean(pkg.flow))
+      .map(pkg => {
+        const entry = stateMap[pkg.manifest.id];
+        const installed = this.isBuiltin(pkg.manifest) || isInstalledRecord(entry);
+        const enabled = installed && Boolean(entry?.enabled);
+        const running = this.activeRuntimeFor(pkg, installed, enabled);
+        const runtimeState = this.isPendingMigration(pkg.manifest)
+          ? ("pending_migration" as const)
+          : (running?.state ?? ("stopped" as const));
+
+        if (this.isPendingMigration(pkg.manifest)) {
+          return {
+            owner: pkg.manifest.id,
+            name: pkg.manifest.name,
+            status: "pending_migration" as const,
+            runtime: runtimeState,
+            executable: false,
+            requestChain: false,
+            warnings: [] as string[],
+            interfaces: resolveStarcoreInterfaces(pkg.flow!),
+            contract: structuredClone(pkg.flow!),
+          };
+        }
+
+        try {
+          const toolNames = (pkg.manifest.capabilities?.tools ?? []).map(t => t.name);
+          const checked = validateStarcoreFlow(pkg.manifest, pkg.flow!, toolNames);
+          const compatible = this.compatibleFlow(pkg, entry?.flowFingerprint, checked.fingerprint);
+          const status = !installed
+            ? ("uninstalled" as const)
+            : !enabled
+              ? ("disabled" as const)
+              : !compatible
+                ? ("incompatible" as const)
+                : ("enabled" as const);
+          if (status === "enabled") {
+            registry.register(pkg.manifest, pkg.flow!, toolNames);
+          }
+          const isLoaded = this.isRuntimeLoaded(running);
+          const channelReady =
+            !pkg.manifest.capabilities?.channel || this.channelAvailable(pkg.manifest.id);
+          const executable =
+            status === "enabled" &&
+            isLoaded &&
+            channelReady &&
+            pkg.flow!.nodes.some(node => node.executable);
+          const flowSwitch =
+            pkg.manifest.id === "qq-bot" ? process.env.STARDUST_QQ_INPUT_FLOW === "1" : undefined;
+          const requestChain = Boolean(
+            pkg.manifest.id === "qq-bot" && flowSwitch && executable,
+          );
+          return {
+            owner: pkg.manifest.id,
+            name: pkg.manifest.name,
+            status,
+            runtime: runtimeState,
+            executable,
+            requestChain,
+            flowSwitch,
+            warnings: checked.warnings,
+            interfaces: resolveStarcoreInterfaces(pkg.flow!),
+            contract:
+              status === "enabled" ? registry.get(pkg.manifest.id)! : structuredClone(pkg.flow!),
+          };
+        } catch {
+          return {
+            owner: pkg.manifest.id,
+            name: pkg.manifest.name,
+            status: "incompatible" as const,
+            runtime: runtimeState,
+            executable: false,
+            requestChain: false,
+            warnings: ["FLOW_CONTRACT_INVALID"],
+            interfaces: [],
+            contract: null,
+          };
+        }
+      });
+  }
+
+  // ===================== Channel, Context, Storage & Lifecycle Queries =====================
+
+  channelEnabled(id: string): boolean {
+    const pkg = this.getPackage(id);
+    if (!pkg.manifest.capabilities?.channel || this.isPendingMigration(pkg.manifest)) {
+      return false;
+    }
+    const entry = this.readInstalled()[id];
+    const installed = this.isBuiltin(pkg.manifest) || isInstalledRecord(entry);
+    return installed && Boolean(entry?.enabled);
+  }
+
+  channelAvailable(id: string): boolean {
+    const pkg = this.packages.get(id);
+    if (!pkg || !pkg.manifest.capabilities?.channel) return false;
+    const entry = this.readInstalled()[id];
+    const installed = this.isBuiltin(pkg.manifest) || isInstalledRecord(entry);
+    const enabled = installed && Boolean(entry?.enabled);
+    const rt = this.activeRuntimeFor(pkg, installed, enabled);
+    return Boolean(this.evaluateChannelView(pkg, installed, enabled, rt)?.available);
+  }
+
+  channelSignal(id: string): AbortSignal | undefined {
+    const pkg = this.packages.get(id);
+    if (!pkg || !pkg.manifest.capabilities?.channel) return undefined;
+    const capId = this.channelCapabilityId(pkg.manifest)!;
+    const entry = this.readInstalled()[id];
+    const installed = this.isBuiltin(pkg.manifest) || isInstalledRecord(entry);
+    const enabled = installed && Boolean(entry?.enabled);
+    const rt = this.activeRuntimeFor(pkg, installed, enabled);
+    const view = this.evaluateChannelView(pkg, installed, enabled, rt);
+    if (!view?.available || !rt) return undefined;
+    return this.ensureLease(rt, capId);
+  }
+
+  channelContextContracts() {
+    const stateMap = this.readInstalled();
+    return [...this.packages.values()]
+      .filter(({ manifest }) => Boolean(manifest.capabilities?.channel || manifest.context))
+      .map(({ manifest }) => {
+        const entry = stateMap[manifest.id];
+        const ctx = manifest.context;
+        const channelId =
+          ctx?.channelId ??
+          manifest.capabilities?.channel?.channelId ??
+          manifest.id;
+        return {
+          starcoreId: manifest.id,
+          channelId,
+          name: ctx?.displayName ?? manifest.name,
+          scopeStrategy: ctx?.scopeStrategy ?? ("channel" as const),
+          ...(typeof ctx?.shortTermCapacity === "number"
+            ? { shortTermCapacity: ctx.shortTermCapacity }
+            : {}),
+          ...(ctx?.synthesisTrigger ? { synthesisTrigger: ctx.synthesisTrigger } : {}),
+          ...(typeof ctx?.synthesisTriggerRatio === "number"
+            ? { synthesisTriggerRatio: ctx.synthesisTriggerRatio }
+            : {}),
+          ...(typeof ctx?.longTermCapacity === "number"
+            ? { longTermCapacity: ctx.longTermCapacity }
+            : {}),
+          installed: Boolean(this.isBuiltin(manifest) || isInstalledRecord(entry)),
+        };
+      });
+  }
+
+  isStarcoreStorageActive(starcoreId: string): boolean {
+    if (this.closed) return false;
+    const pkg = this.packages.get(starcoreId);
+    if (!pkg || this.isPendingMigration(pkg.manifest)) return false;
+    const state = this.readInstalled();
+    const entry = state[starcoreId];
+    const installed = this.isBuiltin(pkg.manifest) || isInstalledRecord(entry);
+    if (!installed || !entry?.enabled) return false;
+    const runtime = this.activeRuntimeFor(pkg, installed, true);
+    if (!runtime || runtime.controller.signal.aborted || runtime.state === "error") return false;
+    return true;
+  }
+
+  starcoreStorageDescriptors(): StarcoreDescriptor[] {
+    const state = this.readInstalled();
+    return [...this.packages.values()].map(({ manifest }) => {
+      const entry = state[manifest.id];
+      const installed = this.isBuiltin(manifest) || isInstalledRecord(entry);
+      const enabled = installed && Boolean(entry?.enabled);
+      return {
+        id: manifest.id,
+        name: manifest.name,
+        installed,
+        enabled,
+        builtin: this.isBuiltin(manifest),
+        declaredStorage: structuredClone(this.storageDeclarations.get(manifest.id) ?? []),
+      };
+    });
+  }
+
+  starcoreLifecycleState(starcoreId: string): {
+    exists: boolean;
+    name: string;
+    installed: boolean;
+    enabled: boolean;
+    connected: boolean;
+    pendingMigration: boolean;
+    instanceFingerprint: string | null;
+    definitions: ReadonlyMap<string, NormalizedLifecycleDefinition>;
+    secrets: string[];
+  } {
+    const pkg = this.packages.get(starcoreId);
+    if (!pkg) {
+      return {
+        exists: false,
+        name: starcoreId,
+        installed: false,
+        enabled: false,
+        connected: false,
+        pendingMigration: false,
+        instanceFingerprint: null,
+        definitions: new Map(),
+        secrets: [],
+      };
+    }
+    const state = this.readInstalled();
+    const entry = state[starcoreId];
+    const installed = this.isBuiltin(pkg.manifest) || isInstalledRecord(entry);
+    const enabled = installed && Boolean(entry?.enabled);
+    const runtime = this.activeRuntimeFor(pkg, installed, enabled);
+    const pendingMigration = this.isPendingMigration(pkg.manifest);
+    const channelOk = !pkg.manifest.capabilities?.channel || this.channelAvailable(starcoreId);
+    const connected =
+      !pendingMigration &&
+      enabled &&
+      this.isRuntimeLoaded(runtime) &&
+      channelOk;
+
+    let envValues: Record<string, string> = {};
+    if (installed) {
+      try {
+        envValues = this.values(starcoreId);
+      } catch {}
+    }
+    const nonSensitive = Object.fromEntries(
+      pkg.manifest.fields
+        .filter(f => !f.sensitive)
+        .map(f => [f.key, envValues[f.env] ?? ""]),
+    );
+    const secrets = pkg.manifest.fields
+      .filter(f => f.sensitive)
+      .map(f => envValues[f.env])
+      .filter((v): v is string => Boolean(v));
+    const instanceFingerprint =
+      runtime?.instanceFingerprint ??
+      (installed ? computeStarcoreInstanceFingerprint(starcoreId, nonSensitive) : null);
+
+    return {
+      exists: true,
+      name: pkg.manifest.name,
+      installed,
+      enabled,
+      connected,
+      pendingMigration,
+      instanceFingerprint,
+      definitions: this.lifecycleDefinitions.get(starcoreId) ?? new Map(),
+      secrets,
+    };
+  }
+
+  // ===================== Tool Discovery, Preparation & Execution =====================
+
+  availableTools(options?: {
+    isEligible?: (capabilityId: string) => boolean;
+  }): {
+    id: string;
+    starcoreId: string;
+    name: string;
+    description: string;
+    parameters: Record<string, unknown>;
+  }[] {
+    if (this.closed) return [];
+    const stateMap = this.readInstalled();
+    const out: {
+      id: string;
+      starcoreId: string;
+      name: string;
+      description: string;
+      parameters: Record<string, unknown>;
+    }[] = [];
+
+    for (const reg of this.toolsByName.values()) {
+      const pkg = this.packages.get(reg.starcoreId)!;
+      const entry = stateMap[reg.starcoreId];
+      const installed = this.isBuiltin(pkg.manifest) || isInstalledRecord(entry);
+      const enabled = installed && Boolean(entry?.enabled);
+      const rt = this.activeRuntimeFor(pkg, installed, enabled);
+      const avail = this.evaluateBaseCapabilityAvailability({
+        pkg,
+        installed,
+        enabled,
+        runtime: rt,
+        capabilityId: reg.capabilityId,
+        trusted: reg.trusted,
+        capabilityEnabled: this.isToolEnabled(reg, entry),
+      });
+      if (!avail.available) continue;
+      if (options?.isEligible && !options.isEligible(reg.capabilityId)) continue;
+      out.push({
+        id: reg.capabilityId,
+        starcoreId: reg.starcoreId,
+        name: reg.declaration.name,
+        description: reg.declaration.description,
+        parameters: structuredClone(reg.declaration.parameters),
+      });
+    }
+    return out;
+  }
+
+  toolInvocationHints(
+    source: AgentSource,
+    isEligible?: (capabilityId: string) => boolean,
+    targetRef?: string,
+  ): string[] {
+    if (this.closed) return [];
+    const stateMap = this.readInstalled();
+    const hints: string[] = [];
+    for (const reg of this.toolsByName.values()) {
+      if (!reg.trusted || !reg.binding?.buildInvocationHint) continue;
+      if (isEligible && !isEligible(reg.capabilityId)) continue;
+      const pkg = this.packages.get(reg.starcoreId)!;
+      const entry = stateMap[reg.starcoreId];
+      const installed = this.isBuiltin(pkg.manifest) || isInstalledRecord(entry);
+      const enabled = installed && Boolean(entry?.enabled);
+      const rt = this.activeRuntimeFor(pkg, installed, enabled);
+      const avail = this.evaluateBaseCapabilityAvailability({
+        pkg,
+        installed,
+        enabled,
+        runtime: rt,
+        capabilityId: reg.capabilityId,
+        trusted: reg.trusted,
+        capabilityEnabled: this.isToolEnabled(reg, entry),
+      });
+      if (!avail.available || !rt) continue;
+      const hint = reg.binding.buildInvocationHint(
+        Object.freeze({
+          starcoreId: reg.starcoreId,
+          capabilityId: reg.capabilityId,
+          toolName: reg.declaration.name,
+          generationId: rt.generationId,
+          source: Object.freeze({ ...source }),
+          ...(targetRef !== undefined ? { targetRef } : {}),
+        }),
+      );
+      if (typeof hint === "string" && hint.trim()) {
+        hints.push(hint.trim());
+      }
+    }
+    return hints;
+  }
+
+  toolProviderId(name: string): string | undefined {
+    return this.toolsByName.get(name)?.starcoreId;
+  }
+
+  toolCapabilityId(name: string): string | undefined {
+    return this.toolsByName.get(name)?.capabilityId;
+  }
+
+  toolSignal(name: string): AbortSignal | undefined {
+    if (this.closed) return undefined;
+    const reg = this.toolsByName.get(name);
+    if (!reg) return undefined;
+    const pkg = this.packages.get(reg.starcoreId)!;
+    const entry = this.readInstalled()[reg.starcoreId];
+    const installed = this.isBuiltin(pkg.manifest) || isInstalledRecord(entry);
+    const enabled = installed && Boolean(entry?.enabled);
+    const rt = this.activeRuntimeFor(pkg, installed, enabled);
+    const avail = this.evaluateBaseCapabilityAvailability({
+      pkg,
+      installed,
+      enabled,
+      runtime: rt,
+      capabilityId: reg.capabilityId,
+      trusted: reg.trusted,
+      capabilityEnabled: this.isToolEnabled(reg, entry),
+    });
+    if (!avail.available || !rt) return undefined;
+    return this.ensureLease(rt, reg.capabilityId);
+  }
+
+  private buildToolInvocationContext(
+    reg: RegisteredTool,
+    runtime: RuntimeGeneration,
+    signal: AbortSignal,
+    meta?: ToolExecutionMetadata,
+  ): ToolInvocationContext {
+    const pkg = this.packages.get(reg.starcoreId)!;
+    const lease = this.ensureLease(runtime, reg.capabilityId);
+    const combinedSignal = AbortSignal.any([signal, lease]);
+    const services = createStarcoreServiceBroker(
+      {
+        starcoreId: reg.starcoreId,
+        generationId: runtime.generationId,
+        instanceFingerprint: runtime.instanceFingerprint,
+        declarations: pkg.manifest.services ?? [],
+        isGenerationActive: () =>
+          !this.closed &&
+          this.runtimes.get(reg.starcoreId) === runtime &&
+          this.isRuntimeLoaded(runtime),
+        getSignal: () =>
+          !this.closed && this.runtimes.get(reg.starcoreId) === runtime
+            ? runtime.controller.signal
+            : undefined,
+      },
+      this.brokerProviders(),
+      combinedSignal,
+    );
+    const source = meta?.source
+      ? Object.freeze({ ...meta.source })
+      : defaultSourceFor(reg.starcoreId);
+    const checkCap =
+      meta?.isCapabilityAuthorized ??
+      ((capId: string) =>
+        !combinedSignal.aborted &&
+        (capId === reg.capabilityId ||
+          capId === `tool:${reg.declaration.name}` ||
+          this.resolveNonSkillCapabilityAvailable(capId, this.readInstalled())));
+
+    return Object.freeze({
+      agentId: meta?.agentId ?? "stardust",
+      starcoreId: reg.starcoreId,
+      capabilityId: reg.capabilityId,
+      toolName: reg.declaration.name,
+      generationId: runtime.generationId,
+      instanceFingerprint: runtime.instanceFingerprint,
+      source,
+      requestId: meta?.requestId ?? randomUUID(),
+      ...(meta?.runId ? { runId: meta.runId } : {}),
+      ...(meta?.toolCallId ? { toolCallId: meta.toolCallId } : {}),
+      ...(meta?.deadlineMs !== undefined ? { deadlineMs: meta.deadlineMs } : {}),
+      signal: combinedSignal,
+      services,
+      isCapabilityAuthorized: (capabilityId = reg.capabilityId) => checkCap(capabilityId),
+    });
+  }
+
+  prepareTool(
+    name: string,
+    input: unknown,
+    meta?: ToolExecutionMetadata,
+    allowInput?: (name: string, input: Readonly<ToolInput>) => boolean,
+  ): { input: ToolInput; approval: ToolApproval } | { error: string } {
+    const reg = this.toolsByName.get(name);
+    if (!reg || !reg.trusted || !reg.binding) return { error: "TOOL_DISABLED" };
+    const pkg = this.packages.get(reg.starcoreId)!;
+    const entry = this.readInstalled()[reg.starcoreId];
+    const installed = this.isBuiltin(pkg.manifest) || isInstalledRecord(entry);
+    const enabled = installed && Boolean(entry?.enabled);
+    const rt = this.activeRuntimeFor(pkg, installed, enabled);
+    const avail = this.evaluateBaseCapabilityAvailability({
+      pkg,
+      installed,
+      enabled,
+      runtime: rt,
+      capabilityId: reg.capabilityId,
+      trusted: reg.trusted,
+      capabilityEnabled: this.isToolEnabled(reg, entry),
+    });
+    if (!avail.available || !rt) {
+      return {
+        error:
+          avail.unavailableReason === "channel_disconnected"
+            ? "CHANNEL_UNAVAILABLE"
+            : "TOOL_DISABLED",
+      };
+    }
+    const valid = reg.binding.validate(input);
+    if (!valid) return { error: "INVALID_ARGUMENTS" };
+    if (allowInput && !allowInput(name, valid)) {
+      return { error: "TOOL_UNAVAILABLE" };
+    }
+    const ctx = this.buildToolInvocationContext(reg, rt, new AbortController().signal, meta);
+    const prepared = reg.binding.prepare(valid, ctx);
+    return "error" in prepared
+      ? prepared
+      : { input: structuredClone(valid), approval: structuredClone(prepared.approval) };
+  }
+
+  async executeTool(
+    name: string,
+    input: Readonly<ToolInput>,
+    signal: AbortSignal,
+    meta?: ToolExecutionMetadata,
+  ): Promise<ToolResult> {
+    const reg = this.toolsByName.get(name);
+    if (!reg || !reg.trusted || !reg.binding) {
+      return { status: "unavailable", code: "TOOL_DISABLED" };
+    }
+    const lease = this.toolSignal(name);
+    if (!lease || lease.aborted) {
+      const pkg = this.packages.get(reg.starcoreId);
+      const entry = this.readInstalled()[reg.starcoreId];
+      const installed = Boolean(pkg && (this.isBuiltin(pkg.manifest) || isInstalledRecord(entry)));
+      const enabled = installed && Boolean(entry?.enabled);
+      const toolEnabled = installed && this.isToolEnabled(reg, entry);
+      const chanUnavailable = Boolean(
+        pkg?.manifest.capabilities?.channel &&
+          installed &&
+          enabled &&
+          toolEnabled &&
+          !this.channelAvailable(reg.starcoreId),
+      );
+      return {
+        status: "unavailable",
+        code: chanUnavailable ? "CHANNEL_UNAVAILABLE" : "TOOL_DISABLED",
+      };
+    }
+    if (meta?.isCapabilityAuthorized && !meta.isCapabilityAuthorized(reg.capabilityId)) {
+      return { status: "unavailable", code: "TOOL_DISABLED" };
+    }
+    const rt = this.runtimes.get(reg.starcoreId);
+    if (!rt || !this.isRuntimeLoaded(rt)) {
+      return { status: "unavailable", code: "TOOL_DISABLED" };
+    }
+    const validated = reg.binding.validate(input);
+    if (!validated) return { status: "unavailable", code: "INVALID_ARGUMENTS" };
+
+    const ctx = this.buildToolInvocationContext(reg, rt, signal, meta);
+    const pending = reg.binding.execute(structuredClone(validated), ctx);
+    rt.pendingWork.add(pending);
+    try {
+      return await pending;
+    } finally {
+      rt.pendingWork.delete(pending);
     }
   }
-  private releaseSubControllers(id: string): void {
-    const chCtrl = this.channelControllers.get(id);
-    if (chCtrl) {
-      this.abortControllerAndLatch(chCtrl);
-      this.channelControllers.delete(id);
+
+  inspectLifecycleTool(
+    starcoreId: string,
+    toolName: string,
+  ): {
+    definition?: {
+      name: string;
+      description: string;
+      parameters: Record<string, unknown>;
+    };
+    available: boolean;
+    reason?: string;
+  } {
+    const reg = this.toolsByName.get(toolName);
+    if (!reg || !reg.trusted || !reg.binding) {
+      return { available: false, reason: "TOOL_NOT_INSTALLED" };
     }
-    const item = this.packages.get(id);
-    if (item) {
-      for (const tool of this.packageTools(item)) {
-        const key = `${id}:${tool.name}`;
-        const tCtrl = this.toolControllers.get(key);
-        if (tCtrl) {
-          this.abortControllerAndLatch(tCtrl);
-          this.toolControllers.delete(key);
+    if (reg.starcoreId !== starcoreId && !reg.declaration.allowCrossStarcoreLifecycle) {
+      return { available: false, reason: "STARCORE_TOOL_FORBIDDEN" };
+    }
+    const pkg = this.packages.get(reg.starcoreId)!;
+    const state = this.readInstalled();
+    const entry = state[reg.starcoreId];
+    const installed = this.isBuiltin(pkg.manifest) || isInstalledRecord(entry);
+    if (!installed) return { available: false, reason: "TOOL_UNINSTALLED" };
+    const enabled = Boolean(entry?.enabled);
+    if (!enabled || !this.isToolEnabled(reg, entry)) {
+      return { available: false, reason: "TOOL_DISABLED" };
+    }
+    const runtime = this.activeRuntimeFor(pkg, installed, enabled);
+    const avail = this.evaluateBaseCapabilityAvailability({
+      pkg,
+      installed,
+      enabled,
+      runtime,
+      capabilityId: reg.capabilityId,
+      trusted: reg.trusted,
+      capabilityEnabled: true,
+    });
+    if (!avail.available || !runtime) {
+      return { available: false, reason: "TOOL_DISCONNECTED" };
+    }
+    const definition = {
+      name: reg.declaration.name,
+      description: reg.declaration.description,
+      parameters: structuredClone(reg.declaration.parameters),
+    };
+    if (typeof reg.binding.prepareLifecycle !== "function") {
+      return { definition, available: false, reason: "APPROVAL_REQUIRED_UNSUPPORTED" };
+    }
+    return { definition, available: true };
+  }
+
+  async executeLifecycleTool(
+    starcoreId: string,
+    toolName: string,
+    input: Readonly<ToolInput>,
+    signal: AbortSignal,
+    onBeforeSideEffect?: () => void,
+  ): Promise<ToolResult> {
+    const check = this.inspectLifecycleTool(starcoreId, toolName);
+    if (!check.available || !check.definition) {
+      return { status: "unavailable", code: check.reason ?? "TOOL_UNAVAILABLE" };
+    }
+    const reg = this.toolsByName.get(toolName)!;
+    const lease = this.toolSignal(toolName);
+    if (!lease || lease.aborted) return { status: "unavailable", code: "TOOL_DISABLED" };
+    const rt = this.runtimes.get(reg.starcoreId);
+    if (!rt || !reg.binding?.prepareLifecycle) {
+      return { status: "unavailable", code: "TOOL_DISCONNECTED" };
+    }
+    const validated = reg.binding.validate(input);
+    if (!validated) return { status: "unavailable", code: "INVALID_ARGUMENTS" };
+    const ctx = this.buildToolInvocationContext(reg, rt, signal, {
+      agentId: "stardust-lifecycle",
+      source: {
+        starcoreId,
+        channelId: "lifecycle",
+        conversationId: `lifecycle:${starcoreId}`,
+      },
+    });
+    const prepared = reg.binding.prepareLifecycle(validated, ctx);
+    if ("error" in prepared) return { status: "unavailable", code: prepared.error };
+    if (prepared.externalSideEffect) onBeforeSideEffect?.();
+    const pending = reg.binding.execute(structuredClone(validated), ctx);
+    rt.pendingWork.add(pending);
+    try {
+      return await pending;
+    } finally {
+      rt.pendingWork.delete(pending);
+    }
+  }
+
+  async deliverLifecycleResult(
+    starcoreId: string,
+    expectedFingerprint: string,
+    result: LifecycleExecutionResult,
+    signal: AbortSignal,
+  ): Promise<"acknowledged" | "no_handler" | "unavailable" | { failed: string }> {
+    const pkg = this.packages.get(starcoreId);
+    if (this.closed || !pkg || this.isPendingMigration(pkg.manifest)) return "unavailable";
+    const entry = this.readInstalled()[starcoreId];
+    const installed = this.isBuiltin(pkg.manifest) || isInstalledRecord(entry);
+    const enabled = installed && Boolean(entry?.enabled);
+    const runtime = this.activeRuntimeFor(pkg, installed, enabled);
+    if (
+      !enabled ||
+      !this.isRuntimeLoaded(runtime) ||
+      runtime.instanceFingerprint !== expectedFingerprint ||
+      (pkg.manifest.capabilities?.channel && !this.channelAvailable(starcoreId))
+    ) {
+      return "unavailable";
+    }
+    const onResult = pkg.bindings?.lifecycle?.onResult;
+    if (typeof onResult !== "function") {
+      return "no_handler";
+    }
+    const combined = AbortSignal.any([runtime.controller.signal, signal]);
+    const services = createStarcoreServiceBroker(
+      {
+        starcoreId,
+        generationId: runtime.generationId,
+        instanceFingerprint: runtime.instanceFingerprint,
+        declarations: pkg.manifest.services ?? [],
+        isGenerationActive: () =>
+          !this.closed &&
+          this.runtimes.get(starcoreId) === runtime &&
+          this.isRuntimeLoaded(runtime),
+        getSignal: () =>
+          !this.closed && this.runtimes.get(starcoreId) === runtime
+            ? runtime.controller.signal
+            : undefined,
+      },
+      this.brokerProviders(),
+      combined,
+    );
+    const secrets = this.starcoreLifecycleState(starcoreId).secrets;
+    const pending = Promise.resolve().then(() =>
+      onResult(structuredClone(result), {
+        starcoreId,
+        generationId: runtime.generationId,
+        instanceFingerprint: runtime.instanceFingerprint,
+        signal: combined,
+        services,
+      }),
+    );
+    runtime.pendingWork.add(pending);
+    try {
+      await pending;
+      return "acknowledged";
+    } catch (error) {
+      const rawMessage = error instanceof Error ? error.message : "RESULT_HANDLER_FAILED";
+      return { failed: scrubSecrets(rawMessage.slice(0, 500), secrets) };
+    } finally {
+      runtime.pendingWork.delete(pending);
+    }
+  }
+
+  // ===================== Scoped Management Actions =====================
+
+  invokeManagementAction(id: string, action: string, input?: unknown): unknown {
+    const pkg = this.getPackage(id);
+    if (this.isPendingMigration(pkg.manifest)) {
+      throw new ExtensionError(
+        "STARCORE_PENDING_MIGRATION",
+        409,
+        pkg.manifest.migration?.reason ?? "此星核当前处于待迁移状态。",
+      );
+    }
+    const entry = this.readInstalled()[id];
+    const installed = this.isBuiltin(pkg.manifest) || isInstalledRecord(entry);
+    if (!installed) throw new ExtensionError("NOT_INSTALLED", 404);
+    const handler = pkg.bindings?.managementActions?.[action];
+    if (!handler) {
+      throw new ExtensionError("CAPABILITY_UNAVAILABLE", 404);
+    }
+    const enabled = Boolean(entry?.enabled);
+    const runtime = this.activeRuntimeFor(pkg, installed, enabled);
+    if (!runtime || !this.isRuntimeLoaded(runtime)) {
+      if (!handler.mutating) {
+        return action === "capability-targets" ? [] : undefined;
+      }
+      throw new ExtensionError("EXTENSION_NOT_CONNECTED", 409);
+    }
+    if (handler.mutating && pkg.manifest.capabilities?.channel && !this.channelAvailable(id)) {
+      throw new ExtensionError("EXTENSION_NOT_CONNECTED", 409);
+    }
+    const outcome = handler.invoke(
+      input,
+      Object.freeze({
+        starcoreId: id,
+        generationId: runtime.generationId,
+        instanceFingerprint: runtime.instanceFingerprint,
+        signal: runtime.controller.signal,
+      }),
+    );
+    if (outcome instanceof Promise) {
+      runtime.pendingWork.add(outcome);
+      return outcome.finally(() => {
+        runtime.pendingWork.delete(outcome);
+      });
+    }
+    return outcome;
+  }
+
+  capabilityTargets(id: string): unknown[] {
+    return (this.invokeManagementAction(id, "capability-targets") as unknown[]) ?? [];
+  }
+
+  runCapabilityTest(id: string, input: unknown): Promise<unknown> {
+    return this.invokeManagementAction(id, "capability-test", input) as Promise<unknown>;
+  }
+
+  // ===================== Starcore Lifecycle Operations =====================
+
+  private operation<T>(id: string, label: string, fn: () => T | Promise<T>): Promise<T> {
+    return this.exclusive(async () => {
+      try {
+        const result = await fn();
+        this.logs.write("INFO", "extensions", `星核${label}成功。`, { code: id });
+        return result;
+      } catch (error) {
+        this.logs.write("WARN", "extensions", `星核${label}未完成。`, {
+          code: error instanceof ExtensionError ? error.code : "OPERATION_FAILED",
+        });
+        throw error;
+      }
+    });
+  }
+
+  install(id: string): Promise<void> {
+    return this.operation(id, "安装", () => {
+      const pkg = this.getPackage(id);
+      const state = this.readInstalled();
+      let flowFingerprint = state[id]?.flowFingerprint;
+      if (pkg.flow && flowFingerprint === undefined) {
+        try {
+          flowFingerprint = validateStarcoreFlow(
+            pkg.manifest,
+            pkg.flow,
+            (pkg.manifest.capabilities?.tools ?? []).map(t => t.name),
+          ).fingerprint;
+        } catch {}
+      }
+      if (!isInstalledRecord(state[id])) {
+        state[id] = {
+          ...state[id],
+          installed: true,
+          enabled: false,
+          ...(flowFingerprint ? { flowFingerprint } : {}),
+        };
+      }
+      this.writeInstalled(state);
+    });
+  }
+
+  saveConfig(id: string, input: unknown): Promise<void> {
+    return this.operation(id, "配置保存", async () => {
+      const pkg = this.getPackage(id);
+      const state = this.readInstalled();
+      const installed = this.isBuiltin(pkg.manifest) || isInstalledRecord(state[id]);
+      if (!installed) throw new ExtensionError("NOT_INSTALLED", 404);
+      if (!input || typeof input !== "object" || Array.isArray(input)) {
+        throw new ExtensionError("INVALID_INPUT", 400);
+      }
+      const allowed = new Map(pkg.manifest.fields.map(field => [field.key, field]));
+      const payload = input as Record<string, unknown>;
+      for (const key of Object.keys(payload)) {
+        if (!allowed.has(key)) throw new ExtensionError("INVALID_FIELD", 400);
+      }
+
+      const current = this.values(id);
+      const previousNonSensitive = Object.fromEntries(
+        pkg.manifest.fields.filter(f => !f.sensitive).map(f => [f.key, current[f.env] ?? ""]),
+      );
+      const previousFingerprint = computeStarcoreInstanceFingerprint(id, previousNonSensitive);
+
+      for (const [key, value] of Object.entries(payload)) {
+        const field = allowed.get(key)!;
+        if (value === null) {
+          delete current[field.env];
+        } else if (typeof value === "string") {
+          const trimmed = value.trim();
+          if (trimmed.length > 4096 || /[\r\n\0]/.test(trimmed)) {
+            throw new ExtensionError("INVALID_FIELD", 400);
+          }
+          if (!trimmed) {
+            if (!field.sensitive) delete current[field.env];
+          } else {
+            current[field.env] = trimmed;
+          }
+        } else if (value !== undefined) {
+          throw new ExtensionError("INVALID_FIELD", 400);
         }
       }
-      for (const skill of item.manifest.skills ?? []) {
-        const sCtrl = this.skillControllers.get(skill.id);
-        if (sCtrl) {
-          this.abortControllerAndLatch(sCtrl);
-          this.skillControllers.delete(skill.id);
+
+      try {
+        const envRoot = this.directory(this.root, "env", true)!;
+        const dir = this.directory(envRoot, id, true)!;
+        this.writeAtomic(dir, ".env", this.serializeEnv(current));
+      } catch (error) {
+        if (error instanceof ExtensionError) throw error;
+        throw new ExtensionError("SAVE_FAILED", 500);
+      }
+
+      const nextNonSensitive = Object.fromEntries(
+        pkg.manifest.fields.filter(f => !f.sensitive).map(f => [f.key, current[f.env] ?? ""]),
+      );
+      const nextFingerprint = computeStarcoreInstanceFingerprint(id, nextNonSensitive);
+      if (previousFingerprint !== nextFingerprint) {
+        this.lifecycleStateListener?.(id, "reconfigured");
+      }
+
+      if (state[id]?.enabled && !this.isPendingMigration(pkg.manifest)) {
+        await this.stop(id);
+        if (pkg.manifest.fields.every(field => !field.required || Boolean(current[field.env]))) {
+          await this.launch(pkg);
+        } else {
+          state[id] = { ...state[id]!, installed: true, enabled: false };
+          this.writeInstalled(state);
+          this.lifecycleStateListener?.(id, "disabled");
         }
       }
-    }
-    const prefix = `${id}:`;
-    for (const [key, tCtrl] of this.toolControllers.entries()) {
-      if (key.startsWith(prefix)) {
-        this.abortControllerAndLatch(tCtrl);
-        this.toolControllers.delete(key);
+    });
+  }
+
+  setCapabilityEnabled(
+    id: string,
+    kind: "tool" | "skill" | "prompt",
+    key: string,
+    enabled: boolean,
+  ): Promise<void> {
+    if (kind === "tool") return this.setToolEnabled(id, key, enabled);
+    if (kind === "skill") return this.setSkillEnabled(id, key, enabled);
+    return this.setPromptEnabled(id, key, enabled);
+  }
+
+  setToolEnabled(id: string, name: string, enabled: boolean): Promise<void> {
+    return this.operation(id, "Tool 设置", () => {
+      const pkg = this.getPackage(id);
+      if (typeof name !== "string" || typeof enabled !== "boolean") {
+        throw new ExtensionError("INVALID_INPUT", 400);
       }
-    }
+      const list = this.toolsByStarcore.get(id) ?? [];
+      const target = list.find(
+        reg =>
+          reg.declaration.name === name ||
+          reg.capabilityId === name ||
+          (reg.declaration.id ?? reg.declaration.name) === name,
+      );
+      if (!target) throw new ExtensionError("TOOL_NOT_FOUND", 404);
+      const state = this.readInstalled();
+      const installed = this.isBuiltin(pkg.manifest) || isInstalledRecord(state[id]);
+      if (!installed) throw new ExtensionError("NOT_INSTALLED", 404);
+      if (!enabled) {
+        this.revokeLease(this.runtimes.get(id), target.capabilityId);
+      }
+      const prev = state[id] ?? { installed: true, enabled: this.isBuiltin(pkg.manifest) };
+      state[id] = {
+        ...prev,
+        tools: { ...prev.tools, [target.declaration.name]: enabled },
+      };
+      this.writeInstalled(state);
+    });
   }
-  private async stop(id: string): Promise<void> {
-    const runtime = this.runtimes.get(id);
-    if (!runtime) {
-      this.releaseSubControllers(id);
-      return;
-    }
-    if (runtime.controller) {
-      this.abortControllerAndLatch(runtime.controller);
-    }
-    this.releaseSubControllers(id);
-    const instance = runtime.instance;
-    runtime.controller = undefined;
-    runtime.instance = undefined;
-    let pending: void | Promise<void> = undefined;
-    try { pending = instance?.stop(); } catch {}
-    this.runtimes.set(id, { state: "disconnected" });
-    try { await pending; } catch {}
+
+  setSkillEnabled(id: string, skillId: string, enabled: boolean): Promise<void> {
+    return this.operation(id, "Skill 设置", () => {
+      const pkg = this.getPackage(id);
+      if (typeof skillId !== "string" || typeof enabled !== "boolean") {
+        throw new ExtensionError("INVALID_INPUT", 400);
+      }
+      const normalizedId = skillId.startsWith("skill:") ? skillId.slice(6) : skillId;
+      const state = this.readInstalled();
+      const installed = this.isBuiltin(pkg.manifest) || isInstalledRecord(state[id]);
+      if (!installed) throw new ExtensionError("NOT_INSTALLED", 404);
+      const rawSkills = pkg.manifest.capabilities?.skills ?? [];
+      if (
+        !rawSkills.some(s => validSkill(id, s) && s.id === normalizedId) ||
+        this.skillWarnings().some(w => w.startsWith(`${id}:`))
+      ) {
+        throw new ExtensionError("SKILL_NOT_FOUND", 404);
+      }
+      if (!enabled) {
+        this.revokeLease(this.runtimes.get(id), `skill:${normalizedId}`);
+      }
+      const prev = state[id] ?? { installed: true, enabled: this.isBuiltin(pkg.manifest) };
+      state[id] = {
+        ...prev,
+        skills: { ...prev.skills, [normalizedId]: enabled },
+      };
+      this.writeInstalled(state);
+    });
   }
+
+  setPromptEnabled(id: string, promptId: string, enabled: boolean): Promise<void> {
+    return this.operation(id, "Prompt 设置", () => {
+      const pkg = this.getPackage(id);
+      if (typeof promptId !== "string" || typeof enabled !== "boolean") {
+        throw new ExtensionError("INVALID_INPUT", 400);
+      }
+      const normalizedId = promptId.startsWith("prompt:") ? promptId.slice(7) : promptId;
+      const state = this.readInstalled();
+      const installed = this.isBuiltin(pkg.manifest) || isInstalledRecord(state[id]);
+      if (!installed) throw new ExtensionError("NOT_INSTALLED", 404);
+      const rawPrompts = pkg.manifest.capabilities?.prompts ?? [];
+      if (
+        !rawPrompts.some(p => isValidPromptDeclaration(id, p) && p.id === normalizedId) ||
+        this.promptWarnings().some(w => w.startsWith(`${id}:`))
+      ) {
+        throw new ExtensionError("PROMPT_NOT_FOUND", 404);
+      }
+      if (!enabled) {
+        this.revokeLease(this.runtimes.get(id), `prompt:${normalizedId}`);
+      }
+      const prev = state[id] ?? { installed: true, enabled: this.isBuiltin(pkg.manifest) };
+      state[id] = {
+        ...prev,
+        prompts: { ...prev.prompts, [normalizedId]: enabled },
+      };
+      this.writeInstalled(state);
+    });
+  }
+
+  enable(id: string): Promise<void> {
+    return this.operation(id, "启用", async () => {
+      const pkg = this.getPackage(id);
+      if (this.isPendingMigration(pkg.manifest)) {
+        throw new ExtensionError(
+          "STARCORE_PENDING_MIGRATION",
+          409,
+          pkg.manifest.migration?.reason ?? "此星核处于待迁移状态，禁止启动运行实例。",
+        );
+      }
+      const state = this.readInstalled();
+      const installed = this.isBuiltin(pkg.manifest) || isInstalledRecord(state[id]);
+      if (!installed) throw new ExtensionError("NOT_INSTALLED", 404);
+
+      const values = this.values(id);
+      if (pkg.manifest.fields.some(field => field.required && !values[field.env])) {
+        throw new ExtensionError("NOT_CONFIGURED", 400);
+      }
+
+      let flowFingerprint = state[id]?.flowFingerprint;
+      if (pkg.flow) {
+        let checked: { fingerprint: string };
+        try {
+          checked = validateStarcoreFlow(
+            pkg.manifest,
+            pkg.flow,
+            (pkg.manifest.capabilities?.tools ?? []).map(t => t.name),
+          );
+        } catch {
+          throw new ExtensionError("FLOW_CONTRACT_INVALID", 409);
+        }
+        if (!this.compatibleFlow(pkg, flowFingerprint, checked.fingerprint)) {
+          throw new ExtensionError("FLOW_CONTRACT_INCOMPATIBLE", 409);
+        }
+        flowFingerprint = checked.fingerprint;
+      }
+
+      state[id] = {
+        ...state[id],
+        installed: true,
+        enabled: true,
+        ...(flowFingerprint ? { flowFingerprint } : {}),
+      };
+      this.writeInstalled(state);
+      await this.stop(id);
+      await this.launch(pkg);
+    });
+  }
+
+  disable(id: string): Promise<void> {
+    return this.operation(id, "停用", async () => {
+      const pkg = this.getPackage(id);
+      const state = this.readInstalled();
+      const installed = this.isBuiltin(pkg.manifest) || isInstalledRecord(state[id]);
+      if (!installed) throw new ExtensionError("NOT_INSTALLED", 404);
+      state[id] = { ...state[id], installed: true, enabled: false };
+      this.writeInstalled(state);
+      await this.stop(id);
+      this.lifecycleStateListener?.(id, "disabled");
+    });
+  }
+
+  uninstall(id: string, deleteConfig: boolean): Promise<void> {
+    return this.operation(id, "卸载", async () => {
+      const pkg = this.getPackage(id);
+      if (this.isBuiltin(pkg.manifest)) {
+        throw new ExtensionError("BUILTIN_UNINSTALL_FORBIDDEN", 403);
+      }
+      const state = this.readInstalled();
+      if (!isInstalledRecord(state[id])) {
+        throw new ExtensionError("NOT_INSTALLED", 404);
+      }
+      if (deleteConfig) {
+        try {
+          const envRoot = this.directory(this.root, "env", false);
+          const dir = envRoot && this.directory(envRoot, id, false);
+          if (dir) {
+            const path = join(dir, ".env");
+            this.safeFile(path);
+            try {
+              fs.unlinkSync(path);
+            } catch (error) {
+              if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+            }
+            try {
+              fs.rmdirSync(dir);
+            } catch (error) {
+              if ((error as NodeJS.ErrnoException).code !== "ENOTEMPTY") throw error;
+            }
+          }
+        } catch {
+          throw new ExtensionError("DELETE_CONFIG_FAILED", 500);
+        }
+      }
+      if (deleteConfig) delete state[id];
+      else state[id] = { ...state[id]!, installed: false, enabled: false };
+      this.writeInstalled(state);
+      await this.stop(id);
+      this.runtimes.delete(id);
+      this.lifecycleStateListener?.(id, "uninstalled");
+    });
+  }
+
+  restore(): Promise<void> {
+    return this.exclusive(async () => {
+      const state = this.readInstalled();
+      let changed = false;
+      for (const pkg of this.packages.values()) {
+        const id = pkg.manifest.id;
+        const entry = state[id];
+        const installed = this.isBuiltin(pkg.manifest) || isInstalledRecord(entry);
+        if (!installed || !entry?.enabled || this.runtimes.get(id)?.active) continue;
+        if (this.isPendingMigration(pkg.manifest)) {
+          this.logs.write(
+            "WARN",
+            "extensions",
+            pkg.manifest.migration?.reason ?? "星核处于待迁移状态，未启动运行实例。",
+            { code: id },
+          );
+          continue;
+        }
+        if (pkg.flow) {
+          try {
+            const fingerprint = validateStarcoreFlow(
+              pkg.manifest,
+              pkg.flow,
+              (pkg.manifest.capabilities?.tools ?? []).map(t => t.name),
+            ).fingerprint;
+            if (!this.compatibleFlow(pkg, entry.flowFingerprint, fingerprint)) {
+              throw new Error("FLOW_CONTRACT_INCOMPATIBLE");
+            }
+            if (entry.flowFingerprint !== fingerprint) {
+              entry.flowFingerprint = fingerprint;
+              changed = true;
+            }
+          } catch {
+            const errRuntime = this.createErrorRuntime(pkg, "星核流程契约不兼容，未启动。");
+            this.runtimes.set(id, errRuntime);
+            continue;
+          }
+        }
+        await this.launch(pkg);
+      }
+      if (changed) this.writeInstalled(state);
+    });
+  }
+
   async shutdown(): Promise<void> {
     this.closed = true;
-    await Promise.all([...this.runtimes.keys()].map((id) => this.stop(id)));
-    for (const ctrl of this.channelControllers.values()) { this.abortControllerAndLatch(ctrl); }
-    for (const ctrl of this.toolControllers.values()) { this.abortControllerAndLatch(ctrl); }
-    for (const ctrl of this.skillControllers.values()) { this.abortControllerAndLatch(ctrl); }
-    this.channelControllers.clear();
-    this.toolControllers.clear();
-    this.skillControllers.clear();
+    await Promise.all([...this.runtimes.keys()].map(id => this.stop(id)));
     this.runtimes.clear();
+  }
+
+  // ===================== Runtime Generation Launch & Broker Providers =====================
+
+  private createErrorRuntime(pkg: StarcoreDefinition, errorMessage: string): RuntimeGeneration {
+    const controller = new AbortController();
+    controller.abort();
+    const generationId = randomUUID();
+    const instanceFingerprint = computeStarcoreInstanceFingerprint(pkg.manifest.id, {});
+    const runtime: RuntimeGeneration = {
+      generationId,
+      instanceFingerprint,
+      controller,
+      pendingWork: new Set(),
+      leases: new Map(),
+      capabilityOverrides: new Map(),
+      configByKey: Object.freeze({}),
+      services: undefined as unknown as StarcoreAuthorizedServices,
+      state: "error",
+      error: errorMessage,
+      active: false,
+    };
+    runtime.services = createStarcoreServiceBroker(
+      {
+        starcoreId: pkg.manifest.id,
+        generationId,
+        instanceFingerprint,
+        declarations: pkg.manifest.services ?? [],
+        isGenerationActive: () => false,
+        getSignal: () => undefined,
+      },
+      this.brokerProviders(),
+    );
+    return runtime;
+  }
+
+  private brokerProviders() {
+    return {
+      createStorageFacet: (
+        starcoreId: string,
+        getSignal: () => AbortSignal | undefined,
+      ) => this.storageHostBinder?.(starcoreId, getSignal),
+      createLifecycleFacet: (
+        starcoreId: string,
+        instanceFingerprint: string,
+        getSignal: () => AbortSignal | undefined,
+      ) => this.lifecycleHostBinder?.(starcoreId, instanceFingerprint, getSignal),
+      channelBackend: {
+        dispatchInbound: async (
+          starcoreId: string,
+          generationId: string,
+          message: ChannelMessage,
+          signal: AbortSignal,
+          deliver?: ChannelDeliver,
+        ): Promise<ChannelResponse> => {
+          const pkg = this.packages.get(starcoreId);
+          const runtime = this.runtimes.get(starcoreId);
+          if (
+            this.closed ||
+            !pkg ||
+            !runtime ||
+            runtime.generationId !== generationId ||
+            !runtime.active ||
+            runtime.controller.signal.aborted ||
+            signal.aborted
+          ) {
+            throw new Error("STOPPED");
+          }
+          const expectedChannelId =
+            pkg.manifest.capabilities?.channel?.channelId ?? starcoreId;
+          if (message.channelId !== expectedChannelId && message.channelId !== starcoreId) {
+            throw new Error("STOPPED");
+          }
+          runtime.error = undefined;
+          const cancellation = AbortSignal.any([runtime.controller.signal, signal]);
+          const enriched: ChannelMessage = {
+            ...message,
+            channelId: expectedChannelId,
+            identityAccountId:
+              starcoreId === "qq-bot"
+                ? runtime.configByKey.appId
+                : (runtime.configByKey.accountId || runtime.configByKey.appId || message.identityAccountId),
+          };
+          const work = (async () => {
+            try {
+              return this.channelChat
+                ? await this.channelChat(enriched, cancellation, deliver)
+                : await this.model.chat(enriched.content, cancellation, {
+                    eventId: enriched.eventId,
+                  });
+            } catch (error) {
+              if (
+                runtime.controller.signal.aborted ||
+                signal.aborted ||
+                (error instanceof ModelError && error.code === "REQUEST_CANCELLED")
+              ) {
+                throw new Error("REQUEST_CANCELLED");
+              }
+              if (!runtime.controller.signal.aborted && !signal.aborted) {
+                const categories: Record<string, string> = {
+                  NOT_CONFIGURED: "模型未配置。",
+                  AUTH_FAILED: "模型认证失败。",
+                  UPSTREAM_UNAUTHORIZED: "模型认证失败。",
+                  MODEL_NOT_FOUND: "模型不存在。",
+                  RATE_LIMITED: "模型请求受到限流。",
+                  UPSTREAM_RATE_LIMITED: "模型请求受到限流。",
+                  TIMEOUT: "模型请求超时。",
+                };
+                runtime.error =
+                  error instanceof ModelError
+                    ? (categories[error.code] ?? "模型请求失败，请检查模型服务状态。")
+                    : "模型请求失败，请检查模型服务状态。";
+              }
+              throw new Error("MODEL_FAILED");
+            }
+          })();
+          return await work;
+        },
+        observeParticipant: (
+          starcoreId: string,
+          generationId: string,
+          observation: ChannelObservation,
+          signal: AbortSignal,
+        ) => {
+          try {
+            const runtime = this.runtimes.get(starcoreId);
+            if (
+              this.closed ||
+              !runtime ||
+              runtime.generationId !== generationId ||
+              !this.isRuntimeLoaded(runtime) ||
+              signal.aborted ||
+              !this.channelObserver
+            ) {
+              return;
+            }
+            const lease = this.channelSignal(starcoreId);
+            if (lease && !lease.aborted) {
+              this.channelObserver(
+                observation,
+                AbortSignal.any([runtime.controller.signal, signal, lease]),
+              );
+            }
+          } catch {
+            this.logs.write("WARN", "people", "人物观察未完成。", {
+              code: "OBSERVATION_FAILED",
+            });
+          }
+        },
+        observeMessage: async (
+          starcoreId: string,
+          generationId: string,
+          message: ChannelMessage,
+          signal: AbortSignal,
+        ) => {
+          const pkg = this.packages.get(starcoreId);
+          const runtime = this.runtimes.get(starcoreId);
+          if (
+            this.closed ||
+            !pkg ||
+            !runtime ||
+            runtime.generationId !== generationId ||
+            !runtime.active ||
+            runtime.controller.signal.aborted ||
+            signal.aborted
+          ) {
+            throw new Error("STOPPED");
+          }
+          if (!this.channelContextObservation) return;
+          const expectedChannelId =
+            pkg.manifest.capabilities?.channel?.channelId ?? starcoreId;
+          if (message.channelId !== expectedChannelId && message.channelId !== starcoreId) {
+            throw new Error("STOPPED");
+          }
+          await this.channelContextObservation(
+            {
+              ...message,
+              channelId: expectedChannelId,
+              identityAccountId:
+                starcoreId === "qq-bot"
+                  ? runtime.configByKey.appId
+                  : (runtime.configByKey.accountId || runtime.configByKey.appId || message.identityAccountId),
+            },
+            AbortSignal.any([runtime.controller.signal, signal]),
+          );
+        },
+        hasPassiveObservation: () => Boolean(this.channelContextObservation),
+        ensureContextScope: async (
+          starcoreId: string,
+          generationId: string,
+          request: ContextScopeRequest,
+          signal: AbortSignal,
+        ): Promise<ContextScopeHandle> => {
+          const pkg = this.packages.get(starcoreId);
+          const runtime = this.runtimes.get(starcoreId);
+          if (
+            this.closed ||
+            !pkg ||
+            !runtime ||
+            runtime.generationId !== generationId ||
+            !runtime.active ||
+            runtime.controller.signal.aborted ||
+            signal.aborted
+          ) {
+            throw new Error("STOPPED");
+          }
+          if (!this.channelContextScope) {
+            throw new ExtensionError("CHANNEL_SERVICE_UNAVAILABLE", 503);
+          }
+          const channelId =
+            pkg.manifest.context?.channelId ??
+            pkg.manifest.capabilities?.channel?.channelId ??
+            starcoreId;
+          const trustedInstanceId =
+            starcoreId === "qq-bot"
+              ? runtime.configByKey.appId
+              : (runtime.configByKey.accountId || runtime.configByKey.appId || undefined);
+          return this.channelContextScope(
+            starcoreId,
+            channelId,
+            trustedInstanceId,
+            request,
+            AbortSignal.any([runtime.controller.signal, signal]),
+          );
+        },
+        runInputFlow: async (
+          starcoreId: string,
+          generationId: string,
+          request: QQInputRequest,
+        ): Promise<"allow" | "skip"> => {
+          const pkg = this.packages.get(starcoreId);
+          const runtime = this.runtimes.get(starcoreId);
+          const state = this.readInstalled()[starcoreId];
+          if (
+            this.closed ||
+            !pkg ||
+            !runtime ||
+            runtime.generationId !== generationId ||
+            !this.isRuntimeLoaded(runtime) ||
+            !isInstalledRecord(state) ||
+            !state?.enabled ||
+            !pkg.flow ||
+            (pkg.manifest.capabilities?.channel && !this.channelAvailable(starcoreId))
+          ) {
+            throw new Error("QQ_FLOW_UNAVAILABLE");
+          }
+          const declaration = structuredClone(pkg.flow);
+          const checked = validateStarcoreFlow(
+            pkg.manifest,
+            declaration,
+            (pkg.manifest.capabilities?.tools ?? []).map(t => t.name),
+          );
+          if (state.flowFingerprint !== checked.fingerprint) {
+            throw new Error("QQ_FLOW_INCOMPATIBLE");
+          }
+          const group =
+            declaration.groups.find(g => g.id === `${starcoreId}:input`) ??
+            declaration.groups[0];
+          if (!group) throw new Error("QQ_FLOW_INVALID");
+          return runQQInputFlow(group.flow, request, runtime.controller.signal);
+        },
+      },
+      getSandboxExposure: () =>
+        this.sandboxExposureProvider?.() ?? {
+          agentExposureEnabled: false,
+          available: false,
+          reason: "SANDBOX_AGENT_EXPOSURE_DISABLED",
+        },
+    };
+  }
+
+  private async launch(pkg: StarcoreDefinition): Promise<void> {
+    const id = pkg.manifest.id;
+    this.logs.write("INFO", "extensions", "星核启动中。", { code: id });
+    let envValues: Record<string, string>;
+    try {
+      envValues = this.values(id);
+    } catch {
+      this.logs.write("ERROR", "extensions", "星核配置读取失败。", { code: id });
+      this.runtimes.set(id, this.createErrorRuntime(pkg, "无法读取星核配置。"));
+      return;
+    }
+
+    if (pkg.manifest.fields.some(field => field.required && !envValues[field.env])) {
+      this.logs.write("WARN", "extensions", "星核配置不完整，未启动。", { code: id });
+      this.runtimes.set(id, this.createErrorRuntime(pkg, "星核配置不完整。"));
+      return;
+    }
+
+    const configByKey = Object.freeze(
+      Object.fromEntries(pkg.manifest.fields.map(field => [field.key, envValues[field.env] ?? ""])),
+    );
+    const nonSensitive = Object.fromEntries(
+      pkg.manifest.fields
+        .filter(field => !field.sensitive)
+        .map(field => [field.key, envValues[field.env] ?? ""]),
+    );
+    const secrets = pkg.manifest.fields
+      .filter(field => field.sensitive)
+      .map(field => configByKey[field.key] ?? "")
+      .filter(Boolean);
+
+    const generationId = randomUUID();
+    const instanceFingerprint = computeStarcoreInstanceFingerprint(id, nonSensitive);
+    const controller = new AbortController();
+
+    const runtime: RuntimeGeneration = {
+      generationId,
+      instanceFingerprint,
+      controller,
+      pendingWork: new Set(),
+      leases: new Map(),
+      capabilityOverrides: new Map(),
+      configByKey,
+      services: undefined as unknown as StarcoreAuthorizedServices,
+      state: pkg.bindings?.createInstance ? "starting" : "running",
+      active: true,
+    };
+
+    runtime.services = createStarcoreServiceBroker(
+      {
+        starcoreId: id,
+        generationId,
+        instanceFingerprint,
+        declarations: pkg.manifest.services ?? [],
+        isGenerationActive: () =>
+          !this.closed &&
+          this.runtimes.get(id) === runtime &&
+          runtime.active &&
+          !runtime.controller.signal.aborted,
+        getSignal: () =>
+          !this.closed && this.runtimes.get(id) === runtime && !runtime.controller.signal.aborted
+            ? runtime.controller.signal
+            : undefined,
+      },
+      this.brokerProviders(),
+    );
+
+    this.runtimes.set(id, runtime);
+
+    if (!pkg.bindings?.createInstance) {
+      this.lifecycleStateListener?.(id, "connected");
+      return;
+    }
+
+    const rawContext: StarcoreRuntimeContext = {
+      starcoreId: id,
+      generationId,
+      instanceFingerprint,
+      config: configByKey,
+      signal: controller.signal,
+      services: runtime.services,
+      setRuntimeState: (nextState, errorMsg) => {
+        if (this.runtimes.get(id) !== runtime || !runtime.active || controller.signal.aborted) {
+          return;
+        }
+        const wasReady =
+          (runtime.state === "running" || runtime.state === "degraded") &&
+          (!pkg.manifest.capabilities?.channel || this.channelAvailable(id));
+        const wasLoaded = runtime.state === "running" || runtime.state === "degraded";
+        runtime.state = nextState;
+        if (errorMsg) {
+          runtime.error =
+            scrubSecrets(errorMsg, secrets) ||
+            "星核运行异常，请检查配置、依赖或网络连接。";
+        }
+        const nowLoaded = nextState === "running" || nextState === "degraded";
+        if (wasLoaded && !nowLoaded) {
+          this.revokeAllRuntimeLeases(runtime);
+        }
+        const nowReady =
+          nowLoaded && (!pkg.manifest.capabilities?.channel || this.channelAvailable(id));
+        if (!wasReady && nowReady) {
+          this.lifecycleStateListener?.(id, "connected");
+        } else if (wasReady && !nowReady) {
+          this.lifecycleStateListener?.(id, "disconnected");
+        }
+      },
+      setCapabilityAvailability: (rawCapId, override) => {
+        if (this.runtimes.get(id) !== runtime || !runtime.active || controller.signal.aborted) {
+          return;
+        }
+        const wasReady =
+          (runtime.state === "running" || runtime.state === "degraded") &&
+          (!pkg.manifest.capabilities?.channel || this.channelAvailable(id));
+
+        const resolvedId =
+          rawCapId === "channel"
+            ? (this.channelCapabilityId(pkg.manifest) ?? rawCapId)
+            : rawCapId.startsWith("tool:") && rawCapId.split(":").length === 2
+              ? `tool:${id}:${rawCapId.slice(5)}`
+              : rawCapId;
+
+        if (override === null) {
+          runtime.capabilityOverrides.delete(resolvedId);
+        } else {
+          runtime.capabilityOverrides.set(resolvedId, {
+            ...override,
+            ...(override.reason ? { reason: scrubSecrets(override.reason, secrets) } : {}),
+          });
+          if (!override.available) {
+            this.revokeLease(runtime, resolvedId);
+          }
+        }
+
+        const nowReady =
+          (runtime.state === "running" || runtime.state === "degraded") &&
+          (!pkg.manifest.capabilities?.channel || this.channelAvailable(id));
+        if (!wasReady && nowReady) {
+          this.lifecycleStateListener?.(id, "connected");
+        } else if (wasReady && !nowReady) {
+          this.lifecycleStateListener?.(id, "disconnected");
+        }
+      },
+      reportOperationalError: code => {
+        if (this.runtimes.get(id) === runtime && runtime.active && !controller.signal.aborted) {
+          runtime.error =
+            code === "MODEL_FAILED"
+              ? (runtime.error ?? "模型请求失败，请检查模型配置和服务状态。")
+              : "渠道发送失败，请检查平台权限和连接状态。";
+        }
+      },
+      log: (level, message, details) => {
+        if (this.runtimes.get(id) === runtime && runtime.active && !controller.signal.aborted) {
+          this.logs.write(level, id, message, details, secrets);
+        }
+      },
+    };
+    const context: StarcoreRuntimeContext = Object.freeze(rawContext);
+
+    try {
+      const instance = pkg.bindings.createInstance(context);
+      runtime.instance = instance;
+      const startPromise = Promise.resolve()
+        .then(() => instance.start())
+        .then(() => {
+          if (
+            this.runtimes.get(id) === runtime &&
+            runtime.active &&
+            !controller.signal.aborted &&
+            runtime.state === "starting"
+          ) {
+            runtime.state = "running";
+            if (!pkg.manifest.capabilities?.channel || this.channelAvailable(id)) {
+              this.lifecycleStateListener?.(id, "connected");
+            }
+          }
+        })
+        .catch(() => {
+          if (
+            this.runtimes.get(id) === runtime &&
+            runtime.active &&
+            !controller.signal.aborted
+          ) {
+            this.logs.write("ERROR", "extensions", "星核启动异常。", { code: id });
+            this.revokeAllRuntimeLeases(runtime);
+            runtime.state = "error";
+            runtime.error = "星核启动失败，请检查配置。";
+            this.lifecycleStateListener?.(id, "disconnected");
+          }
+        });
+
+      await Promise.race([
+        startPromise,
+        new Promise<void>(resolve => queueMicrotask(resolve)),
+      ]);
+    } catch {
+      this.logs.write("ERROR", "extensions", "星核启动异常。", { code: id });
+      this.abortControllerAndLatch(controller);
+      this.revokeAllRuntimeLeases(runtime);
+      runtime.active = false;
+      runtime.instance = undefined;
+      runtime.state = "error";
+      runtime.error = "星核启动失败，请检查配置。";
+    }
+  }
+
+  private async stop(id: string): Promise<void> {
+    const runtime = this.runtimes.get(id);
+    if (!runtime) return;
+    runtime.active = false;
+    this.runtimes.delete(id);
+    this.revokeAllRuntimeLeases(runtime);
+    this.abortControllerAndLatch(runtime.controller);
+    const instance = runtime.instance;
+    runtime.instance = undefined;
+    let pending: void | Promise<void> = undefined;
+    try {
+      pending = instance?.stop();
+    } catch {}
+    await Promise.allSettled([
+      ...runtime.pendingWork,
+      ...(pending ? [Promise.resolve(pending)] : []),
+    ]);
   }
 }

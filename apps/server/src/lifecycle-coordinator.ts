@@ -806,6 +806,7 @@ export class LifecycleCoordinator {
   private evaluateTaskBlockReason(row: RawTaskRow): LifecycleBlockedReason | null {
     const state = this.extensions.starcoreLifecycleState(row.starcore_id);
     if (!state.exists || !state.installed) return "STARCORE_UNINSTALLED";
+    if (state.pendingMigration) return "STARCORE_PENDING_MIGRATION";
     if (!state.enabled) return "STARCORE_DISABLED";
     if (state.instanceFingerprint && row.instance_fingerprint !== state.instanceFingerprint) {
       return "INSTANCE_MISMATCH";
@@ -1079,11 +1080,28 @@ export class LifecycleCoordinator {
         }
 
         const parsedData = JSON.parse(task.data_json) as Record<string, unknown>;
+        const lifecycleGrant = this.extensions.requestCapabilities({
+          channel: "lifecycle",
+          source: { starcoreId: task.starcore_id, channelId: "lifecycle", scope: "lifecycle" },
+          allowTool: (toolName) =>
+            definition.tools.includes(toolName) &&
+            this.conversations.agent.toolAllowed(toolName) &&
+            this.extensions.inspectLifecycleTool(task.starcore_id, toolName).available,
+          allowSkill: (skillId, descriptor) =>
+            descriptor.starcoreId === task.starcore_id && definition.skills.includes(skillId),
+          allowPrompt: (_promptId, descriptor) => descriptor.starcoreId === task.starcore_id,
+        });
+        const composedPrompts = await this.extensions.composePrompts({
+          scope: "lifecycle",
+          channelId: "lifecycle",
+          signal,
+          isEligible: lifecycleGrant.isEligible,
+        });
         const prepareSkills = async (context: ConversationContextMessage[], budgetBytes: number) => {
           if (!definition.skills.length) {
             return { loaded: [] as string[], assertAvailable: () => {} };
           }
-          const snapshot = this.extensions.skillSnapshot("lifecycle");
+          const snapshot = this.extensions.skillSnapshot("lifecycle", lifecycleGrant.isEligible);
           const byId = new Map(snapshot.map(s => [s.declaration.id, s]));
           const authorizedCandidates = definition.skills.map(skillId => {
             const candidate = byId.get(skillId);
@@ -1107,6 +1125,7 @@ export class LifecycleCoordinator {
               signal,
               definition.skills,
               "lifecycle",
+              lifecycleGrant.isEligible,
             );
             return {
               message: result.message,
@@ -1139,6 +1158,7 @@ export class LifecycleCoordinator {
           scheduledAt: scheduledAtIso,
           executedAt: startedAtIso,
           taskData: parsedData,
+          ...(composedPrompts.content ? { starcorePromptBlock: composedPrompts.content } : {}),
           personId: task.person_id,
           conversationId: task.conversation_id,
           prepareSkills,

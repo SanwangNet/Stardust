@@ -59,53 +59,57 @@ function createVerificationPackages(callbacks = {}) {
       name: "验证星核",
       version: "1.0.0",
       description: "用于验收 Lifecycle V1 的隔离测试星核。",
-      type: "channel",
       fields: [],
-      skills: [rubricSkill.declaration],
-      lifecycles: [
-        {
-          id: "recent-review",
-          name: "资源近期价值评估",
-          description: "5 小时后评估某项资源的近期活跃价值。",
-          prompt: "你是验证星核的近期评估指令：请读取上下文与记忆并返回 JSON 判定。",
-          skills: [rubricSkill.declaration.id],
-        },
-        {
-          id: "long-term-review",
-          name: "资源长期价值评估",
-          description: "3 天后重新评估长期保留价值。",
-          prompt: "你是验证星核的长期评估指令：请判断长期保留必要性。",
-        },
-        {
-          id: "followup-check",
-          name: "后续确认检查",
-          description: "24 小时后检查待确认事项。",
-          prompt: "你是后续检查指令：核对任务状态。",
-        },
-        {
-          id: "periodic-audit",
-          name: "固定间隔状态巡检",
-          description: "每隔 5 小时巡检一次运行状态。",
-          prompt: "你是固定间隔巡检指令：记录当前巡检摘要。",
-        },
-      ],
+      services: [{ service: "lifecycle", permissions: ["task_management"] }],
+      capabilities: {
+        skills: [rubricSkill.declaration],
+        lifecycles: [
+          {
+            id: "recent-review",
+            name: "资源近期价值评估",
+            description: "5 小时后评估某项资源的近期活跃价值。",
+            prompt: "你是验证星核的近期评估指令：请读取上下文与记忆并返回 JSON 判定。",
+            skills: [rubricSkill.declaration.id],
+          },
+          {
+            id: "long-term-review",
+            name: "资源长期价值评估",
+            description: "3 天后重新评估长期保留价值。",
+            prompt: "你是验证星核的长期评估指令：请判断长期保留必要性。",
+          },
+          {
+            id: "followup-check",
+            name: "后续确认检查",
+            description: "24 小时后检查待确认事项。",
+            prompt: "你是后续检查指令：核对任务状态。",
+          },
+          {
+            id: "periodic-audit",
+            name: "固定间隔状态巡检",
+            description: "每隔 5 小时巡检一次运行状态。",
+            prompt: "你是固定间隔巡检指令：记录当前巡检摘要。",
+          },
+        ],
+      },
     },
-    create(_config, host) {
-      verifierHost = host;
-      return {
-        start() {
-          host.status("connected");
-        },
-        stop() {
-          host.status("disconnected");
-        },
-        async onLifecycleResult(result, signal) {
+    bindings: {
+      createInstance(ctx) {
+        verifierHost = ctx.services;
+        return {
+          start() {
+            ctx.setRuntimeState("running");
+          },
+          stop() {},
+        };
+      },
+      lifecycle: {
+        async onResult(result, ctx) {
           receivedResults.push(result);
           if (callbacks.onVerifierResult) {
-            await callbacks.onVerifierResult(result, host, signal);
+            await callbacks.onVerifierResult(result, ctx.services, ctx.signal);
           }
         },
-      };
+      },
     },
   };
 
@@ -115,27 +119,29 @@ function createVerificationPackages(callbacks = {}) {
       name: "对端测试星核",
       version: "1.0.0",
       description: "用于验证跨星核生命周期隔离。",
-      type: "channel",
       fields: [],
-      lifecycles: [
-        {
-          id: "recent-review",
-          name: "同名局部定义",
-          description: "验证不同星核可使用相同局部定义 ID 而不冲突。",
-          prompt: "对端星核的独立生命周期指令。",
-        },
-      ],
+      services: [{ service: "lifecycle", permissions: ["task_management"] }],
+      capabilities: {
+        lifecycles: [
+          {
+            id: "recent-review",
+            name: "同名局部定义",
+            description: "验证不同星核可使用相同局部定义 ID 而不冲突。",
+            prompt: "对端星核的独立生命周期指令。",
+          },
+        ],
+      },
     },
-    create(_config, host) {
-      peerHost = host;
-      return {
-        start() {
-          host.status("connected");
-        },
-        stop() {
-          host.status("disconnected");
-        },
-      };
+    bindings: {
+      createInstance(ctx) {
+        peerHost = ctx.services;
+        return {
+          start() {
+            ctx.setRuntimeState("running");
+          },
+          stop() {},
+        };
+      },
     },
   };
 

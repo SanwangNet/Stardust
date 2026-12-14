@@ -57,7 +57,7 @@ test("ordinary chat calls search, emits live activity and returns tool result to
     return { content:"我知道了。",toolCalls:[] };
   } };
   const store = new ConversationService(model, ":memory:");
-  const extensions = { restore: async()=>{}, shutdown: async()=>{}, availableTools:()=>[], availableTargets:()=>[] };
+  const extensions = { restore: async()=>{}, shutdown: async()=>{}, availableTools:()=>[] };
   const server = createStardustServer({ setupService:{getInitializationState:()=>({initialized:true})}, extensionManager:extensions, modelService:model, conversationService:store });
   server.listen(0,"127.0.0.1"); await once(server,"listening");
   t.after(async()=>{ server.closeAllConnections(); await new Promise((resolve)=>server.close(resolve)); });
@@ -83,7 +83,7 @@ test("ordinary chat calls search, emits live activity and returns tool result to
 test("read-only calls are bounded and cannot execute unregistered tools", async () => {
   let count=0, searches=0;
   const model={async chatWithTools(){count++; return {content:"",toolCalls:[{id:`call_${count}`,name:"search_history",arguments:'{"keywords":["猫"]}'}]};}};
-  const extensions={availableTools:()=>[],availableTargets:()=>[]}; const runs=new ToolRuns(model,extensions);
+  const extensions={availableTools:()=>[]}; const runs=new ToolRuns(model,extensions);
   const id=runs.start("local","测试",undefined,{searchHistory:()=>{searches++;return [];},activity:()=>{}});
   try { const run=await until(()=>{const r=runs.get("local",id);return r.status==="error" && r;}); assert.equal(run.error,"TOOL_CALL_LIMIT"); assert.equal(searches,3); assert.equal(count,5); } finally { runs.shutdown(); }
 });

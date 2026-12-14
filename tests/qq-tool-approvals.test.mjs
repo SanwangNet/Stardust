@@ -24,9 +24,9 @@ async function fixture(t, { policy = { private: ["mock_write"] }, timeout = 1000
   const tool = { name: "mock_write", description: "mock", parameters: { type: "object" },
     validate: value => value?.target === "safe-target" && value?.content === "固定内容" ? { target: value.target, content: value.content } : null,
     prepare: input => ({ approval: { operation: "测试操作", targetDescription: "测试目标", content: input.content, risk: "外部副作用", expiresAt: new Date(Date.now() + expiryMs).toISOString() } }),
-    async execute(input, _host, signal) { sent.push(structuredClone(input)); executeSignal = signal; if (mode === "hold") return await new Promise(resolve => { pendingExecute = resolve; }); return { status: mode }; },
+    async execute(input, ctx) { sent.push(structuredClone(input)); executeSignal = ctx.signal; if (mode === "hold") return await new Promise(resolve => { pendingExecute = resolve; }); return { status: mode }; },
   };
-  const pkg = (id, tools = []) => ({ manifest: { id, name: id, version: "1", description: "mock", type: "channel", fields: [] }, tools, create(_config, host) { hosts.set(id, host); return { start() { host.status("connected"); }, stop() {} }; } });
+  const pkg = (id, tools = []) => ({ manifest: { id, name: id, version: "1", description: "mock", fields: [], capabilities: { tools: tools.map(t => ({ name: t.name, description: t.description, parameters: t.parameters })) } }, bindings: { tools } });
   const model = { async chatContext() { return "model only"; }, async chatWithTools(messages, tools, signal) {
     turns.push(structuredClone({ messages, tools }));
     if (messages.at(-1).role === "tool") return { content: `模型结果 ${JSON.parse(messages.at(-1).content).status}`, toolCalls: [] };
@@ -38,7 +38,7 @@ async function fixture(t, { policy = { private: ["mock_write"] }, timeout = 1000
   const server = createStardustServer({ setupService: { getInitializationState: () => ({ initialized: true }) }, extensionManager: manager, modelService: model, conversationService: store, agentOrchestrator: new ObservedAgent(model), qqApprovalToken: token, qqToolAdapter: { policy, runTimeoutMs: timeout, retentionMs: retention, register(start) { starter = start; } } });
   server.listen(0, "127.0.0.1"); await once(server, "listening");
   await manager.install("qq-bot"); await manager.saveConfig("qq-bot", { appId: "123", appSecret: "mock-secret" }); await manager.enable("qq-bot");
-  await until(() => handlers.has("message") && manager.list().find(item => item.id === "qq-bot").state === "connected");
+  await until(() => handlers.has("message") && manager.list().find(item => item.id === "qq-bot").state === "running");
   hosts.set("qq-bot", { status(value) { if (value === "connected") handlers.get("resumed")(); else handlers.get("disconnected")({ willReconnect: true }); } });
   await manager.install("mock-provider"); await manager.enable("mock-provider");
   await manager.setToolEnabled("mock-provider", "mock_write", true);

@@ -38,6 +38,7 @@ export type LifecycleResultStatus = "not_ready" | "pending" | "acknowledged" | "
 
 export type LifecycleBlockedReason =
   | "STARCORE_DISABLED"
+  | "STARCORE_PENDING_MIGRATION"
   | "STARCORE_UNINSTALLED"
   | "STARCORE_DISCONNECTED"
   | "DEFINITION_MISSING"

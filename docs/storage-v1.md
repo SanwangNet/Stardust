@@ -9,7 +9,7 @@ Storage 是 Stardust Core 提供的受控持久资源文件系统模块，采用
 
 ## 一、产品定位与模块边界
 
-- **Storage（本模块）**：管理持久资源目录、流式文件上传与下载、`statfs` 文件系统容量读取、目录逻辑大小扫描、应用层空间配额、星核 `ChannelHost.storage` 文件读写权限，以及未来 Sandbox 的只读目录授权配置。
+- **Storage（本模块）**：管理持久资源目录、流式文件上传与下载、`statfs` 文件系统容量读取、目录逻辑大小扫描、应用层空间配额、星核通过 Core Service Broker 获取的 `services.storage`（需在 `StarcoreManifest.services` 声明 `{ service: "storage", permissions: ["storage_access"] }`，详见 [星核统一架构规范 S3.0](starcore-architecture-s3.md)）文件读写权限，以及 Sandbox 的只读目录授权配置。
 - **Sandbox（未来独立 Core 模块）**：未来将拥有独立可写工作文件系统（如 `/home/agent`、`/tmp`、`/output`），仅能以只读方式挂载用户在 Storage 中明确勾选授权的根级目录（`/mnt/<dir>`）；沙盒销毁不会删除已导出至 Storage 的文件。
 - **Lifecycle**：仅负责星核定时任务调度与主 Agent 唤起，不参与 Storage 的日常文件管理。
 - **主模型（Main Agent）**：星核的 `host.storage` 接口仅绑定给对应的受控星核运行时，**不会自动暴露给主模型**；未来模型使用文件能力需经由显式注册并受策略约束的 Tool 或 Skill。

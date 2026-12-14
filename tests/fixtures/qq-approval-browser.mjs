@@ -16,8 +16,7 @@ const bot = { on(name, fn) { handlers.set(name, fn); }, start() { handlers.get("
 const tool = { name: "mock_write", description: "模拟操作", parameters: { type: "object" }, validate: input => input?.content ? input : null,
   prepare: input => ({ approval: { operation: "模拟发送", targetDescription: "测试目标", content: input.content, risk: "仅测试，无真实发送", ...(input.content === "模拟审批过期" ? { expiresAt: new Date(Date.now() + 300).toISOString() } : {}) } }),
   async execute() { return { status: "sent" }; } };
-const pkg = (id, tools = []) => ({ manifest: { id, name: id, version: "1", description: "fixture", type: "channel", fields: [] }, tools,
-  create(_config, host) { return { start() { host.status("connected"); }, stop() {} }; } });
+const pkg = (id, tools = []) => ({ manifest: { id, name: id, version: "1", description: "fixture", fields: [], capabilities: { tools: tools.map(t => ({ name: t.name, description: t.description, parameters: t.parameters })) } }, bindings: { tools } });
 const model = { async chatContext() { return "模拟普通回复"; }, async chatWithTools(messages) {
   if (messages.at(-1).role === "tool") return { content: `模拟结果：${JSON.parse(messages.at(-1).content).status}`, toolCalls: [] };
   if (messages.at(-1).content === "expired") return { content: "模拟过期回复", toolCalls: [] };

@@ -38,7 +38,7 @@ test("local access checks the actual peer, bound listener, authority, origin and
 });
 
 function testServer(root) {
-  return createStardustServer({ setupService: { getInitializationState: () => ({ initialized: true }) }, extensionManager: { restore: async () => {}, shutdown: async () => {}, availableTools: () => [], availableTargets: () => [] }, modelService: { chatContext: async () => "mock" }, flowPublication: new FlowPublication(join(root, "flow.json")) });
+  return createStardustServer({ setupService: { getInitializationState: () => ({ initialized: true }) }, extensionManager: { restore: async () => {}, shutdown: async () => {}, availableTools: () => [] }, modelService: { chatContext: async () => "mock" }, flowPublication: new FlowPublication(join(root, "flow.json")) });
 }
 const closeServer = async server => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); };
 

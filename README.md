@@ -80,7 +80,7 @@ npm run dev
 - 模型地址支持 HTTPS 和仅限本机的 HTTP；不跟随上游重定向。可在模型设置中选择流式上游请求（默认关闭），普通模型对话逐步显示回复；连接测试使用同一模式。普通对话不包含历史消息；Tool 运行仅在当前回合内暂存消息。服务不应开放到不可信网络。
 - `SetupService` 为 CLI、WebUI 和初始化 API 提供同一份状态。缺少文件或 `initialized` 字段时视为未初始化；服务启动不会自动初始化。普通设置保存不能更改初始化状态。
 - 扩展配置位于可选的 `env/<extension-id>/.env`，各扩展独立读取；目录或文件缺失时视为未配置，读取时不会创建它们。扩展 ID 使用小写字母、数字及连接符。
-- 扩展包通过 Manifest 声明配置字段和受控的管理页面，Tool 由所属扩展声明并独立启停。安装、扩展启用及 Tool 启用状态保存在 `data/extensions.json`；旧独立 `send-message` 状态迁移到 QQ 扩展，已有明确 Tool 设置优先。保存配置时才创建扩展目录；禁用保留配置，卸载时可选择删除或保留。项目只加载随项目提供并已安装的可信扩展。
+- 星核（Starcore）通过 `StarcoreManifest` 声明配置字段、所需 Core 服务、受控管理页面以及 `Channel` / `Tool` / `Skill` / `Prompt` / `Lifecycle` 能力组合，不再区分互斥的“渠道 / 工具”扩展类型（详见[星核统一架构规范 S3.0](docs/starcore-architecture-s3.md)）。安装、星核启停及各 Tool / Skill / Prompt 独立启用状态保存在 `data/extensions.json`（`schemaVersion: 2`，自动从旧版迁移并保留备份 `extensions.v1.backup.json`）；旧独立 `send-message` 状态自动折叠迁移到 QQ 星核，已有明确 Tool 设置优先。保存配置时才创建扩展目录；禁用保留配置，卸载时可选择删除或保留。项目只加载随项目提供并已安装的可信星核。
 - 人物数据使用现有 `data/conversations.sqlite` 的独立表，`ConversationService.people` 提供服务端仓储；「人物与群组」页面使用控制会话，没有模型上下文注入。每个身份键包含平台、平台应用/账号命名空间、身份类型、明确的账号或空间作用域及外部标识。QQ 使用服务端配置的 Bot AppID 作为 `accountId`，私聊与群成员使用不同身份类型，群成员身份限定于对应 Space；相同昵称或外部标识不会导致跨群、跨应用或私聊与群聊的身份合并。其他接入方也必须正确设置应用命名空间及身份作用域。
 - 人物观察必须提供 UTC 观察时间与来源；记录是已观察到的关系，不构成完整成员名单或当前成员资格。`observeIdentity` 自动创建独立 provisional Person；可信服务端只有在明确确认或平台验证后才能通过 `upsertIdentity` 将新身份关联到指定人物，不会自动合并或改绑已有身份。`observeSpaceMember` 事务性写入空间、身份和成员关系；空间作用域身份仍存在时，删除空间会被拒绝。数据库使用 WAL，现有备份没有新增自动化；备份应包含一致的 SQLite 数据及 WAL 状态，不能只复制正在写入的主文件。
 - QQ 在现有入站过滤、去重、限流和队列准入之后，尽力观察私聊或群消息发送者；当前 SDK 未提供可确认的群名称及群角色，也未对被 @ 成员建立观察。消息正文和完整平台事件不会写入人物表。观察通过容量为 64 的内存队列和独立 SQLite 工作线程提交，不等待、重试或阻塞模型回复；数据库繁忙、关闭或队列已满时该次观察可能丢失。关闭或断线时撤销待处理工作；`:memory:` 数据库无法与工作线程共享，因此不支持后台观察。事件时间无效时使用服务器接收时间，未来时间不会超过接收时间。
@@ -99,9 +99,10 @@ scripts/            构建辅助脚本
 tests/              HTTP 行为测试
 ```
 
-## 后续路线（未实现）
+## 架构与演进路线
 
-Web 与 QQ 由统一主 Agent 加载有效短期上下文、长期经历和 Memory。Core 的来源及作用域见 [星核上下文](docs/starcore-context.md)。定期反思、人工纠正与追溯，以及可选 Embedding、混合检索和索引管理见 [Memory M2](docs/memory-m2.md)。
+- 统一星核架构（Manifest、生命周期世代、Capability Registry、Core Service Broker、`ToolInvocationContext`、`Prompt` 能力与 S3.1 Sandbox 接入契约）见 [星核统一架构规范 S3.0](docs/starcore-architecture-s3.md)。
+- Web 与 QQ 由统一主 Agent 加载有效短期上下文、长期经历和 Memory。Core 的来源及作用域见 [星核上下文](docs/starcore-context.md)。定期反思、人工纠正与追溯，以及可选 Embedding、混合检索和索引管理见 [Memory M2](docs/memory-m2.md)。
 
 Git 的 `add / commit / push` 由项目拥有者自行执行。
 

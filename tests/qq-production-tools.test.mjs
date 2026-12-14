@@ -24,7 +24,7 @@ async function fixture(t, { enabled = true, policy, maxActive = 20, mode = "succ
   const tool = { name: "mock_tool", description: "mock", parameters: { type: "object" }, validate: input => input?.content === "固定内容" ? { content: input.content, ...(opaqueInput ? { secret: "mock-sensitive-value" } : {}) } : null,
     prepare: input => ({ approval: { operation: "模拟写入", targetDescription: "测试目标", content: input.content, risk: "模拟副作用" } }),
     async execute(input) { executions.push(structuredClone(input)); return { status: "sent" }; } };
-  const pkg = { manifest: { id: "mock-provider", name: "Mock", version: "1", description: "mock", type: "channel", fields: [] }, tools: [tool], create(_config, host) { return { start() { host.status("connected"); }, stop() {} }; } };
+  const pkg = { manifest: { id: "mock-provider", name: "Mock", version: "1", description: "mock", fields: [], capabilities: { tools: [{ name: "mock_tool", description: "mock", parameters: { type: "object" } }] } }, bindings: { tools: [tool] } };
   const model = { plain: [], async chatContext(messages) { this.plain.push(structuredClone(messages)); return `普通回复:${messages.at(-1).content}`; }, async chatWithTools(messages, tools) {
     turns.push(structuredClone({ messages, tools }));
     if (messages.at(-1).role === "tool") return { content: `工具结果:${JSON.parse(messages.at(-1).content).status}`, toolCalls: [] };
@@ -39,7 +39,7 @@ async function fixture(t, { enabled = true, policy, maxActive = 20, mode = "succ
   const server = createStardustServer({ setupService: { getInitializationState: () => ({ initialized: true }) }, extensionManager: manager, modelService: model, conversationService: store, qqApprovalToken: configured ? token : "", qqToolCalling: { enabled, policy: policy ?? defaultPolicy, maxActive }, ...(runTimeoutMs ? { qqToolAdapter: { register() {}, runTimeoutMs } } : {}) });
   server.listen(0, listenHost); await once(server, "listening");
   await manager.install("qq-bot"); await manager.saveConfig("qq-bot", { appId: "123", appSecret: "mock-secret" }); await manager.enable("qq-bot");
-  await until(() => handlers.has("message") && manager.list().find(item => item.id === "qq-bot").state === "connected");
+  await until(() => handlers.has("message") && manager.list().find(item => item.id === "qq-bot").state === "running");
   await manager.install("mock-provider"); await manager.enable("mock-provider"); await manager.setToolEnabled("mock-provider", "mock_tool", true);
   t.after(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); await manager.shutdown(); await rm(root, { recursive: true, force: true }); });
   const origin = `http://127.0.0.1:${server.address().port}`, base = "/api/v1/qq-tool-runs";
@@ -225,7 +225,7 @@ test("QQ send_message cannot reveal or use a different conversation target", asy
   const f = await fixture(t, { policy: { private: ["send_message"], privateSenders: ["authorized"] } });
   await f.manager.setToolEnabled("qq-bot", "send_message", true);
   await f.bot.emit(event("other", "普通", { senderId: "other", replyTarget: { scope: "c2c", targetId: "other-private", msgId: "other" } }));
-  const other = f.manager.availableTargets()[0].targets[0].id; f.setAttemptedTarget(other);
+  const other = f.manager.capabilityTargets("qq-bot")[0].id; f.setAttemptedTarget(other);
   await f.bot.emit(event("attack", "恶意目标"));
   const run = await until(async () => (await f.list()).find(item => item.delivery === "delivered"));
   assert.equal(run.calls[0].result.code, "TOOL_UNAVAILABLE");

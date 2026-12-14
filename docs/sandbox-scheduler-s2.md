@@ -333,3 +333,12 @@ sudo runuser -u stardust-sandbox -- env \
 ```
 
 全部命令退出码须为 `0`，其中 `verify-linux-runtime.mjs` 须通过 A–H 全部 8 个实机场景，`verify-linux-scheduler.mjs` 须确认在 `maxConcurrentRunning = 1` 且另一沙盒持有活跃执行租约期间，到期冻结沙盒通过独立回收通道完成物理停机且持久卷文件与离线依赖完整保留。
+
+---
+
+## 十、S3.0 星核架构衔接与 S3.1 边界
+
+S3.0 已完成无渠道星核生命周期、统一 Capability Registry 与 Core Service Broker（`StarcoreSandboxService` 受限切面预留），详见 [星核统一架构规范 S3.0](starcore-architecture-s3.md)：
+
+- Rootless Podman Runtime 与唯一 `SandboxScheduler` 单例继续由 Core 独占持有，管理端「沙盒运行时」与「调度管理」保持不变。
+- S3.0 阶段不向 `bundledExtensions` 注册正式 Sandbox 命令执行 Tool，`agentExposureEnabled` 继续保持 `false`（`StarcoreSandboxService.executeCommand()` 固定闭锁返回 `403 SANDBOX_SERVICE_NOT_EXPOSED`），待 S3.1 正式接入无渠道 `sandbox` 星核（`Tool` + `Skill`）。

@@ -50,18 +50,22 @@ test("Schedule & Payload Security: strict ISO timezone validation, 60-day ultra-
       name: "调度测试星核",
       version: "1.0.0",
       description: "测试调度边界",
-      type: "channel",
       fields: [
         { key: "accountId", env: "SCHED_ACCOUNT_ID", label: "账号 ID", sensitive: false, required: true },
         { key: "appSecret", env: "SCHED_SECRET", label: "密钥", sensitive: true, required: true },
       ],
-      lifecycles: [
-        { id: "check", name: "检查任务", description: "测试", prompt: "执行检查。" },
-      ],
+      services: [{ service: "lifecycle", permissions: ["task_management"] }],
+      capabilities: {
+        lifecycles: [
+          { id: "check", name: "检查任务", description: "测试", prompt: "执行检查。" },
+        ],
+      },
     },
-    create(_cfg, host) {
-      hostRef = host;
-      return { start() { host.status("connected"); }, stop() { host.status("disconnected"); } };
+    bindings: {
+      createInstance(ctx) {
+        hostRef = ctx.services;
+        return { start() { ctx.setRuntimeState("running"); }, stop() {} };
+      },
     },
   };
 
@@ -208,38 +212,46 @@ test("Permissions & Runtime Lifecycle: Starcore disable/enable, account reconfig
       name: "权限验证星核",
       version: "1.0.0",
       description: "验证权限交集",
-      type: "channel",
       fields: [{ key: "appId", env: "PERM_APP_ID", label: "AppID", sensitive: false, required: true }],
-      skills: [webOnlySkill.declaration, lifecycleSkill.declaration],
-      lifecycles: [
-        {
-          id: "tool-and-skill-check",
-          name: "能力交集检查",
-          description: "验证 Skill 与 Tool 授权",
-          prompt: "调用可用工具。",
-          skills: [lifecycleSkill.declaration.id],
-          tools: ["dangerous_send_message", "read_resource_state"],
-        },
-        {
-          id: "bad-web-skill",
-          name: "越权 Web Skill",
-          description: "尝试加载仅限 Web 的 Skill",
-          prompt: "测试",
-          skills: [webOnlySkill.declaration.id],
-        },
-        {
-          id: "bad-foreign-skill",
-          name: "越权跨星核 Skill",
-          description: "尝试加载其他星核 Skill",
-          prompt: "测试",
-          skills: [foreignSkill.declaration.id],
-        },
-      ],
+      services: [{ service: "lifecycle", permissions: ["task_management"] }],
+      capabilities: {
+        tools: [
+          { name: approvalTool.name, description: approvalTool.description, parameters: approvalTool.parameters },
+          { name: safeInspectTool.name, description: safeInspectTool.description, parameters: safeInspectTool.parameters },
+        ],
+        skills: [webOnlySkill.declaration, lifecycleSkill.declaration],
+        lifecycles: [
+          {
+            id: "tool-and-skill-check",
+            name: "能力交集检查",
+            description: "验证 Skill 与 Tool 授权",
+            prompt: "调用可用工具。",
+            skills: [lifecycleSkill.declaration.id],
+            tools: ["dangerous_send_message", "read_resource_state"],
+          },
+          {
+            id: "bad-web-skill",
+            name: "越权 Web Skill",
+            description: "尝试加载仅限 Web 的 Skill",
+            prompt: "测试",
+            skills: [webOnlySkill.declaration.id],
+          },
+          {
+            id: "bad-foreign-skill",
+            name: "越权跨星核 Skill",
+            description: "尝试加载其他星核 Skill",
+            prompt: "测试",
+            skills: [foreignSkill.declaration.id],
+          },
+        ],
+      },
     },
-    tools: [approvalTool, safeInspectTool],
-    create(_cfg, host) {
-      currentHost = host;
-      return { start() { host.status("connected"); }, stop() { host.status("disconnected"); } };
+    bindings: {
+      tools: [approvalTool, safeInspectTool],
+      createInstance(ctx) {
+        currentHost = ctx.services;
+        return { start() { ctx.setRuntimeState("running"); }, stop() {} };
+      },
     },
   };
 
@@ -249,12 +261,10 @@ test("Permissions & Runtime Lifecycle: Starcore disable/enable, account reconfig
       name: "其他星核",
       version: "1.0.0",
       description: "其他星核",
-      type: "channel",
       fields: [],
-      skills: [foreignSkill.declaration],
-    },
-    create(_cfg, host) {
-      return { start() { host.status("connected"); }, stop() { host.status("disconnected"); } };
+      capabilities: {
+        skills: [foreignSkill.declaration],
+      },
     },
   };
 
@@ -424,9 +434,9 @@ test("Concurrency, Late-Result Discard, Result Consumption Recovery, Unknown Out
     validate: input => (input && typeof input === "object" ? input : {}),
     prepare: () => ({ error: "NO" }),
     prepareLifecycle: () => ({ allow: true, externalSideEffect: true }),
-    execute: async (_input, _host, signal) => {
+    execute: async (_input, ctx) => {
       await new Promise((_, reject) => {
-        signal.addEventListener("abort", () => reject(new Error("ABORTED")), { once: true });
+        ctx.signal.addEventListener("abort", () => reject(new Error("ABORTED")), { once: true });
       });
       return { status: "sent" };
     },
@@ -438,23 +448,30 @@ test("Concurrency, Late-Result Discard, Result Consumption Recovery, Unknown Out
       name: "诊断验证星核",
       version: "1.0.0",
       description: "测试错误与恢复",
-      type: "channel",
       fields: [],
-      lifecycles: [
-        { id: "eval", name: "诊断评估", description: "测试", prompt: "请评估。" },
-        { id: "side-effect", name: "外部操作测试", description: "测试未知结果", prompt: "执行工具。", tools: ["external_ping"] },
-      ],
+      services: [{ service: "lifecycle", permissions: ["task_management"] }],
+      capabilities: {
+        tools: [{ name: sideEffectTool.name, description: sideEffectTool.description, parameters: sideEffectTool.parameters }],
+        lifecycles: [
+          { id: "eval", name: "诊断评估", description: "测试", prompt: "请评估。" },
+          { id: "side-effect", name: "外部操作测试", description: "测试未知结果", prompt: "执行工具。", tools: ["external_ping"] },
+        ],
+      },
     },
-    tools: [sideEffectTool],
-    create(_cfg, host) {
-      hostRef = host;
-      return {
-        start() { host.status("connected"); },
-        stop() { host.status("disconnected"); },
-        onLifecycleResult() {
+    bindings: {
+      tools: [sideEffectTool],
+      createInstance(ctx) {
+        hostRef = ctx.services;
+        return {
+          start() { ctx.setRuntimeState("running"); },
+          stop() {},
+        };
+      },
+      lifecycle: {
+        onResult() {
           if (failResultHandler) throw new Error("HANDLER_TEMP_CRASH");
         },
-      };
+      },
     },
   };
 

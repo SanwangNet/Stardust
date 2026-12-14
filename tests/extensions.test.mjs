@@ -84,11 +84,11 @@ test("installation, isolated credentials, restore, disable and uninstall", async
   assert.equal(createEnvLoader(root).loadExtensionEnv("qq-bot").values.QQBOT_APP_SECRET, "secret-one");
   await manager.saveConfig("qq-bot", { appSecret: "secret-two" });
   assert.equal(createEnvLoader(root).loadExtensionEnv("qq-bot").values.QQBOT_APP_SECRET, "secret-two");
-  await manager.enable("qq-bot"); await waitFor(() => bots.length === 1 && manager.list()[0].state === "connected");
+  await manager.enable("qq-bot"); await waitFor(() => bots.length === 1 && manager.list()[0].state === "running");
   manager.shutdown(); assert.equal(bots[0].stopped, true);
   const restored = new ExtensionManager(root, model, [extension]);
   t.after(() => restored.shutdown());
-  await restored.restore(); await waitFor(() => bots.length === 2 && restored.list()[0].state === "connected");
+  await restored.restore(); await waitFor(() => bots.length === 2 && restored.list()[0].state === "running");
   await restored.disable("qq-bot"); assert.equal(bots[1].stopped, true);
   await restored.saveConfig("qq-bot", { appSecret: null });
   assert.equal(restored.list()[0].fields.find((field) => field.key === "appSecret").configured, false);
@@ -103,7 +103,7 @@ test("installation, isolated credentials, restore, disable and uninstall", async
 test("QQ events reach the model once and reply to the original conversation", async (t) => {
   const { manager, model, bots, logs } = await fixture(t);
   await manager.install("qq-bot"); await manager.saveConfig("qq-bot", { appId: "123", appSecret: "secret" }); await manager.enable("qq-bot");
-  await waitFor(() => bots.length === 1 && manager.list()[0].state === "connected");
+  await waitFor(() => bots.length === 1 && manager.list()[0].state === "running");
   const bot = bots[0];
   await bot.emit("message", message("c2c", "one"));
   await bot.emit("message", message("c2c", "one"));
@@ -115,9 +115,9 @@ test("QQ events reach the model once and reply to the original conversation", as
   assert.deepEqual(bot.sent.map((item) => item.target), [{ scope: "c2c", targetId: "conversation", msgId: "one" }, { scope: "group", targetId: "conversation", msgId: "two" }]);
   assert.equal(bot.sent[0].text, "reply:hello");
   model.fail = true; await bot.emit("message", message("c2c", "three"));
-  assert.equal(manager.list()[0].state, "connected"); assert.match(manager.list()[0].error, /模型/); assert.doesNotMatch(JSON.stringify(manager.list()), /secret-and-message|hello/);
+  assert.equal(manager.list()[0].state, "running"); assert.match(manager.list()[0].error, /模型/); assert.doesNotMatch(JSON.stringify(manager.list()), /secret-and-message|hello/);
   model.fail = false; bot.failSend = true; await bot.emit("message", message("c2c", "four"));
-  assert.equal(manager.list()[0].state, "connected"); assert.match(manager.list()[0].error, /发送/); assert.equal(bot.sent.length, 2);
+  assert.equal(manager.list()[0].state, "running"); assert.match(manager.list()[0].error, /发送/); assert.equal(bot.sent.length, 2);
   const records = logs.read().entries;
   assert.ok(records.some((entry) => entry.message.includes("消息已接受")));
   assert.ok(records.some((entry) => entry.details?.reason === "group_no_self_mention"));
@@ -129,7 +129,7 @@ test("QQ events reach the model once and reply to the original conversation", as
 test("SDK group events require an authoritative or explicit self-mention and log only safe diagnostics", async (t) => {
   const { manager, model, bots, logs } = await fixture(t);
   await manager.install("qq-bot"); await manager.saveConfig("qq-bot", { appId: "123", appSecret: "sensitive-secret-value" }); await manager.enable("qq-bot");
-  await waitFor(() => bots.length === 1 && manager.list()[0].state === "connected");
+  await waitFor(() => bots.length === 1 && manager.list()[0].state === "running");
   const bot = bots[0];
   const sdkMessage = (eventType, id, content, mentions) => {
     const raw = { id, content, timestamp: new Date().toISOString(), author: { member_openid: "private-user-openid" }, group_openid: "private-group-openid", message_type: 103, ...(mentions === undefined ? {} : { mentions }) };
@@ -165,7 +165,7 @@ test("SDK group events require an authoritative or explicit self-mention and log
 test("malformed group events have precise, privacy-safe filtering diagnostics", async (t) => {
   const { manager, bots, logs } = await fixture(t);
   await manager.install("qq-bot"); await manager.saveConfig("qq-bot", { appId: "123", appSecret: "secret" }); await manager.enable("qq-bot");
-  await waitFor(() => bots.length === 1 && manager.list()[0].state === "connected");
+  await waitFor(() => bots.length === 1 && manager.list()[0].state === "running");
   const bot = bots[0];
   await bot.emit("message", message("group", "one", { groupOpenid: "" }));
   await bot.emit("message", message("group", "two", { groupOpenid: "elsewhere" }));
@@ -201,7 +201,7 @@ test("mock QQ and a mock model HTTP server complete the channel-to-model reply p
   const manager = new ExtensionManager(root, model, [extension]);
   t.after(() => manager.shutdown());
   await manager.install("qq-bot"); await manager.saveConfig("qq-bot", { appId: "123", appSecret: "secret" }); await manager.enable("qq-bot");
-  await waitFor(() => bots.length === 1 && manager.list()[0].state === "connected");
+  await waitFor(() => bots.length === 1 && manager.list()[0].state === "running");
   await bots[0].emit("message", message("c2c", "original"));
   assert.equal(received.messages[0].content, "hello");
   assert.deepEqual(bots[0].sent, [{ target: { scope: "c2c", targetId: "conversation", msgId: "original" }, text: "模型回复" }]);
@@ -220,7 +220,7 @@ test("failed configuration replacement leaves the previous secret intact", async
 test("a failed gateway stays isolated and credentials in different extensions do not collide", async (t) => {
   const { root, model } = await fixture(t);
   const fail = createQQBotExtension(async () => { throw new Error("hidden-secret"); });
-  const other = { ...fail, tools: [], manifest: { ...fail.manifest, id: "other-extension" } };
+  const other = { ...fail, manifest: { ...fail.manifest, id: "other-extension", capabilities: { ...fail.manifest.capabilities, tools: [] } }, bindings: { ...fail.bindings, tools: [] } };
   const manager = new ExtensionManager(root, model, [fail, other]);
   t.after(() => manager.shutdown());
   await manager.install("qq-bot"); await manager.install("other-extension");
@@ -240,7 +240,7 @@ test("stopping an extension cancels pending model work and prevents a late reply
   const manager = new ExtensionManager(root, model, [extension]);
   t.after(() => manager.shutdown());
   await manager.install("qq-bot"); await manager.saveConfig("qq-bot", { appId: "123", appSecret: "secret" }); await manager.enable("qq-bot");
-  await waitFor(() => bots.length === 1 && manager.list()[0].state === "connected");
+  await waitFor(() => bots.length === 1 && manager.list()[0].state === "running");
   const pending = bots[0].emit("message", message("c2c", "one"));
   await waitFor(() => typeof complete === "function");
   await manager.disable("qq-bot"); complete("late reply"); await pending;
@@ -250,7 +250,7 @@ test("stopping an extension cancels pending model work and prevents a late reply
 test("disable waits for an already-started platform send", async (t) => {
   const { manager, bots } = await fixture(t);
   await manager.install("qq-bot"); await manager.saveConfig("qq-bot", { appId: "123", appSecret: "secret" }); await manager.enable("qq-bot");
-  await waitFor(() => bots.length === 1 && manager.list()[0].state === "connected");
+  await waitFor(() => bots.length === 1 && manager.list()[0].state === "running");
   let completeSend;
   bots[0].sendText = () => new Promise((resolve) => { completeSend = resolve; });
   const messagePending = bots[0].emit("message", message("c2c", "one"));
@@ -279,7 +279,7 @@ test("extension HTTP management is initialization-gated, origin-checked and does
   assert.equal((await post("config", { appId: "123", appSecret: "hidden-secret" })).status, 200);
   const response = await fetch(`${origin}/api/v1/extensions`); assert.equal(response.status, 200); assert.doesNotMatch(await response.text(), /hidden-secret/);
   assert.equal((await post("enable", {})).status, 200);
-  await waitFor(() => bots.length === 1 && manager.list()[0].state === "connected");
+  await waitFor(() => bots.length === 1 && manager.list()[0].state === "running");
   server.closeAllConnections(); await new Promise((resolve) => server.close(resolve));
   assert.equal(bots[0].stopped, true);
 });
@@ -288,7 +288,7 @@ test("capability targets contain only accepted real events and never expose iden
   const { manager, model, bots, logs } = await fixture(t);
   assert.throws(() => manager.capabilityTargets("qq-bot"), { code: "NOT_INSTALLED" });
   await manager.install("qq-bot"); await manager.saveConfig("qq-bot", { appId: "123", appSecret: "private-secret" }); await manager.enable("qq-bot");
-  await waitFor(() => bots.length === 1 && manager.list()[0].state === "connected");
+  await waitFor(() => bots.length === 1 && manager.list()[0].state === "running");
   model.fail = true;
   const old = new Date(Date.now() - 10 * 60_000).toISOString();
   await bots[0].emit("message", message("c2c", "private-message-id", { timestamp: old, content: "private-message-content" }));
@@ -317,7 +317,7 @@ test("capability target API is initialization gated and has no send operation", 
   assert.equal((await fetch(url)).status, 403);
   await setup.completeInitialization({});
   await manager.install("qq-bot"); await manager.saveConfig("qq-bot", { appId: "123", appSecret: "secret" }); await manager.enable("qq-bot");
-  await waitFor(() => bots.length === 1 && manager.list()[0].state === "connected");
+  await waitFor(() => bots.length === 1 && manager.list()[0].state === "running");
   model.fail = true;
   await bots[0].emit("message", message("c2c", "sensitive-msgid"));
   const response = await fetch(url); assert.equal(response.status, 200);
@@ -335,7 +335,7 @@ test("manual QQ tests address only received targets, use passive msg_id, and nev
   };
   const { manager, model, bots, logs } = await fixture(t, mockFetch);
   await manager.install("qq-bot"); await manager.saveConfig("qq-bot", { appId: "123", appSecret: "private-secret" }); await manager.enable("qq-bot");
-  await waitFor(() => bots.length === 1 && manager.list()[0].state === "connected");
+  await waitFor(() => bots.length === 1 && manager.list()[0].state === "running");
   model.fail = true;
   await bots[0].emit("message", message("c2c", "private-msg-id", { replyTarget: { scope: "c2c", targetId: "private-openid", msgId: "private-msg-id" } }));
   await bots[0].emit("message", message("group", "group-msg-id", { groupOpenid: "group-openid", replyTarget: { scope: "group", targetId: "group-openid", msgId: "group-msg-id" } }));
@@ -386,7 +386,7 @@ test("QQ direct PNG media experiment sends one file request with srv_send_msg an
     return requests.length === 1 ? Response.json({ id: "direct-message" }, { status: 201 }) : Response.json({ code: 22103, message: "direct send rejected private-secret group-openid" }, { status: 403 });
   });
   await manager.install("qq-bot"); await manager.saveConfig("qq-bot", { appId: "123", appSecret: "private-secret" }); await manager.enable("qq-bot");
-  await waitFor(() => bots.length === 1 && manager.list()[0].state === "connected"); model.fail = true;
+  await waitFor(() => bots.length === 1 && manager.list()[0].state === "running"); model.fail = true;
   await bots[0].emit("message", message("c2c", "private-inbound", { replyTarget: { scope: "c2c", targetId: "private-openid", msgId: "private-inbound" } }));
   await bots[0].emit("message", message("group", "group-inbound", { groupOpenid: "group-openid", replyTarget: { scope: "group", targetId: "group-openid", msgId: "group-inbound" } }));
   const targets = manager.capabilityTargets("qq-bot");
@@ -419,7 +419,7 @@ test("QQ empty-content PNG experiment keeps passive identifiers and reports uplo
     return Response.json({ code: 22001, message: "empty content rejected" }, { status: 400 });
   });
   await manager.install("qq-bot"); await manager.saveConfig("qq-bot", { appId: "123", appSecret: "private-secret" }); await manager.enable("qq-bot");
-  await waitFor(() => bots.length === 1 && manager.list()[0].state === "connected"); model.fail = true;
+  await waitFor(() => bots.length === 1 && manager.list()[0].state === "running"); model.fail = true;
   await bots[0].emit("message", message("c2c", "private-inbound", { replyTarget: { scope: "c2c", targetId: "private-openid", msgId: "private-inbound" } }));
   await bots[0].emit("message", message("group", "group-inbound", { groupOpenid: "group-openid", replyTarget: { scope: "group", targetId: "group-openid", msgId: "group-inbound" } }));
   const targets = manager.capabilityTargets("qq-bot");
@@ -451,7 +451,7 @@ test("QQ direct PNG network failure is an unknown outcome and is not retried", a
   let calls = 0;
   const { manager, model, bots } = await fixture(t, async () => { calls++; throw new TypeError("socket closed"); });
   await manager.install("qq-bot"); await manager.saveConfig("qq-bot", { appId: "123", appSecret: "private-secret" }); await manager.enable("qq-bot");
-  await waitFor(() => bots.length === 1 && manager.list()[0].state === "connected"); model.fail = true;
+  await waitFor(() => bots.length === 1 && manager.list()[0].state === "running"); model.fail = true;
   await bots[0].emit("message", message("c2c", "private-inbound", { replyTarget: { scope: "c2c", targetId: "private-openid", msgId: "private-inbound" } }));
   const target = manager.capabilityTargets("qq-bot").find((entry) => entry.scope === "private");
   const result = await manager.runCapabilityTest("qq-bot", { targetId: target.id, kind: "private-png-direct", requestId: randomUUID() });
@@ -468,7 +468,7 @@ test("Markdown multi-image tests use passive real targets, masked IDs and unique
     return Response.json({ id: `markdown-message-${requests.length}` }, { status: 201 });
   });
   await manager.install("qq-bot"); await manager.saveConfig("qq-bot", { appId: "123", appSecret: "private-secret" }); await manager.enable("qq-bot");
-  await waitFor(() => bots.length === 1 && manager.list()[0].state === "connected"); model.fail = true;
+  await waitFor(() => bots.length === 1 && manager.list()[0].state === "running"); model.fail = true;
   await bots[0].emit("message", message("c2c", "private-markdown-msg", { replyTarget: { scope: "c2c", targetId: "private-openid", msgId: "private-markdown-msg" } }));
   await bots[0].emit("message", message("group", "group-markdown-msg", { groupOpenid: "group-openid", replyTarget: { scope: "group", targetId: "group-openid", msgId: "group-markdown-msg" } }));
   const targets = manager.capabilityTargets("qq-bot"); const privateTarget = targets.find((item) => item.scope === "private"); const groupTarget = targets.find((item) => item.scope === "group");
@@ -500,7 +500,7 @@ test("Markdown permission errors are returned as-is without retries or plain-tex
     calls++; return Response.json({ code: 22009, message: "Markdown permission denied for https://images.example.com/private.png" }, { status: 403 });
   });
   await manager.install("qq-bot"); await manager.saveConfig("qq-bot", { appId: "123", appSecret: "private-secret" }); await manager.enable("qq-bot");
-  await waitFor(() => bots.length === 1 && manager.list()[0].state === "connected"); model.fail = true;
+  await waitFor(() => bots.length === 1 && manager.list()[0].state === "running"); model.fail = true;
   await bots[0].emit("message", message("c2c", "markdown-error-msg", { replyTarget: { scope: "c2c", targetId: "private-openid", msgId: "markdown-error-msg" } }));
   const target = manager.capabilityTargets("qq-bot").find((item) => item.scope === "private");
   const result = await manager.runCapabilityTest("qq-bot", { targetId: target.id, kind: "private-markdown-multi-image", requestId: randomUUID(), imageUrl1: "https://images.example.com/a.png", imageUrl2: "https://images.example.net/b.png" });
@@ -531,7 +531,7 @@ test("local Markdown image test uploads two PNG materials separately and sends o
     call.body = JSON.parse(init.body); requests.push(call); return Response.json({ id: `local-markdown-message-${requests.length}` }, { status: 201 });
   });
   await manager.install("qq-bot"); await manager.saveConfig("qq-bot", { appId: "123", appSecret: "private-secret" }); await manager.enable("qq-bot");
-  await waitFor(() => bots.length === 1 && manager.list()[0].state === "connected"); model.fail = true;
+  await waitFor(() => bots.length === 1 && manager.list()[0].state === "running"); model.fail = true;
   await bots[0].emit("message", message("c2c", "local-private-inbound", { replyTarget: { scope: "c2c", targetId: "private-openid", msgId: "local-private-inbound" } }));
   await bots[0].emit("message", message("group", "local-group-inbound", { groupOpenid: "group-openid", replyTarget: { scope: "group", targetId: "group-openid", msgId: "local-group-inbound" } }));
   const targets = manager.capabilityTargets("qq-bot"); const privateTarget = targets.find((item) => item.scope === "private"); const groupTarget = targets.find((item) => item.scope === "group");
@@ -579,7 +579,7 @@ test("local Markdown image upload failure stops before message send and exposes 
     return Response.json({ id: "should-not-send" });
   });
   await manager.install("qq-bot"); await manager.saveConfig("qq-bot", { appId: "123", appSecret: "private-secret" }); await manager.enable("qq-bot");
-  await waitFor(() => bots.length === 1 && manager.list()[0].state === "connected"); model.fail = true;
+  await waitFor(() => bots.length === 1 && manager.list()[0].state === "running"); model.fail = true;
   await bots[0].emit("message", message("c2c", "upload-failure-inbound", { replyTarget: { scope: "c2c", targetId: "private-openid", msgId: "upload-failure-inbound" } }));
   const target = manager.capabilityTargets("qq-bot").find((item) => item.scope === "private");
   const result = await manager.runCapabilityTest("qq-bot", { targetId: target.id, kind: "private-markdown-local-multi-image", requestId: randomUUID(), imageFiles: [firstPng, secondPng] });
@@ -603,7 +603,7 @@ test("capability API accepts only two validated PNG parts for local Markdown upl
   t.after(async () => { if (server.listening) { server.closeAllConnections(); await new Promise((resolve) => server.close(resolve)); } });
   const base = `http://127.0.0.1:${server.address().port}/api/v1/extensions/qq-bot`;
   await setup.completeInitialization({}); await manager.install("qq-bot"); await manager.saveConfig("qq-bot", { appId: "123", appSecret: "secret" }); await manager.enable("qq-bot");
-  await waitFor(() => bots.length === 1 && manager.list()[0].state === "connected"); model.fail = true;
+  await waitFor(() => bots.length === 1 && manager.list()[0].state === "running"); model.fail = true;
   await bots[0].emit("message", message("c2c", "multipart-inbound", { replyTarget: { scope: "c2c", targetId: "private-openid", msgId: "multipart-inbound" } }));
   const target = (await (await fetch(`${base}/capability-targets`)).json()).targets[0];
   const makeForm = (a, b, requestId = randomUUID()) => { const form = new FormData(); form.set("targetId", target.id); form.set("kind", "private-markdown-local-multi-image"); form.set("mode", "passive"); form.set("requestId", requestId); form.set("image1", a); form.set("image2", b); return form; };
@@ -626,7 +626,7 @@ test("QQ stream probes use the real C2C passive protocol, ordered frames and a f
     return Response.json({ id: url.includes("/stream_messages") ? "private-stream-id" : "ordinary-send" }, { status: url.includes("/stream_messages") ? 201 : 200 });
   });
   await manager.install("qq-bot"); await manager.saveConfig("qq-bot", { appId: "123", appSecret: "private-secret" }); await manager.enable("qq-bot");
-  await waitFor(() => bots.length === 1 && manager.list()[0].state === "connected"); model.fail = true;
+  await waitFor(() => bots.length === 1 && manager.list()[0].state === "running"); model.fail = true;
   await bots[0].emit("message", message("c2c", "private-inbound-id", { replyTarget: { scope: "c2c", targetId: "private-openid", msgId: "private-inbound-id" } }));
   await bots[0].emit("message", message("group", "group-inbound-id", { groupOpenid: "group-openid", replyTarget: { scope: "group", targetId: "group-openid", msgId: "group-inbound-id" } }));
   const targets = manager.capabilityTargets("qq-bot");
@@ -681,7 +681,7 @@ test("QQ stream frame failures are reported without retries and preserve partial
     return requests.length === 2 ? Response.json({ code: 50002, message: "rate limited" }, { status: 429 }) : Response.json({ id: "private-stream-id" }, { status: 201 });
   });
   await manager.install("qq-bot"); await manager.saveConfig("qq-bot", { appId: "123", appSecret: "private-secret" }); await manager.enable("qq-bot");
-  await waitFor(() => bots.length === 1 && manager.list()[0].state === "connected"); model.fail = true;
+  await waitFor(() => bots.length === 1 && manager.list()[0].state === "running"); model.fail = true;
   await bots[0].emit("message", message("c2c", "private-inbound-id", { replyTarget: { scope: "c2c", targetId: "private-openid", msgId: "private-inbound-id" } }));
   const target = manager.capabilityTargets("qq-bot").find((entry) => entry.scope === "private");
   const result = await manager.runCapabilityTest("qq-bot", { targetId: target.id, kind: "private-text", mode: "passive", stream: true, requestId: randomUUID() });
@@ -698,7 +698,7 @@ test("active QQ stream sends one unassociated first frame, stops on rejection, a
     return Response.json({ code: 22009, message: "active stream denied private-secret private-openid" }, { status: 403 });
   });
   await manager.install("qq-bot"); await manager.saveConfig("qq-bot", { appId: "123", appSecret: "private-secret" }); await manager.enable("qq-bot");
-  await waitFor(() => bots.length === 1 && manager.list()[0].state === "connected"); model.fail = true;
+  await waitFor(() => bots.length === 1 && manager.list()[0].state === "running"); model.fail = true;
   await bots[0].emit("message", message("c2c", "real-inbound-id", { replyTarget: { scope: "c2c", targetId: "private-openid", msgId: "real-inbound-id" } }));
   const target = manager.capabilityTargets("qq-bot").find((entry) => entry.scope === "private");
   const result = await manager.runCapabilityTest("qq-bot", { targetId: target.id, kind: "private-text", mode: "active", stream: true, requestId: randomUUID() });
@@ -719,7 +719,7 @@ test("group stream candidate records real 404, 400 and 403 responses without ret
     return Response.json({ code, message: `candidate denied ${status} private-secret group-openid` }, { status });
   });
   await manager.install("qq-bot"); await manager.saveConfig("qq-bot", { appId: "123", appSecret: "private-secret" }); await manager.enable("qq-bot");
-  await waitFor(() => bots.length === 1 && manager.list()[0].state === "connected"); model.fail = true;
+  await waitFor(() => bots.length === 1 && manager.list()[0].state === "running"); model.fail = true;
   await bots[0].emit("message", message("group", "real-group-message", { groupOpenid: "group-openid", replyTarget: { scope: "group", targetId: "group-openid", msgId: "real-group-message" } }));
   const target = manager.capabilityTargets("qq-bot").find((entry) => entry.scope === "group");
   const wrongScope = manager.capabilityTargets("qq-bot").find((entry) => entry.scope === "private");
@@ -750,7 +750,7 @@ test("repeated confirmation with the same request ID sends one group stream firs
     return Response.json({ code: 100404, message: "candidate path not found" }, { status: 404 });
   });
   await manager.install("qq-bot"); await manager.saveConfig("qq-bot", { appId: "123", appSecret: "private-secret" }); await manager.enable("qq-bot");
-  await waitFor(() => bots.length === 1 && manager.list()[0].state === "connected"); model.fail = true;
+  await waitFor(() => bots.length === 1 && manager.list()[0].state === "running"); model.fail = true;
   await bots[0].emit("message", message("group", "real-group-message", { groupOpenid: "group-openid", replyTarget: { scope: "group", targetId: "group-openid", msgId: "real-group-message" } }));
   const target = manager.capabilityTargets("qq-bot").find((entry) => entry.scope === "group");
   const input = { targetId: target.id, kind: "group-text", mode: "active", stream: true, requestId: randomUUID() };
@@ -775,7 +775,7 @@ test("manual QQ platform rejections, network failures and expiration do not retr
   };
   const { manager, model, bots, logs } = await fixture(t, mockFetch);
   await manager.install("qq-bot"); await manager.saveConfig("qq-bot", { appId: "123", appSecret: "private-secret" }); await manager.enable("qq-bot");
-  await waitFor(() => bots.length === 1 && manager.list()[0].state === "connected"); model.fail = true;
+  await waitFor(() => bots.length === 1 && manager.list()[0].state === "running"); model.fail = true;
   await bots[0].emit("message", message("c2c", "sensitive-msg", { replyTarget: { scope: "c2c", targetId: "private-openid", msgId: "sensitive-msg" } }));
   await bots[0].emit("message", message("group", "expired-msg", { timestamp: new Date(Date.now() - 360000).toISOString() }));
   const targets = manager.capabilityTargets("qq-bot");
@@ -803,7 +803,7 @@ test("capability HTTP execution enforces origin, validated inputs, enabled state
   const post = (body, headers = {}) => fetch(`${base}/capability-test`, { method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(body) });
   assert.equal((await post({})).status, 403);
   await setup.completeInitialization({}); await manager.install("qq-bot"); await manager.saveConfig("qq-bot", { appId: "123", appSecret: "secret" }); await manager.enable("qq-bot");
-  await waitFor(() => bots.length === 1 && manager.list()[0].state === "connected"); model.fail = true;
+  await waitFor(() => bots.length === 1 && manager.list()[0].state === "running"); model.fail = true;
   await bots[0].emit("message", message("c2c", "message-private"));
   const target = (await (await fetch(`${base}/capability-targets`)).json()).targets[0];
   const body = { targetId: target.id, kind: "private-text", requestId: randomUUID() };

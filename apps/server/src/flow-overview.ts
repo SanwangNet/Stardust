@@ -23,7 +23,8 @@ export function buildFlowOverview(input: OverviewInput) {
   const enabled = (flag: boolean) => !webAvailable ? "Web 星核不可用" : flag ? "图开关开启 · 接入 Web 请求" : "图开关关闭 · 使用原路径";
   const toolEnabled = input.toolSwitch || input.executionSwitch;
   const toolStatus = (flag: boolean) => !webAvailable ? "Web 星核不可用" : !toolSupported ? "模型不支持 Tool · 图不可用" : flag ? "图开关开启 · 按请求使用" : "图开关关闭 · 使用原路径";
-  const qqStatus = !qq ? "未注册 QQ 星核" : qq.status === "uninstalled" ? "QQ 未安装" : qq.status === "disabled" ? "QQ 已停用" : qq.status !== "enabled" ? "QQ 契约不兼容" : qq.runtime !== "connected" ? "QQ 未连接" : qq.requestChain ? "QQ 入站图已接入" : "QQ 入站图开关关闭 · 使用原路径";
+  const qqReady = Boolean(qq && qq.status === "enabled" && qq.runtime === "running");
+  const qqStatus = !qq ? "未注册 QQ 星核" : qq.status === "pending_migration" ? "QQ 待迁移" : qq.status === "uninstalled" ? "QQ 未安装" : qq.status === "disabled" ? "QQ 已停用" : qq.status !== "enabled" ? "QQ 契约不兼容" : !qqReady ? "QQ 未连接" : qq.requestChain ? "QQ 入站图已接入" : "QQ 入站图开关关闭 · 使用原路径";
   const webStatus = !web ? webAvailable ? "Web 入口可用 · 星核未注册" : "Web 星核未注册" : !webAvailable ? "Web 星核不可用" : web.status === "enabled" ? "Web 星核已启用" : "Web 入口可用 · 星核声明不可用";
   const nodes = [
     { id: "web-channel", title: "Web 对话", subtitle: "Web 请求入口", state: webStatus, description: "Web HTTP 请求进入当前会话；星核声明视图包含 Web 上下文组。", kind: "channel", x: 40, y: 40, ...(webGroup ? { next: `catalog/web-chat/${webGroup.id}/${webGroup.flow.rootId}` } : {}) },
@@ -37,8 +38,8 @@ export function buildFlowOverview(input: OverviewInput) {
     { id: "tool-call", title: "Tool 调用与审批", subtitle: "仅模型发起调用时", state: toolStatus(input.executionSwitch), description: "验证、权限与审批仍由 Core 执行；Tool Result 返回模型，模型可不调用或多次调用。", kind: "group", x: 910, y: 245, next: "execution" },
     { id: "qq-channel", title: "QQ 消息", subtitle: "QQ 星核入口", state: qqStatus, description: "接收 QQ 私聊和群聊消息；不使用 Web Conversation 或 Web Skill 图。", kind: "channel", x: 40, y: 450 },
     { id: "qq-input", title: "QQ 入站处理", subtitle: "过滤与可选诊断", state: qqStatus, description: "QQ 入站图与旧路径共享原有过滤规则；图开关在星核启动时读取。", kind: "group", x: 330, y: 450, ...(qqGroup ? { next: `catalog/qq-bot/${qqGroup.id}/${qqGroup.flow.rootId}` } : {}) },
-    { id: "qq-model", title: "QQ 模型请求", subtitle: "全局上下文与主 Agent", state: !qq || qq.status !== "enabled" || qq.runtime !== "connected" ? qqStatus : input.modelConfigured === false ? "模型尚未配置" : "QQ 模型链", description: "Core 组装全局有效原文、长期经历与当前可信触发环境，两种模型调用模式共用该快照。", kind: "model", x: 910, y: 450 },
-    { id: "qq-output", title: "QQ 回复", subtitle: "返回原 QQ 会话", state: !qq || qq.status !== "enabled" || qq.runtime !== "connected" ? qqStatus : "QQ 现有发送链", kind: "output", x: 1200, y: 450 },
+    { id: "qq-model", title: "QQ 模型请求", subtitle: "全局上下文与主 Agent", state: !qqReady ? qqStatus : input.modelConfigured === false ? "模型尚未配置" : "QQ 模型链", description: "Core 组装全局有效原文、长期经历与当前可信触发环境，两种模型调用模式共用该快照。", kind: "model", x: 910, y: 450 },
+    { id: "qq-output", title: "QQ 回复", subtitle: "返回原 QQ 会话", state: !qqReady ? qqStatus : "QQ 现有发送链", kind: "output", x: 1200, y: 450 },
     { id: "starcores", title: "星核流程目录", subtitle: "注册与声明", state: "只读目录", description: "查看各星核声明、可信绑定及启停状态。", kind: "group", x: 620, y: 245, next: "starcores" },
   ];
   const edges = [

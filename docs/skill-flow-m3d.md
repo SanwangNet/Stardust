@@ -27,3 +27,10 @@ Skill 图运行在 M2 完成一次上下文组装之后，不重复读取或重�
 `tests/skill-flow.test.mjs` 使用模拟加载器和模拟模型验证选择、按需加载、断线/重连、完整预算、取消、契约篡改、星核/Skill 生命周期、在途快照、真实本机 HTTP 注入，以及 Tool 不可用与审批拒绝。WebUI 真实流程画板展示只读 Skill 根组与内部阶段、声明/可用状态和开关；没有实时请求级选中状态。无头浏览器检查使用本机模拟服务。
 
 后续需要在明确授权和信任审核后提供实际内置 Skill 与 Core 绑定、设计更精确的 tokenizer/总请求预算、考虑受控的发布模型及不合作加载器的隔离。QQ Skill、第三方沙箱、代码执行与 Skill 商店均未实现。
+
+## S3.0 统一能力模型更新
+
+自 S3.0 起：
+1. Skill 声明与可信加载绑定统一收纳于 `StarcoreDefinition` 的 `manifest.capabilities.skills` 与 `bindings.skills`，无渠道纯 Skill 星核无需实现 `Channel` 或 `createInstance` 即可安装、启用并向 `SkillFlow` 提供指南。
+2. `requiredCapabilities` 已升级为基于当前真实请求授权快照（`isCapabilityAuthorized`）的实时依赖判定（缺省默认闭锁）；当被依赖的 Tool 被停用或不可用时，Core 会自动级联撤销依赖该 Tool 的在途 Skill 租约并标记 `dependency_unavailable`。
+3. 补充行为指导已拆分为独立的 `Prompt` 能力（`apps/server/src/prompt-capability.ts`），与按任务动态加载的 `Skill` 严格区分。详见 [星核统一架构规范 S3.0](starcore-architecture-s3.md)。

@@ -33,7 +33,17 @@ export function builtInSkillFlow(skills: readonly SkillSnapshot[]): ExecutableFl
 export class SkillFlowError extends Error { constructor(readonly code: "SKILL_FLOW_INVALID" | "SKILL_FLOW_FAILED" | "SKILL_FLOW_CANCELLED") { super(code); } }
 
 /** No filesystem, Tool host, context database or evaluator is supplied to this registry. */
-export async function runSkillFlow(definition: ExecutableFlow, snapshot: readonly SkillSnapshot[], current: string, context: ConversationContextMessage[], budgetBytes: number, signal?: AbortSignal, explicit: readonly string[] = [], channel: "web" | "qq" | "lifecycle" = "web"): Promise<SkillFlowResult> {
+export async function runSkillFlow(
+  definition: ExecutableFlow,
+  snapshot: readonly SkillSnapshot[],
+  current: string,
+  context: ConversationContextMessage[],
+  budgetBytes: number,
+  signal?: AbortSignal,
+  explicit: readonly string[] = [],
+  channel: string = "web",
+  isCapabilityAuthorized: (capabilityId: string) => boolean = () => false,
+): Promise<SkillFlowResult> {
   const flow = structuredClone(definition), candidates = [...snapshot], ids = new Map(candidates.map(item => [item.declaration.id, item]));
   if (ids.size !== candidates.length || explicit.some(id => !ids.has(id))) throw new SkillFlowError("SKILL_FLOW_INVALID");
   const registry = new FlowRegistry(), core = createFlowRegistry();
@@ -57,12 +67,34 @@ export async function runSkillFlow(definition: ExecutableFlow, snapshot: readonl
     selected = candidates.filter(item => eligible.has(item.declaration.id) && (explicit.includes(item.declaration.id) || words.has(`@${item.declaration.id}`.toLocaleLowerCase()) || item.declaration.keywords.some(word => text.includes(word.toLocaleLowerCase())))).map(item => item.declaration.id);
     return { value: selected };
   } });
-  registry.register("skill-scope", { role: "node", inputs: { value: inputJson }, outputs: { value: json }, execute: (i, _c, nodeSignal) => { stage("scope"); return { value: (i.value as string[]).filter(id => { const item = ids.get(id)!; check(item, nodeSignal); return item.declaration.channels.includes(channel) && item.declaration.requiredCapabilities.length === 0; }) }; } });
+  registry.register("skill-scope", {
+    role: "node",
+    inputs: { value: inputJson },
+    outputs: { value: json },
+    execute: (i, _c, nodeSignal) => {
+      stage("scope");
+      return {
+        value: (i.value as string[]).filter(id => {
+          const item = ids.get(id)!;
+          check(item, nodeSignal);
+          return (
+            item.declaration.channels.includes(channel) &&
+            item.declaration.requiredCapabilities.every(reqCap =>
+              Boolean(reqCap) && isCapabilityAuthorized(reqCap),
+            )
+          );
+        }),
+      };
+    },
+  });
   registry.register("skill-load", { role: "node", inputs: { value: inputJson }, outputs: { value: json }, execute: async (i, _c, nodeSignal) => {
     stage("load");
     const loaded: { id: string; name: string; content: string }[] = [];
     for (const id of i.value as string[]) {
       const item = ids.get(id)!; check(item, nodeSignal); if (!item.load) throw new Error("SKILL_LOADER_UNAVAILABLE");
+      if (!item.declaration.requiredCapabilities.every(reqCap => Boolean(reqCap) && isCapabilityAuthorized(reqCap))) {
+        continue;
+      }
       const cancellation = AbortSignal.any([nodeSignal, item.signal ?? nodeSignal, AbortSignal.timeout(5000)]);
       let listener: (() => void) | undefined;
       const aborted = new Promise<never>((_, reject) => { listener = () => reject(new Error("CANCELLED")); cancellation.addEventListener("abort", listener, { once: true }); });

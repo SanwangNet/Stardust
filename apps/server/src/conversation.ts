@@ -45,7 +45,7 @@ export type ConversationOptions = {
   contextClock?: () => number;
 };
 export type WebSubmitExecute = (context: ConversationContextMessage[], activity: (activity: Omit<ModelActivity, "requestId">) => void, evidence: (item: HistoryEvidence) => void, modelObserver?:ContextModelObserver) => Promise<string>;
-export type WebSubmitOptions = { signal?: AbortSignal; flowDefinition?: ExecutableFlow; prepareSkills?: (context: ConversationContextMessage[], budgetBytes: number) => Promise<{ message?: ConversationContextMessage; assertAvailable: () => void }>; contextHandle?: WebContextHandle };
+export type WebSubmitOptions = { signal?: AbortSignal; flowDefinition?: ExecutableFlow; starcorePromptBlock?: string; prepareSkills?: (context: ConversationContextMessage[], budgetBytes: number) => Promise<{ message?: ConversationContextMessage; assertAvailable: () => void }>; contextHandle?: WebContextHandle };
 
 /** Single-server conversation store. Request IDs are unique within a conversation. */
 export class ConversationService {
@@ -274,7 +274,7 @@ export class ConversationService {
         const handle=options.contextHandle ?? this.context.forWeb(id);
         if (!this.context.ownsWebHandle(handle,id)) throw new Error("HISTORY_ACCESS_DENIED");
         try {
-          const prepared = handle.prepare(content, { signal: options.signal, flowDefinition: options.flowDefinition, excludeMessageId: existing[0]?.id });
+          const prepared = handle.prepare(content, { signal: options.signal, flowDefinition: options.flowDefinition, excludeMessageId: existing[0]?.id, starcorePromptBlock: options.starcorePromptBlock });
           const snapshot = prepared instanceof Promise ? await prepared : prepared;
           webSnapshot = snapshot;
           context = snapshot.messages; selectedEntryIds = snapshot.selectedEntryIds;
@@ -292,7 +292,7 @@ export class ConversationService {
       const activeBudgetBytes = this.webContextSettings().budgetBytes;
       if (options.prepareSkills && conversation.channelId === WEB_CHANNEL_ID && conversation.scopeId === WEB_SCOPE_ID) {
         const hasSystem = context.some(message => message.role === "system");
-        const withInstructions: ConversationContextMessage[] = hasSystem ? context : [{ role: "system", content: this.agent.instructions() }, ...context];
+        const withInstructions: ConversationContextMessage[] = hasSystem ? context : [{ role: "system", content: this.agent.instructions("web", options.starcorePromptBlock) }, ...context];
         const skills = await options.prepareSkills(withInstructions, activeBudgetBytes);
         assertSkills = skills.assertAvailable;
         if (skills.message) context = [...withInstructions.slice(0, -1), skills.message, ...withInstructions.slice(-1)];

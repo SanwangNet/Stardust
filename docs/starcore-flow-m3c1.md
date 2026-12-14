@@ -11,3 +11,7 @@
 `GET /api/v1/starcore-flows` 提供本机只读目录，包含星核状态、运行状态、声明和警告，不包含适配器函数或秘密。M4-A 开发画板的“星核流程”允许双击进入子图、通过面包屑返回，并查看接口来源、目标、端口和不可用状态；它是只读声明视图，不添加可发布连接。M4-A 的三条可编辑连接及已发布版本保持独立并继续生效。
 
 当前发布模型还不支持引用任意 Starcore 节点，因此不存在可被卸载静默替换的已发布 Starcore 依赖；卸载后受信包仍在时目录显示未安装，安装数据和草稿不由显示名删除。如果将来支持外部包移除和发布依赖，必须持久化依赖及兼容签名，在不可用或签名不兼容时阻止执行/发布或要求显式迁移。M3-C2 应新增由 Core 装配的限定作用域适配器接口，并单独验证授权、取消、生命周期和部署隔离；不能把本声明当成调用许可。
+
+## S3.0 统一星核架构更新
+
+自 S3.0 起，流程声明统一挂载于 `StarcoreDefinition.flow`（取代旧 `ExtensionPackage.flow`），不再要求星核声明 `type: "channel"`。节点 `capability` 引用统一校验 `manifest.capabilities` 中的 `channel`、`tool:<name>`、`skill:<id>`、`prompt:<id>` 与 `lifecycle:<id>`；处于 `pending_migration` 隔离状态的星核在流程目录中如实报告 `status: "pending_migration"` 且 `executable: false`。完整规范见 [星核统一架构规范 S3.0](starcore-architecture-s3.md)。

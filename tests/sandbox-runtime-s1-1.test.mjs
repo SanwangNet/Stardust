@@ -1403,14 +1403,7 @@ test("10. Lifecycle stop/update/restore convergence & backup restore POSIX ACL r
       name,
       version: "1.0.0",
       description: "Test Starcore",
-      type: "channel",
       fields: [],
-    },
-    create(_cfg, host) {
-      return {
-        start() { host.status("connected"); },
-        stop() { host.status("disconnected"); },
-      };
     },
   });
 

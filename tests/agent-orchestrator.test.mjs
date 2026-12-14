@@ -32,7 +32,12 @@ function coreFixture(model, { allowed = true, result = { status: "sent" }, execu
     },
   };
   const extensions = {
-    availableTools: () => [tool], availableTargets: () => [], toolHost: () => ({}),
+    availableTools: () => [tool],
+    prepareTool: (name, raw) => {
+      if (name !== "mock_write") return { error: "TOOL_UNAVAILABLE" };
+      const input = tool.validate(raw);
+      return input ? { input, ...tool.prepare(input) } : { error: "INVALID_ARGUMENTS" };
+    },
     toolSignal: () => lease.signal,
     executeTool: async (name, input, signal) => {
       executed.push({ name, input });
@@ -216,8 +221,13 @@ test("a real Web request enters the common agent with server-derived provenance 
   const tool = { name: "mock_write", description: "mock", parameters: {}, validate: input => input?.content === "ok" ? input : null,
     prepare: input => ({ approval: { operation: "测试", targetDescription: "测试", content: input.content, risk: "测试" } }) };
   const extensions = {
-    restore: async () => {}, shutdown: async () => {}, availableTools: () => [tool], availableTargets: () => [],
-    toolHost: () => ({}), toolSignal: () => lease.signal,
+    restore: async () => {}, shutdown: async () => {}, availableTools: () => [tool],
+    prepareTool: (name, raw) => {
+      if (name !== "mock_write") return { error: "TOOL_UNAVAILABLE" };
+      const input = tool.validate(raw);
+      return input ? { input, ...tool.prepare(input) } : { error: "INVALID_ARGUMENTS" };
+    },
+    toolSignal: () => lease.signal,
     executeTool: async (_name, input) => { executed.push(input); return { status: "sent" }; },
   };
   const store = new ConversationService(model, ":memory:");
@@ -260,7 +270,7 @@ test("Web uses the common agent even when the model only supports chatContext", 
     async execute(input, start) { origins.push(input.source); return super.execute(input, start); }
   }
   const store = new ConversationService(model, ":memory:");
-  const extensions = { restore: async () => {}, shutdown: async () => {}, availableTools: () => [], availableTargets: () => [] };
+  const extensions = { restore: async () => {}, shutdown: async () => {}, availableTools: () => [] };
   const server = createStardustServer({
     setupService: { getInitializationState: () => ({ initialized: true }) },
     extensionManager: extensions, modelService: model, conversationService: store, agentOrchestrator: new ObservedAgent(model),
@@ -295,7 +305,7 @@ test("disconnecting a Web request aborts the model without repeating its call", 
     },
   };
   const store = new ConversationService(model, ":memory:");
-  const extensions = { restore: async () => {}, shutdown: async () => {}, availableTools: () => [], availableTargets: () => [] };
+  const extensions = { restore: async () => {}, shutdown: async () => {}, availableTools: () => [] };
   const server = createStardustServer({ setupService: { getInitializationState: () => ({ initialized: true }) }, extensionManager: extensions, modelService: model, conversationService: store });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");

@@ -13,7 +13,7 @@ const model={
 };
 let channelChat;
 const app=createStardustServer({setupService:{getInitializationState:()=>({initialized:true}),getSetupConfig:()=>({web:{title:"Stardust"}})},
-  extensionManager:{restore:async()=>{},shutdown:async()=>{},availableTools:()=>[],availableTargets:()=>[],setChannelChat:fn=>{channelChat=fn;}},modelService:model,startConversations:true});
+  extensionManager:{restore:async()=>{},shutdown:async()=>{},availableTools:()=>[],setChannelChat:fn=>{channelChat=fn;}},modelService:model,startConversations:true});
 app.listen(0,"127.0.0.1",()=>process.send?.({type:"listening",port:app.address().port}));
 process.on("message",message=>{
   if(message==="close"){app.closeAllConnections();app.close(()=>process.exit(0));}

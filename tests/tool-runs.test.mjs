@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 import { ExtensionManager } from "../apps/server/dist/extension-manager.js";
-import { qqSendMessageTool } from "../apps/server/dist/extensions/qq-send-message.js";
+import { createQQSendMessageToolBinding, qqSendMessageToolDeclaration } from "../apps/server/dist/extensions/qq-send-message.js";
 import { ToolRuns } from "../apps/server/dist/tool-runs.js";
 import { collectModelTurn } from "../apps/server/dist/model-stream.js";
 import { createStardustServer } from "../apps/server/dist/app.js";
@@ -24,11 +24,29 @@ async function fixture(t) {
   const targetId = randomUUID(); const sent = [];
   let targets = [{ id: targetId, scope: "private", description: "测试私聊", expiresAt: new Date(Date.now() + 60000).toISOString() }];
   let sendResult = { status: "sent" };
-  const channel = { manifest: { id: "qq-bot", name: "Mock", version: "1", description: "", type: "channel", fields: [] }, tools: [qqSendMessageTool], create(_config, host) { return {
-    start() { host.status("connected"); }, stop() {},
-    listMessageTargets() { return targets; },
-    async sendMessage(target, content) { sent.push({ target, content }); return sendResult; },
-  }; } };
+  const toolBinding = createQQSendMessageToolBinding({
+    listTargets: () => targets,
+    send: async (_genId, target, content) => { sent.push({ target, content }); return sendResult; },
+  });
+  const channel = {
+    manifest: {
+      id: "qq-bot",
+      name: "Mock",
+      version: "1",
+      description: "",
+      fields: [],
+      capabilities: {
+        channel: { channelId: "qq-bot", name: "Mock", description: "" },
+        tools: [qqSendMessageToolDeclaration],
+      },
+    },
+    bindings: {
+      tools: [toolBinding],
+      createInstance(ctx) {
+        return { start() { ctx.setRuntimeState("running"); }, stop() {} };
+      },
+    },
+  };
   const logs = new LogService(100, () => {});
   const extensions = new ExtensionManager(root, { chat: async () => "reply" }, [channel], logs);
   await extensions.install("qq-bot"); await extensions.enable("qq-bot");
@@ -248,7 +266,7 @@ test("QQ channel forwards a confirmed tool call once and ordinary passive replie
   await until(() => handlers.has("message"));
   const msg = (id) => ({ kind: "c2c", rawEventType: "C2C_MESSAGE_CREATE", senderId: "private-user", messageId: id, timestamp: new Date().toISOString(), content: "hi", replyTarget: { scope: "c2c", targetId: "private-openid", msgId: id } });
   await handlers.get("message")({}, msg("original-one"));
-  const target = manager.availableTargets()[0].targets[0];
+  const target = manager.capabilityTargets("qq-bot")[0];
   assert.doesNotMatch(JSON.stringify(target), /private-openid|private-user/);
   const result = await manager.executeTool("send_message", { channel: "qq-bot", target: target.id, content: "主动测试" }, new AbortController().signal);
   assert.equal(result.status, "sent"); assert.equal(outbound.length, 1); assert.equal(outbound[0].body.content, "主动测试"); assert.ok(!("msg_id" in outbound[0].body));
@@ -319,15 +337,16 @@ test("legacy Tool state migrates atomically to its declared owner without overri
   const first = manager.list()[0];
   assert.equal(first.installed, true); assert.equal(first.tools[0].enabled, false);
   let saved = JSON.parse(await readFile(path, "utf8"));
-  assert.equal(saved["send-message"], undefined); assert.equal(saved["qq-bot"].tools.send_message, false);
-  assert.equal(saved["qq-bot"].extra, "keep"); assert.equal(saved.other.extra, "preserve");
+  assert.equal(saved.schemaVersion, 2);
+  assert.equal(saved.starcores["send-message"], undefined); assert.equal(saved.starcores["qq-bot"].tools.send_message, false);
+  assert.equal(saved.starcores["qq-bot"].extra, "keep"); assert.equal(saved.starcores.other.extra, "preserve");
   await writeFile(path, JSON.stringify({ "qq-bot": { enabled: true }, "send-message": { enabled: true } }));
   assert.equal(manager.list()[0].tools[0].enabled, true);
-  saved = JSON.parse(await readFile(path, "utf8")); assert.equal(saved["send-message"], undefined); assert.equal(saved["qq-bot"].enabled, true);
+  saved = JSON.parse(await readFile(path, "utf8")); assert.equal(saved.starcores["send-message"], undefined); assert.equal(saved.starcores["qq-bot"].enabled, true);
   await writeFile(path, JSON.stringify({ "send-message": { enabled: true } }));
   const missingOwner = manager.list()[0]; assert.equal(missingOwner.installed, false);
   saved = JSON.parse(await readFile(path, "utf8"));
-  assert.equal(saved["send-message"], undefined); assert.equal(saved["qq-bot"].installed, false); assert.equal(saved["qq-bot"].tools.send_message, true);
+  assert.equal(saved.starcores["send-message"], undefined); assert.equal(saved.starcores["qq-bot"].installed, false); assert.equal(saved.starcores["qq-bot"].tools.send_message, true);
   await manager.install("qq-bot");
   assert.equal(manager.list()[0].tools[0].enabled, true);
   await manager.shutdown();

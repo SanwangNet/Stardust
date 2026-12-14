@@ -10,7 +10,7 @@ import { ExtensionManager } from "../apps/server/dist/extension-manager.js";
 
 const cleanup = dir => { const rel = relative(tmpdir(), dir); assert.ok(rel && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)); rmSync(dir, { recursive: true, force: true }); };
 function mock(owner = "demo") {
-  const manifest = { id: owner, name: owner, version: "1.0.0", type: "channel", fields: [], description: "mock" };
+  const manifest = { id: owner, name: owner, version: "1.0.0", fields: [], description: "mock", capabilities: { channel: { channelId: owner, name: owner, description: "mock" } } };
   const type = `${owner}:filter`, group = `${owner}:root`, child = `${owner}:child`;
   const input = [{ id: "in", node: "input", required: true, label: "渠道输入" }], output = [{ id: "out", node: "output", label: "Core 输出" }];
   const edge = (from, to, port = "value", out = "value") => ({ from: { node: from, port: out }, to: { node: to, port } });
@@ -18,13 +18,13 @@ function mock(owner = "demo") {
     { id: group, nodes: [{ id: "input", type: "input" }, { id: "g", type: "group", graphId: child }, { id: "output", type: "output" }], edges: [edge("input", "g", "in"), edge("g", "output", "value", "out")], interface: { inputs: input, outputs: output } },
     { id: child, nodes: [{ id: "input", type: "input" }, { id: "n", type }, { id: "output", type: "output" }], edges: [edge("input", "n"), edge("n", "output")], interface: { inputs: input, outputs: output } },
   ] } }] };
-  return { manifest, flow: graph, create(_config, host) { return { start() { host.status("connected"); }, stop() {} }; } };
+  return { manifest, flow: graph, bindings: { createInstance(ctx) { return { start() { ctx.setRuntimeState("running"); }, stop() {} }; } } };
 }
 
 test("Web, QQ and another starcore register against common graph contracts", () => {
   const registry = new StarcoreFlowRegistry();
   for (const item of [webChatExtension, qqBotExtension, mock()]) {
-    registry.register(item.manifest, item.flow, (item.tools ?? []).map(t => t.name));
+    registry.register(item.manifest, item.flow, (item.manifest.capabilities?.tools ?? []).map(t => t.name));
     assert.equal(registry.get(item.manifest.id).owner, item.manifest.id);
   }
   const web = registry.get("web-chat"); assert.equal(web.groups[0].flow.graphs[1].interface.inputs[0].label, "Web 对话请求");

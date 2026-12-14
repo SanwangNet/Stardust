@@ -83,7 +83,7 @@ test("real QQ tool run binds search to admitted source and returns it to the sam
 });
 
 test("tool execution rechecks authorization, enforces per-run search budget and cancellation",async t=>{
- const extensions={availableTools:()=>[],availableTargets:()=>[]}, turns=[]; let calls=0, allowed=true;
+ const extensions={availableTools:()=>[]}, turns=[]; let calls=0, allowed=true;
  const model={async chatWithTools(messages,tools){turns.push(structuredClone({messages,tools})); const count=messages.filter(m=>m.role==="tool").length; if(count===4)return {content:"完成",toolCalls:[]}; return {content:"",toolCalls:[{id:`call_${count}`,name:"search_history",arguments:JSON.stringify({keywords:["考试"]})}]};}};
  const runs=new ToolRuns(model,extensions,new LogService(100,()=>{}),new AgentOrchestrator(model)); t.after(()=>runs.shutdown());
  const id=runs.start("owner","查找",undefined,{searchHistory:async()=>{calls++;return {results:[]}},scopedHistory:true,activity:()=>{},allowTool:()=>allowed});

@@ -55,9 +55,9 @@ for (const flow of [false, true]) test(`Web invokes the real QQ Tool through Cor
   server.listen(0, "127.0.0.1"); await once(server, "listening");
   t.after(async () => { await manager.shutdown(); server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); await rm(root, { recursive: true, force: true }); });
   await manager.install("qq-bot"); await manager.saveConfig("qq-bot", { appId: "123", appSecret: "mock-secret" }); await manager.enable("qq-bot");
-  await until(() => handlers.has("message") && manager.list()[0].state === "connected");
+  await until(() => handlers.has("message") && manager.list()[0].state === "running");
   await handlers.get("message")({}, { kind: "c2c", rawEventType: "C2C_MESSAGE_CREATE", senderId: "mock-sender", messageId: "incoming", timestamp: new Date().toISOString(), content: "QQ 私有历史", replyTarget: { scope: "c2c", targetId: "mock-openid", msgId: "incoming" } });
-  target = manager.availableTargets()[0].targets[0].id;
+  target = manager.capabilityTargets("qq-bot")[0].id;
   const descriptor = manager.capabilityCatalog().capabilities.find(item => item.id === "tool:qq-bot:send_message");
   assert.equal(descriptor.providerId, "qq-bot"); assert.equal(descriptor.available, false);
   await manager.setToolEnabled("qq-bot", "send_message", true);

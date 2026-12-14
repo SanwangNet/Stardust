@@ -38,6 +38,7 @@ import { builtInWebToolExecutionFlow } from "./web-tool-execution-flow.js";
 import { FlowPublication, resolvePublishedGraphs } from "./flow-publication.js";
 import { webContextDeclaration } from "./starcore-flow.js";
 import { builtInSkillFlow, runSkillFlow, SkillFlowError } from "./skill-flow.js";
+import { PromptCapabilityError } from "./prompt-capability.js";
 import { buildFlowOverview } from "./flow-overview.js";
 import { createStorageDownloadTicketStore, handleStorageApi } from "./storage-api.js";
 import { StorageService } from "./storage-service.js";
@@ -537,7 +538,24 @@ export function createStardustServer(options: AppOptions = {}): Server {
       const store = await openConversations();
       const core = store.agent;
       const isQQ = message.channelId === "qq-bot" && Boolean(message.identityAccountId);
-      const channelInstructions = { system: core.instructions(message.channelId) };
+      const channelCapSnapshot = typeof extensions.requestCapabilities === "function"
+        ? extensions.requestCapabilities({
+            channel: message.channelId,
+            source: { starcoreId: message.channelId, channelId: message.channelId },
+            allowTool: () => false,
+            allowSkill: () => false,
+            allowPrompt: () => true,
+          })
+        : undefined;
+      const composedChannelPrompts = typeof extensions.composePrompts === "function"
+        ? await extensions.composePrompts({
+            scope: "channel",
+            channelId: message.channelId,
+            signal,
+            isEligible: channelCapSnapshot?.isEligible,
+          })
+        : undefined;
+      const channelInstructions = { system: core.instructions(message.channelId, composedChannelPrompts?.content) };
       let contextMessages = withChannelInstructions([{ role:"user", content:message.content }], channelInstructions);
       let handle: import("./context-service.js").StarcoreContextHandle | undefined;
       let modelObserver:ContextModelObserver | undefined;
@@ -1060,10 +1078,33 @@ export function createStardustServer(options: AppOptions = {}): Server {
           const publishedGraphs = needsPublished ? resolvePublishedGraphs(flowPublication.read().published.connections) : undefined;
           const contextDefinition = contextConfig.definition ?? publishedGraphs?.context;
           const controller = new AbortController();
+          const coreAllows = (name: string) => webChannelAvailable() && store.agent.toolAllowed(name);
           const skillEnabled = options.skillFlow?.enabled ?? process.env.STARDUST_WEB_SKILL_FLOW === "1";
-          const skillCapabilities = skillEnabled && typeof extensions.requestCapabilities === "function" ? extensions.requestCapabilities({ channel: "web", allowTool: () => false, allowSkill: () => webChannelAvailable() }) : undefined;
-          const visibleSkills = skillCapabilities && new Set(skillCapabilities.visible.filter(item => item.kind === "skill").map(item => item.id));
-          const skills = skillEnabled && typeof extensions.skillSnapshot === "function" ? extensions.skillSnapshot().map(skill => ({ ...skill, available: skill.available && (!visibleSkills || visibleSkills.has(`skill:${skill.declaration.id}`)), isAvailable: () => skill.isAvailable() && (!skillCapabilities || skillCapabilities.isEligible(`skill:${skill.declaration.id}`)) })) : [];
+          const webCapabilities = typeof extensions.requestCapabilities === "function"
+            ? extensions.requestCapabilities({
+                channel: "web",
+                source: { starcoreId: "web-chat", channelId: "web", scope: "web" },
+                allowTool: coreAllows,
+                allowSkill: () => skillEnabled && webChannelAvailable(),
+                allowPrompt: () => webChannelAvailable(),
+              })
+            : undefined;
+          const composedWebPrompts = typeof extensions.composePrompts === "function"
+            ? await extensions.composePrompts({
+                scope: "web",
+                channelId: "web",
+                signal: controller.signal,
+                isEligible: webCapabilities?.isEligible,
+              })
+            : undefined;
+          const visibleSkills = webCapabilities && new Set(webCapabilities.visible.filter(item => item.kind === "skill").map(item => item.id));
+          const skills = skillEnabled && typeof extensions.skillSnapshot === "function"
+            ? extensions.skillSnapshot(undefined, webCapabilities?.isEligible).map(skill => ({
+                ...skill,
+                available: skill.available && (!visibleSkills || visibleSkills.has(`skill:${skill.declaration.id}`)),
+                isAvailable: () => skill.isAvailable() && (!webCapabilities || webCapabilities.isEligible(`skill:${skill.declaration.id}`)),
+              }))
+            : [];
           const skillGraph = skillEnabled ? structuredClone(options.skillFlow?.definition ?? builtInSkillFlow(skills)) : undefined;
           let assertSkills = () => {};
           let skillBudget: number | undefined;
@@ -1075,7 +1116,6 @@ export function createStardustServer(options: AppOptions = {}): Server {
               source: { starcoreId: conversation.starcoreId, channelId: conversation.channelId, conversationId: conversation.id },
               current: content, messages: context, signal: controller.signal, modelObserver, maxBytes: webMaxStepBytes,
             }, async request => {
-              const coreAllows = (name: string) => webChannelAvailable() && store.agent.toolAllowed(name);
               const capabilitySnapshot = typeof extensions.requestCapabilities === "function" ? extensions.requestCapabilities({ channel: "web", allowTool: coreAllows, allowSkill: () => false }) : undefined;
               const visibleTools = capabilitySnapshot && new Map(capabilitySnapshot.visible.filter(item => item.kind === "tool").map(item => [item.name, item.id]));
               const selected = toolEnabled ? await runWebToolFlow(options.toolAvailabilityFlow?.definition ?? publishedGraphs?.tools ?? builtInWebToolFlow(), extensions.availableTools().filter(tool => !visibleTools || visibleTools.has(tool.name)), coreAllows, controller.signal) : undefined;
@@ -1100,8 +1140,8 @@ export function createStardustServer(options: AppOptions = {}): Server {
           const onClose = () => { if (!response.writableEnded) controller.abort(); };
           response.once("close", onClose);
           let messages;
-          try { messages = await webContext.submit(requestId, content, fields.retry === true, execute, { signal: controller.signal, ...(contextDefinition ? { flowDefinition: contextDefinition } : {}), ...(skillGraph ? { prepareSkills: async (context, budget) => {
-            const result = await runSkillFlow(skillGraph, skills, content, context, budget, controller.signal);
+          try { messages = await webContext.submit(requestId, content, fields.retry === true, execute, { signal: controller.signal, ...(composedWebPrompts?.content ? { starcorePromptBlock: composedWebPrompts.content } : {}), ...(contextDefinition ? { flowDefinition: contextDefinition } : {}), ...(skillGraph ? { prepareSkills: async (context, budget) => {
+            const result = await runSkillFlow(skillGraph, skills, content, context, budget, controller.signal, [], "web", webCapabilities?.isEligible);
             if (result.message) skillBudget = budget;
             assertSkills = () => { if (controller.signal.aborted || result.loaded.some(id => { const skill = skills.find(item => item.declaration.id === id); return !skill || skill.signal?.aborted || !skill.isAvailable(); })) throw new SkillFlowError("SKILL_FLOW_CANCELLED"); };
             return { message: result.message, assertAvailable: assertSkills };
@@ -1139,6 +1179,7 @@ export function createStardustServer(options: AppOptions = {}): Server {
         }
         if (error instanceof WebToolFlowError) { sendJson(response, error.code === "TOOL_FLOW_CANCELLED" ? 499 : 500, { error: error.code }); return; }
         if (error instanceof SkillFlowError) { sendJson(response, error.code === "SKILL_FLOW_CANCELLED" ? 499 : 500, { error: error.code }); return; }
+        if (error instanceof PromptCapabilityError) { sendJson(response, error.status, { error: error.code }); return; }
         const code = error instanceof Error && ["NOT_FOUND", "INVALID_INPUT", "CONTEXT_TOO_LARGE", "CONVERSATION_BUSY", "REQUEST_ID_CONFLICT", "RETRY_OUTDATED", "APPROVAL_UNAVAILABLE"].includes(error.message) ? error.message : "CONVERSATION_FAILED";
         sendJson(response, code === "NOT_FOUND" ? 404 : code === "INVALID_INPUT" || code === "CONTEXT_TOO_LARGE" ? 400 : ["CONVERSATION_BUSY", "REQUEST_ID_CONFLICT", "RETRY_OUTDATED", "APPROVAL_UNAVAILABLE"].includes(code) ? 409 : 500, {
           error: code,
@@ -1358,20 +1399,26 @@ export function createStardustServer(options: AppOptions = {}): Server {
       return;
     }
 
-    if (pathname === "/api/v1/extensions" || pathname.startsWith("/api/v1/extensions/")) {
+    if (pathname === "/api/v1/extensions" || pathname.startsWith("/api/v1/extensions/") || pathname === "/api/v1/starcores" || pathname.startsWith("/api/v1/starcores/")) {
+      const normalizedExtPath = pathname.replace(/^\/api\/v1\/starcores\b/, "/api/v1/extensions");
       try {
+        response.setHeader("Cache-Control", "no-store");
         if (!setup.getInitializationState().initialized) throw new ExtensionError("SETUP_REQUIRED", 403);
-        if (pathname === "/api/v1/extensions" && request.method === "GET") { sendJson(response, 200, { extensions: extensions.list() }); return; }
-        const targetsMatch = /^\/api\/v1\/extensions\/([a-z0-9-]+)\/capability-targets$/.exec(pathname);
+        if (normalizedExtPath === "/api/v1/extensions" && request.method === "GET") {
+          const list = extensions.list();
+          sendJson(response, 200, pathname.startsWith("/api/v1/starcores") ? { starcores: list, extensions: list } : { extensions: list });
+          return;
+        }
+        const targetsMatch = /^\/api\/v1\/extensions\/([a-z0-9-]+)\/capability-targets$/.exec(normalizedExtPath);
         if (targetsMatch && request.method === "GET") { sendJson(response, 200, { targets: extensions.capabilityTargets(targetsMatch[1]!) }); return; }
         if (request.method !== "POST") throw new ExtensionError("METHOD_NOT_ALLOWED", 405);
         if (!isSameOrigin(request)) throw new ExtensionError("INVALID_ORIGIN", 403);
-        const match = /^\/api\/v1\/extensions\/([a-z0-9-]+)\/(install|config|enable|disable|uninstall|capability-test|tool|skill)$/.exec(pathname);
+        const match = /^\/api\/v1\/extensions\/([a-z0-9-]+)\/(install|config|enable|disable|uninstall|capability-test|tool|skill|prompt)$/.exec(normalizedExtPath);
         if (!match) throw new ExtensionError("EXTENSION_NOT_FOUND", 404);
         const multipartCapability = match[2] === "capability-test" && /^multipart\/form-data\s*;/i.test(request.headers["content-type"] ?? "");
         if (!multipartCapability && !/^application\/json(?:\s*;|\s*$)/i.test(request.headers["content-type"] ?? "")) throw new ExtensionError("INVALID_INPUT");
         let body: unknown;
-        try { body = multipartCapability ? await readCapabilityForm(request) : await readSetupBody(request, match[2] === "capability-test" ? 32 * 1024 : 32 * 1024); }
+        try { body = multipartCapability ? await readCapabilityForm(request) : await readSetupBody(request, 32 * 1024); }
         catch (error) { throw error instanceof RangeError ? new ExtensionError("BODY_TOO_LARGE", 413) : new ExtensionError("INVALID_INPUT"); }
         if (!body || typeof body !== "object" || Array.isArray(body)) throw new ExtensionError("INVALID_INPUT");
         const fields = body as Record<string, unknown>;
@@ -1384,6 +1431,7 @@ export function createStardustServer(options: AppOptions = {}): Server {
           case "uninstall": if (Object.keys(fields).length !== 1 || typeof fields.deleteConfig !== "boolean") throw new ExtensionError("INVALID_INPUT"); await extensions.uninstall(id, fields.deleteConfig); break;
           case "tool": if (Object.keys(fields).length !== 2 || typeof fields.name !== "string" || typeof fields.enabled !== "boolean") throw new ExtensionError("INVALID_INPUT"); await extensions.setToolEnabled(id, fields.name, fields.enabled); break;
           case "skill": if (Object.keys(fields).length !== 2 || typeof fields.id !== "string" || typeof fields.enabled !== "boolean") throw new ExtensionError("INVALID_INPUT"); await extensions.setSkillEnabled(id, fields.id, fields.enabled); break;
+          case "prompt": if (Object.keys(fields).length !== 2 || typeof fields.id !== "string" || typeof fields.enabled !== "boolean") throw new ExtensionError("INVALID_INPUT"); await extensions.setPromptEnabled(id, fields.id, fields.enabled); break;
           case "capability-test": {
             const allowed = new Set(["targetId", "kind", "requestId", "mode", "stream", "imageUrl1", "imageUrl2", "imageFiles"]);
             const localImageTest = fields.kind === "private-markdown-local-multi-image" || fields.kind === "group-markdown-local-multi-image";
@@ -1394,7 +1442,7 @@ export function createStardustServer(options: AppOptions = {}): Server {
         }
         sendJson(response, 200, { ok: true });
       } catch (error) {
-        if (error instanceof ExtensionError) sendJson(response, error.status, { error: error.code });
+        if (error instanceof ExtensionError) sendJson(response, error.status, { error: error.code, message: error.message });
         else sendJson(response, 500, { error: "EXTENSION_FAILED" });
       }
       return;
