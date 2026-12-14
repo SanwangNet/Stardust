@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { createStardustServer } from "../apps/server/dist/app.js";
-import { createConfigStore } from "../apps/server/dist/config.js";
+import { createConfigStore, defaultEmbeddingSettings } from "../apps/server/dist/config.js";
 import { LogService } from "../apps/server/dist/logger.js";
 import { createSecretStore } from "../apps/server/dist/model-secret.js";
 import { ModelService } from "../apps/server/dist/model.js";
@@ -209,4 +209,28 @@ test("Model Center Embedding API keeps setup and Origin checks and test only sen
   assert.ok(body.durationMs >= 0);
   assert.deepEqual(requests.map(({ body }) => body), [{ model: "synthetic-embedding", input: "Stardust embedding connection check." }]);
   assert.equal(model.getEmbeddingProfile(), undefined);
+});
+
+test("Embedding default timeout is 10000ms on server and WebUI while preserving custom user timeoutMs and vector index identity", async (t) => {
+  const { model, store, secrets, logs, request } = await fixture(t);
+  assert.equal(defaultEmbeddingSettings.timeoutMs, 10_000);
+  assert.equal(defaultEmbeddingSettings.batchSize, 16);
+  assert.equal(defaultEmbeddingSettings.dimensions, null);
+  assert.equal(store.loadConfig().model.timeoutMs, 30_000, "Ordinary chat model default timeoutMs stays 30000ms");
+
+  // Unconfigured Embedding view defaults to 10000ms
+  assert.equal(model.getEmbeddingConfig().timeoutMs, 10_000);
+
+  // WebUI HTML input default matches 10000ms
+  const html = await readFile(new URL("../apps/web/src/index.html", import.meta.url), "utf8");
+  assert.match(html, /id="embedding-timeout"[^>]*value="10000"/);
+
+  // User explicitly saved custom timeoutMs (e.g. 4500ms or legacy 3000ms) is preserved across reloads without changing profile identity
+  model.saveEmbeddingConfig(options({ timeoutMs: 4500 }));
+  assert.equal(model.getEmbeddingConfig().timeoutMs, 4500);
+  const reloaded = new ModelService(store, secrets, request, logs);
+  assert.equal(reloaded.getEmbeddingConfig().timeoutMs, 4500);
+  const idBefore = reloaded.getEmbeddingProfile().identity;
+  reloaded.saveEmbeddingConfig(options({ timeoutMs: 10_000 }));
+  assert.equal(reloaded.getEmbeddingProfile().identity, idBefore, "Timeout change must not alter vector profile identity or force index rebuild");
 });

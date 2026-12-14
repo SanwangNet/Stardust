@@ -70,6 +70,7 @@ export type SandboxSchedulerErrorCode =
   | "SANDBOX_REQUEST_INVALID_STATE"
   | "SANDBOX_REQUEST_CANCELLED"
   | "SANDBOX_REQUEST_INTERRUPTED"
+  | "SANDBOX_REQUEST_PENDING"
   | "SANDBOX_LEASE_ACTIVE"
   | "SANDBOX_LEASE_NOT_FOUND"
   | "SANDBOX_DESTROYED";
@@ -165,6 +166,24 @@ export interface SchedulerLeaseView {
   releasedAtMs: number | null;
   releasedAt: string | null;
   releaseReason: string | null;
+}
+
+export interface SandboxAgentOwnershipView {
+  sandboxId: string;
+  ownerAgentId: string;
+  providerStarcoreId: string;
+  storageStarcoreId: string | null;
+  createdByChannel: string;
+  createdByConversationId: string | null;
+  createdByRequestId: string | null;
+  displayName: string | null;
+  purpose: string | null;
+  createdAtMs: number;
+  createdAt: string;
+  lastUsedAtMs: number;
+  lastUsedAt: string;
+  destroyedAtMs: number | null;
+  destroyedAt: string | null;
 }
 
 /**
@@ -386,6 +405,26 @@ export function installSandboxSchedulerTables(db: DatabaseSync): void {
       release_reason TEXT
     );
     CREATE INDEX IF NOT EXISTS sandbox_scheduler_leases_active ON sandbox_scheduler_leases(sandbox_id, status);
+
+    CREATE TABLE IF NOT EXISTS sandbox_agent_ownership(
+      sandbox_id TEXT PRIMARY KEY,
+      owner_agent_id TEXT NOT NULL,
+      provider_starcore_id TEXT NOT NULL,
+      storage_starcore_id TEXT,
+      created_by_channel TEXT NOT NULL,
+      created_by_conversation_id TEXT,
+      created_by_request_id TEXT,
+      display_name TEXT,
+      purpose TEXT,
+      created_at_ms INTEGER NOT NULL,
+      created_at TEXT NOT NULL,
+      last_used_at_ms INTEGER NOT NULL,
+      last_used_at TEXT NOT NULL,
+      destroyed_at_ms INTEGER,
+      destroyed_at TEXT
+    );
+    CREATE INDEX IF NOT EXISTS sandbox_agent_ownership_owner
+      ON sandbox_agent_ownership(owner_agent_id, provider_starcore_id, destroyed_at_ms, last_used_at_ms DESC);
   `);
 }
 
@@ -1741,5 +1780,142 @@ export class SandboxSchedulerStore {
       idleFreezeCandidates,
       freezeHibernateCandidates,
     };
+  }
+
+  recordAgentOwnership(
+    input: {
+      sandboxId: string;
+      ownerAgentId: string;
+      providerStarcoreId: string;
+      storageStarcoreId?: string | null;
+      createdByChannel: string;
+      createdByConversationId?: string | null;
+      createdByRequestId?: string | null;
+      displayName?: string | null;
+      purpose?: string | null;
+    },
+    nowMs: number,
+  ): SandboxAgentOwnershipView {
+    const validId = validateSandboxId(input.sandboxId);
+    const iso = new Date(nowMs).toISOString();
+    const displayName = sanitizeSchedulerText(input.displayName, 120);
+    const purpose = sanitizeSchedulerText(input.purpose, 240);
+    this.db
+      .prepare(
+        `INSERT INTO sandbox_agent_ownership(
+          sandbox_id, owner_agent_id, provider_starcore_id, storage_starcore_id,
+          created_by_channel, created_by_conversation_id, created_by_request_id,
+          display_name, purpose, created_at_ms, created_at, last_used_at_ms, last_used_at,
+          destroyed_at_ms, destroyed_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)`,
+      )
+      .run(
+        validId,
+        input.ownerAgentId,
+        input.providerStarcoreId,
+        input.storageStarcoreId ?? null,
+        input.createdByChannel,
+        input.createdByConversationId ?? null,
+        input.createdByRequestId ?? null,
+        displayName,
+        purpose,
+        nowMs,
+        iso,
+        nowMs,
+        iso,
+      );
+    return this.getAgentOwnership(validId)!;
+  }
+
+  getAgentOwnership(sandboxId: string): SandboxAgentOwnershipView | null {
+    const validId = validateSandboxId(sandboxId);
+    const row = this.db
+      .prepare("SELECT * FROM sandbox_agent_ownership WHERE sandbox_id = ?")
+      .get(validId) as
+      | {
+          sandbox_id: string;
+          owner_agent_id: string;
+          provider_starcore_id: string;
+          storage_starcore_id: string | null;
+          created_by_channel: string;
+          created_by_conversation_id: string | null;
+          created_by_request_id: string | null;
+          display_name: string | null;
+          purpose: string | null;
+          created_at_ms: number;
+          created_at: string;
+          last_used_at_ms: number;
+          last_used_at: string;
+          destroyed_at_ms: number | null;
+          destroyed_at: string | null;
+        }
+      | undefined;
+    if (!row) return null;
+    return {
+      sandboxId: row.sandbox_id,
+      ownerAgentId: row.owner_agent_id,
+      providerStarcoreId: row.provider_starcore_id,
+      storageStarcoreId: row.storage_starcore_id,
+      createdByChannel: row.created_by_channel,
+      createdByConversationId: row.created_by_conversation_id,
+      createdByRequestId: row.created_by_request_id,
+      displayName: row.display_name,
+      purpose: row.purpose,
+      createdAtMs: row.created_at_ms,
+      createdAt: row.created_at,
+      lastUsedAtMs: row.last_used_at_ms,
+      lastUsedAt: row.last_used_at,
+      destroyedAtMs: row.destroyed_at_ms,
+      destroyedAt: row.destroyed_at,
+    };
+  }
+
+  listAgentOwnedSandboxes(options: {
+    ownerAgentId: string;
+    providerStarcoreId: string;
+    includeDestroyed?: boolean;
+  }): SandboxAgentOwnershipView[] {
+    const rows = this.db
+      .prepare(
+        options.includeDestroyed
+          ? `SELECT sandbox_id FROM sandbox_agent_ownership
+             WHERE owner_agent_id = ? AND provider_starcore_id = ?
+             ORDER BY last_used_at_ms DESC, created_at_ms DESC, sandbox_id ASC`
+          : `SELECT sandbox_id FROM sandbox_agent_ownership
+             WHERE owner_agent_id = ? AND provider_starcore_id = ? AND destroyed_at_ms IS NULL
+             ORDER BY last_used_at_ms DESC, created_at_ms DESC, sandbox_id ASC`,
+      )
+      .all(options.ownerAgentId, options.providerStarcoreId) as { sandbox_id: string }[];
+    return rows
+      .map(r => this.getAgentOwnership(r.sandbox_id))
+      .filter((v): v is SandboxAgentOwnershipView => v !== null);
+  }
+
+  touchAgentOwnershipUsage(sandboxId: string, nowMs: number): void {
+    const validId = validateSandboxId(sandboxId);
+    const iso = new Date(nowMs).toISOString();
+    this.db
+      .prepare(
+        `UPDATE sandbox_agent_ownership
+         SET last_used_at_ms = MAX(last_used_at_ms, ?), last_used_at = ?
+         WHERE sandbox_id = ? AND destroyed_at_ms IS NULL`,
+      )
+      .run(nowMs, iso, validId);
+  }
+
+  markAgentOwnershipDestroyed(sandboxId: string, nowMs: number): SandboxAgentOwnershipView | null {
+    const validId = validateSandboxId(sandboxId);
+    const iso = new Date(nowMs).toISOString();
+    this.db
+      .prepare(
+        `UPDATE sandbox_agent_ownership
+         SET destroyed_at_ms = COALESCE(destroyed_at_ms, ?),
+             destroyed_at = COALESCE(destroyed_at, ?),
+             last_used_at_ms = MAX(last_used_at_ms, ?),
+             last_used_at = ?
+         WHERE sandbox_id = ?`,
+      )
+      .run(nowMs, iso, nowMs, iso, validId);
+    return this.getAgentOwnership(validId);
   }
 }

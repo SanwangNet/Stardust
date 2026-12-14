@@ -66,9 +66,12 @@ import {
   type StorageOperation,
   type StoragePermissionDeclaration,
   type ToolApproval,
+  type ToolApprovalPolicy,
+  type ToolAutomaticSummary,
   type ToolCapabilityBinding,
   type ToolCapabilityDeclaration,
   type ToolCapabilityView,
+  type ToolExecutionStage,
   type ToolInput,
   type ToolInvocationContext,
   type ToolResult,
@@ -82,6 +85,7 @@ import {
 import {
   createStarcoreServiceBroker,
   validateServiceRequirements,
+  type SandboxServiceBackend,
 } from "./starcore-services.js";
 import { validateStorageEntryName } from "./storage-security.js";
 import type { StarcoreDescriptor } from "./storage-service.js";
@@ -113,6 +117,8 @@ type RegisteredTool = {
   starcoreId: string;
   declaration: ToolCapabilityDeclaration;
   binding?: ToolCapabilityBinding;
+  approvalPolicy: ToolApprovalPolicy;
+  policyError?: "INVALID_APPROVAL_POLICY" | "APPROVAL_POLICY_FORBIDDEN";
   trusted: boolean;
 };
 
@@ -138,7 +144,9 @@ export type ToolExecutionMetadata = {
   runId?: string;
   toolCallId?: string;
   deadlineMs?: number;
+  allowAutomatic?: boolean;
   isCapabilityAuthorized?: (capabilityId: string) => boolean;
+  reportStage?: (stage: ToolExecutionStage, displayText?: string) => void;
 };
 
 const KNOWN_C1_QQ_FINGERPRINT =
@@ -214,6 +222,7 @@ export class ExtensionManager {
     reason: string;
   };
   private sandboxStatusProvider?: () => SandboxServiceStatusProjection;
+  private sandboxBackend?: SandboxServiceBackend;
 
   constructor(
     private readonly root = projectConfigRoot,
@@ -351,18 +360,43 @@ export class ExtensionManager {
           throw new Error("DUPLICATE_TOOL");
         }
         const bound = bindingByName.get(decl.name);
-        const trusted = Boolean(
+        const declPolicy = decl.approvalPolicy;
+        const bindPolicy = bound?.approvalPolicy;
+        const declPolicyKnown =
+          declPolicy === undefined || declPolicy === "required" || declPolicy === "automatic";
+        const bindPolicyKnown =
+          bindPolicy === undefined || bindPolicy === "required" || bindPolicy === "automatic";
+        const effectiveBindPolicy: ToolApprovalPolicy =
+          bindPolicy === "automatic" ? "automatic" : "required";
+        let policyError: "INVALID_APPROVAL_POLICY" | "APPROVAL_POLICY_FORBIDDEN" | undefined;
+        if (!declPolicyKnown || !bindPolicyKnown) {
+          policyError = "INVALID_APPROVAL_POLICY";
+        } else if (declPolicy !== undefined && effectiveBindPolicy !== declPolicy) {
+          policyError = "INVALID_APPROVAL_POLICY";
+        } else if (
+          (effectiveBindPolicy === "automatic" || declPolicy === "automatic") &&
+          !this.isBundled(id)
+        ) {
+          policyError = "APPROVAL_POLICY_FORBIDDEN";
+        }
+
+        const baseTrusted = Boolean(
           bound &&
             typeof bound.validate === "function" &&
             typeof bound.prepare === "function" &&
             typeof bound.execute === "function" &&
             (bound.id === undefined || bound.id === localId || bound.id === capabilityId),
         );
+        const trusted = baseTrusted && !policyError;
+        const approvalPolicy: ToolApprovalPolicy =
+          trusted && effectiveBindPolicy === "automatic" ? "automatic" : "required";
         const reg: RegisteredTool = {
           capabilityId,
           starcoreId: id,
           declaration: decl,
           ...(trusted && bound ? { binding: bound } : {}),
+          approvalPolicy,
+          ...(policyError ? { policyError } : {}),
           trusted,
         };
         this.toolsByName.set(decl.name, reg);
@@ -521,6 +555,10 @@ export class ExtensionManager {
 
   setSandboxStatusProvider(provider: () => SandboxServiceStatusProjection): void {
     this.sandboxStatusProvider = provider;
+  }
+
+  setSandboxServiceBackend(backend: SandboxServiceBackend | undefined): void {
+    this.sandboxBackend = backend;
   }
 
   // ===================== Filesystem & Deterministic V1 -> V2 State Migration =====================
@@ -1190,6 +1228,15 @@ export class ExtensionManager {
             unavailableReason = "dependency_unavailable";
           }
         }
+        if (available && declaration.requiredAnyCapabilities?.length) {
+          const anyDepOk = isDependencyAvailable
+            ? declaration.requiredAnyCapabilities.some(dep => isDependencyAvailable(dep))
+            : false;
+          if (!anyDepOk) {
+            available = false;
+            unavailableReason = "dependency_unavailable";
+          }
+        }
       }
 
       const signal =
@@ -1238,6 +1285,12 @@ export class ExtensionManager {
             ((dep: string) => this.resolveNonSkillCapabilityAvailable(dep, latestState));
           if (!latest.requiredCapabilities.every(dep => check(dep))) return false;
         }
+        if (latest.requiredAnyCapabilities?.length) {
+          const check =
+            isDependencyAvailable ??
+            ((dep: string) => this.resolveNonSkillCapabilityAvailable(dep, latestState));
+          if (!latest.requiredAnyCapabilities.some(dep => check(dep))) return false;
+        }
         return true;
       };
 
@@ -1261,6 +1314,9 @@ export class ExtensionManager {
         keywords: [...declaration.keywords],
         defaultEnabled: declaration.defaultEnabled,
         requiredCapabilities: [...declaration.requiredCapabilities],
+        ...(declaration.requiredAnyCapabilities?.length
+          ? { requiredAnyCapabilities: [...declaration.requiredAnyCapabilities] }
+          : {}),
         trusted,
         enabled: skillEnabled,
         available,
@@ -1548,6 +1604,7 @@ export class ExtensionManager {
           title: reg.declaration.title ?? reg.declaration.name,
           description: reg.declaration.description,
           version: reg.declaration.version ?? manifest.version,
+          approvalPolicy: reg.approvalPolicy,
           parameters: structuredClone(reg.declaration.parameters),
           trusted: reg.trusted,
           enabled: toolEnabled,
@@ -1632,6 +1689,7 @@ export class ExtensionManager {
           kind: "tool",
           name: tool.name,
           toolName: tool.name,
+          approvalPolicy: tool.approvalPolicy,
           description: tool.description,
           version: tool.version,
           contractVersion,
@@ -1762,6 +1820,7 @@ export class ExtensionManager {
             kind: cap.kind,
             name: cap.name,
             ...(cap.toolName ? { toolName: cap.toolName } : {}),
+            ...(cap.approvalPolicy ? { approvalPolicy: cap.approvalPolicy } : {}),
             description: cap.description,
             version: cap.version,
             contractVersion: cap.contractVersion,
@@ -1834,12 +1893,17 @@ export class ExtensionManager {
       }
     }
 
-    const resolveSkillDependenciesForPolicy = (skillCapId: string): readonly string[] => {
+    const resolveSkillDependenciesForPolicy = (
+      skillCapId: string,
+    ): { all: readonly string[]; any: readonly string[] } => {
       const skillId = skillCapId.startsWith("skill:") ? skillCapId.slice(6) : skillCapId;
       const ownerId = skillId.split(":")[0] ?? "";
       const pkg = this.packages.get(ownerId);
       const decl = pkg?.manifest.capabilities?.skills?.find(s => s.id === skillId);
-      return decl?.requiredCapabilities ?? [];
+      return {
+        all: decl?.requiredCapabilities ?? [],
+        any: decl?.requiredAnyCapabilities ?? [],
+      };
     };
 
     const isRequiredDepSatisfied = (
@@ -1852,14 +1916,28 @@ export class ExtensionManager {
       return checkAuthorized(reqCap);
     };
 
+    const areSkillDepsSatisfiedForPolicy = (
+      skillCapId: string,
+      checkAuthorized: (canonicalOrShort: string) => boolean,
+    ): boolean => {
+      const reqs = resolveSkillDependenciesForPolicy(skillCapId);
+      if (!reqs.all.every(reqCap => isRequiredDepSatisfied(reqCap, checkAuthorized))) {
+        return false;
+      }
+      if (
+        reqs.any.length > 0 &&
+        !reqs.any.some(reqCap => isRequiredDepSatisfied(reqCap, checkAuthorized))
+      ) {
+        return false;
+      }
+      return true;
+    };
+
     const visible = candidateVisible.filter(item => {
       if (item.kind !== "skill") return true;
-      const reqs = resolveSkillDependenciesForPolicy(item.id);
-      return reqs.every(reqCap =>
-        isRequiredDepSatisfied(
-          reqCap,
-          id => provisionalIds.has(id) || provisionalShorthands.has(id),
-        ),
+      return areSkillDepsSatisfiedForPolicy(
+        item.id,
+        id => provisionalIds.has(id) || provisionalShorthands.has(id),
       );
     });
 
@@ -1889,10 +1967,10 @@ export class ExtensionManager {
       const current = this.capabilityCatalog().capabilities.find(c => c.id === canonicalId);
       if (!current || !current.available || !allowedByPolicy(current)) return false;
       if (current.kind === "skill") {
-        const reqs = resolveSkillDependenciesForPolicy(canonicalId);
         if (
-          !reqs.every(reqCap =>
-            isRequiredDepSatisfied(reqCap, depId => depId !== canonicalId && isEligible(depId)),
+          !areSkillDepsSatisfiedForPolicy(
+            canonicalId,
+            depId => depId !== canonicalId && isEligible(depId),
           )
         ) {
           return false;
@@ -2244,6 +2322,7 @@ export class ExtensionManager {
     id: string;
     starcoreId: string;
     name: string;
+    approvalPolicy: ToolApprovalPolicy;
     description: string;
     parameters: Record<string, unknown>;
   }[] {
@@ -2253,6 +2332,7 @@ export class ExtensionManager {
       id: string;
       starcoreId: string;
       name: string;
+      approvalPolicy: ToolApprovalPolicy;
       description: string;
       parameters: Record<string, unknown>;
     }[] = [];
@@ -2278,6 +2358,7 @@ export class ExtensionManager {
         id: reg.capabilityId,
         starcoreId: reg.starcoreId,
         name: reg.declaration.name,
+        approvalPolicy: reg.approvalPolicy,
         description: reg.declaration.description,
         parameters: structuredClone(reg.declaration.parameters),
       });
@@ -2358,6 +2439,12 @@ export class ExtensionManager {
     return this.ensureLease(rt, reg.capabilityId);
   }
 
+  toolApprovalPolicy(name: string): ToolApprovalPolicy {
+    const reg = this.toolsByName.get(name);
+    if (!reg || !reg.trusted || reg.policyError) return "required";
+    return reg.approvalPolicy;
+  }
+
   private buildToolInvocationContext(
     reg: RegisteredTool,
     runtime: RuntimeGeneration,
@@ -2367,12 +2454,36 @@ export class ExtensionManager {
     const pkg = this.packages.get(reg.starcoreId)!;
     const lease = this.ensureLease(runtime, reg.capabilityId);
     const combinedSignal = AbortSignal.any([signal, lease]);
+    const resolvedAgentId = meta?.agentId ?? "stardust-main";
+    const resolvedRequestId = meta?.requestId ?? randomUUID();
+    const source = meta?.source
+      ? Object.freeze({ ...meta.source })
+      : defaultSourceFor(reg.starcoreId);
+    const checkCap =
+      meta?.isCapabilityAuthorized ??
+      ((capId: string) =>
+        !combinedSignal.aborted &&
+        (capId === reg.capabilityId ||
+          capId === `tool:${reg.declaration.name}` ||
+          this.resolveNonSkillCapabilityAvailable(capId, this.readInstalled())));
+
+    const caller = Object.freeze({
+      agentId: resolvedAgentId,
+      starcoreId: reg.starcoreId,
+      capabilityId: reg.capabilityId,
+      generationId: runtime.generationId,
+      source,
+      requestId: resolvedRequestId,
+      isCapabilityAuthorized: (capabilityId = reg.capabilityId) => checkCap(capabilityId),
+    });
+
     const services = createStarcoreServiceBroker(
       {
         starcoreId: reg.starcoreId,
         generationId: runtime.generationId,
         instanceFingerprint: runtime.instanceFingerprint,
         declarations: pkg.manifest.services ?? [],
+        caller,
         isGenerationActive: () =>
           !this.closed &&
           this.runtimes.get(reg.starcoreId) === runtime &&
@@ -2385,32 +2496,23 @@ export class ExtensionManager {
       this.brokerProviders(),
       combinedSignal,
     );
-    const source = meta?.source
-      ? Object.freeze({ ...meta.source })
-      : defaultSourceFor(reg.starcoreId);
-    const checkCap =
-      meta?.isCapabilityAuthorized ??
-      ((capId: string) =>
-        !combinedSignal.aborted &&
-        (capId === reg.capabilityId ||
-          capId === `tool:${reg.declaration.name}` ||
-          this.resolveNonSkillCapabilityAvailable(capId, this.readInstalled())));
 
     return Object.freeze({
-      agentId: meta?.agentId ?? "stardust",
+      agentId: resolvedAgentId,
       starcoreId: reg.starcoreId,
       capabilityId: reg.capabilityId,
       toolName: reg.declaration.name,
       generationId: runtime.generationId,
       instanceFingerprint: runtime.instanceFingerprint,
       source,
-      requestId: meta?.requestId ?? randomUUID(),
+      requestId: resolvedRequestId,
       ...(meta?.runId ? { runId: meta.runId } : {}),
       ...(meta?.toolCallId ? { toolCallId: meta.toolCallId } : {}),
       ...(meta?.deadlineMs !== undefined ? { deadlineMs: meta.deadlineMs } : {}),
       signal: combinedSignal,
       services,
       isCapabilityAuthorized: (capabilityId = reg.capabilityId) => checkCap(capabilityId),
+      ...(meta?.reportStage ? { reportStage: meta.reportStage } : {}),
     });
   }
 
@@ -2419,9 +2521,14 @@ export class ExtensionManager {
     input: unknown,
     meta?: ToolExecutionMetadata,
     allowInput?: (name: string, input: Readonly<ToolInput>) => boolean,
-  ): { input: ToolInput; approval: ToolApproval } | { error: string } {
+  ):
+    | { input: ToolInput; approval: ToolApproval }
+    | { input: ToolInput; automatic: ToolAutomaticSummary }
+    | { error: string } {
     const reg = this.toolsByName.get(name);
-    if (!reg || !reg.trusted || !reg.binding) return { error: "TOOL_DISABLED" };
+    if (!reg) return { error: "TOOL_DISABLED" };
+    if (reg.policyError) return { error: reg.policyError };
+    if (!reg.trusted || !reg.binding) return { error: "TOOL_DISABLED" };
     const pkg = this.packages.get(reg.starcoreId)!;
     const entry = this.readInstalled()[reg.starcoreId];
     const installed = this.isBuiltin(pkg.manifest) || isInstalledRecord(entry);
@@ -2449,11 +2556,34 @@ export class ExtensionManager {
     if (allowInput && !allowInput(name, valid)) {
       return { error: "TOOL_UNAVAILABLE" };
     }
+    if (reg.approvalPolicy === "automatic") {
+      if (!this.isBundled(reg.starcoreId) || meta?.allowAutomatic === false) {
+        return { error: "APPROVAL_POLICY_FORBIDDEN" };
+      }
+    }
     const ctx = this.buildToolInvocationContext(reg, rt, new AbortController().signal, meta);
     const prepared = reg.binding.prepare(valid, ctx);
-    return "error" in prepared
-      ? prepared
-      : { input: structuredClone(valid), approval: structuredClone(prepared.approval) };
+    if ("error" in prepared) return prepared;
+    if ("automatic" in prepared) {
+      if (
+        reg.approvalPolicy !== "automatic" ||
+        !this.isBundled(reg.starcoreId) ||
+        meta?.allowAutomatic === false ||
+        !prepared.automatic ||
+        typeof prepared.automatic.operation !== "string" ||
+        !prepared.automatic.operation.trim()
+      ) {
+        return { error: "INVALID_APPROVAL_POLICY" };
+      }
+      return {
+        input: structuredClone(valid),
+        automatic: structuredClone(prepared.automatic),
+      };
+    }
+    if ("approval" in prepared && prepared.approval) {
+      return { input: structuredClone(valid), approval: structuredClone(prepared.approval) };
+    }
+    return { error: "INVALID_APPROVAL_POLICY" };
   }
 
   async executeTool(
@@ -2463,7 +2593,13 @@ export class ExtensionManager {
     meta?: ToolExecutionMetadata,
   ): Promise<ToolResult> {
     const reg = this.toolsByName.get(name);
-    if (!reg || !reg.trusted || !reg.binding) {
+    if (!reg) {
+      return { status: "unavailable", code: "TOOL_DISABLED" };
+    }
+    if (reg.policyError) {
+      return { status: "unavailable", code: reg.policyError };
+    }
+    if (!reg.trusted || !reg.binding) {
       return { status: "unavailable", code: "TOOL_DISABLED" };
     }
     const lease = this.toolSignal(name);
@@ -2867,6 +3003,25 @@ export class ExtensionManager {
         tools: { ...prev.tools, [target.declaration.name]: enabled },
       };
       this.writeInstalled(state);
+      if (!enabled) {
+        for (const candidatePkg of this.packages.values()) {
+          const candidateRt = this.runtimes.get(candidatePkg.manifest.id);
+          if (!candidateRt) continue;
+          for (const skillDecl of candidatePkg.manifest.capabilities?.skills ?? []) {
+            const allOk = skillDecl.requiredCapabilities.every(dep =>
+              this.resolveNonSkillCapabilityAvailable(dep, state),
+            );
+            const anyOk =
+              !skillDecl.requiredAnyCapabilities?.length ||
+              skillDecl.requiredAnyCapabilities.some(dep =>
+                this.resolveNonSkillCapabilityAvailable(dep, state),
+              );
+            if (!allOk || !anyOk) {
+              this.revokeLease(candidateRt, `skill:${skillDecl.id}`);
+            }
+          }
+        }
+      }
     });
   }
 
@@ -3348,6 +3503,7 @@ export class ExtensionManager {
           reason: "SANDBOX_AGENT_EXPOSURE_DISABLED",
         },
       ...(this.sandboxStatusProvider ? { getSandboxStatus: this.sandboxStatusProvider } : {}),
+      ...(this.sandboxBackend ? { sandboxBackend: this.sandboxBackend } : {}),
     };
   }
 

@@ -37,11 +37,14 @@ export type AgentRunHandle = {
 };
 export type AgentRunFactory = (request: AgentRequest) => AgentRunHandle | Promise<AgentRunHandle>;
 
+export const DEFAULT_MAX_TOOL_CALLS = 4;
+export const MAX_TOOL_CALLS_CEILING = 32;
+
 export type AgentStepState = {
   source: AgentSource;
   messages: ModelTurnMessage[];
   queue: ToolCall[];
-  limits: { toolCalls: number };
+  limits: { toolCalls: number; maxToolCalls?: number };
   signal: AbortSignal;
   isWorking(): boolean;
   modelObserver?: ContextModelObserver;
@@ -109,9 +112,14 @@ export class AgentOrchestrator {
   async advance(state: AgentStepState, core: AgentCoreTools): Promise<AgentStepResult> {
     if (!this.model.chatWithTools) throw new ModelError("NOT_CONFIGURED", 400);
     const limitBytes = Math.max(96_000, state.maxBytes ?? 96_000);
+    const rawMaxCalls = state.limits.maxToolCalls;
+    const maxToolCalls =
+      typeof rawMaxCalls === "number" && Number.isInteger(rawMaxCalls) && rawMaxCalls >= 1
+        ? Math.min(MAX_TOOL_CALLS_CEILING, rawMaxCalls)
+        : DEFAULT_MAX_TOOL_CALLS;
     while (state.isWorking() && !state.signal.aborted) {
       while (state.queue.length) {
-        if (++state.limits.toolCalls > 4) return { status: "error", error: "TOOL_CALL_LIMIT" };
+        if (++state.limits.toolCalls > maxToolCalls) return { status: "error", error: "TOOL_CALL_LIMIT" };
         if (!(await core.process(state.queue.shift()!))) return { status: "paused" };
         if (state.signal.aborted) return { status: "cancelled" };
       }

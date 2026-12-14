@@ -829,8 +829,11 @@ function enrichInstanceView(
     blockedReason,
   };
 
+  const ownership = scheduler.store.getAgentOwnership(inst.sandboxId);
   return {
     ...inst,
+    starcoreId: inst.starcoreId ?? ownership?.providerStarcoreId ?? null,
+    displayName: inst.displayName ?? ownership?.displayName ?? null,
     lastErrorMessage: sanitizeSchedulerDiagnosticText(inst.lastErrorMessage),
     activeTransitions,
     deadlineMs,
@@ -1464,6 +1467,7 @@ export async function handleSandboxSchedulerApi(ctx: SandboxSchedulerApiContext)
         force: false,
         signal: AbortSignal.timeout(30_000),
       });
+      scheduler.store.markAgentOwnershipDestroyed(sandboxId, scheduler.nowMs());
       sendJson(200, {
         completed: true,
         queued: false,

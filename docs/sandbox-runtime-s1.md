@@ -270,7 +270,7 @@ V1 固定使用宿主机路径 `/var/lib/stardust-sandbox`：
 
 1. **模式 A（`existing_mount`，推荐）**：使用管理员预先挂载在 `/var/lib/stardust-sandbox` 的独立磁盘、LVM 卷或 PVE LXC 独立挂载卷（`mpX`）。安装前强制核验其确实为独立挂载点，绝不静默回退至系统根磁盘；当外层可能为 LVM-thin 或 ZFS 共享存储池时，界面明确区分“单文件系统容量边界”与“外层共享存储池物理耗尽保护（容器内未核实）”。
 2. **模式 B（`loopback_image`）**：物理预分配指定整数 GiB（默认建议 `8 GiB`，须管理员显式勾选确认且保留至少 `2 GiB` 宿主机余量）的非稀疏 `ext4` 回环镜像并挂载。在非特权用户命名空间（如 PVE 非特权 LXC）或缺少 `/dev/loop-control` 的环境中自动禁用并说明内核限制原因。
-3. **模式 C（`system_disk`，仅供技术验证）**：使用系统磁盘目录，明确标记无独立磁盘保护，绝不启用 Agent 自动执行，且绝不覆盖或格式化已有挂载点。
+3. **模式 C（`system_disk`，仅供技术验证）**：使用系统磁盘目录，明确标记无独立磁盘保护（`status = "degraded"`），绝不启用 Agent 自动执行（S3.2 `SandboxAgentService` 对 `degraded` 状态严格闭锁拒绝 `RUNTIME_CAPABILITY_DEGRADED`，且永不向 Runtime 传递仅限管理员自检使用的 `allowDegradedForAdminVerify: true`），亦绝不覆盖或格式化已有挂载点。
 
 针对 **PVE 非特权 LXC**，预检与安装阶段均解析实际 `/proc/self/uid_map` 与 `/proc/self/gid_map`，确保分配给 `stardust-sandbox` 的 `65536` 个从属 UID/GID（例如 `100000-165535`）100% 落在当前命名空间有效映射内；不满足时直接阻止安装并给出外层 `lxc.idmap` 建议，绝不自动修改 PVE 宿主机或要求特权 LXC / 关闭 AppArmor / seccomp。
 

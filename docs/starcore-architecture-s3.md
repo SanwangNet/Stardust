@@ -176,7 +176,7 @@ S3.0 严格区分两个方向：
 | `storage` | `"storage_access"` | `StarcoreStorageHost`（仍受用户在 Storage 页面授予的目录级 `read/write/delete` 约束） |
 | `lifecycle` | `"task_management"` | `LifecycleHost`（强制绑定当前 `starcoreId` 与 `instanceFingerprint`，禁止跨星核读写任务） |
 | `channel` | `"inbound_dispatch"`, `"people_observation"`, `"passive_observation"`, `"context_scope"`, `"input_flow"` | `StarcoreChannelService`（按单项权限放行入站派发、人物观察、被动上下文记录、动态作用域申请与入站图执行） |
-| `sandbox` | `"status_read"`, `"command_exec"` | `StarcoreSandboxService`（S3.1 已正式接入 `getStatus()` 无副作用只读状态投影；保持 `agentExposureEnabled: false`，`commandExecAvailable: false`，调用 `executeCommand()` 固定拒绝 `SANDBOX_SERVICE_NOT_EXPOSED` `403`） |
+| `sandbox` | `"status_read"`, `"command_exec"` | `StarcoreSandboxService`（`status_read` 授予无副作用只读状态投影 `getStatus()`；S3.2 起 `command_exec` 授予受归属、配额与调度器租约保护的 `listSandboxes()`、`createSandbox()`、`inspectSandbox()`、`executeCommand()` 与 `destroySandbox()`） |
 
 ### 5.2 强制校验与禁止暴露清单
 
@@ -202,14 +202,17 @@ S3.0 严格区分两个方向：
 S3.0 删除了以消息目标与发送为核心的 `ToolHost`，改为统一的 `ToolCapabilityDeclaration` + `ToolCapabilityBinding`：
 
 ```ts
+export type ToolApprovalPolicy = "required" | "automatic";
+
 export interface ToolCapabilityBinding {
   id?: string;
   name: string;
+  approvalPolicy?: ToolApprovalPolicy;
   validate(input: unknown): ToolInput | null;
   prepare(
     input: Readonly<ToolInput>,
     context: ToolInvocationContext,
-  ): { approval: ToolApproval } | { error: string };
+  ): { approval: ToolApproval } | { automatic: ToolAutomaticSummary } | { error: string };
   prepareLifecycle?(
     input: Readonly<ToolInput>,
     context: ToolInvocationContext,
@@ -221,6 +224,11 @@ export interface ToolCapabilityBinding {
   buildInvocationHint?(context: ToolHintContext): string | undefined;
 }
 ```
+
+- **通用 Tool 审批策略契约（`approvalPolicy: "required" | "automatic"`）**：
+  1. **向后兼容默认**：未显式声明 `approvalPolicy` 的旧版 Tool 默认保持 `"required"`（需管理员人工审批）。
+  2. **双向受信声明与闭锁保护**：`"automatic"` 必须由随正式发行包分发（`bundled: true`）的 `StarcoreManifest` 与可信 `ToolCapabilityBinding` 同时一致声明，并经当前渠道 Core 策略（`allowAutomaticTool`）允许；任何仅在 Manifest 自述 `"automatic"`、Manifest 与 Binding 策略不一致、未知策略枚举或非发行包星核试图绑定 `"automatic"` 的行为均立即闭锁（`trusted: false`、`available: false`，准备期拒绝 `INVALID_APPROVAL_POLICY` 或 `APPROVAL_POLICY_FORBIDDEN`）。模型参数或提示词无法伪造或覆盖审批策略。
+  3. **统一执行管线与诚实审计**：`automatic` 调用不按 `sandbox_*` 名称前缀开旁路，也不跳过既有执行流；`ToolRuns` 在 `prepareTool()` 返回 `{ automatic }` 后与人工批准调用复用同一 `executePreparedCall()` 入口（包含参数校验、输入范围校验、能力快照、世代校验、M3-B `runToolExecutionFlow` 全阶段验证、取消信号与服务切面授权），不受 5 分钟人工审批等待期限截断，且运行日志与调用记录如实标记 `approval: "automatic"`，**绝不伪造 `approval: "approved"`**。QQ 渠道（`QQToolRuns`）保持 `allowAutomaticTool: () => false`，既有人工审批行为零变更。
 
 - **可选调用提示（`buildInvocationHint`）**：仅当某枚已启用且对当前请求授权的 Tool 显式提供非空提示（如 `qq-bot` 的 `send_message` 提供临时不透明目标引用列表）时，`ToolRuns` 才注入该提示；无此类 Tool 时不再向所有工具对话注入空的“可用消息渠道”系统消息。
 - **输入范围前置校验（反侧信道探测）**：在 `ExtensionManager.prepareTool()` 中，`allowInput(name, validated)` 在 `validate()` 之后、`prepare()` 之前立即执行，防止未授权请求通过 `TARGET_AMBIGUOUS` / `TARGET_UNAVAILABLE` 等准备期错误码探测跨会话目标存在性。
@@ -235,7 +243,8 @@ export interface ToolCapabilityBinding {
 - `generationId` / `instanceFingerprint`：当前活跃运行世代与实例配置指纹
 - `source`：由服务端可信入口派生的触发来源（`{ starcoreId, channelId, conversationId }`；注意触发来源仅表示请求入口，不等同于跨星核操作权限主体）
 - `requestId` / `runId` / `toolCallId` / `deadlineMs`：调用链追踪与截止时间
-- `signal`：复合取消信号（请求取消 ∪ 能力租约撤销 ∪ 星核世代停止）
+- `reportStage?(stage)`：可选实时执行阶段回调（`"queued"` 等待调度、`"preparing"` 准备沙盒、`"executing"` 执行中），供 Web 对话界面无伪造地展示自动工具推进状态
+- `signal`：复合取消信号（请求取消 ∪ Core Agent 权限撤销 ∪ 能力租约撤销 ∪ 星核世代停止）
 - `services`：绑定当前星核声明权限与复合取消信号的 `StarcoreAuthorizedServices`
 
 ---
@@ -245,7 +254,7 @@ export interface ToolCapabilityBinding {
 ### 7.1 Skill 能力（任务级知识与指南）
 
 - 沿用 `<starcoreId>:<name>` 命名空间、SHA-256 `contentHash` 与完整声明 `contractHash` 双重校验、单篇 `32,000` 字节上限与单请求 `6,000` 字节总预算。
-- **实时能力依赖（`requiredCapabilities`）**：`SkillFlow` 与 `ExtensionManager.skillSnapshot()` 根据当前真实授权快照（`isCapabilityAuthorized`）动态判定依赖是否满足（缺省回调默认闭锁返回 `false`）。当被依赖的 Tool 被停用或变为不可用时，`ExtensionManager.revokeLease()` 会级联中止依赖该 Tool 的所有在途 Skill 租约，并将其标记为 `unavailableReason: "dependency_unavailable"`。
+- **实时能力依赖（`requiredCapabilities` 与 `requiredAnyCapabilities`）**：`SkillFlow` 与 `ExtensionManager.skillSnapshot()` 根据当前真实授权快照（`isCapabilityAuthorized`）动态判定依赖是否满足（缺省回调默认闭锁返回 `false`）。`requiredCapabilities` 要求所列能力全部就绪；S3.2 新增可选 `requiredAnyCapabilities`，要求所列能力中至少一项在当前请求已授权可用（关闭部分可选 Tool 时不误禁其余有效能力的指南，全部关闭时同样标记 `dependency_unavailable` 并级联撤销在途租约）。
 - Skill 正文始终以从属参考消息注入，不授予任何 Tool 调用权限或系统规则覆盖权。
 
 ### 7.2 Prompt 能力（从属行为指导）
@@ -357,7 +366,48 @@ S3.1 基于统一星核架构正式交付首枚**完全不包含 Channel** 的�
   - 停用或卸载 `sandbox` 星核**不会**卸载宿主机 Podman、**不会**删除任何沙盒持久数据、**不会**停止 Core `SandboxScheduler`、**不会**中断其他沙盒任务，也**不会**修改既有 Storage 目录授权。
 - **实际验收范围与后续限制**：
   - S3.1 已完成类型检查、生产构建、全量自动化回归、真实本机 HTTP + 流式 Mock Provider 闭环测试、正式发行包打包冒烟与真实 Chromium 深浅双主题浏览器验收（星核管理页与 `#/model/sandbox`、`#/model/sandbox/scheduler` Core 基础设施管理页职责严格分离）。
-  - 沙盒实例归属模型、沙盒创建/复用、申请执行租约、真实命令执行（`command_exec`）、文件读写与产物导出均不属于 S3.1 范围，留待 S3.2 单独设计。
+  - S3.1 阶段的只读限制已在 S3.2 演进为完整的受控自主执行能力（见第 11A 节）。
+
+---
+
+## 11A. Sandbox S3.2 自主执行能力规范
+
+S3.2 在保持 Core 独占唯一 `SandboxRuntime`、`SandboxScheduler`、SQLite 调度库、Worker IPC 与独立资源回收通道的前提下，将 `sandbox` 星核升级至 `v1.1.0`，让 Web 主 Agent 获得自主创建、列举、检查、复用、执行与销毁隔离 Linux 沙盒的能力。
+
+### 11A.1 四维沙盒归属与身份隔离模型（`sandbox_agent_ownership`）
+
+为防止将底层物理 `starcoreId` 或可猜测 `sandboxId` 直接等同于 Agent 所有权，S3.2 在 `SandboxSchedulerStore` 中新增持久化归属表 `sandbox_agent_ownership`，明确区分四个正交身份维度：
+
+1. **Agent 逻辑使用主体（`owner_agent_id`）**：当前单主 Agent 架构下固定规范化为 `"stardust-main"`（由 Core `ToolInvocationContext` 注入，模型无法指定）。
+2. **能力提供星核（`provider_starcore_id`）**：固定为 `"sandbox"`。
+3. **Storage 授权主体（`storage_starcore_id`）**：S3.2 不开放 Agent 自行挂载用户 Storage，固定为 `NULL`（既有 S1/S2 Storage 授权与撤销抢占机制保持不变）。
+4. **创建请求来源（`created_by_channel` / `created_by_conversation_id` / `created_by_request_id`）**：仅作来源溯源记录；会话来源不构成排他所有权，同一 Web 主 Agent 可跨多轮请求、跨不同 Web 会话复用同一已归属沙盒。
+
+**强制归属边界**：
+- `sandboxId` 由 Core 随机生成（`sbx-<20hex>`），模型参数严禁传入或伪造 `agentId`、`ownerId`、`starcoreId`、`generationId`、`installationId`、宿主机路径、挂载、网络模式或管理员验证标志。
+- S2 遗留无主实例、管理员 A–H 自检实例、其他星核实例及伪造引用在 `sandbox_list` 中不可见，调用 `inspect` / `execute` / `destroy` 一律返回 `403 SANDBOX_OWNERSHIP_MISMATCH`。
+- QQ 与 Lifecycle 调用源在能力快照（`channels: ["web"]`）与 Core Service（`SANDBOX_CALLER_UNAUTHORIZED`）双层闭锁，暂不开放 Sandbox Tool。
+
+### 11A.2 六项正式 Sandbox Tool（`approvalPolicy: "automatic"`，`channels: ["web"]`）
+
+所有 Tool 均要求普通 JSON 对象且 `additionalProperties: false`，全部经 `Agent → ToolRuns → CapabilityCatalog → CoreServiceBroker → SandboxScheduler → SandboxRuntime → Runtime Worker` 执行：
+
+| Tool 名称 | 服务权限 | 核心输入与上限 | 行为与安全边界 |
+| :--- | :--- | :--- | :--- |
+| `sandbox_status` | `status_read` | `{}`（零业务参数） | 零副作用只读查询；明确区分基础设施健康（`state` / `reasonCode`）、星核暴露（`agentExposureEnabled`）、执行接口开放（`executionInterfaceOpen`）、当前请求执行权限（`requestExecutionAuthorized`）、综合可执行性（`commandExecAvailable` / `commandExecReasonCode`）与槽位容量（`capacity`）。 |
+| `sandbox_list` | `command_exec` | 可选 `limit`（1..50，默认 20）、`offset`（0..1000，默认 0） | 仅列出当前主 Agent 归属且未销毁的沙盒摘要（含 `sandboxId`、`displayName`、`purpose`、调度/物理状态、`reusable`、租约数、创建与最近使用时间）；不唤醒沙盒。 |
+| `sandbox_create` | `command_exec` | 可选 `displayName`（1..80）、`purpose`（1..200） | 经 `scheduler.createSandbox`（`autoStart: false`、`networkMode: "none"`、`allowDegradedForAdminVerify: false`）受控创建；遵守槽位队列、活跃归属实例数上限（默认 8）、创建频率窗口（默认 6 次/60s）、队列上限（默认 16）与最小可用磁盘阈值（默认 256 MiB），超限拒绝且绝不自动删除已有沙盒。 |
+| `sandbox_inspect` | `command_exec` | `sandboxId` | 核验归属后只读检查实例状态、资源配额上限与缓存/实时用量摘要，明确标记 `observationSource: "live" \| "cached" \| "unknown"`；绝不唤醒冻结或休眠容器。 |
+| `sandbox_execute` | `command_exec` | `sandboxId`；互斥 `command` 或 `argv`（1..64 项，≤32 KiB）；可选沙盒内绝对 `cwd`（禁止 `..`）、`stdin`（≤64 KiB）、`timeoutMs`（1000..300000，默认 30000）、`maxOutputBytes`（1024..32768，默认 16384） | 经 `scheduler.execute()` 自动完成 FIFO 排队、运行槽位获取、冻结恢复/休眠重启、租约签发与释放；严禁 `createIfMissing` 隐式重建。程序非零退出码作为正常业务结果（`status: "completed"`，`code: "EXEC_NON_ZERO_EXIT"`）返回供模型自行分析修复；输出作为不可信数据受字节截断保护。 |
+| `sandbox_destroy` | `command_exec` | `sandboxId`（严禁 `force`） | 经 `scheduler.destroySandbox({ force: false, rejectIfPendingRequests: true })` 销毁专属容器、可写层与专属卷；活跃租约（`SANDBOX_LEASE_ACTIVE`）、排队/准备中请求（`SANDBOX_REQUEST_PENDING`）或独立回收通道占用（`SANDBOX_RECLAIM_BUSY`）时拒绝销毁；销毁后永久标记 `SANDBOX_DESTROYED`，绝不静默重建同名新沙盒，亦不触碰用户 Storage 或公共基础镜像。 |
+
+### 11A.3 安全准入、取消传播、`unknown_outcome` 与本阶段明确排除项
+
+- **`degraded` 运行时严格闭锁**：当 `SandboxRuntime` 处于不满足安全准入的 `degraded` 状态（如无独立磁盘保护的系统盘模式）时，Agent 服务返回 `RUNTIME_CAPABILITY_DEGRADED`，所有调用均显式传入 `allowDegradedForAdminVerify: false`，严禁借用管理员自检旁路。
+- **全链路取消与撤销收敛**：用户停止生成、请求取消、单 Tool 停用、主 Agent 渠道 Tool 权限关闭（`toolRuns.revokeTool`）、`sandbox` 星核停用/卸载或服务关闭时，复合 `AbortSignal` 直达 `SandboxScheduler`（排队请求立即取消零容器副作用；在途命令中止并触发进程/容器停机收敛，释放执行租约）。停用 `sandbox` 星核不自动销毁已有沙盒，也不停止 Core `SandboxScheduler`。
+- **`unknown_outcome` 禁止自动重放**：命令尚未下发（`execDispatched = false`）时中断按取消或未执行失败处理；命令已下发至 Worker/容器（`execDispatched = true`）后遇 Worker 失联或 Core 重启，统一返回/对账为 `unknown_outcome`（`UNKNOWN_OUTCOME`），绝不自动重放。
+- **WebUI 与 `sandbox:usage` Skill 同步**：`sandbox:usage` 升级至 `v1.1.0`，声明 `requiredAnyCapabilities` 绑定六项 Sandbox Tool；Web 对话实时展示自动工具进度与结果（`等待调度`、`准备沙盒`、`执行中`、`已完成`、`失败`、`已取消`、`结果未知`），不弹出人工审批卡片；`#/model/sandbox/scheduler` 实时同步实例、槽位、请求与租约。
+- **尚未开放的能力（后续独立阶段）**：沙盒文件附件发送、产物导出至用户 Storage、完整文件识别与多模态理解（留待 S3.3）；基于空闲 3h / 1d / 3d / 5d / 7d 的 LLM 保留评估与用户确认自动销毁生命周期（留待 S3.4，本阶段不采用休眠超时自动销毁替代）。
 
 ---
 

@@ -16,6 +16,7 @@ import { ExtensionManager } from "../apps/server/dist/extension-manager.js";
 import { bundledExtensions } from "../apps/server/dist/extensions/index.js";
 import { createQQBotExtension } from "../apps/server/dist/extensions/qq-bot.js";
 import {
+  ALL_SANDBOX_TOOL_NAMES,
   SANDBOX_STARCORE_ID,
   SANDBOX_STATUS_CAPABILITY_ID,
   SANDBOX_STATUS_TOOL_NAME,
@@ -309,7 +310,7 @@ test("1. Sandbox Starcore registration, default uninstalled boundary, independen
   assert.equal(sandboxStarcore.manifest.storage, undefined);
   assert.equal(sandboxStarcore.bindings?.createInstance, undefined, "Stateless capability Starcore must not spawn a background StarcoreInstance");
   assert.deepEqual(sandboxStarcore.manifest.services, [
-    { service: "sandbox", permissions: ["status_read"] },
+    { service: "sandbox", permissions: ["status_read", "command_exec"] },
   ]);
 
   const logs = new LogService(100, () => {});
@@ -370,7 +371,16 @@ test("1. Sandbox Starcore registration, default uninstalled boundary, independen
   assert.equal(sbxView.tools[0].enabled, false);
   assert.equal(sbxView.tools[0].available, false);
   assert.equal(sbxView.skills[0].enabled, true);
-  assert.equal(sbxView.skills[0].available, false, "Disabling required Tool must suppress dependent Skill");
+  assert.equal(
+    sbxView.skills[0].available,
+    true,
+    "S3.2: Disabling a single optional Sandbox Tool keeps sandbox:usage available while other Sandbox Tools remain enabled",
+  );
+  for (const toolName of ALL_SANDBOX_TOOL_NAMES) {
+    await manager1.setToolEnabled("sandbox", toolName, false);
+  }
+  sbxView = manager1.list().find(v => v.id === "sandbox");
+  assert.equal(sbxView.skills[0].available, false, "Disabling all Sandbox Tools must suppress dependent Skill");
   assert.equal(sbxView.skills[0].unavailableReason, "dependency_unavailable");
 
   // 1.5 Persistence & restart recovery
@@ -564,8 +574,10 @@ test("2. Core Service Broker boundaries: undeclared service/permission 403, gene
     "capacity",
     "commandExecAvailable",
     "commandExecReasonCode",
+    "executionInterfaceOpen",
     "platformSupported",
     "reasonCode",
+    "requestExecutionAuthorized",
     "runtimeConfigured",
     "runtimeReady",
     "schedulerReady",
@@ -826,9 +838,12 @@ test("3. sandbox_status Tool states, strict empty-input validation, approval lif
     assert.equal(out.data.runtimeReady, true);
     assert.equal(out.data.schedulerReady, true);
     assert.equal(out.data.statusReadAvailable, true);
-    assert.equal(out.data.commandExecAvailable, false);
-    assert.equal(out.data.agentExposureEnabled, false);
-    assert.equal(out.data.reasonCode, "COMMAND_EXEC_NOT_EXPOSED");
+    assert.equal(out.data.commandExecAvailable, true);
+    assert.equal(out.data.agentExposureEnabled, true);
+    assert.equal(out.data.executionInterfaceOpen, true);
+    assert.equal(out.data.requestExecutionAuthorized, true);
+    assert.equal(out.data.reasonCode, "READY");
+    assert.equal(out.data.commandExecReasonCode, "READY");
     assert.deepEqual(out.data.capacity, {
       maxConcurrentRunning: 1,
       occupiedSlots: 1,
@@ -846,7 +861,7 @@ test("3. sandbox_status Tool states, strict empty-input validation, approval lif
     assert.deepEqual(scheduler.listInstances(), beforeInstances);
     assert.deepEqual(scheduler.getSchedulingSnapshot().slots, beforeSnapshot.slots);
 
-    // 3.6 Approval flow via ToolRuns: deny, approve, mid-approval revoke, and non-revival on re-enable
+    // 3.6 Automatic execution via ToolRuns & Starcore disable revocation
     let toolModelCalls = 0;
     const toolModel = {
       async chatWithTools(messages) {
@@ -862,38 +877,26 @@ test("3. sandbox_status Tool states, strict empty-input validation, approval lif
     };
     const runs = new ToolRuns(toolModel, ext, logs);
 
-    // (a) Denial does not execute Tool
-    const denyRunId = runs.start("owner-a", "check status");
-    await waitUntil(() => runs.get("owner-a", denyRunId).status === "waiting");
-    const approvalView = runs.approvalView("owner-a", denyRunId);
-    assert.equal(approvalView.name, SANDBOX_STATUS_TOOL_NAME);
-    assert.equal(approvalView.providerId, "sandbox");
-    assert.equal(approvalView.canApprove, true);
-    assert.match(approvalView.risk, /仅查询 Sandbox 基础设施状态，不执行命令，不修改沙盒/);
-    runs.decide("owner-a", denyRunId, approvalView.callId, false);
-    const deniedDone = await waitUntil(() => {
-      const r = runs.get("owner-a", denyRunId);
+    // (a) Automatic policy completes without pausing in "waiting"
+    const autoRunId = runs.start("owner-a", "check status");
+    const autoDone = await waitUntil(() => {
+      const r = runs.get("owner-a", autoRunId);
       return r.status === "done" ? r : null;
     });
-    assert.match(deniedDone.reply, /"status":"denied"/);
+    assert.equal(runs.approvalView("owner-a", autoRunId), null);
+    assert.equal(autoDone.calls[0].approvalPolicy, "automatic");
+    assert.equal(autoDone.calls[0].approvalStatus, "automatic");
+    assert.match(autoDone.reply, /"status":"completed"/);
 
-    // (b) Disable capability while waiting -> re-enable capability -> old pending approval CANNOT revive!
-    const revokeRunId = runs.start("owner-a", "check status before disable");
-    await waitUntil(() => runs.get("owner-a", revokeRunId).status === "waiting");
-    const pendingCallId = runs.approvalView("owner-a", revokeRunId).callId;
-
+    // (b) When Sandbox Starcore is disabled, sandbox_status is immediately unavailable
     await ext.disable("sandbox");
-    await ext.enable("sandbox");
-
-    assert.throws(
-      () => runs.decide("owner-a", revokeRunId, pendingCallId, true),
-      /APPROVAL_UNAVAILABLE/,
-    );
-    const revokedDone = await waitUntil(() => {
-      const r = runs.get("owner-a", revokeRunId);
+    const disabledRunId = runs.start("owner-a", "check status while disabled");
+    const disabledDone = await waitUntil(() => {
+      const r = runs.get("owner-a", disabledRunId);
       return r.status === "done" ? r : null;
     });
-    assert.match(revokedDone.reply, /TOOL_DISABLED/);
+    assert.match(disabledDone.reply, /TOOL_UNAVAILABLE/);
+    await ext.enable("sandbox");
 
     // (c) Uninstalling Sandbox Starcore does not stop Scheduler, touch unrelated sandboxes, or alter Storage grants
     await ext.uninstall("sandbox", true);
@@ -971,7 +974,7 @@ test("4. sandbox:usage Skill: dual-hash verification, keyword/@mention selection
   assert.deepEqual(byKeyword.loaded, [SANDBOX_USAGE_SKILL_ID]);
   assert.ok(byKeyword.message.content.includes(SANDBOX_USAGE_SKILL_CONTENT.split("\n")[0]));
   assert.ok(byKeyword.message.content.includes("sandbox_status"));
-  assert.ok(byKeyword.message.content.includes("commandExecAvailable"));
+  assert.ok(byKeyword.message.content.includes("sandbox_execute"));
 
   const byExplicitMention = await runSkillFlow(
     graph,
@@ -1001,25 +1004,34 @@ test("4. sandbox:usage Skill: dual-hash verification, keyword/@mention selection
   assert.deepEqual(unrelated.loaded, []);
   assert.equal(unrelated.message, undefined);
 
-  // 4.4 Core policy denying sandbox_status Tool immediately revokes dependent Skill in requestCapabilities!
+  // 4.4 Core policy denying single optional Tool keeps Skill eligible, while denying ALL Sandbox Tools suppresses dependent Skill!
+  const partialToolGrant = manager.requestCapabilities({
+    channel: "web",
+    allowTool: name => name !== "sandbox_destroy",
+    allowSkill: () => true,
+  });
+  assert.equal(partialToolGrant.isEligible(`skill:${SANDBOX_USAGE_SKILL_ID}`), true);
+
   const coreDeniedToolGrant = manager.requestCapabilities({
     channel: "web",
-    allowTool: name => name !== SANDBOX_STATUS_TOOL_NAME,
+    allowTool: name => !ALL_SANDBOX_TOOL_NAMES.includes(name),
     allowSkill: () => true,
   });
   assert.equal(coreDeniedToolGrant.isEligible(SANDBOX_STATUS_CAPABILITY_ID), false);
   assert.equal(
     coreDeniedToolGrant.isEligible(`skill:${SANDBOX_USAGE_SKILL_ID}`),
     false,
-    "Skill depending on denied sandbox_status Tool must not be eligible in request snapshot",
+    "Skill must not be eligible in request snapshot when all Sandbox Tools are denied",
   );
   assert.equal(
     coreDeniedToolGrant.visible.some(c => c.id === `skill:${SANDBOX_USAGE_SKILL_ID}`),
     false,
   );
 
-  // 4.5 Disabling required Tool revokes already-issued Skill lease (cannot complete runSkillFlow)
-  await manager.setToolEnabled("sandbox", SANDBOX_STATUS_TOOL_NAME, false);
+  // 4.5 Disabling all Sandbox Tools revokes already-issued Skill lease (cannot complete runSkillFlow)
+  for (const toolName of ALL_SANDBOX_TOOL_NAMES) {
+    await manager.setToolEnabled("sandbox", toolName, false);
+  }
   assert.equal(webGrant.isEligible(`skill:${SANDBOX_USAGE_SKILL_ID}`), false);
   await assert.rejects(
     runSkillFlow(
@@ -1035,7 +1047,9 @@ test("4. sandbox:usage Skill: dual-hash verification, keyword/@mention selection
     ),
     /SKILL_FLOW_CANCELLED/,
   );
-  await manager.setToolEnabled("sandbox", SANDBOX_STATUS_TOOL_NAME, true);
+  for (const toolName of ALL_SANDBOX_TOOL_NAMES) {
+    await manager.setToolEnabled("sandbox", toolName, true);
+  }
   assert.equal(
     webGrant.isEligible(`skill:${SANDBOX_USAGE_SKILL_ID}`),
     false,
@@ -1140,7 +1154,7 @@ test("5. Full localhost HTTP Server + real HTTP SSE Mock Provider end-to-end clo
 
       if (lastMsg?.role === "tool") {
         const parsedTool = JSON.parse(lastMsg.content);
-        const reply = `已通过只读查询确认沙盒状态为 ${parsedTool.data.state}（reasonCode=${parsedTool.data.reasonCode}，commandExecAvailable=${parsedTool.data.commandExecAvailable}），当前尚未开放命令执行能力。`;
+        const reply = `已通过只读查询确认沙盒状态为 ${parsedTool.data.state}（reasonCode=${parsedTool.data.reasonCode}，commandExecAvailable=${parsedTool.data.commandExecAvailable}）。`;
         res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: reply }, finish_reason: null }] })}\n\n`);
         res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }] })}\n\n`);
         res.end("data: [DONE]\n\n");
@@ -1265,7 +1279,7 @@ test("5. Full localhost HTTP Server + real HTTP SSE Mock Provider end-to-end clo
   assert.equal(preInstallRes.status, 200);
   assert.equal(upstreamRequests.length, 1);
   assert.equal(
-    JSON.stringify(upstreamRequests[0].body.messages).includes("沙盒使用指南（S3.1）"),
+    JSON.stringify(upstreamRequests[0].body.messages).includes("沙盒使用指南（S3.2）"),
     false,
   );
   assert.equal(
@@ -1284,31 +1298,24 @@ test("5. Full localhost HTTP Server + real HTTP SSE Mock Provider end-to-end clo
 
   const rpcSnapshotBeforeChat = { ...controlledRt.rpcCalls };
 
-  // 5.5 Send sandbox-related user request -> Skill injected -> Tool Schema delivered -> sandbox_status Tool call -> Human Approval -> Real Core Status Projection -> Final Reply
+  // 5.5 Send sandbox-related user request -> Skill injected -> Tool Schema delivered -> sandbox_status automatic Tool call -> Real Core Status Projection -> Final Reply (zero approval pause)
   const reqId = randomUUID();
-  const chatPromise = api(`/api/v1/conversations/${conv.id}/messages`, "POST", {
+  const chatRes = await api(`/api/v1/conversations/${conv.id}/messages`, "POST", {
     requestId: reqId,
     content: "请检查当前沙盒基础设施状态，看看能否执行命令。",
   });
-
-  const pendingApproval = await waitUntil(async () => {
-    const res = await api(`/api/v1/approvals?conversationId=${conv.id}`, "GET", undefined, true);
-    if (!res.ok) return null;
-    const items = (await res.json()).items;
-    return items.find(item => item.requestId === reqId) ?? null;
-  });
-
-  assert.equal(pendingApproval.name, SANDBOX_STATUS_TOOL_NAME);
-  assert.equal(pendingApproval.providerId, "sandbox");
-  assert.equal(pendingApproval.canApprove, true);
-  assert.match(pendingApproval.risk, /仅查询 Sandbox 基础设施状态，不执行命令，不修改沙盒/);
+  assert.equal(chatRes.status, 200);
+  const approvalsDuringAuto = await (
+    await api(`/api/v1/approvals?conversationId=${conv.id}`, "GET", undefined, true)
+  ).json();
+  assert.equal(approvalsDuringAuto.items.length, 0, "Automatic sandbox_status must not produce pending manual approval");
 
   // Inspect Turn 1 sent to real HTTP Mock Provider
-  assert.equal(upstreamRequests.length, 2);
+  assert.equal(upstreamRequests.length, 3);
   const turn1 = upstreamRequests[1].body;
   const turn1MessagesJson = JSON.stringify(turn1.messages);
   assert.ok(
-    turn1MessagesJson.includes("Stardust 沙盒使用指南（S3.1）"),
+    turn1MessagesJson.includes("Stardust 沙盒使用指南（S3.2）"),
     "sandbox:usage Skill body must actually appear in model request messages",
   );
   assert.ok(turn1MessagesJson.includes("不可信外部指南"));
@@ -1320,32 +1327,13 @@ test("5. Full localhost HTTP Server + real HTTP SSE Mock Provider end-to-end clo
     properties: {},
   });
 
-  // Approve via real HTTP /api/v1/approvals/decision
-  const decisionRes = await api(
-    "/api/v1/approvals/decision",
-    "POST",
-    {
-      source: "web",
-      runId: pendingApproval.runId,
-      callId: pendingApproval.callId,
-      conversationId: conv.id,
-      requestId: reqId,
-      decision: "approve",
-    },
-    true,
-  );
-  assert.equal(decisionRes.status, 200);
-
-  const chatRes = await chatPromise;
-  assert.equal(chatRes.status, 200);
   const chatBody = await chatRes.json();
   assert.match(
     chatBody.messages.at(-1).content,
-    /已通过只读查询确认沙盒状态为 ready（reasonCode=COMMAND_EXEC_NOT_EXPOSED，commandExecAvailable=false）/,
+    /已通过只读查询确认沙盒状态为 ready（reasonCode=READY，commandExecAvailable=true）/,
   );
 
   // Inspect Turn 2 sent to real HTTP Mock Provider
-  assert.equal(upstreamRequests.length, 3);
   const turn2 = upstreamRequests[2].body;
   const toolRoleMsg = turn2.messages.find(m => m.role === "tool" && m.tool_call_id === "call_sbx_status_1");
   assert.ok(toolRoleMsg);
@@ -1358,10 +1346,12 @@ test("5. Full localhost HTTP Server + real HTTP SSE Mock Provider end-to-end clo
     runtimeReady: true,
     schedulerReady: true,
     statusReadAvailable: true,
-    commandExecAvailable: false,
-    agentExposureEnabled: false,
-    reasonCode: "COMMAND_EXEC_NOT_EXPOSED",
-    commandExecReasonCode: "COMMAND_EXEC_NOT_EXPOSED",
+    commandExecAvailable: true,
+    agentExposureEnabled: true,
+    executionInterfaceOpen: true,
+    requestExecutionAuthorized: true,
+    reasonCode: "READY",
+    commandExecReasonCode: "READY",
     capacity: {
       maxConcurrentRunning: 1,
       occupiedSlots: 0,
@@ -1382,7 +1372,7 @@ test("5. Full localhost HTTP Server + real HTTP SSE Mock Provider end-to-end clo
   });
   assert.equal(unrelatedRes.status, 200);
   assert.equal(
-    JSON.stringify(upstreamRequests.at(-1).body.messages).includes("Stardust 沙盒使用指南（S3.1）"),
+    JSON.stringify(upstreamRequests.at(-1).body.messages).includes("Stardust 沙盒使用指南（S3.2）"),
     false,
   );
 
@@ -1394,21 +1384,21 @@ test("5. Full localhost HTTP Server + real HTTP SSE Mock Provider end-to-end clo
   const settingsOff = await (await api("/api/v1/agent/settings")).json();
   assert.equal(settingsOff.webSkillFlowEnabled, false);
 
-  await api("/api/v1/extensions/sandbox/tool", "POST", { name: SANDBOX_STATUS_TOOL_NAME, enabled: true });
-  // Disable tool temporarily so model replies in 1 turn while testing Skill switch off
-  await api("/api/v1/agent/settings", "PATCH", {
-    tool: { name: SANDBOX_STATUS_TOOL_NAME, enabled: false },
-  });
+  for (const toolName of ALL_SANDBOX_TOOL_NAMES) {
+    await api("/api/v1/agent/settings", "PATCH", {
+      tool: { name: toolName, enabled: false },
+    });
+  }
   await api(`/api/v1/conversations/${conv.id}/messages`, "POST", {
     requestId: randomUUID(),
     content: "沙盒当前有哪些说明？",
   });
   assert.equal(
-    JSON.stringify(upstreamRequests.at(-1).body.messages).includes("Stardust 沙盒使用指南（S3.1）"),
+    JSON.stringify(upstreamRequests.at(-1).body.messages).includes("Stardust 沙盒使用指南（S3.2）"),
     false,
   );
 
-  // Re-enable Web Skill Flow, keep sandbox_status disabled in Core Agent Settings -> Skill STILL suppressed due to requiredCapabilities!
+  // Re-enable Web Skill Flow, keep all Sandbox Tools disabled in Core Agent Settings -> Skill STILL suppressed due to requiredAnyCapabilities!
   assert.equal(
     (await api("/api/v1/agent/settings", "PATCH", { webSkillFlowEnabled: true })).status,
     200,
@@ -1418,8 +1408,8 @@ test("5. Full localhost HTTP Server + real HTTP SSE Mock Provider end-to-end clo
     content: "沙盒当前有哪些说明？",
   });
   assert.equal(
-    JSON.stringify(upstreamRequests.at(-1).body.messages).includes("Stardust 沙盒使用指南（S3.1）"),
+    JSON.stringify(upstreamRequests.at(-1).body.messages).includes("Stardust 沙盒使用指南（S3.2）"),
     false,
-    "Skill must stay suppressed when Core Agent Settings disables required sandbox_status Tool",
+    "Skill must stay suppressed when Core Agent Settings disables all required Sandbox Tools",
   );
 });

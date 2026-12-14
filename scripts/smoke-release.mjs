@@ -64,10 +64,19 @@ try{
   assert.equal(sbxScheduler.status,200);
   const extRes=await fetch(base+'/api/v1/extensions');
   assert.equal(extRes.status,200);
-  const extBody=/** @type {{ extensions: { id: string; bundled: boolean; builtin: boolean; installed: boolean; enabled: boolean }[] }} */(await extRes.json());
+  const extBody=/** @type {{ extensions: { id: string; bundled: boolean; builtin: boolean; installed: boolean; enabled: boolean; tools?: { name: string; approvalPolicy: string }[]; skills?: { id: string; version: string }[] }[] }} */(await extRes.json());
   assert.deepEqual(extBody.extensions.map(e=>e.id),['web-chat','qq-bot','sandbox']);
   const packagedSandbox=extBody.extensions.find(e=>e.id==='sandbox');
   assert.deepEqual(packagedSandbox&&{bundled:packagedSandbox.bundled,builtin:packagedSandbox.builtin,installed:packagedSandbox.installed,enabled:packagedSandbox.enabled},{bundled:true,builtin:false,installed:false,enabled:false});
+  assert.deepEqual(packagedSandbox?.tools?.map(t=>[t.name,t.approvalPolicy]),[
+    ['sandbox_status','automatic'],
+    ['sandbox_list','automatic'],
+    ['sandbox_create','automatic'],
+    ['sandbox_inspect','automatic'],
+    ['sandbox_execute','automatic'],
+    ['sandbox_destroy','automatic'],
+  ]);
+  assert.deepEqual(packagedSandbox?.skills?.map(s=>[s.id,s.version]),[['sandbox:usage','1.1.0']]);
   assert.ok((await readdir(storage)).includes('config.toml'));
   if(process.platform==='linux'&&process.getuid?.()!==0){
     const unixBase=(await access('/tmp').then(()=>'/tmp',()=>tmpdir()));

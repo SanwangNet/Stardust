@@ -2,7 +2,14 @@ import { randomUUID } from "node:crypto";
 import type { ExtensionManager } from "./extension-manager.js";
 import { ModelError, type ModelService, type ModelTurnMessage, type ToolCall } from "./model.js";
 import { logger, type LogService } from "./logger.js";
-import type { ToolApproval, ToolApprovalField, ToolInput, ToolResult } from "./channel.js";
+import type {
+  ToolApproval,
+  ToolApprovalField,
+  ToolApprovalPolicy,
+  ToolExecutionStage,
+  ToolInput,
+  ToolResult,
+} from "./channel.js";
 import { searchTool, scopedSearchTool, type ModelActivity } from "./history-agent.js";
 import type { HistoryResult } from "./history-search.js";
 import { runToolExecutionFlow } from "./web-tool-execution-flow.js";
@@ -15,23 +22,38 @@ type InternalTools = {
   scopedHistory?: boolean;
   activity: (event: Omit<ModelActivity, "requestId">) => void;
   allowTool?: (name: string) => boolean;
+  allowAutomaticTool?: (name: string) => boolean;
+  isCapabilityAuthorized?: (capabilityId: string) => boolean;
   allowInput?: (name: string, input: Readonly<ToolInput>) => boolean;
   targetRef?: string;
   executionFlow?: ExecutableFlow;
   maxPromptBytes?: number;
   maxStepBytes?: number;
+  maxToolCalls?: number;
   modelObserver?: ContextModelObserver;
 };
+
+type CallStageView =
+  | ToolExecutionStage
+  | "completed"
+  | "failed"
+  | "cancelled"
+  | "unknown_outcome";
 
 type CallView = {
   id: string;
   name: string;
   status: string;
+  stage?: CallStageView;
+  approvalPolicy?: ToolApprovalPolicy;
+  operation?: string;
+  targetDescription?: string;
   input?: ToolInput;
   approval?: ToolApproval;
   approvalStatus?:
     | "pending"
     | "approved"
+    | "automatic"
     | "denied"
     | "feedback"
     | "expired"
@@ -39,6 +61,8 @@ type CallView = {
     | "unavailable";
   createdAt?: string;
   expiresAt?: string;
+  summary?: string;
+  code?: string;
   result?: unknown;
 };
 
@@ -50,7 +74,7 @@ type Run = {
   messages: ModelTurnMessage[];
   calls: CallView[];
   queue: ToolCall[];
-  limits: { toolCalls: number };
+  limits: { toolCalls: number; maxToolCalls?: number };
   reply?: string;
   error?: string;
   errorDetail?: { source: string; status?: number; code?: string; message?: string };
@@ -61,6 +85,12 @@ type Run = {
     channel?: string;
     toolSignal: AbortSignal;
     channelSignal?: AbortSignal;
+  };
+  activeCall?: {
+    callId: string;
+    toolName: string;
+    controller: AbortController;
+    startedExecution: boolean;
   };
   created: number;
   controller: AbortController;
@@ -259,7 +289,12 @@ export class ToolRuns {
       messages: allMessages,
       calls: [],
       queue: [],
-      limits: { toolCalls: 0 },
+      limits: {
+        toolCalls: 0,
+        ...(scopedInternal?.maxToolCalls !== undefined
+          ? { maxToolCalls: scopedInternal.maxToolCalls }
+          : {}),
+      },
       searches: 0,
       internal: scopedInternal,
       created: Date.now(),
@@ -421,35 +456,133 @@ export class ToolRuns {
       return;
     }
 
+    void this.executePreparedCall(run, view, {
+      call: pending.call,
+      input: pending.input,
+      toolSignal: pending.toolSignal,
+      channel: pending.channel,
+      channelSignal: pending.channelSignal,
+      deadline: pending.deadline,
+      approvalMode: "approved",
+    }).then(() => {
+      if (run.controller.signal.aborted) return;
+      run.internal?.activity({
+        kind: "generating",
+        state: "started",
+        displayText: "正在生成回复…",
+      });
+      run.status = "working";
+      void this.advance(run);
+    });
+  }
+
+  private mapTerminalStage(status: string): CallStageView {
+    if (status === "completed" || status === "sent" || status === "done") return "completed";
+    if (status === "cancelled") return "cancelled";
+    if (status === "unknown_outcome") return "unknown_outcome";
+    return "failed";
+  }
+
+  private async executePreparedCall(
+    run: Run,
+    view: CallView,
+    params: {
+      call: ToolCall;
+      input: Readonly<ToolInput>;
+      toolSignal: AbortSignal;
+      channel?: string;
+      channelSignal?: AbortSignal;
+      deadline?: number;
+      approvalMode: "approved" | "automatic";
+    },
+  ): Promise<ToolResult> {
     run.status = "executing";
     view.status = "executing";
+    view.stage = "executing";
     const started = Date.now();
-    let startedExecution = false;
+    const callController = new AbortController();
+    const activeEntry = {
+      callId: params.call.id,
+      toolName: params.call.name,
+      controller: callController,
+      startedExecution: false,
+    };
+    run.activeCall = activeEntry;
+
     const execute = async (): Promise<ToolResult> => {
       let result: ToolResult = { status: "unavailable", code: "TOOL_EXECUTION_FLOW_FAILED" };
       const invoke = async () => {
-        if (
-          run.controller.signal.aborted ||
-          pending.toolSignal.aborted ||
-          pending.channelSignal?.aborted ||
-          Date.now() >= pending.deadline ||
-          (run.internal?.allowTool && !run.internal.allowTool(pending.call.name)) ||
-          (run.internal?.allowInput && !run.internal.allowInput(pending.call.name, pending.input))
-        ) {
+        if (run.controller.signal.aborted || callController.signal.aborted) {
+          result = callController.signal.aborted && !run.controller.signal.aborted
+            ? { status: "unavailable", code: "TOOL_DISABLED" }
+            : { status: "cancelled", code: "REQUEST_CANCELLED" };
           return;
         }
-        startedExecution = true;
-        result = await this.extensions.executeTool(
-          pending.call.name,
-          pending.input,
+        if (
+          params.toolSignal.aborted ||
+          (run.internal?.allowTool && !run.internal.allowTool(params.call.name))
+        ) {
+          result = { status: "unavailable", code: "TOOL_DISABLED" };
+          return;
+        }
+        if (params.channelSignal?.aborted) {
+          result = { status: "unavailable", code: "CHANNEL_UNAVAILABLE" };
+          return;
+        }
+        if (params.deadline !== undefined && Date.now() >= params.deadline) {
+          result = { status: "expired", code: "APPROVAL_EXPIRED" };
+          return;
+        }
+        if (run.internal?.allowInput && !run.internal.allowInput(params.call.name, params.input)) {
+          result = { status: "unavailable", code: "TOOL_UNAVAILABLE" };
+          return;
+        }
+        if (
+          params.approvalMode === "automatic" &&
+          run.internal?.allowAutomaticTool &&
+          !run.internal.allowAutomaticTool(params.call.name)
+        ) {
+          result = { status: "unavailable", code: "APPROVAL_POLICY_FORBIDDEN" };
+          return;
+        }
+
+        activeEntry.startedExecution = true;
+        const execSignals: AbortSignal[] = [
           run.controller.signal,
+          callController.signal,
+          params.toolSignal,
+        ];
+        if (params.channelSignal) execSignals.push(params.channelSignal);
+        const combinedExecSignal = AbortSignal.any(execSignals);
+
+        result = await this.extensions.executeTool(
+          params.call.name,
+          params.input,
+          combinedExecSignal,
           {
             agentId: "stardust-main",
             source: run.source,
             requestId: run.id,
             runId: run.id,
-            toolCallId,
-            deadlineMs: pending.deadline,
+            toolCallId: params.call.id,
+            ...(params.deadline !== undefined ? { deadlineMs: params.deadline } : {}),
+            allowAutomatic: params.approvalMode === "automatic",
+            ...(run.internal?.isCapabilityAuthorized
+              ? { isCapabilityAuthorized: run.internal.isCapabilityAuthorized }
+              : {}),
+            reportStage: (stage, displayText) => {
+              if (run.controller.signal.aborted || run.activeCall !== activeEntry) return;
+              view.stage = stage;
+              view.status = stage;
+              if (displayText) {
+                run.internal?.activity({
+                  kind: "tool_call",
+                  state: "started",
+                  toolName: params.call.name,
+                  displayText,
+                });
+              }
+            },
           },
         );
       };
@@ -460,13 +593,24 @@ export class ToolRuns {
           await invoke();
         }
       } catch {
-        return startedExecution ? { status: "unknown_outcome", code: "UNKNOWN_OUTCOME" } : result;
+        return activeEntry.startedExecution
+          ? { status: "unknown_outcome", code: "UNKNOWN_OUTCOME" }
+          : result;
       }
       return result;
     };
-    void execute().then(result => {
+
+    try {
+      const result = await execute();
       view.status = result.status;
+      view.stage = this.mapTerminalStage(result.status);
       view.result = result;
+      if (typeof result.code === "string" && /^[A-Z0-9_]{1,64}$/.test(result.code)) {
+        view.code = result.code;
+      }
+      if (typeof result.message === "string" && result.message.trim()) {
+        view.summary = result.message.trim().slice(0, 240);
+      }
       const sendInfo = "httpStatus" in result ? result : undefined;
       this.logs.write(
         result.status === "sent" || result.status === "completed" ? "INFO" : "WARN",
@@ -474,32 +618,41 @@ export class ToolRuns {
         "工具调用已结束。",
         {
           runId: run.id,
-          toolCallId,
-          toolName: pending.call.name,
-          channel: pending.channel,
-          approval: "approved",
+          toolCallId: params.call.id,
+          toolName: params.call.name,
+          channel: params.channel,
+          approval: params.approvalMode,
           stage: result.status,
           code: result.code,
           message: sendInfo?.message,
           durationMs: Date.now() - started,
           status: sendInfo?.httpStatus,
         },
-        typeof pending.input.content === "string" ? [pending.input.content] : [],
+        typeof params.input.content === "string" ? [params.input.content] : [],
       );
-      if (run.controller.signal.aborted) return;
-      run.messages.push({
-        role: "tool",
-        tool_call_id: toolCallId,
-        content: JSON.stringify(result),
-      });
-      run.internal?.activity({
-        kind: "generating",
-        state: "started",
-        displayText: "正在生成回复…",
-      });
-      run.status = "working";
-      void this.advance(run);
-    });
+      if (!run.controller.signal.aborted) {
+        run.messages.push({
+          role: "tool",
+          tool_call_id: params.call.id,
+          content: JSON.stringify(result),
+        });
+      }
+      return result;
+    } finally {
+      if (run.activeCall === activeEntry) {
+        run.activeCall = undefined;
+      }
+    }
+  }
+
+  revokeTool(toolName: string): void {
+    for (const run of this.runs.values()) {
+      if (run.status === "waiting" && run.approval?.call.name === toolName) {
+        this.expire(run, "TOOL_DISABLED");
+      } else if (run.activeCall?.toolName === toolName) {
+        run.activeCall.controller.abort();
+      }
+    }
   }
 
   cancel(owner: string, id: string): void {
@@ -512,14 +665,28 @@ export class ToolRuns {
       const view = run.calls.find(call => call.id === run.approval!.call.id);
       if (view) {
         view.status = "cancelled";
+        view.stage = "cancelled";
         view.approvalStatus = "cancelled";
         view.result = { status: "cancelled", code: "REQUEST_CANCELLED" };
       }
     } else if (run.status === "executing") {
-      const view = run.calls.find(call => call.status === "executing");
+      run.activeCall?.controller.abort();
+      const view = run.calls.find(
+        call =>
+          call.status === "executing" ||
+          call.status === "queued" ||
+          call.status === "preparing",
+      );
       if (view) {
-        view.status = "unknown_outcome";
-        view.result = { status: "unknown_outcome", code: "UNKNOWN_OUTCOME" };
+        if (run.activeCall && !run.activeCall.startedExecution) {
+          view.status = "cancelled";
+          view.stage = "cancelled";
+          view.result = { status: "cancelled", code: "REQUEST_CANCELLED" };
+        } else {
+          view.status = "unknown_outcome";
+          view.stage = "unknown_outcome";
+          view.result = { status: "unknown_outcome", code: "UNKNOWN_OUTCOME" };
+        }
       }
     }
     run.approval = undefined;
@@ -543,16 +710,18 @@ export class ToolRuns {
     return run;
   }
 
-  private expire(run: Run): void {
+  private expire(run: Run, forcedReason?: "TOOL_DISABLED"): void {
     if (run.status !== "waiting" || !run.approval) return;
     const pending = run.approval;
-    const reason = pending.toolSignal.aborted
-      ? "TOOL_DISABLED"
-      : pending.channelSignal?.aborted
-        ? "CHANNEL_UNAVAILABLE"
-        : Date.now() >= pending.deadline
-          ? "APPROVAL_EXPIRED"
-          : undefined;
+    const reason =
+      forcedReason ??
+      (pending.toolSignal.aborted
+        ? "TOOL_DISABLED"
+        : pending.channelSignal?.aborted
+          ? "CHANNEL_UNAVAILABLE"
+          : Date.now() >= pending.deadline
+            ? "APPROVAL_EXPIRED"
+            : undefined);
     if (!reason) return;
     const call = pending.call;
     run.approval = undefined;
@@ -697,6 +866,8 @@ export class ToolRuns {
     if (!toolAllowed) {
       failure = "TOOL_UNAVAILABLE";
     } else {
+      const automaticAllowed =
+        !run.internal?.allowAutomaticTool || run.internal.allowAutomaticTool(call.name);
       const prepared = this.extensions.prepareTool(
         call.name,
         parsed,
@@ -706,12 +877,63 @@ export class ToolRuns {
           requestId: run.id,
           runId: run.id,
           toolCallId: call.id,
+          allowAutomatic: automaticAllowed,
+          ...(run.internal?.isCapabilityAuthorized
+            ? { isCapabilityAuthorized: run.internal.isCapabilityAuthorized }
+            : {}),
         },
         run.internal?.allowInput,
       );
       if ("error" in prepared) {
         failure = prepared.error;
-      } else {
+      } else if ("automatic" in prepared) {
+        if ("approval" in prepared || !automaticAllowed) {
+          failure = "APPROVAL_POLICY_FORBIDDEN";
+        } else {
+          const toolSignal = this.extensions.toolSignal(call.name);
+          if (!toolSignal || toolSignal.aborted) {
+            failure = "TOOL_DISABLED";
+          } else {
+            const snapshot = structuredClone(prepared.input);
+            freezeInput(snapshot);
+            view.input = structuredClone(snapshot);
+            view.approvalPolicy = "automatic";
+            view.approvalStatus = "automatic";
+            view.operation = prepared.automatic.operation;
+            if (prepared.automatic.targetDescription) {
+              view.targetDescription = prepared.automatic.targetDescription;
+            }
+            view.createdAt = new Date().toISOString();
+            run.internal?.activity({
+              kind: "tool_call",
+              state: "started",
+              toolName: call.name,
+              displayText: prepared.automatic.displayText ?? "正在自动执行 Tool…",
+            });
+            this.logs.write("INFO", "tools", "工具调用自动执行。", {
+              runId: run.id,
+              toolCallId: call.id,
+              toolName: call.name,
+              approval: "automatic",
+              stage: "executing",
+            });
+            await this.executePreparedCall(run, view, {
+              call,
+              input: snapshot,
+              toolSignal,
+              approvalMode: "automatic",
+            });
+            if (run.controller.signal.aborted) return false;
+            run.status = "working";
+            run.internal?.activity({
+              kind: "generating",
+              state: "started",
+              displayText: "正在生成回复…",
+            });
+            return true;
+          }
+        }
+      } else if ("approval" in prepared) {
         const toolSignal = this.extensions.toolSignal(call.name);
         const channelSignal = prepared.approval.channel
           ? this.extensions.channelSignal(prepared.approval.channel)
@@ -730,8 +952,11 @@ export class ToolRuns {
           const snapshot = structuredClone(prepared.input);
           freezeInput(snapshot);
           view.input = structuredClone(snapshot);
+          view.approvalPolicy = "required";
           view.approval = structuredClone(prepared.approval);
           view.approvalStatus = "pending";
+          view.operation = prepared.approval.operation;
+          view.targetDescription = prepared.approval.targetDescription;
           view.createdAt = new Date().toISOString();
           view.expiresAt = new Date(deadline).toISOString();
           view.status = "waiting";
@@ -759,6 +984,8 @@ export class ToolRuns {
           });
           return false;
         }
+      } else {
+        failure = "INVALID_APPROVAL_POLICY";
       }
     }
 

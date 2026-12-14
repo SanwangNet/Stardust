@@ -25,7 +25,7 @@ export type EmbeddingSettings = {
 };
 
 export const defaultEmbeddingSettings: Readonly<EmbeddingSettings> = Object.freeze({
-  enabled: false, providerId: "shared", baseUrl: "", modelId: "", timeoutMs: 3_000,
+  enabled: false, providerId: "shared", baseUrl: "", modelId: "", timeoutMs: 10_000,
   batchSize: 16, dimensions: null, authorizedBaseUrl: "",
 });
 

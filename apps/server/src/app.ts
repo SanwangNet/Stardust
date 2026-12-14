@@ -54,6 +54,11 @@ import {
 import { WorkerSandboxRuntimeClient } from "./sandbox-worker-client.js";
 import { SandboxScheduler } from "./sandbox-scheduler.js";
 import type { SandboxRetentionOptions } from "./sandbox-retention.js";
+import {
+  createSandboxAgentService,
+  SANDBOX_PROVIDER_STARCORE_ID,
+  type SandboxAgentExecutionLimits,
+} from "./sandbox-agent-service.js";
 
 // Resolve once when this process starts: changing current cannot change its identity.
 export function readRunningCommit(root: string = applicationRoot): string {
@@ -111,6 +116,8 @@ export interface AppOptions {
   sandboxRuntimeConfigured?: boolean;
   sandboxSchedulerClock?: () => number;
   sandboxRetention?: SandboxRetentionOptions;
+  sandboxAgentLimits?: SandboxAgentExecutionLimits;
+  maxWebToolCalls?: number;
   onSandboxSchedulerReady?: (scheduler: SandboxScheduler) => void;
 }
 
@@ -254,6 +261,7 @@ export function createStardustServer(options: AppOptions = {}): Server {
   let schedulerConstructedPromise: Promise<SandboxScheduler> | undefined;
   let conversationOpening: Promise<ConversationService> | undefined;
   const conversationRuns = new Map<string, string>();
+  const completedConversationRuns = new Map<string, string>();
   const conversationOwner = (id: string) => `web:${id}`;
   const localToolOwner = "local-tool-api";
   let serverClosing = false;
@@ -476,171 +484,51 @@ export function createStardustServer(options: AppOptions = {}): Server {
     });
   }
 
-  const isPodmanMissingError = (msg: string | null | undefined): boolean =>
-    Boolean(
-      msg &&
-        /未找到\s*podman|未检测到\s*podman|podman\s*未安装|podman binary not found|ENOENT.*\bpodman\b/i.test(
-          msg,
+  const sandboxAgentService = createSandboxAgentService({
+    sandboxRuntime,
+    hasActiveSandboxRuntime,
+    useWorkerBridge,
+    getExistingScheduler: () => sandboxScheduler,
+    ensureScheduler: () => ensureSandboxScheduler({ waitForFullInit: true }),
+    isSandboxStarcoreActive: () =>
+      typeof extensions.list === "function" &&
+      extensions
+        .list()
+        .some(
+          item =>
+            item.id === SANDBOX_PROVIDER_STARCORE_ID &&
+            item.installed &&
+            item.enabled &&
+            item.loaded,
         ),
+    ...(options.sandboxSchedulerClock ? { clock: options.sandboxSchedulerClock } : {}),
+    ...(options.sandboxAgentLimits ? { limits: options.sandboxAgentLimits } : {}),
+  });
+
+  if (
+    typeof (extensions as { setSandboxServiceBackend?: unknown }).setSandboxServiceBackend ===
+    "function"
+  ) {
+    extensions.setSandboxServiceBackend(sandboxAgentService);
+  }
+  if (
+    typeof (extensions as { setSandboxStatusProvider?: unknown }).setSandboxStatusProvider ===
+    "function"
+  ) {
+    extensions.setSandboxStatusProvider(() => sandboxAgentService.projectReadonlyStatus());
+  }
+  if (
+    typeof (extensions as { setSandboxExposureProvider?: unknown }).setSandboxExposureProvider ===
+    "function"
+  ) {
+    extensions.setSandboxExposureProvider(() =>
+      sandboxAgentService.getExposure!({
+        agentId: "stardust-main",
+        starcoreId: SANDBOX_PROVIDER_STARCORE_ID,
+        generationId: "",
+        source: { starcoreId: "web-chat", channelId: "web", conversationId: "web:probe" },
+      }),
     );
-
-  function projectReadonlySandboxStatus(): SandboxServiceStatusProjection {
-    const cachedCaps =
-      typeof sandboxRuntime.getCachedCapabilities === "function"
-        ? sandboxRuntime.getCachedCapabilities()
-        : null;
-    const effectivePlatform = cachedCaps?.platform ?? process.platform;
-    if (effectivePlatform !== "linux") {
-      return Object.freeze({
-        state: "unsupported_platform",
-        platformSupported: false,
-        runtimeConfigured: false,
-        runtimeReady: false,
-        schedulerReady: false,
-        statusReadAvailable: true,
-        commandExecAvailable: false,
-        agentExposureEnabled: false,
-        reasonCode: "PLATFORM_UNSUPPORTED",
-        commandExecReasonCode: "COMMAND_EXEC_NOT_EXPOSED",
-        capacity: null,
-      });
-    }
-
-    const scheduler = sandboxScheduler;
-    const health = scheduler ? scheduler.getRuntimeHealthSnapshot() : null;
-    const caps = health?.runtimeCapabilities ?? cachedCaps;
-
-    const detectedUninstalled =
-      !hasActiveSandboxRuntime ||
-      (health !== null && !health.runtimeConfigured) ||
-      (caps !== null &&
-        !caps.workerBridge.configured &&
-        caps.probeMode !== "unprobed" &&
-        !caps.podmanInstalled) ||
-      ((caps === null || !caps.workerBridge.configured) &&
-        health?.lastRuntimeReachable === false &&
-        isPodmanMissingError(health.lastRuntimeError?.message));
-
-    if (detectedUninstalled) {
-      return Object.freeze({
-        state: "runtime_unconfigured",
-        platformSupported: true,
-        runtimeConfigured: false,
-        runtimeReady: false,
-        schedulerReady: false,
-        statusReadAvailable: true,
-        commandExecAvailable: false,
-        agentExposureEnabled: false,
-        reasonCode: "RUNTIME_NOT_INSTALLED",
-        commandExecReasonCode: "COMMAND_EXEC_NOT_EXPOSED",
-        capacity: null,
-      });
-    }
-
-    if (caps?.status === "unavailable") {
-      const workerBridgeBroken =
-        Boolean(caps.workerBridge.configured) && caps.workerBridge.connected === false;
-      return Object.freeze({
-        state: "unavailable",
-        platformSupported: true,
-        runtimeConfigured: true,
-        runtimeReady: false,
-        schedulerReady: false,
-        statusReadAvailable: true,
-        commandExecAvailable: false,
-        agentExposureEnabled: false,
-        reasonCode: workerBridgeBroken ? "WORKER_UNREACHABLE" : "RUNTIME_UNAVAILABLE",
-        commandExecReasonCode: "COMMAND_EXEC_NOT_EXPOSED",
-        capacity: null,
-      });
-    }
-
-    if (!scheduler || !health || !health.initialized || health.initializing) {
-      const runtimeProbedReady =
-        caps !== null &&
-        caps.probeMode !== "unprobed" &&
-        (caps.status === "available" || caps.status === "degraded");
-      return Object.freeze({
-        state: "scheduler_not_ready",
-        platformSupported: true,
-        runtimeConfigured: true,
-        runtimeReady: runtimeProbedReady,
-        schedulerReady: false,
-        statusReadAvailable: true,
-        commandExecAvailable: false,
-        agentExposureEnabled: false,
-        reasonCode: "SCHEDULER_NOT_INITIALIZED",
-        commandExecReasonCode: "COMMAND_EXEC_NOT_EXPOSED",
-        capacity: null,
-      });
-    }
-
-    const schedSnap = scheduler.getSchedulingSnapshot();
-    const capacity = Object.freeze({
-      maxConcurrentRunning: schedSnap.slots.maxConcurrentRunning,
-      occupiedSlots: schedSnap.slots.occupiedSlots,
-      availableSlots: schedSnap.slots.availableSlots,
-      queuedRequests: schedSnap.slots.queuedRequests,
-    });
-
-    const reconcileFailures = schedSnap.retention?.reconcileFailures ?? 0;
-    if (health.lastRuntimeReachable === false || reconcileFailures > 0) {
-      const isWorkerMode = Boolean(caps?.workerBridge.configured || useWorkerBridge);
-      return Object.freeze({
-        state: "unavailable",
-        platformSupported: true,
-        runtimeConfigured: true,
-        runtimeReady: false,
-        schedulerReady: false,
-        statusReadAvailable: true,
-        commandExecAvailable: false,
-        agentExposureEnabled: false,
-        reasonCode: isWorkerMode ? "WORKER_UNREACHABLE" : "RUNTIME_UNAVAILABLE",
-        commandExecReasonCode: "COMMAND_EXEC_NOT_EXPOSED",
-        capacity,
-      });
-    }
-
-    if (schedSnap.reclaim.lock.locked) {
-      return Object.freeze({
-        state: "unavailable",
-        platformSupported: true,
-        runtimeConfigured: true,
-        runtimeReady: true,
-        schedulerReady: false,
-        statusReadAvailable: true,
-        commandExecAvailable: false,
-        agentExposureEnabled: false,
-        reasonCode: "SCHEDULER_DEGRADED",
-        commandExecReasonCode: "COMMAND_EXEC_NOT_EXPOSED",
-        capacity,
-      });
-    }
-
-    return Object.freeze({
-      state: "ready",
-      platformSupported: true,
-      runtimeConfigured: true,
-      runtimeReady: true,
-      schedulerReady: true,
-      statusReadAvailable: true,
-      commandExecAvailable: false,
-      agentExposureEnabled: false,
-      reasonCode: "COMMAND_EXEC_NOT_EXPOSED",
-      commandExecReasonCode: "COMMAND_EXEC_NOT_EXPOSED",
-      capacity,
-    });
-  }
-
-  if (typeof (extensions as { setSandboxStatusProvider?: unknown }).setSandboxStatusProvider === "function") {
-    extensions.setSandboxStatusProvider(projectReadonlySandboxStatus);
-  }
-  if (typeof (extensions as { setSandboxExposureProvider?: unknown }).setSandboxExposureProvider === "function") {
-    extensions.setSandboxExposureProvider(() => ({
-      agentExposureEnabled: false,
-      available: false,
-      reason: "SANDBOX_AGENT_EXPOSURE_DISABLED",
-    }));
   }
 
   if (typeof extensions.setChannelObserver === "function") extensions.setChannelObserver((observation, signal) => peopleObserver.submit(observation, signal));
@@ -1191,11 +1079,17 @@ export function createStardustServer(options: AppOptions = {}): Server {
         if (!setup.getInitializationState().initialized) { sendJson(response, 403, { error: "SETUP_REQUIRED" }); return; }
         if (!trusted(false) || !isSameOrigin(request) || (request.method !== "GET" && !request.headers.origin)) { sendJson(response, 403, { error: "INVALID_ORIGIN" }); return; }
         const store = await openConversations();
-        const tools = [{ name: "search_history", description: "搜索授权范围内的原始聊天历史" }, ...extensions.availableTools().filter((tool) => tool.name !== "search_history").map(({ name, description }) => ({ name, description }))];
+        const tools = [{ name: "search_history", description: "搜索授权范围内的原始聊天历史", approvalPolicy: "automatic" as const }, ...extensions.availableTools().filter((tool) => tool.name !== "search_history").map(({ name, description, approvalPolicy }) => ({ name, description, approvalPolicy: approvalPolicy ?? ("required" as const) }))];
         if (request.method === "GET") { sendJson(response, 200, { ...store.agent.settings(), webSkillFlowEnabled: resolveWebSkillFlowEnabled(store), webSkillFlowOverridden: options.skillFlow?.enabled !== undefined || resolveEnvSkillFlowOverride() !== undefined, tools: tools.map((tool) => ({ ...tool, enabled: store.agent.toolAllowed(tool.name) })) }); return; }
         if (request.method !== "PATCH" || !/^application\/json(?:\s*;|\s*$)/i.test(request.headers["content-type"] ?? "")) { sendJson(response, 400, { error: "INVALID_INPUT" }); return; }
         const body = await readSetupBody(request, 32 * 1024);
         store.agent.update(body, tools.map((tool) => tool.name));
+        if (body && typeof body === "object" && !Array.isArray(body)) {
+          const maybeTool = (body as { tool?: { name?: unknown; enabled?: unknown } }).tool;
+          if (maybeTool && maybeTool.enabled === false && typeof maybeTool.name === "string") {
+            toolRuns.revokeTool(maybeTool.name);
+          }
+        }
         sendJson(response, 200, { ok: true });
       } catch (error) { sendJson(response, error instanceof Error && error.message === "INVALID_INPUT" ? 400 : 500, { error: "INVALID_INPUT" }); }
       return;
@@ -1216,12 +1110,20 @@ export function createStardustServer(options: AppOptions = {}): Server {
           if (!trusted(request.method !== "GET")) { sendJson(response, 403, { error: "UNAVAILABLE" }); return; }
           (await openConversations()).getWeb(toolRoute[1]!);
           const key = `${toolRoute[1]}/${toolRoute[2]}`;
-          const runId = conversationRuns.get(key);
-          if (!runId) { sendJson(response, request.method === "GET" ? 200 : 409, request.method === "GET" ? { run: null } : { error: "TOOL_UNAVAILABLE" }); return; }
+          const activeRunId = conversationRuns.get(key);
+          const readRunId = activeRunId ?? (request.method === "GET" && !toolRoute[3] ? completedConversationRuns.get(key) : undefined);
+          if (!readRunId) { sendJson(response, request.method === "GET" ? 200 : 409, request.method === "GET" ? { run: null } : { error: "TOOL_UNAVAILABLE" }); return; }
           if (request.method === "GET" && !toolRoute[3]) {
-            const run = toolRuns.get(conversationOwner(toolRoute[1]!), runId);
-            sendJson(response, 200, { run: { ...run, calls: run.calls.map(({ input, ...call }) => ({ ...call, ...(typeof input?.content === "string" ? { input: { content: input.content } } : {}) })) } }); return;
+            try {
+              const run = toolRuns.get(conversationOwner(toolRoute[1]!), readRunId);
+              sendJson(response, 200, { run: { ...run, calls: run.calls.map(({ input, ...call }) => ({ ...call, ...(typeof input?.content === "string" ? { input: { content: input.content } } : {}) })) } }); return;
+            } catch {
+              completedConversationRuns.delete(key);
+              sendJson(response, 200, { run: null }); return;
+            }
           }
+          const runId = activeRunId;
+          if (!runId) { sendJson(response, 409, { error: "TOOL_UNAVAILABLE" }); return; }
           if (request.method === "POST" && toolRoute[3]) {
             if (!/^application\/json(?:\s*;|\s*$)/i.test(request.headers["content-type"] ?? "")) { sendJson(response, 400, { error: "INVALID_INPUT" }); return; }
             let body: unknown; try { body = await readSetupBody(request); } catch { sendJson(response, 400, { error: "INVALID_INPUT" }); return; }
@@ -1247,7 +1149,13 @@ export function createStardustServer(options: AppOptions = {}): Server {
           const messages = store.messages(id, Number(after), Number(limit));
           sendJson(response, 200, { messages }); return;
         }
-        if (request.method === "DELETE" && id && !match?.[2]) { store.delete(id); sendJson(response, 200, { ok: true }); return; }
+        if (request.method === "DELETE" && id && !match?.[2]) {
+          store.delete(id);
+          for (const k of [...completedConversationRuns.keys()]) {
+            if (k.startsWith(`${id}/`)) completedConversationRuns.delete(k);
+          }
+          sendJson(response, 200, { ok: true }); return;
+        }
         if (request.method !== "POST" && request.method !== "PATCH") { sendJson(response, 405, { error: "METHOD_NOT_ALLOWED" }); return; }
         if (!/^application\/json(?:\s*;|\s*$)/i.test(request.headers["content-type"] ?? "")) { sendJson(response, 400, { error: "INVALID_INPUT" }); return; }
         let body: unknown;
@@ -1315,9 +1223,30 @@ export function createStardustServer(options: AppOptions = {}): Server {
               const selected = toolEnabled ? await runWebToolFlow(options.toolAvailabilityFlow?.definition ?? publishedGraphs?.tools ?? builtInWebToolFlow(), extensions.availableTools().filter(tool => !visibleTools || visibleTools.has(tool.name)), coreAllows, controller.signal) : undefined;
               assertSkills();
               if (controller.signal.aborted) throw new ModelError("REQUEST_CANCELLED", 499);
+              const hasAutomaticTools = Boolean(
+                capabilitySnapshot?.visible.some(
+                  item => item.kind === "tool" && item.approvalPolicy === "automatic",
+                ),
+              );
+              const effectiveMaxToolCalls =
+                options.maxWebToolCalls ?? (hasAutomaticTools ? 16 : 4);
+              const allowWebTool = (name: string) =>
+                (!selected || selected.has(name)) &&
+                coreAllows(name) &&
+                (name === "search_history" ||
+                  !capabilitySnapshot ||
+                  (!!visibleTools?.has(name) && capabilitySnapshot.isEligible(visibleTools.get(name)!)));
               const runId = toolRuns.start(conversationOwner(id), request.current, request.messages, {
                 searchHistory: input => webContext.search(input, evidence), activity,modelObserver:request.modelObserver, maxStepBytes: webMaxStepBytes,
-                allowTool: name => (!selected || selected.has(name)) && coreAllows(name) && (name === "search_history" || !capabilitySnapshot || (!!visibleTools?.has(name) && capabilitySnapshot.isEligible(visibleTools.get(name)!))),
+                maxToolCalls: effectiveMaxToolCalls,
+                allowTool: allowWebTool,
+                allowAutomaticTool: name =>
+                  name !== "search_history" &&
+                  allowWebTool(name) &&
+                  (typeof (extensions as { toolApprovalPolicy?: unknown }).toolApprovalPolicy === "function"
+                    ? extensions.toolApprovalPolicy(name) === "automatic"
+                    : false),
+                ...(capabilitySnapshot ? { isCapabilityAuthorized: capId => capabilitySnapshot.isEligible(capId) } : {}),
                 ...(skillBudget === undefined ? {} : { maxPromptBytes: skillBudget }),
                 ...(executionEnabled ? { executionFlow: options.toolExecutionFlow?.definition ?? builtInWebToolExecutionFlow() } : {}),
               }, request.source);
@@ -1325,7 +1254,15 @@ export function createStardustServer(options: AppOptions = {}): Server {
               return {
                 get: () => toolRuns.get(conversationOwner(id), runId),
                 cancel: () => toolRuns.cancel(conversationOwner(id), runId),
-                close: () => { conversationRuns.delete(key); },
+                close: () => {
+                  conversationRuns.delete(key);
+                  completedConversationRuns.set(key, runId);
+                  while (completedConversationRuns.size > 128) {
+                    const oldest = completedConversationRuns.keys().next().value;
+                    if (!oldest) break;
+                    completedConversationRuns.delete(oldest);
+                  }
+                },
                 isClosed: () => serverClosing,
               };
             });

@@ -9,7 +9,18 @@ import {
   type ContextScopeRequest,
   type LifecycleHost,
   type LifecycleServicePermission,
+  type SandboxCallerIdentity,
+  type SandboxCommandExecReasonCode,
+  type SandboxCreateServiceInput,
+  type SandboxCreateServiceResult,
+  type SandboxDestroyServiceResult,
+  type SandboxExecuteServiceInput,
+  type SandboxExecuteServiceResult,
   type SandboxInfrastructureState,
+  type SandboxInspectObservationSource,
+  type SandboxInspectServiceResult,
+  type SandboxListResult,
+  type SandboxOwnedInstanceSummary,
   type SandboxServiceCapacitySummary,
   type SandboxServicePermission,
   type SandboxServiceStatusProjection,
@@ -29,8 +40,46 @@ export type ServiceBrokerAuthority = {
   readonly generationId: string;
   readonly instanceFingerprint: string;
   readonly declarations: readonly StarcoreServiceRequirement[];
+  readonly caller?: SandboxCallerIdentity;
   isGenerationActive(): boolean;
   getSignal(): AbortSignal | undefined;
+};
+
+export type SandboxServiceBackend = {
+  getExposure?: (caller: SandboxCallerIdentity) => {
+    agentExposureEnabled: boolean;
+    available: boolean;
+    reason: string;
+  };
+  getStatus?: (
+    caller: SandboxCallerIdentity,
+    hasExecPermission: boolean,
+  ) => SandboxServiceStatusProjection;
+  listSandboxes: (
+    caller: SandboxCallerIdentity,
+    options: { limit?: number; offset?: number } | undefined,
+    signal: AbortSignal,
+  ) => Promise<SandboxListResult>;
+  createSandbox: (
+    caller: SandboxCallerIdentity,
+    input: SandboxCreateServiceInput | undefined,
+    signal: AbortSignal,
+  ) => Promise<SandboxCreateServiceResult>;
+  inspectSandbox: (
+    caller: SandboxCallerIdentity,
+    sandboxId: string,
+    signal: AbortSignal,
+  ) => Promise<SandboxInspectServiceResult>;
+  executeCommand: (
+    caller: SandboxCallerIdentity,
+    input: SandboxExecuteServiceInput | undefined,
+    signal: AbortSignal,
+  ) => Promise<SandboxExecuteServiceResult>;
+  destroySandbox: (
+    caller: SandboxCallerIdentity,
+    sandboxId: string,
+    signal: AbortSignal,
+  ) => Promise<SandboxDestroyServiceResult>;
 };
 
 export type ServiceBrokerProviders = {
@@ -82,6 +131,7 @@ export type ServiceBrokerProviders = {
     reason: string;
   };
   getSandboxStatus?: () => SandboxServiceStatusProjection;
+  sandboxBackend?: SandboxServiceBackend;
 };
 
 const VALID_SANDBOX_INFRA_STATES = new Set<SandboxInfrastructureState>([
@@ -98,8 +148,15 @@ const VALID_SANDBOX_REASON_CODES = new Set<SandboxStatusReasonCode>([
   "SCHEDULER_NOT_INITIALIZED",
   "WORKER_UNREACHABLE",
   "RUNTIME_UNAVAILABLE",
+  "RUNTIME_CAPABILITY_DEGRADED",
   "SCHEDULER_DEGRADED",
   "COMMAND_EXEC_NOT_EXPOSED",
+  "READY",
+]);
+
+const VALID_SANDBOX_EXEC_REASON_CODES = new Set<SandboxCommandExecReasonCode>([
+  ...VALID_SANDBOX_REASON_CODES,
+  "EXECUTION_PERMISSION_DENIED",
 ]);
 
 function defaultSandboxStatusProjection(): SandboxServiceStatusProjection {
@@ -113,8 +170,10 @@ function defaultSandboxStatusProjection(): SandboxServiceStatusProjection {
     statusReadAvailable: true,
     commandExecAvailable: false,
     agentExposureEnabled: false,
+    executionInterfaceOpen: false,
+    requestExecutionAuthorized: false,
     reasonCode: linux ? "RUNTIME_NOT_INSTALLED" : "PLATFORM_UNSUPPORTED",
-    commandExecReasonCode: "COMMAND_EXEC_NOT_EXPOSED",
+    commandExecReasonCode: linux ? "RUNTIME_NOT_INSTALLED" : "PLATFORM_UNSUPPORTED",
     capacity: null,
   });
 }
@@ -146,26 +205,82 @@ function sanitizeCapacitySummary(
 
 function sanitizeSandboxStatusProjection(
   raw: SandboxServiceStatusProjection | undefined,
+  options: { hasBackend: boolean; hasExecPermission: boolean },
 ): SandboxServiceStatusProjection {
   if (!raw || typeof raw !== "object") {
     return defaultSandboxStatusProjection();
   }
   const state = VALID_SANDBOX_INFRA_STATES.has(raw.state) ? raw.state : "unavailable";
+  const runtimeReady = Boolean(raw.runtimeReady);
+  const schedulerReady = Boolean(raw.schedulerReady);
+  const agentExposureEnabled = Boolean(options.hasBackend && raw.agentExposureEnabled);
+  const executionInterfaceOpen = Boolean(
+    options.hasBackend && options.hasExecPermission && raw.executionInterfaceOpen,
+  );
+  const requestExecutionAuthorized = Boolean(
+    executionInterfaceOpen && raw.requestExecutionAuthorized,
+  );
+  const commandExecAvailable = Boolean(
+    state === "ready" &&
+      runtimeReady &&
+      schedulerReady &&
+      agentExposureEnabled &&
+      executionInterfaceOpen &&
+      requestExecutionAuthorized &&
+      raw.commandExecAvailable,
+  );
+  const fallbackReason: SandboxStatusReasonCode =
+    state === "ready"
+      ? options.hasBackend
+        ? "READY"
+        : "COMMAND_EXEC_NOT_EXPOSED"
+      : "RUNTIME_UNAVAILABLE";
   const reasonCode = VALID_SANDBOX_REASON_CODES.has(raw.reasonCode)
     ? raw.reasonCode
-    : "RUNTIME_UNAVAILABLE";
+    : fallbackReason;
+  const rawExecReason = raw.commandExecReasonCode;
+  const commandExecReasonCode: SandboxCommandExecReasonCode = commandExecAvailable
+    ? "READY"
+    : !options.hasBackend || !options.hasExecPermission
+      ? state === "ready"
+        ? "COMMAND_EXEC_NOT_EXPOSED"
+        : reasonCode
+      : VALID_SANDBOX_EXEC_REASON_CODES.has(rawExecReason) && rawExecReason !== "READY"
+        ? rawExecReason
+        : !requestExecutionAuthorized
+          ? "EXECUTION_PERMISSION_DENIED"
+          : reasonCode === "READY"
+            ? "COMMAND_EXEC_NOT_EXPOSED"
+            : reasonCode;
+
   return Object.freeze({
     state,
     platformSupported: Boolean(raw.platformSupported),
     runtimeConfigured: Boolean(raw.runtimeConfigured),
-    runtimeReady: Boolean(raw.runtimeReady),
-    schedulerReady: Boolean(raw.schedulerReady),
+    runtimeReady,
+    schedulerReady,
     statusReadAvailable: true,
-    commandExecAvailable: false,
-    agentExposureEnabled: false,
+    commandExecAvailable,
+    agentExposureEnabled,
+    executionInterfaceOpen,
+    requestExecutionAuthorized,
     reasonCode,
-    commandExecReasonCode: "COMMAND_EXEC_NOT_EXPOSED",
+    commandExecReasonCode,
     capacity: sanitizeCapacitySummary(raw.capacity),
+  });
+}
+
+function sanitizeOwnedSummary(raw: SandboxOwnedInstanceSummary): SandboxOwnedInstanceSummary {
+  return Object.freeze({
+    sandboxId: String(raw.sandboxId),
+    displayName: typeof raw.displayName === "string" ? raw.displayName : null,
+    purpose: typeof raw.purpose === "string" ? raw.purpose : null,
+    schedulingState: String(raw.schedulingState),
+    physicalState: String(raw.physicalState),
+    reusable: Boolean(raw.reusable),
+    activeLeaseCount: Number.isSafeInteger(raw.activeLeaseCount) ? raw.activeLeaseCount : 0,
+    createdAt: String(raw.createdAt),
+    lastUsedAt: String(raw.lastUsedAt),
   });
 }
 
@@ -420,13 +535,41 @@ export function createStarcoreServiceBroker(
   };
   const channelFacet: StarcoreChannelService = Object.freeze(rawChannelFacet);
 
-  const sandboxFacet: StarcoreSandboxService = Object.freeze({
+  const resolvedCaller = (): SandboxCallerIdentity =>
+    authority.caller ??
+    Object.freeze({
+      agentId: "stardust-starcore",
+      starcoreId: authority.starcoreId,
+      generationId: authority.generationId,
+      source: Object.freeze({
+        starcoreId: authority.starcoreId,
+        channelId: authority.starcoreId,
+        conversationId: `${authority.starcoreId}:runtime`,
+      }),
+    });
+
+  const requireSandboxBackend = (): SandboxServiceBackend => {
+    if (!providers.sandboxBackend) {
+      throw new ExtensionError(
+        "SANDBOX_SERVICE_NOT_EXPOSED",
+        403,
+        "当前宿主未挂载 Sandbox 执行服务。",
+      );
+    }
+    return providers.sandboxBackend;
+  };
+
+  const rawSandboxFacet: StarcoreSandboxService = {
     getExposureStatus: () => {
       assertPermission("sandbox", "status_read");
-      const raw = providers.getSandboxExposure?.();
+      const caller = resolvedCaller();
+      const raw =
+        providers.sandboxBackend?.getExposure?.(caller) ?? providers.getSandboxExposure?.();
+      const enabled = Boolean(providers.sandboxBackend && raw?.agentExposureEnabled);
+      const available = Boolean(enabled && raw?.available);
       return Object.freeze({
-        agentExposureEnabled: false,
-        available: false,
+        agentExposureEnabled: enabled,
+        available,
         reason:
           typeof raw?.reason === "string" && /^[A-Z0-9_]{3,64}$/.test(raw.reason)
             ? raw.reason
@@ -435,17 +578,133 @@ export function createStarcoreServiceBroker(
     },
     getStatus: () => {
       assertPermission("sandbox", "status_read");
-      return sanitizeSandboxStatusProjection(providers.getSandboxStatus?.());
+      const hasExecPermission = Boolean(permissionMap.get("sandbox")?.has("command_exec"));
+      const caller = resolvedCaller();
+      const raw =
+        providers.sandboxBackend?.getStatus?.(caller, hasExecPermission) ??
+        providers.getSandboxStatus?.();
+      return sanitizeSandboxStatusProjection(raw, {
+        hasBackend: Boolean(providers.sandboxBackend),
+        hasExecPermission,
+      });
     },
-    executeCommand: async () => {
-      assertPermission("sandbox", "command_exec");
-      throw new ExtensionError(
-        "SANDBOX_SERVICE_NOT_EXPOSED",
-        403,
-        "S3.1 尚未开放 Sandbox Agent 命令执行服务（agentExposureEnabled = false）。",
-      );
+    listSandboxes: async options => {
+      const bound = assertPermission("sandbox", "command_exec");
+      const backend = requireSandboxBackend();
+      const raw = await backend.listSandboxes(resolvedCaller(), options, bound);
+      return Object.freeze({
+        items: Object.freeze((raw.items ?? []).map(sanitizeOwnedSummary)),
+        total: Number.isSafeInteger(raw.total) ? raw.total : 0,
+        limit: Number.isSafeInteger(raw.limit) ? raw.limit : 20,
+        offset: Number.isSafeInteger(raw.offset) ? raw.offset : 0,
+        maxOwnedSandboxes: Number.isSafeInteger(raw.maxOwnedSandboxes) ? raw.maxOwnedSandboxes : 8,
+      });
     },
-  });
+    createSandbox: async input => {
+      const bound = assertPermission("sandbox", "command_exec");
+      const backend = requireSandboxBackend();
+      const raw = await backend.createSandbox(resolvedCaller(), input, bound);
+      return Object.freeze({
+        sandboxId: String(raw.sandboxId),
+        displayName: typeof raw.displayName === "string" ? raw.displayName : null,
+        purpose: typeof raw.purpose === "string" ? raw.purpose : null,
+        schedulingState: String(raw.schedulingState),
+        physicalState: String(raw.physicalState),
+        reusable: Boolean(raw.reusable),
+        networkMode: "none" as const,
+        createdAt: String(raw.createdAt),
+      });
+    },
+    inspectSandbox: async sandboxId => {
+      const bound = assertPermission("sandbox", "command_exec");
+      const backend = requireSandboxBackend();
+      const raw = await backend.inspectSandbox(resolvedCaller(), sandboxId, bound);
+      const validObs: ReadonlySet<SandboxInspectObservationSource> = new Set([
+        "live",
+        "cached",
+        "unknown",
+      ]);
+      return Object.freeze({
+        sandboxId: String(raw.sandboxId),
+        exists: Boolean(raw.exists),
+        displayName: typeof raw.displayName === "string" ? raw.displayName : null,
+        purpose: typeof raw.purpose === "string" ? raw.purpose : null,
+        schedulingState: String(raw.schedulingState),
+        physicalState: String(raw.physicalState),
+        reusable: Boolean(raw.reusable),
+        observationSource: validObs.has(raw.observationSource) ? raw.observationSource : "unknown",
+        observedAt: typeof raw.observedAt === "string" ? raw.observedAt : null,
+        slotHeld: Boolean(raw.slotHeld),
+        activeLeaseCount: Number.isSafeInteger(raw.activeLeaseCount) ? raw.activeLeaseCount : 0,
+        networkMode: raw.networkMode === "none" ? "none" : "unknown",
+        limits: raw.limits
+          ? Object.freeze({
+              cpus: Number(raw.limits.cpus),
+              memoryBytes: Number(raw.limits.memoryBytes),
+              pidsLimit: Number(raw.limits.pidsLimit),
+              shmBytes: Number(raw.limits.shmBytes),
+            })
+          : null,
+        usage: raw.usage
+          ? Object.freeze({
+              memoryUsageBytes:
+                typeof raw.usage.memoryUsageBytes === "number" ? raw.usage.memoryUsageBytes : null,
+              writableLayerBytes:
+                typeof raw.usage.writableLayerBytes === "number"
+                  ? raw.usage.writableLayerBytes
+                  : null,
+              homeVolumeBytes:
+                typeof raw.usage.homeVolumeBytes === "number" ? raw.usage.homeVolumeBytes : null,
+              outputVolumeBytes:
+                typeof raw.usage.outputVolumeBytes === "number"
+                  ? raw.usage.outputVolumeBytes
+                  : null,
+              oomKilled: Boolean(raw.usage.oomKilled),
+            })
+          : null,
+        errorCode: typeof raw.errorCode === "string" ? raw.errorCode : null,
+        errorMessage: typeof raw.errorMessage === "string" ? raw.errorMessage : null,
+        createdAt: String(raw.createdAt),
+        lastUsedAt: String(raw.lastUsedAt),
+      });
+    },
+    executeCommand: async input => {
+      const bound = assertPermission("sandbox", "command_exec");
+      const backend = requireSandboxBackend();
+      const raw = await backend.executeCommand(resolvedCaller(), input, bound);
+      return Object.freeze({
+        sandboxId: String(raw.sandboxId),
+        executionStatus: raw.executionStatus,
+        exitCode: typeof raw.exitCode === "number" ? raw.exitCode : null,
+        stdout: typeof raw.stdout === "string" ? raw.stdout : "",
+        stderr: typeof raw.stderr === "string" ? raw.stderr : "",
+        stdoutBytes: Number.isSafeInteger(raw.stdoutBytes) ? raw.stdoutBytes : 0,
+        stderrBytes: Number.isSafeInteger(raw.stderrBytes) ? raw.stderrBytes : 0,
+        stdoutTruncated: Boolean(raw.stdoutTruncated),
+        stderrTruncated: Boolean(raw.stderrTruncated),
+        durationMs: Number.isFinite(raw.durationMs) ? Math.max(0, Math.round(raw.durationMs)) : 0,
+        timedOut: Boolean(raw.timedOut),
+        cancelled: Boolean(raw.cancelled),
+        interrupted: Boolean(raw.interrupted),
+        processConverged: Boolean(raw.processConverged),
+        stoppedSandboxToConverge: Boolean(raw.stoppedSandboxToConverge),
+        schedulingStateAfter: String(raw.schedulingStateAfter),
+      });
+    },
+    destroySandbox: async sandboxId => {
+      const bound = assertPermission("sandbox", "command_exec");
+      const backend = requireSandboxBackend();
+      const raw = await backend.destroySandbox(resolvedCaller(), sandboxId, bound);
+      return Object.freeze({
+        sandboxId: String(raw.sandboxId),
+        destroyed: true as const,
+        physicalState: "absent" as const,
+        schedulingState: "destroyed" as const,
+        destroyedAt: String(raw.destroyedAt),
+      });
+    },
+  };
+  const sandboxFacet: StarcoreSandboxService = Object.freeze(rawSandboxFacet);
 
   return Object.freeze({
     storage: storageFacet,

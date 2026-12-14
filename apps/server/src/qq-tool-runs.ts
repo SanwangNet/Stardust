@@ -77,6 +77,8 @@ export class QQToolRuns {
     const id = this.runs.start(owner, message.content, contextMessages, {
       searchHistory: (input, signal) => production?.searchHistory ? production.searchHistory(input,signal) : historySource && this.searchHistory ? this.searchHistory(historySource, input, signal) : Promise.reject(new Error("HISTORY_SOURCE_UNAVAILABLE")), scopedHistory: true, activity: () => {},
       allowTool: name => name === "search_history" ? historyAllowed() : allow(name) && !!tools.get(name) && snapshot.isEligible(tools.get(name)!.id),
+      allowAutomaticTool: () => false,
+      isCapabilityAuthorized: capabilityId => snapshot.isEligible(capabilityId),
       targetRef: message.targetRef ?? "",
       modelObserver:production?.modelObserver,
       allowInput: (name, input) => name !== "send_message" || (!!message.targetRef && input.channel === "qq-bot" && input.target === message.targetRef),

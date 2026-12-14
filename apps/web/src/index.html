@@ -1157,7 +1157,7 @@
                   </div>
                   <label>Embedding 模型 ID<input id="embedding-model-id" maxlength="256" placeholder="输入服务商提供的向量模型 ID"></label>
                   <div class="embedding-request-fields">
-                    <label>请求超时（毫秒）<input id="embedding-timeout" type="number" min="1000" max="120000" step="1" value="3000" required></label>
+                    <label>请求超时（毫秒）<input id="embedding-timeout" type="number" min="1000" max="120000" step="1" value="10000" required></label>
                     <label>每批最多文本数<input id="embedding-batch-size" type="number" min="1" max="64" step="1" value="16" required></label>
                     <label>指定向量维度<input id="embedding-dimensions" type="number" min="1" max="8192" step="1" placeholder="默认维度"><span class="field-hint">仅在服务商支持指定维度时填写。</span></label>
                   </div>

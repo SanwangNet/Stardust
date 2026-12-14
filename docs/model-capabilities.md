@@ -16,7 +16,7 @@
 | `providerId` | `shared` | `shared` 复用 `[model].baseUrl` 与对话密钥，`custom` 使用独立地址及密钥 |
 | `baseUrl` | 空 | 自定义兼容服务的 API Base URL，例如 `https://example.com/v1` |
 | `modelId` | 空 | Embedding 模型 ID |
-| `timeoutMs` | `3000` | 单次请求上限，范围 1000–120000 毫秒 |
+| `timeoutMs` | `10000` | 单次请求上限，范围 1000–120000 毫秒（未显式配置 `[embedding].timeoutMs` 的新建或旧配置自动使用 10000ms 默认值；用户已显式保存的自定义 `timeoutMs` 原样保留，且超时参数调整不改变向量索引身份摘要、不触发无意义重建） |
 | `batchSize` | `16` | 单个请求最多提交 1–64 条文本 |
 | `dimensions` | 省略 | 可选的请求维度，范围 1–8192 |
 | `authorizedBaseUrl` | 空 | 保存授权时记录的有效 API Base URL，实际请求要求它仍与当前 Provider 一致 |

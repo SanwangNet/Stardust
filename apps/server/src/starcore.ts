@@ -172,6 +172,10 @@ export type SendResult = ChannelSendResult;
 
 export type ToolInput = Record<string, unknown>;
 
+export type ToolApprovalPolicy = "required" | "automatic";
+
+export type ToolExecutionStage = "queued" | "preparing" | "executing";
+
 export interface ToolApprovalField {
   key?: string;
   label: string;
@@ -187,6 +191,17 @@ export interface ToolApproval {
   risk: string;
   expiresAt?: string;
 }
+
+export interface ToolAutomaticSummary {
+  operation: string;
+  targetDescription?: string;
+  displayText?: string;
+}
+
+export type ToolPreparationResult =
+  | { approval: ToolApproval }
+  | { automatic: ToolAutomaticSummary }
+  | { error: string };
 
 export interface ToolResult {
   status: string;
@@ -214,6 +229,7 @@ export interface ToolCapabilityDeclaration {
   description: string;
   version?: string;
   defaultEnabled?: boolean;
+  approvalPolicy?: ToolApprovalPolicy;
   channels?: readonly ("web" | "qq" | "lifecycle")[];
   allowCrossStarcoreLifecycle?: boolean;
   legacyExtensionId?: string;
@@ -297,8 +313,14 @@ export type SandboxStatusReasonCode =
   | "SCHEDULER_NOT_INITIALIZED"
   | "WORKER_UNREACHABLE"
   | "RUNTIME_UNAVAILABLE"
+  | "RUNTIME_CAPABILITY_DEGRADED"
   | "SCHEDULER_DEGRADED"
-  | "COMMAND_EXEC_NOT_EXPOSED";
+  | "COMMAND_EXEC_NOT_EXPOSED"
+  | "READY";
+
+export type SandboxCommandExecReasonCode =
+  | SandboxStatusReasonCode
+  | "EXECUTION_PERMISSION_DENIED";
 
 export interface SandboxServiceCapacitySummary {
   readonly maxConcurrentRunning: number;
@@ -314,11 +336,132 @@ export interface SandboxServiceStatusProjection {
   readonly runtimeReady: boolean;
   readonly schedulerReady: boolean;
   readonly statusReadAvailable: true;
-  readonly commandExecAvailable: false;
-  readonly agentExposureEnabled: false;
+  readonly commandExecAvailable: boolean;
+  readonly agentExposureEnabled: boolean;
+  readonly executionInterfaceOpen: boolean;
+  readonly requestExecutionAuthorized: boolean;
   readonly reasonCode: SandboxStatusReasonCode;
-  readonly commandExecReasonCode: "COMMAND_EXEC_NOT_EXPOSED";
+  readonly commandExecReasonCode: SandboxCommandExecReasonCode;
   readonly capacity: SandboxServiceCapacitySummary | null;
+}
+
+export interface SandboxCallerIdentity {
+  readonly agentId: string;
+  readonly starcoreId: string;
+  readonly capabilityId?: string;
+  readonly generationId: string;
+  readonly source: Readonly<AgentSource>;
+  readonly requestId?: string;
+  readonly isCapabilityAuthorized?: (capabilityId: string) => boolean;
+}
+
+export interface SandboxOwnedInstanceSummary {
+  readonly sandboxId: string;
+  readonly displayName: string | null;
+  readonly purpose: string | null;
+  readonly schedulingState: string;
+  readonly physicalState: string;
+  readonly reusable: boolean;
+  readonly activeLeaseCount: number;
+  readonly createdAt: string;
+  readonly lastUsedAt: string;
+}
+
+export interface SandboxListResult {
+  readonly items: readonly SandboxOwnedInstanceSummary[];
+  readonly total: number;
+  readonly limit: number;
+  readonly offset: number;
+  readonly maxOwnedSandboxes: number;
+}
+
+export interface SandboxCreateServiceInput {
+  readonly displayName?: string;
+  readonly purpose?: string;
+  readonly onStageChange?: (stage: ToolExecutionStage) => void;
+}
+
+export interface SandboxCreateServiceResult {
+  readonly sandboxId: string;
+  readonly displayName: string | null;
+  readonly purpose: string | null;
+  readonly schedulingState: string;
+  readonly physicalState: string;
+  readonly reusable: boolean;
+  readonly networkMode: "none";
+  readonly createdAt: string;
+}
+
+export type SandboxInspectObservationSource = "live" | "cached" | "unknown";
+
+export interface SandboxInspectServiceResult {
+  readonly sandboxId: string;
+  readonly exists: boolean;
+  readonly displayName: string | null;
+  readonly purpose: string | null;
+  readonly schedulingState: string;
+  readonly physicalState: string;
+  readonly reusable: boolean;
+  readonly observationSource: SandboxInspectObservationSource;
+  readonly observedAt: string | null;
+  readonly slotHeld: boolean;
+  readonly activeLeaseCount: number;
+  readonly networkMode: "none" | "unknown";
+  readonly limits: {
+    readonly cpus: number;
+    readonly memoryBytes: number;
+    readonly pidsLimit: number;
+    readonly shmBytes: number;
+  } | null;
+  readonly usage: {
+    readonly memoryUsageBytes: number | null;
+    readonly writableLayerBytes: number | null;
+    readonly homeVolumeBytes: number | null;
+    readonly outputVolumeBytes: number | null;
+    readonly oomKilled: boolean;
+  } | null;
+  readonly errorCode: string | null;
+  readonly errorMessage: string | null;
+  readonly createdAt: string;
+  readonly lastUsedAt: string;
+}
+
+export interface SandboxExecuteServiceInput {
+  readonly sandboxId: string;
+  readonly command?: string;
+  readonly argv?: readonly string[];
+  readonly cwd?: string;
+  readonly stdin?: string;
+  readonly timeoutMs?: number;
+  readonly maxOutputBytes?: number;
+  readonly onStageChange?: (stage: ToolExecutionStage) => void;
+}
+
+export interface SandboxExecuteServiceResult {
+  readonly sandboxId: string;
+  readonly executionStatus: "succeeded" | "non_zero_exit" | "timed_out" | "cancelled";
+  readonly exitCode: number | null;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly stdoutBytes: number;
+  readonly stderrBytes: number;
+  readonly stdoutTruncated: boolean;
+  readonly stderrTruncated: boolean;
+  readonly durationMs: number;
+  readonly timedOut: boolean;
+  readonly cancelled: boolean;
+  readonly interrupted: boolean;
+  readonly processConverged: boolean;
+  readonly stoppedSandboxToConverge: boolean;
+  readonly schedulingStateAfter: string;
+}
+
+export interface SandboxDestroyServiceResult {
+  readonly sandboxId: string;
+  readonly destroyed: true;
+  readonly physicalState: "absent";
+  readonly schedulingState: "destroyed";
+  readonly destroyedAt: string;
 }
 
 export interface StarcoreSandboxService {
@@ -328,7 +471,11 @@ export interface StarcoreSandboxService {
     reason: string;
   };
   getStatus(): SandboxServiceStatusProjection;
-  executeCommand(): Promise<never>;
+  listSandboxes(options?: { limit?: number; offset?: number }): Promise<SandboxListResult>;
+  createSandbox(input?: SandboxCreateServiceInput): Promise<SandboxCreateServiceResult>;
+  inspectSandbox(sandboxId: string): Promise<SandboxInspectServiceResult>;
+  executeCommand(input?: SandboxExecuteServiceInput): Promise<SandboxExecuteServiceResult>;
+  destroySandbox(sandboxId: string): Promise<SandboxDestroyServiceResult>;
 }
 
 export interface StarcoreAuthorizedServices {
@@ -388,6 +535,7 @@ export interface ToolInvocationContext {
   readonly signal: AbortSignal;
   readonly services: StarcoreAuthorizedServices;
   isCapabilityAuthorized(capabilityId?: string): boolean;
+  reportStage?(stage: ToolExecutionStage, displayText?: string): void;
 }
 
 export interface ToolHintContext {
@@ -402,11 +550,12 @@ export interface ToolHintContext {
 export interface ToolCapabilityBinding {
   id?: string;
   name: string;
+  approvalPolicy?: ToolApprovalPolicy;
   validate(input: unknown): ToolInput | null;
   prepare(
     input: Readonly<ToolInput>,
     context: ToolInvocationContext,
-  ): { approval: ToolApproval } | { error: string };
+  ): ToolPreparationResult;
   prepareLifecycle?(
     input: Readonly<ToolInput>,
     context: ToolInvocationContext,
@@ -465,6 +614,7 @@ export interface CapabilityDescriptor {
   kind: CapabilityKind;
   name: string;
   toolName?: string;
+  approvalPolicy?: ToolApprovalPolicy;
   description: string;
   version: string;
   contractVersion: number;
@@ -530,6 +680,7 @@ export interface ToolCapabilityView {
   title: string;
   description: string;
   version: string;
+  approvalPolicy: ToolApprovalPolicy;
   parameters: Record<string, unknown>;
   trusted: boolean;
   enabled: boolean;
@@ -547,6 +698,7 @@ export interface SkillCapabilityView {
   keywords: string[];
   defaultEnabled: boolean;
   requiredCapabilities: string[];
+  requiredAnyCapabilities?: string[];
   trusted: boolean;
   enabled: boolean;
   available: boolean;

@@ -207,6 +207,7 @@ export interface SandboxAcquireLeaseRequest {
   /** When true and `activeLeaseCount === 0`, automatically reconfigures stale Storage mounts before starting. */
   autoReconfigureMounts?: boolean;
   allowDegradedForAdminVerify?: boolean;
+  onStageChange?: (stage: "queued" | "preparing" | "executing", requestId: string) => void;
   signal?: AbortSignal;
 }
 
@@ -259,6 +260,7 @@ type LiveQueuedWaiter = {
   releaseImmediatelyOnReady?: boolean;
   callerSignal?: AbortSignal;
   onCallerAbort?: () => void;
+  onStageChange?: (stage: "queued" | "preparing" | "executing", requestId: string) => void;
   abortController: AbortController;
   resolveLease: (handle: SandboxLeaseHandle) => void;
   rejectLease: (err: unknown) => void;
@@ -1274,7 +1276,11 @@ export class SandboxScheduler {
    * When `autoStart` is false (default), releases the reserved slot ONLY after `runtime.inspect` confirms the new container is non-running (`created`).
    */
   async createSandbox(
-    request: SandboxCreateRequest & { autoStart?: boolean; requestId?: string },
+    request: SandboxCreateRequest & {
+      autoStart?: boolean;
+      requestId?: string;
+      onStageChange?: (stage: "queued" | "preparing" | "executing", requestId: string) => void;
+    },
   ): Promise<SandboxScheduledInstanceView> {
     this.assertOpen();
     const validId = validateSandboxId(request.id);
@@ -1318,11 +1324,13 @@ export class SandboxScheduler {
       },
       this.now(),
     );
+    request.onStageChange?.("queued", reqRecord.requestId);
 
     const slotLease = await this.waitForSlotReservationOnly(reqRecord.requestId, validId, {
       starcoreId: request.starcoreId ?? null,
       displayName: request.displayName ?? null,
       targetSchedulingState: "provisioning",
+      ...(request.onStageChange ? { onStageChange: request.onStageChange } : {}),
       ...(request.signal ? { signal: request.signal } : {}),
     });
 
@@ -1330,6 +1338,7 @@ export class SandboxScheduler {
       return await this.runSerializedOnSandbox(validId, async () => {
         this.assertNotRevoking(validId);
         this.store.markRequestExecuting(reqRecord.requestId, { leaseId: null, execDispatched: false }, this.now());
+        request.onStageChange?.("executing", reqRecord.requestId);
         await this.runtime.create({
           ...request,
           id: validId,
@@ -1969,12 +1978,15 @@ export class SandboxScheduler {
 
   async destroySandbox(
     sandboxId: string,
-    options?: { force?: boolean; signal?: AbortSignal },
+    options?: { force?: boolean; rejectIfPendingRequests?: boolean; signal?: AbortSignal },
   ): Promise<SandboxScheduledInstanceView> {
     this.assertOpen();
     const validId = validateSandboxId(sandboxId);
     if (!options?.force) {
       this.assertZeroActiveLeases(validId, "销毁");
+      if (options?.rejectIfPendingRequests) {
+        this.assertZeroPendingRequests(validId, "销毁");
+      }
     }
 
     const endExclusive = this.beginExclusive(validId, "destroying");
@@ -1987,6 +1999,9 @@ export class SandboxScheduler {
         this.assertNotRevoking(validId);
         if (!options?.force) {
           this.assertZeroActiveLeases(validId, "销毁");
+          if (options?.rejectIfPendingRequests) {
+            this.assertZeroPendingRequests(validId, "销毁");
+          }
         }
         const existing = this.store.getInstance(validId);
         if (existing) {
@@ -2126,6 +2141,24 @@ export class SandboxScheduler {
         "SANDBOX_LEASE_ACTIVE",
         409,
         `沙盒 ${sandboxId} 当前持有 ${Math.max(dbActive, memActive)} 个有效执行租约，禁止执行${actionLabel}操作。`,
+      );
+    }
+  }
+
+  private assertZeroPendingRequests(sandboxId: string, actionLabel: string): void {
+    const dbPending = this.store.countRequests({
+      sandboxId,
+      status: ["queued", "preparing", "executing"],
+    });
+    const memPending =
+      [...this.liveWaiters.values(), ...this.preparingWaiters.values()].filter(
+        (w) => w.sandboxId === sandboxId,
+      ).length;
+    if (dbPending > 0 || memPending > 0) {
+      throw new SandboxSchedulerError(
+        "SANDBOX_REQUEST_PENDING",
+        409,
+        `沙盒 ${sandboxId} 当前存在 ${Math.max(dbPending, memPending)} 个排队或准备中的调度请求，禁止执行${actionLabel}操作。`,
       );
     }
   }
@@ -2365,6 +2398,7 @@ export class SandboxScheduler {
         { leaseId: leaseHandle.leaseId, execDispatched: true },
         this.now(),
       );
+      request.onStageChange?.("executing", requestId);
 
       execResult = await this.runtime.execute(request.sandboxId, {
         ...request.execution,
@@ -2445,6 +2479,15 @@ export class SandboxScheduler {
       throw new SandboxSchedulerError("SANDBOX_REQUEST_CANCELLED", 499, "请求在提交入队前已取消。");
     }
 
+    const activeExclusive = this.exclusiveTransitionBySandbox.get(validSandboxId);
+    if (activeExclusive && [...activeExclusive].some((e) => e.kind === "destroying") && !request.createIfMissing) {
+      throw new SandboxSchedulerError(
+        "SANDBOX_DESTROYED",
+        409,
+        `沙盒 ${validSandboxId} 正在销毁中，拒绝提交新的执行请求。`,
+      );
+    }
+
     const curInst = this.store.getInstance(validSandboxId);
     if (curInst?.adminInterventionRequired || curInst?.schedulingState === "quarantined") {
       throw new SandboxSchedulerError(
@@ -2466,6 +2509,7 @@ export class SandboxScheduler {
       },
       this.now(),
     );
+    request.onStageChange?.("queued", reqView.requestId);
 
     return await this.attachWaiterAndPump(reqView, request, opts);
   }
@@ -2495,6 +2539,7 @@ export class SandboxScheduler {
         allowDegradedForAdminVerify: Boolean(request.allowDegradedForAdminVerify),
         ...(opts?.releaseImmediatelyOnReady ? { releaseImmediatelyOnReady: true } : {}),
         ...(request.signal ? { callerSignal: request.signal } : {}),
+        ...(request.onStageChange ? { onStageChange: request.onStageChange } : {}),
         abortController,
         resolveLease: (handle) => {
           void opts;
@@ -2530,6 +2575,7 @@ export class SandboxScheduler {
       starcoreId: string | null;
       displayName: string | null;
       targetSchedulingState: "provisioning";
+      onStageChange?: (stage: "queued" | "preparing" | "executing", requestId: string) => void;
       signal?: AbortSignal;
     },
   ): Promise<{ signal: AbortSignal; cleanup: () => void }> {
@@ -2544,6 +2590,7 @@ export class SandboxScheduler {
         autoReconfigureMounts: false,
         allowDegradedForAdminVerify: false,
         ...(params.signal ? { callerSignal: params.signal } : {}),
+        ...(params.onStageChange ? { onStageChange: params.onStageChange } : {}),
         abortController,
         resolveLease: () => {
           resolveSlot({
@@ -2686,6 +2733,7 @@ export class SandboxScheduler {
 
           this.liveWaiters.delete(req.requestId);
           this.preparingWaiters.set(req.requestId, waiter);
+          waiter.onStageChange?.("preparing", req.requestId);
 
           if (waiter.purpose === "provision_only") {
             waiter.resolveLease(null as unknown as SandboxLeaseHandle);

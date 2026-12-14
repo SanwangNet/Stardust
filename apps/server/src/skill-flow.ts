@@ -3,11 +3,15 @@ import { createFlowRegistry, executeFlow, FlowRegistry, validateExecutableFlow, 
 import type { ConversationContextMessage } from "./conversation-context.js";
 
 /** Metadata is not a loader or authority. Only Core-supplied bindings can load content. */
-export type SkillDeclaration = { id: string; owner: string; name: string; description: string; version: string; contentHash: string; channels: string[]; keywords: string[]; defaultEnabled: boolean; requiredCapabilities: string[] };
+export type SkillDeclaration = { id: string; owner: string; name: string; description: string; version: string; contentHash: string; channels: string[]; keywords: string[]; defaultEnabled: boolean; requiredCapabilities: string[]; requiredAnyCapabilities?: string[] };
 export type SkillBinding = { id: string; owner: string; contentHash: string; contractHash: string; load: (signal: AbortSignal) => string | Promise<string> };
 export type SkillSnapshot = { declaration: SkillDeclaration; enabled: boolean; available: boolean; status?: "available" | "disabled" | "unavailable" | "untrusted" | "incompatible"; load?: SkillBinding["load"]; signal?: AbortSignal; isAvailable: () => boolean };
 export type SkillFlowResult = { message?: ConversationContextMessage; loaded: string[]; selected: string[]; skippedBudget: string[] };
-export function skillContractHash(value: SkillDeclaration): string { return createHash("sha256").update(JSON.stringify([value.id, value.owner, value.name, value.description, value.version, value.contentHash, value.channels, value.keywords, value.defaultEnabled, value.requiredCapabilities])).digest("hex"); }
+export function skillContractHash(value: SkillDeclaration): string {
+  const tuple: unknown[] = [value.id, value.owner, value.name, value.description, value.version, value.contentHash, value.channels, value.keywords, value.defaultEnabled, value.requiredCapabilities];
+  if (value.requiredAnyCapabilities !== undefined) tuple.push(value.requiredAnyCapabilities);
+  return createHash("sha256").update(JSON.stringify(tuple)).digest("hex");
+}
 
 export function validSkill(owner: string, value: SkillDeclaration): boolean {
   return !!value && value.owner === owner && typeof value.id === "string" && value.id.startsWith(`${owner}:`) && /^[a-z0-9-]+:[a-z0-9-]+$/.test(value.id) && value.id.length <= 128
@@ -15,7 +19,18 @@ export function validSkill(owner: string, value: SkillDeclaration): boolean {
     && typeof value.version === "string" && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(value.version) && /^[a-f0-9]{64}$/.test(value.contentHash)
     && Array.isArray(value.channels) && value.channels.length > 0 && value.channels.every(channel => channel === "web" || channel === "qq" || channel === "lifecycle")
     && Array.isArray(value.keywords) && value.keywords.length > 0 && value.keywords.length <= 20 && value.keywords.every(word => typeof word === "string" && !!word.trim() && word.length <= 100)
-    && typeof value.defaultEnabled === "boolean" && Array.isArray(value.requiredCapabilities) && value.requiredCapabilities.every(item => typeof item === "string" && item.length <= 100);
+    && typeof value.defaultEnabled === "boolean" && Array.isArray(value.requiredCapabilities) && value.requiredCapabilities.every(item => typeof item === "string" && item.length <= 100)
+    && (value.requiredAnyCapabilities === undefined || (Array.isArray(value.requiredAnyCapabilities) && value.requiredAnyCapabilities.length > 0 && value.requiredAnyCapabilities.every(item => typeof item === "string" && !!item.trim() && item.length <= 100)));
+}
+
+function areSkillCapabilitiesAuthorized(declaration: SkillDeclaration, isCapabilityAuthorized: (capabilityId: string) => boolean): boolean {
+  if (!declaration.requiredCapabilities.every(reqCap => Boolean(reqCap) && isCapabilityAuthorized(reqCap))) {
+    return false;
+  }
+  if (declaration.requiredAnyCapabilities && declaration.requiredAnyCapabilities.length > 0) {
+    return declaration.requiredAnyCapabilities.some(reqCap => Boolean(reqCap) && isCapabilityAuthorized(reqCap));
+  }
+  return true;
 }
 
 const edge = (from: string, to: string, target = "value", source = "value") => ({ from: { node: from, port: source }, to: { node: to, port: target } });
@@ -83,9 +98,7 @@ export async function runSkillFlow(
           check(item, nodeSignal);
           return (
             item.declaration.channels.includes(channel) &&
-            item.declaration.requiredCapabilities.every(reqCap =>
-              Boolean(reqCap) && isCapabilityAuthorized(reqCap),
-            )
+            areSkillCapabilitiesAuthorized(item.declaration, isCapabilityAuthorized)
           );
         }),
       };
@@ -96,7 +109,7 @@ export async function runSkillFlow(
     const loaded: { id: string; name: string; content: string }[] = [];
     for (const id of i.value as string[]) {
       const item = ids.get(id)!; check(item, nodeSignal); if (!item.load) throw new Error("SKILL_LOADER_UNAVAILABLE");
-      if (!item.declaration.requiredCapabilities.every(reqCap => Boolean(reqCap) && isCapabilityAuthorized(reqCap))) {
+      if (!areSkillCapabilitiesAuthorized(item.declaration, isCapabilityAuthorized)) {
         continue;
       }
       const cancellation = AbortSignal.any([nodeSignal, item.signal ?? nodeSignal, AbortSignal.timeout(5000)]);

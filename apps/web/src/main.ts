@@ -1599,8 +1599,8 @@ initializeSandboxSchedulerUI();
 initializeFlowBoard();
 
 type ExtensionFieldView = { key: string; label: string; sensitive: boolean; required: boolean; configured: boolean; value?: string };
-type ExtensionToolView = { id?: string; name: string; title?: string; description: string; parameters: Record<string, unknown>; trusted?: boolean; enabled: boolean; available: boolean; unavailableReason?: string };
-type ExtensionSkillView = { id: string; name: string; description: string; channels?: string[]; requiredCapabilities?: string[]; enabled: boolean; available: boolean; trusted: boolean; status?: string; unavailableReason?: string };
+type ExtensionToolView = { id?: string; name: string; title?: string; description: string; approvalPolicy?: "required" | "automatic"; parameters: Record<string, unknown>; trusted?: boolean; enabled: boolean; available: boolean; unavailableReason?: string };
+type ExtensionSkillView = { id: string; name: string; description: string; channels?: string[]; requiredCapabilities?: string[]; requiredAnyCapabilities?: string[]; enabled: boolean; available: boolean; trusted: boolean; status?: string; unavailableReason?: string };
 type ExtensionPromptView = { id: string; name: string; description: string; version: string; scopes: string[]; order: number; maxBytes: number; enabled: boolean; available: boolean; trusted: boolean; status?: string; unavailableReason?: string };
 type ExtensionLifecycleView = { id: string; qualifiedId: string; name: string; description: string; available: boolean; unavailableReason?: string };
 type ExtensionChannelView = { id: string; channelId: string; name: string; description: string; enabled: boolean; available: boolean; state: string; unavailableReason?: string };
@@ -2419,7 +2419,12 @@ function toolsPage(item: ExtensionView, ui: ExtensionUI): HTMLElement {
     const head = document.createElement("div"); head.className = "sd-module-head";
     const titleGroup = document.createElement("div"); titleGroup.className = "sd-module-title-group";
     const heading = document.createElement("h2"); heading.textContent = tool.name;
-    titleGroup.append(heading);
+    const policy = tool.approvalPolicy === "automatic" ? "automatic" : "required";
+    const policyTag = document.createElement("span");
+    policyTag.className = "sd-tool-policy-tag";
+    policyTag.dataset.policy = policy;
+    policyTag.textContent = policy === "automatic" ? "自动执行" : "需人工审批";
+    titleGroup.append(heading, policyTag);
 
     const controls = document.createElement("div"); controls.className = "sd-module-controls";
     const status = createStatusBadge({
@@ -2512,7 +2517,9 @@ function skillsPage(item: ExtensionView, ui: ExtensionUI): HTMLElement {
 
     const depsNote = skill.requiredCapabilities?.length
       ? ` · 依赖：${skill.requiredCapabilities.join(", ")}`
-      : "";
+      : skill.requiredAnyCapabilities?.length
+        ? ` · 依赖（任一可用）：${skill.requiredAnyCapabilities.join(", ")}`
+        : "";
     const description = document.createElement("p"); description.textContent = `${skill.description} · ${skill.id}${depsNote}`;
     toggle.addEventListener("click", () => {
       void extensionAction(item.id, "skill", { id: skill.id, enabled: toggle.dataset.enabled !== "true" }, feedback);
@@ -2530,7 +2537,7 @@ type AgentSettings = {
   webPrompt: string;
   webSkillFlowEnabled?: boolean;
   webSkillFlowOverridden?: boolean;
-  tools: { name: string; description: string; enabled: boolean }[];
+  tools: { name: string; description: string; enabled: boolean; approvalPolicy?: "required" | "automatic" }[];
 };
 async function agentSettings(body?: unknown): Promise<AgentSettings> {
   const response = await fetch("/api/v1/agent/settings", body === undefined ? { cache: "no-store" } : { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
@@ -2622,7 +2629,12 @@ function webToolsPage(): HTMLElement {
         const head = document.createElement("div"); head.className = "sd-module-head";
         const titleGroup = document.createElement("div"); titleGroup.className = "sd-module-title-group";
         const label = document.createElement("strong"); label.textContent = tool.name === "search_history" ? "跨会话记忆 Tool (search_history)" : tool.name;
-        titleGroup.append(label);
+        const policy = tool.approvalPolicy === "automatic" ? "automatic" : "required";
+        const policyTag = document.createElement("span");
+        policyTag.className = "sd-tool-policy-tag";
+        policyTag.dataset.policy = policy;
+        policyTag.textContent = policy === "automatic" ? "自动执行" : "需人工审批";
+        titleGroup.append(label, policyTag);
         const status = createStatusBadge({ tone: tool.enabled ? "connected" : "disabled", label: tool.enabled ? "已启用" : "已停用" });
         const toggle = extensionButton(tool.enabled ? "停用" : "启用");
         toggle.setAttribute("aria-label", `${tool.enabled ? "停用" : "启用"} ${label.textContent}`);

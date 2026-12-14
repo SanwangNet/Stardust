@@ -234,7 +234,7 @@ Core 通过 `SandboxScheduler.getSchedulingSnapshot()` 提供进程内只读快�
 在管理界面「沙盒」导航组下拆分为两个职责独立的子页面：
 
 - **沙盒运行时（`#/model/sandbox`）**：负责 S1.2 宿主机环境预检、安装、修复、卸载、基础镜像构建与 A–H 实机自检。
-- **调度管理（`#/model/sandbox/scheduler`）**：负责运行槽位与独立回收通道概览、cgroup v2 环境内存压力观测、沙盒实例列表与受控生命周期操作、调度策略配置、FIFO 请求队列与最近回收诊断。不提供任意容器创建、Web Terminal、文件管理或宿主机命令执行；`agentExposureEnabled` 保持 `false`。
+- **调度管理（`#/model/sandbox/scheduler`）**：负责运行槽位与独立回收通道概览、cgroup v2 环境内存压力观测、沙盒实例列表与受控生命周期操作、调度策略配置、FIFO 请求队列与最近回收诊断。不提供任意容器创建、Web Terminal、文件管理或宿主机命令执行；`agentExposureEnabled` 动态反映 `sandbox` 星核是否已安装并启用（默认未安装时为 `false`，启用后通过 Core Service Broker 受控接入并实时同步实例、槽位、租约与请求状态）。
 
 ### 6.2 调度管理 HTTP API（8 个受控端点）
 
@@ -301,11 +301,13 @@ rm -rf "$work_tmp"
 node --experimental-sqlite scripts/sandbox/verify-linux-runtime.mjs --confirm-linux-self-check
 ```
 
-3. **S2 / S2.2.1 真实容器调度、cgroup v2 观测、压力回收、FIFO 排队、取消竞争与重启恢复验收**：
+3. **S2 / S2.2.1 / S3.2 真实容器调度、cgroup v2 观测、压力回收、FIFO 排队、取消竞争、重启恢复与真实 Python 3 Agent 自主执行验收**：
 
 ```sh
 node --experimental-sqlite scripts/sandbox/verify-linux-scheduler.mjs --confirm-linux-scheduler-check
 ```
+
+> 说明：自 S3.2 起，`SandboxSchedulerStore` 新增 `sandbox_agent_ownership` 持久化归属表，记录并核验主 Agent 沙盒归属（区分 `owner_agent_id`、`provider_starcore_id`、`storage_starcore_id` 与创建来源），且 `destroySandbox` 支持 `rejectIfPendingRequests: true` 与 `"destroying"` 独占状态屏障以消除销毁与新执行请求间的竞态。`verify-linux-scheduler.mjs` 在保留全部 S2/S2.2.1 断言的基础上，新增验证 `degraded` Runtime 对普通 Agent 的闭锁保护，以及通过 `ToolRuns → ExtensionManager → CoreServiceBroker → SandboxScheduler → PodmanRuntime` 在真实 Rootless Podman 容器内自主创建沙盒、写入并执行 Python 3 脚本、校验非归属实例隔离与主动销毁的完整闭环。
 
 4. **已部署独立测试节点（使用 `stardust-sandbox` 服务账户与打包产物）执行方式**：
 

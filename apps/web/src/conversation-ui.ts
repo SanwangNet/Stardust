@@ -2,12 +2,120 @@ import { initializeApprovals } from "./approval-ui.js";
 type Conversation = { id: string; title: string };
 type Message = { id: string; requestId: string; sequence: number; role: "user" | "assistant"; content: string; status: "pending" | "complete" | "failed" | "unknown" };
 type ModelActivity = { requestId: string; kind: "tool_call" | "thinking" | "generating"; displayText?: string; state: "started" | "completed" | "failed" };
+export type ConversationToolCallView = {
+  id: string;
+  name: string;
+  status: string;
+  stage?: string;
+  approvalPolicy?: "required" | "automatic";
+  operation?: string;
+  targetDescription?: string;
+  summary?: string;
+  code?: string;
+  result?: {
+    status?: string;
+    code?: string;
+    message?: string;
+    data?: Record<string, unknown>;
+  };
+};
+type ConversationToolRunView = {
+  id: string;
+  status: string;
+  calls: ConversationToolCallView[];
+  error?: string;
+};
 
 export function activityDisplayText(activity: ModelActivity): string {
   const text = activity.displayText;
   // Only accept short, plain server-provided activity labels; never render payloads or markup.
   if (typeof text === "string" && text.length <= 60 && /^[\p{L}\s…。！？，、·]+$/u.test(text) && !/(密码|口令|密钥|令牌|推理过程|关键词|参数|数据库|token|secret|password|sql)/i.test(text) && text.trim()) return text;
   return activity.kind === "tool_call" && activity.state === "started" ? "正在调用 Tool" : "正在生成回复…";
+}
+
+export function formatToolCallStageLabel(call: Pick<ConversationToolCallView, "status" | "stage">): {
+  label: string;
+  tone: "info" | "ok" | "warn" | "err";
+} {
+  const stage = call.stage ?? call.status;
+  if (stage === "queued" || call.status === "queued") return { label: "等待调度", tone: "info" };
+  if (stage === "preparing" || call.status === "preparing") return { label: "准备沙盒", tone: "info" };
+  if (stage === "executing" || call.status === "executing" || call.status === "validating") {
+    return { label: "执行中", tone: "info" };
+  }
+  if (call.status === "waiting") return { label: "等待审批", tone: "warn" };
+  if (call.status === "completed" || call.status === "sent" || call.status === "done") {
+    return { label: "已完成", tone: "ok" };
+  }
+  if (call.status === "cancelled") return { label: "已取消", tone: "warn" };
+  if (call.status === "unknown_outcome") return { label: "结果未知", tone: "warn" };
+  return { label: "失败", tone: "err" };
+}
+
+function summarizeToolCallDetail(call: ConversationToolCallView): string {
+  const res = call.result;
+  const code = call.code ?? (typeof res?.code === "string" ? res.code : "");
+  const msg = call.summary ?? (typeof res?.message === "string" ? res.message : "");
+  const data = res?.data && typeof res.data === "object" ? res.data : undefined;
+  const parts: string[] = [];
+  if (typeof call.targetDescription === "string" && call.targetDescription.trim()) {
+    parts.push(call.targetDescription.trim());
+  } else if (typeof data?.sandboxId === "string") {
+    parts.push(data.sandboxId);
+  }
+  if (typeof data?.exitCode === "number") {
+    parts.push(`exit=${data.exitCode}`);
+  }
+  if (typeof data?.durationMs === "number") {
+    parts.push(`${data.durationMs}ms`);
+  }
+  if (msg.trim()) {
+    parts.push(msg.trim().slice(0, 140));
+  } else if (code) {
+    parts.push(code);
+  } else if (call.operation) {
+    parts.push(call.operation);
+  }
+  return parts.join(" · ");
+}
+
+function renderToolCallsBlock(calls: readonly ConversationToolCallView[]): HTMLElement | null {
+  if (!calls.length) return null;
+  const block = document.createElement("div");
+  block.className = "conversation-tool-calls";
+  block.setAttribute("aria-label", "Tool 调用进度与结果");
+  for (const call of calls) {
+    const row = document.createElement("div");
+    row.className = "conversation-tool-call-row";
+    const stageSpec = formatToolCallStageLabel(call);
+    row.dataset.tone = stageSpec.tone;
+    row.dataset.stage = call.stage ?? call.status;
+
+    const head = document.createElement("div");
+    head.className = "conversation-tool-call-head";
+    const nameEl = document.createElement("span");
+    nameEl.className = "conversation-tool-call-name";
+    nameEl.textContent = call.name;
+    const policyEl = document.createElement("span");
+    policyEl.className = "conversation-tool-call-policy";
+    policyEl.textContent = call.approvalPolicy === "automatic" ? "自动执行" : "人工审批";
+    const badgeEl = document.createElement("span");
+    badgeEl.className = "conversation-tool-call-stage";
+    badgeEl.dataset.tone = stageSpec.tone;
+    badgeEl.textContent = stageSpec.label;
+    head.append(nameEl, policyEl, badgeEl);
+    row.append(head);
+
+    const detailText = summarizeToolCallDetail(call);
+    if (detailText) {
+      const detail = document.createElement("div");
+      detail.className = "conversation-tool-call-detail";
+      detail.textContent = detailText;
+      row.append(detail);
+    }
+    block.append(row);
+  }
+  return block;
 }
 
 export function initializeConversationUI(): void {
@@ -30,6 +138,7 @@ export function initializeConversationUI(): void {
   let entries: Conversation[] = [];
   const sending = new Set<string>();
   const pending = new Map<string, { requestId: string; content: string; uncertain: boolean }>();
+  const recordedToolCalls = new Map<string, ConversationToolCallView[]>();
   let renderRevision = 0;
   const activityPolls = new Set<string>();
 
@@ -93,6 +202,27 @@ export function initializeConversationUI(): void {
     row.classList.add("conversation-reply-placeholder");
     row.setAttribute("role", "status");
   }
+  function syncPlaceholderToolCalls(placeholder: HTMLElement, requestId: string): void {
+    const existing = placeholder.querySelector<HTMLElement>(".conversation-tool-calls");
+    const calls = recordedToolCalls.get(requestId);
+    const rendered = calls ? renderToolCallsBlock(calls) : null;
+    if (existing && rendered) existing.replaceWith(rendered);
+    else if (existing && !rendered) existing.remove();
+    else if (!existing && rendered) placeholder.append(rendered);
+  }
+  async function fetchAndCacheToolCalls(id: string, requestId: string): Promise<void> {
+    try {
+      const toolData = await request<{ run: ConversationToolRunView | null }>(`${base(id)}/messages/${encodeURIComponent(requestId)}/tool`);
+      if (toolData.run?.calls?.length) {
+        recordedToolCalls.set(requestId, toolData.run.calls);
+        while (recordedToolCalls.size > 128) {
+          const first = recordedToolCalls.keys().next().value;
+          if (!first) break;
+          recordedToolCalls.delete(first);
+        }
+      }
+    } catch { /* Tool run trace is supplementary to authoritative message state. */ }
+  }
   function watchActivity(id: string, requestId: string, token: number): void {
     const key = `${id}/${requestId}/${token}`;
     if (activityPolls.has(key)) return;
@@ -101,8 +231,16 @@ export function initializeConversationUI(): void {
       const placeholder = selected === id && generation === token ? Array.from(messages.querySelectorAll<HTMLElement>(".conversation-reply-placeholder")).find((row) => row.dataset.requestId === requestId) : undefined;
       if (!placeholder) { activityPolls.delete(key); return; }
       try {
-        const data = await request<{ activity: ModelActivity | null }>(`${base(id)}/messages/${encodeURIComponent(requestId)}/activity`);
-        if (data.activity?.requestId === requestId && selected === id && generation === token && placeholder.isConnected) placeholder.querySelector("p")!.textContent = activityDisplayText(data.activity);
+        const [data] = await Promise.all([
+          request<{ activity: ModelActivity | null }>(`${base(id)}/messages/${encodeURIComponent(requestId)}/activity`),
+          fetchAndCacheToolCalls(id, requestId),
+        ]);
+        if (selected === id && generation === token && placeholder.isConnected) {
+          if (data.activity?.requestId === requestId) {
+            placeholder.querySelector("p")!.textContent = activityDisplayText(data.activity);
+          }
+          syncPlaceholderToolCalls(placeholder, requestId);
+        }
       } catch { /* Status is optional; the actual request remains authoritative. */ }
       window.setTimeout(() => { void poll(); }, 100);
     };
@@ -116,7 +254,13 @@ export function initializeConversationUI(): void {
     messages.replaceChildren();
     for (const message of history) {
       const row = appendMessage(message.role, message.content, message.requestId);
+      if (message.role === "assistant") {
+        const callsBlock = renderToolCallsBlock(recordedToolCalls.get(message.requestId) ?? []);
+        if (callsBlock) row.insertBefore(callsBlock, row.querySelector("p"));
+      }
       if (message.role === "user" && message.status !== "complete" && message.status !== "pending" && !(local?.requestId === message.requestId && !local.uncertain)) {
+        const failedCalls = renderToolCallsBlock(recordedToolCalls.get(message.requestId) ?? []);
+        if (failedCalls) row.append(failedCalls);
         const state = document.createElement("div"); state.className = "conversation-message-state";
         const description = document.createElement("span");
         description.textContent = message.status === "unknown" ? "上次请求结果未知。" : "回复失败。";
@@ -133,6 +277,8 @@ export function initializeConversationUI(): void {
       }
       if (message.role === "user" && (message.status === "pending" || (local?.requestId === message.requestId && !local.uncertain)) && !history.some((entry) => entry.role === "assistant" && entry.requestId === message.requestId)) {
         appendPendingReply(message.requestId);
+        const placeholder = Array.from(messages.querySelectorAll<HTMLElement>(".conversation-reply-placeholder")).find((r) => r.dataset.requestId === message.requestId);
+        if (placeholder) syncPlaceholderToolCalls(placeholder, message.requestId);
       }
     }
     if (local && !history.some((message) => message.requestId === local.requestId)) {
@@ -199,6 +345,7 @@ export function initializeConversationUI(): void {
       }
     }
     finally {
+      await fetchAndCacheToolCalls(id, requestId);
       sending.delete(id); updateControls();
       if (selected === id) {
         try {

@@ -32,6 +32,6 @@ Skill 图运行在 M2 完成一次上下文组装之后，不重复读取或重�
 
 自 S3.0 与 S3.1 起：
 1. Skill 声明与可信加载绑定统一收纳于 `StarcoreDefinition` 的 `manifest.capabilities.skills` 与 `bindings.skills`，无渠道星核（如正式随包分发的 `sandbox` 星核提供的 `sandbox:usage`「沙盒使用指南」）无需实现 `Channel` 或 `createInstance` 即可在安装并启用后向 Web `SkillFlow` 提供指南。
-2. `requiredCapabilities`（例如 `sandbox:usage` 依赖 `tool:sandbox:sandbox_status`）基于当前真实请求授权快照（`requestCapabilities` 与 `isCapabilityAuthorized`）实时判定：当被依赖的 Tool 在星核面板或 Core 主 Agent 设置中被停用时，请求快照与 `SkillFlow` 自动剔除该 Skill，且停用操作会级联撤销在途 Skill 租约并标记 `dependency_unavailable`。
+2. `requiredCapabilities`（全部必需依赖）与 S3.2 新增的可选 `requiredAnyCapabilities`（任一可用依赖，例如 `sandbox:usage` `v1.1.0` 绑定 `sandbox` 六项 Tool 中至少一项对当前请求已授权可用）均基于当前真实请求授权快照（`requestCapabilities` 与 `isCapabilityAuthorized`）实时判定：关闭部分可选 Sandbox Tool 时不会误禁其余有效 Tool 的使用指南，而当全部关联 Tool 均被停用时，请求快照与 `SkillFlow` 自动剔除该 Skill，且停用操作会级联撤销不再满足依赖条件的在途 Skill 租约并标记 `dependency_unavailable`。
 3. **正式发行环境启用与关闭方式**：Web Skill 按需加载流程默认开启并持久化于 SQLite `agent_settings`（键 `web.skillFlow`，默认 `true`），可在 WebUI **「配置 → 主 Agent 设置」**（`#/settings/agent`）或通过 `PATCH /api/v1/agent/settings`（`{ "webSkillFlowEnabled": false | true }`）持久启停；若进程环境变量或根 `.env` 中显式配置了 `STARDUST_WEB_SKILL_FLOW=0`（或 `1`），则优先遵循环境覆盖，保留已有显式关闭语义。该流程仅加载已安装、已启用且通过权限与依赖校验的 Web Skill，不会隐式开启未安装星核（如默认未装载的 `sandbox`）或扩大 QQ / Lifecycle 权限。
 4. 补充行为指导已拆分为独立的 `Prompt` 能力（`apps/server/src/prompt-capability.ts`），与按任务动态加载的 `Skill` 严格区分。详见 [星核统一架构规范](starcore-architecture-s3.md)。
