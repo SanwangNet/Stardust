@@ -336,9 +336,10 @@ sudo runuser -u stardust-sandbox -- env \
 
 ---
 
-## 十、S3.0 星核架构衔接与 S3.1 边界
+## 十、S3.0 星核架构衔接与 S3.1 只读接入状态
 
-S3.0 已完成无渠道星核生命周期、统一 Capability Registry 与 Core Service Broker（`StarcoreSandboxService` 受限切面预留），详见 [星核统一架构规范 S3.0](starcore-architecture-s3.md)：
+S3.0 已完成无渠道星核生命周期、统一 Capability Registry 与 Core Service Broker，S3.1 已正式在 `bundledExtensions` 中接入首枚无渠道能力型星核 `sandbox`（`apps/server/src/extensions/sandbox.ts`），详见 [星核统一架构规范](starcore-architecture-s3.md)：
 
-- Rootless Podman Runtime 与唯一 `SandboxScheduler` 单例继续由 Core 独占持有，管理端「沙盒运行时」与「调度管理」保持不变。
-- S3.0 阶段不向 `bundledExtensions` 注册正式 Sandbox 命令执行 Tool，`agentExposureEnabled` 继续保持 `false`（`StarcoreSandboxService.executeCommand()` 固定闭锁返回 `403 SANDBOX_SERVICE_NOT_EXPOSED`），待 S3.1 正式接入无渠道 `sandbox` 星核（`Tool` + `Skill`）。
+- **职责分离**：Rootless Podman Runtime 与唯一 `SandboxScheduler` 单例继续由 Core 独占持有，管理端 `#/model/sandbox`（「沙盒运行时」）与 `#/model/sandbox/scheduler`（「调度管理」）继续作为 Core 基础设施管理页面运行。
+- **默认未装载与受限只读链路**：`sandbox` 星核默认未安装（`installed: false`）；管理员主动装载并启用后，仅通过 `sandbox.status_read` 服务权限向 Web 对话提供无副作用只读状态查询 Tool `sandbox_status`（需人工审批）与按需加载的使用指南 Skill `sandbox:usage`（依赖 `tool:sandbox:sandbox_status` 实时授权，不扩大 QQ 或 Lifecycle 授权范围）。
+- **命令执行继续闭锁**：S3.1 仍严格保持 `agentExposureEnabled = false`、`commandExecAvailable = false`（`StarcoreSandboxService.executeCommand()` 继续闭锁返回 `403 SANDBOX_SERVICE_NOT_EXPOSED`），不创建、不唤醒、不修改任何沙盒容器；沙盒归属、创建复用、执行租约申请与真实命令执行留待 S3.2 单独设计。

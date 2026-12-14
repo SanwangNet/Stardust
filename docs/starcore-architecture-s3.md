@@ -176,7 +176,7 @@ S3.0 严格区分两个方向：
 | `storage` | `"storage_access"` | `StarcoreStorageHost`（仍受用户在 Storage 页面授予的目录级 `read/write/delete` 约束） |
 | `lifecycle` | `"task_management"` | `LifecycleHost`（强制绑定当前 `starcoreId` 与 `instanceFingerprint`，禁止跨星核读写任务） |
 | `channel` | `"inbound_dispatch"`, `"people_observation"`, `"passive_observation"`, `"context_scope"`, `"input_flow"` | `StarcoreChannelService`（按单项权限放行入站派发、人物观察、被动上下文记录、动态作用域申请与入站图执行） |
-| `sandbox` | `"status_read"`, `"command_exec"` | `StarcoreSandboxService`（S3.1 预留切面；S3.0 保持 `agentExposureEnabled: false`，调用 `executeCommand()` 固定拒绝 `SANDBOX_SERVICE_NOT_EXPOSED` `403`） |
+| `sandbox` | `"status_read"`, `"command_exec"` | `StarcoreSandboxService`（S3.1 已正式接入 `getStatus()` 无副作用只读状态投影；保持 `agentExposureEnabled: false`，`commandExecAvailable: false`，调用 `executeCommand()` 固定拒绝 `SANDBOX_SERVICE_NOT_EXPOSED` `403`） |
 
 ### 5.2 强制校验与禁止暴露清单
 
@@ -318,14 +318,46 @@ S3.0 允许破坏性重构代码接口，但保证**零用户持久数据破坏*
 
 ---
 
-## 11. Sandbox S3.1 接入契约预留
+## 11. Sandbox S3.1 星核正式接入规范
 
-S3.0 为下一阶段 S3.1 正式接入 Sandbox 星核预留了清晰架构边界：
+S3.1 基于统一星核架构正式交付首枚**完全不包含 Channel** 的随包能力型星核 `sandbox`（实现见 `apps/server/src/extensions/sandbox.ts`，注册于 `apps/server/src/extensions/index.ts` 的 `bundledExtensions`），建立主 Agent 与 Sandbox 基础设施之间的首条真实只读调用链路。
 
-- **星核形态**：未来的 `sandbox` 星核是一枚**不含 Channel** 的纯能力型星核，仅声明并绑定 `Tool` 与 `Skill`（按需可选 `Lifecycle`）。
-- **唯一调度权归属 Core**：Rootless Podman Runtime、Worker IPC 与唯一 `SandboxScheduler` 单例继续由 Core 独占持有，管理端「沙盒运行时」与「调度管理」页面不受影响。
-- **受限服务接入**：`sandbox` 星核不直接访问 Podman、Worker Socket 或 SQLite，而是通过 `manifest.services: [{ service: "sandbox", permissions: ["status_read", "command_exec"] }]` 获取 `context.services.sandbox` 受限切面，由 Core 统一串联运行槽位 FIFO、执行租约、独立回收通道与 Storage 只读挂载计划。
-- **S3.0 安全门禁**：本阶段未向 `bundledExtensions` 注册正式 Sandbox 执行星核，`agentExposureEnabled` 严格保持 `false`。
+### 11.1 Sandbox 星核与 Core 的责任边界
+
+| 角色 | 核心职责 | 明确禁止事项 |
+| :--- | :--- | :--- |
+| **`sandbox` 星核**（`apps/server/src/extensions/sandbox.ts`） | 声明并绑定只读状态 Tool `sandbox_status` 与使用指南 Skill `sandbox:usage`；仅申请 `sandbox.status_read` 服务权限；采用无后台协程（无 `createInstance`）的轻量能力星核模式管理能力启停与世代租约 | 不创建第二套 Runtime 或 Scheduler；不创建虚拟渠道、Context 域、Lifecycle 任务或 Prompt；不申请 Storage 权限；不声明 `command_exec` 权限；不直接导入 `PodmanRuntime`、`SandboxScheduler`、Worker IPC 或 SQLite |
+| **Stardust Core**（`app.ts` / `sandbox-scheduler.ts` / `starcore-services.ts`） | 独占持有唯一的 `SandboxRuntime` 与 `SandboxScheduler` 单例；维护持久化状态、资源回收与调度队列；通过 Core Service Broker 提供经过冻结与字段白名单脱敏的只读状态投影 `services.sandbox.getStatus()`；执行请求级能力授权、人工审批与世代撤销 | 不向星核暴露宿主机路径、Worker Socket 路径、IPC Token、环境变量、SQLite 连接、其他会话沙盒 ID 或内部对象引用 |
+
+### 11.2 Tool 与 Skill 契约、权限与依赖
+
+1. **只读状态查询 Tool `sandbox_status`**（能力 ID：`tool:sandbox:sandbox_status`）：
+   - **渠道范围**：`channels: ["web"]`（仅对 Web 对话开放，不扩大 QQ 或 Lifecycle 能力授权范围；未提供 `prepareLifecycle`）。
+   - **严格空对象输入**：JSON Schema 为 `{ type: "object", additionalProperties: false, properties: {} }`；`validate()` 严格拒绝任何额外业务字段（如 `sandboxId`、`ownerId`、`command`、`path` 等）及非普通对象输入。
+   - **强制人工审批**：沿用现有 `ToolRuns` 人工审批机制（无自动免审特例），审批摘要明确声明「此次操作仅查询 Sandbox 基础设施状态，不执行命令，不修改沙盒」。
+   - **只读无副作用投影**：经 `ToolInvocationContext.services.sandbox.getStatus()` 读取 Core 内存态，区分五类基础设施状态（`unsupported_platform`、`runtime_unconfigured`、`scheduler_not_ready`、`unavailable`、`ready`）及稳定原因码（`PLATFORM_UNSUPPORTED`、`RUNTIME_NOT_INSTALLED`、`SCHEDULER_NOT_INITIALIZED`、`WORKER_UNREACHABLE`、`RUNTIME_UNAVAILABLE`、`SCHEDULER_DEGRADED`、`COMMAND_EXEC_NOT_EXPOSED`）。查询过程**零容器/调度副作用**（不触发 `openConversations()`、`scheduler.initialize()`、`reconcile()`、`probe()` 或任何容器创建/唤醒/停机）。
+   - **执行能力边界闭锁**：所有状态下 `statusReadAvailable` 与执行授权严格区分，`agentExposureEnabled` 与 `commandExecAvailable` 恒为 `false`（`commandExecReasonCode = "COMMAND_EXEC_NOT_EXPOSED"`），`executeCommand()` 继续闭锁返回 `403`。
+2. **使用指南 Skill `sandbox:usage`**（能力 ID：`skill:sandbox:usage`，名称：「沙盒使用指南」）：
+   - **渠道范围与触发**：`channels: ["web"]`，通过相关关键词（`沙盒`、`sandbox`、`代码运行`、`命令执行`、`文件处理`、`容器` 等）或显式 `@sandbox:usage` 按需加载注入，无关对话零注入，不拼接至永久主 Agent Prompt。
+   - **双重哈希与实时能力依赖**：具备 SHA-256 `contentHash` 与 `contractHash` 校验，并通过 `requiredCapabilities: ["tool:sandbox:sandbox_status"]` 绑定实时请求授权快照——一旦 `sandbox_status` 在星核管理页或 Core 主 Agent 设置中被停用，`sandbox:usage` 立即标记 `dependency_unavailable` 并从请求可见快照与加载链中剔除。
+
+### 11.3 默认状态、正式启用步骤与停用/卸载撤销语义
+
+- **默认状态**：
+  - `sandbox` 星核随正式发行包分发（`bundled: true`、`builtin: false`），**默认未安装（`installed: false`、`enabled: false`）**，默认不向模型暴露任何 Sandbox Tool 或 Skill。
+  - Web Skill 按需加载流程在正式运行环境中默认开启（持久化于 `agent_settings` 表的 `web.skillFlow`，默认 `true`；若进程环境或根 `.env` 显式设置了 `STARDUST_WEB_SKILL_FLOW=0|1` 则优先遵循环境覆盖，绝不开启未安装或未授权星核的 Skill）。
+- **正式启用步骤**：
+  1. 在 WebUI 打开 **「星核 → 已装载星核」**（`#/extensions/installed`），在下方可用槽位点击 **「装载 Sandbox」**（或调用 `POST /api/v1/extensions/sandbox/install`）。
+  2. 进入 `Sandbox` 星核详情页点击 **「启用星核」**（或调用 `POST /api/v1/extensions/sandbox/enable`）。
+  3. 保持 `sandbox_status` Tool、`sandbox:usage` Skill、Web 渠道 `sandbox_status` 权限（`#/extensions/installed/web-chat/tools`）及主 Agent 设置（`#/settings/agent`）中的「Web Skill 按需加载流程」处于启用状态。
+- **Runtime 未安装或 Scheduler 未就绪时的行为**：
+  - 基础设施未安装不会导致 `sandbox` 星核加载失败（星核自身保持 `state: "running"`）。调用并批准 `sandbox_status` 后，Tool 正常返回 `runtime_unconfigured`（`RUNTIME_NOT_INSTALLED`）或 `scheduler_not_ready`（`SCHEDULER_NOT_INITIALIZED`）真实诊断，模型结合 `sandbox:usage` 指南如实告知用户，严禁虚构命令执行结果。
+- **停用、卸载与撤销语义**：
+  - 停用或卸载 `sandbox` 星核会立即中止当前 `RuntimeGeneration`、撤销全部 Tool/Skill 租约，并阻断所有等待审批或尚未执行的调用（随后重新启用会生成全新 `generationId`，旧待审调用永不复活）。
+  - 停用或卸载 `sandbox` 星核**不会**卸载宿主机 Podman、**不会**删除任何沙盒持久数据、**不会**停止 Core `SandboxScheduler`、**不会**中断其他沙盒任务，也**不会**修改既有 Storage 目录授权。
+- **实际验收范围与后续限制**：
+  - S3.1 已完成类型检查、生产构建、全量自动化回归、真实本机 HTTP + 流式 Mock Provider 闭环测试、正式发行包打包冒烟与真实 Chromium 深浅双主题浏览器验收（星核管理页与 `#/model/sandbox`、`#/model/sandbox/scheduler` Core 基础设施管理页职责严格分离）。
+  - 沙盒实例归属模型、沙盒创建/复用、申请执行租约、真实命令执行（`command_exec`）、文件读写与产物导出均不属于 S3.1 范围，留待 S3.2 单独设计。
 
 ---
 

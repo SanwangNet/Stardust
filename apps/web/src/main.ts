@@ -1600,7 +1600,7 @@ initializeFlowBoard();
 
 type ExtensionFieldView = { key: string; label: string; sensitive: boolean; required: boolean; configured: boolean; value?: string };
 type ExtensionToolView = { id?: string; name: string; title?: string; description: string; parameters: Record<string, unknown>; trusted?: boolean; enabled: boolean; available: boolean; unavailableReason?: string };
-type ExtensionSkillView = { id: string; name: string; description: string; channels?: string[]; enabled: boolean; available: boolean; trusted: boolean; status?: string; unavailableReason?: string };
+type ExtensionSkillView = { id: string; name: string; description: string; channels?: string[]; requiredCapabilities?: string[]; enabled: boolean; available: boolean; trusted: boolean; status?: string; unavailableReason?: string };
 type ExtensionPromptView = { id: string; name: string; description: string; version: string; scopes: string[]; order: number; maxBytes: number; enabled: boolean; available: boolean; trusted: boolean; status?: string; unavailableReason?: string };
 type ExtensionLifecycleView = { id: string; qualifiedId: string; name: string; description: string; available: boolean; unavailableReason?: string };
 type ExtensionChannelView = { id: string; channelId: string; name: string; description: string; enabled: boolean; available: boolean; state: string; unavailableReason?: string };
@@ -1631,6 +1631,7 @@ type ExtensionView = {
   lifecycles?: ExtensionLifecycleView[];
   skillWarnings?: string[];
   promptWarnings?: string[];
+  storageDeclared?: boolean;
   tools: ExtensionToolView[];
 };
 const extensionList = getElement<HTMLElement>("extension-list");
@@ -1654,6 +1655,7 @@ type ExtensionUI = {
   enables: HTMLButtonElement[];
   disables: HTMLButtonElement[];
   tools: Map<string, { status: StatusBadgeHandle; toggle: HTMLButtonElement }>;
+  skills: Map<string, { status: StatusBadgeHandle; toggle: HTMLButtonElement }>;
   prompts: Map<string, { status: StatusBadgeHandle; toggle: HTMLButtonElement }>;
   syncCallbacks: ((item: ExtensionView) => void)[];
 };
@@ -2445,9 +2447,43 @@ function toolsPage(item: ExtensionView, ui: ExtensionUI): HTMLElement {
   return container;
 }
 
-function skillsPage(item: ExtensionView): HTMLElement {
+function skillUnavailableDetail(skill: ExtensionSkillView): string {
+  if (skill.available) return "可用于 Web 选择";
+  if (skill.status === "incompatible" || skill.unavailableReason === "incompatible") return "不能加载";
+  if (!skill.trusted || skill.unavailableReason === "untrusted") return "未绑定可信加载器";
+  if (!skill.enabled || skill.unavailableReason === "disabled") return "已独立停用";
+  if (skill.unavailableReason === "pending_migration") return "所属星核待迁移";
+  if (skill.unavailableReason === "extension_disabled") return "需先启用星核";
+  if (skill.unavailableReason === "dependency_unavailable") return "依赖能力未就绪";
+  if (skill.unavailableReason === "channel_disconnected") return "依赖渠道未连接";
+  if (skill.unavailableReason === "runtime_uninstalled") return "底层运行时未安装";
+  if (skill.unavailableReason === "starcore_error") return "星核运行异常";
+  return "星核未就绪";
+}
+
+function resolveSkillStatusSpec(skill: ExtensionSkillView): StatusSpec {
+  if (skill.status === "incompatible" || skill.unavailableReason === "incompatible") {
+    return { tone: "error", label: "契约不兼容", detail: "不能加载" };
+  }
+  if (!skill.trusted || skill.unavailableReason === "untrusted") {
+    return { tone: "unconfigured", label: "已声明", detail: "未绑定可信加载器" };
+  }
+  if (skill.available) {
+    return { tone: "connected", label: "已启用", detail: "可用于 Web 选择" };
+  }
+  if (skill.enabled) {
+    return { tone: "pending", label: "已启用", detail: skillUnavailableDetail(skill) };
+  }
+  return { tone: "disabled", label: "已停用", detail: "已独立停用" };
+}
+
+function skillsPage(item: ExtensionView, ui: ExtensionUI): HTMLElement {
   const container = document.createElement("div");
   container.className = "sd-module-list";
+  const feedback = document.createElement("p");
+  feedback.className = "starcore-feedback";
+  feedback.setAttribute("role", "status");
+  feedback.setAttribute("aria-live", "polite");
   if (item.skillWarnings?.length) {
     const warning = document.createElement("p");
     warning.className = "sd-alert-banner";
@@ -2466,38 +2502,36 @@ function skillsPage(item: ExtensionView): HTMLElement {
     const title = document.createElement("h2"); title.textContent = skill.name;
     titleGroup.append(title);
 
-    const resolveSkillSpec = (): StatusSpec => {
-      if (skill.status === "incompatible") return { tone: "error", label: "契约不兼容", detail: "不能加载" };
-      if (!skill.trusted) return { tone: "unconfigured", label: "已声明", detail: "未绑定可信加载器" };
-      if (skill.available) return { tone: "connected", label: "已启用", detail: "可用于 Web 选择" };
-      if (skill.enabled) return { tone: "pending", label: "已启用", detail: "当前不可用" };
-      return { tone: "disabled", label: "已停用" };
-    };
-    const status = createStatusBadge(resolveSkillSpec());
+    const status = createStatusBadge(resolveSkillStatusSpec(skill));
     const toggle = extensionButton(skill.enabled ? "停用" : "启用");
-    toggle.disabled = !item.installed;
+    toggle.dataset.enabled = String(skill.enabled);
+    toggle.disabled = !item.installed || item.state === "pending_migration";
     const controls = document.createElement("div"); controls.className = "sd-module-controls";
     controls.append(status.element, toggle);
     head.append(titleGroup, controls);
 
-    const description = document.createElement("p"); description.textContent = `${skill.description} · ${skill.id}`;
-    const feedback = document.createElement("p"); feedback.className = "starcore-feedback"; feedback.setAttribute("role", "status");
+    const depsNote = skill.requiredCapabilities?.length
+      ? ` · 依赖：${skill.requiredCapabilities.join(", ")}`
+      : "";
+    const description = document.createElement("p"); description.textContent = `${skill.description} · ${skill.id}${depsNote}`;
     toggle.addEventListener("click", () => {
-      void extensionAction(item.id, "skill", { id: skill.id, enabled: !skill.enabled }, feedback).then((ok) => {
-        if (ok) {
-          skill.enabled = !skill.enabled;
-          toggle.textContent = skill.enabled ? "停用" : "启用";
-          status.update(skill.enabled ? { tone: "pending", label: "已启用", detail: "以星核状态和可信绑定为准" } : { tone: "disabled", label: "已停用" });
-        }
-      });
+      void extensionAction(item.id, "skill", { id: skill.id, enabled: toggle.dataset.enabled !== "true" }, feedback);
     });
-    row.append(head, description, feedback);
+    row.append(head, description);
     container.append(row);
+    ui.skills.set(skill.id, { status, toggle });
   }
+  container.append(feedback);
   return container;
 }
 
-type AgentSettings = { agentPrompt: string; webPrompt: string; tools: { name: string; description: string; enabled: boolean }[] };
+type AgentSettings = {
+  agentPrompt: string;
+  webPrompt: string;
+  webSkillFlowEnabled?: boolean;
+  webSkillFlowOverridden?: boolean;
+  tools: { name: string; description: string; enabled: boolean }[];
+};
 async function agentSettings(body?: unknown): Promise<AgentSettings> {
   const response = await fetch("/api/v1/agent/settings", body === undefined ? { cache: "no-store" } : { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
   if (!response.ok) throw new Error("设置未保存，请检查连接或输入。");
@@ -2519,7 +2553,63 @@ function promptSettings(key: "agentPrompt" | "webPrompt"): HTMLElement {
   window.addEventListener("stardust-conversations-ready", () => { void load(); });
   return form;
 }
-getElement<HTMLElement>("agent-prompt-settings").append(promptSettings("agentPrompt"));
+function webSkillFlowSettings(): HTMLElement {
+  const row = document.createElement("article");
+  row.className = "extension-item";
+  const head = document.createElement("div");
+  head.className = "sd-module-head";
+  const titleGroup = document.createElement("div");
+  titleGroup.className = "sd-module-title-group";
+  const label = document.createElement("strong");
+  label.textContent = "Web Skill 按需加载流程";
+  titleGroup.append(label);
+  const status = createStatusBadge({ tone: "connected", label: "已启用", detail: "按任务与权限选择" });
+  const toggle = extensionButton("停用");
+  const controls = document.createElement("div");
+  controls.className = "sd-module-controls";
+  controls.append(status.element, toggle);
+  head.append(titleGroup, controls);
+  const desc = document.createElement("p");
+  desc.textContent = "控制 Web 对话是否按关键词或 @skill-id 动态加载已安装、已启用且满足能力依赖的可信星核 Skill。不会开启未授权星核或绕过 Tool 审批。";
+  const feedback = document.createElement("p");
+  feedback.className = "starcore-feedback";
+  feedback.setAttribute("role", "status");
+  let currentEnabled = true;
+  const load = async () => {
+    try {
+      const s = await agentSettings();
+      currentEnabled = s.webSkillFlowEnabled !== false;
+      const overridden = Boolean(s.webSkillFlowOverridden);
+      status.update({
+        tone: currentEnabled ? "connected" : "disabled",
+        label: currentEnabled ? "已启用" : "已停用",
+        detail: overridden ? "由环境变量覆盖" : currentEnabled ? "按任务与权限选择" : "全局关闭",
+      });
+      toggle.textContent = currentEnabled ? "停用" : "启用";
+      toggle.disabled = overridden;
+    } catch {
+      feedback.textContent = "无法读取 Web Skill 流程设置。";
+    }
+  };
+  toggle.addEventListener("click", () => {
+    toggle.disabled = true;
+    feedback.textContent = "";
+    void agentSettings({ webSkillFlowEnabled: !currentEnabled })
+      .then(async () => {
+        await load();
+        feedback.textContent = "已保存。";
+      })
+      .catch(() => {
+        feedback.textContent = "保存失败。";
+        toggle.disabled = false;
+      });
+  });
+  row.append(head, desc, feedback);
+  queueMicrotask(() => { void load(); });
+  window.addEventListener("stardust-conversations-ready", () => { void load(); });
+  return row;
+}
+getElement<HTMLElement>("agent-prompt-settings").append(promptSettings("agentPrompt"), webSkillFlowSettings());
 function webToolsPage(): HTMLElement {
   const container = document.createElement("div"); container.className = "sd-module-list";
   const list = document.createElement("div"); list.className = "sd-module-list";
@@ -3052,7 +3142,7 @@ const extensionPageFactories: Record<string, (item: ExtensionView, ui: Extension
   storage: (item) => createStarcoreStoragePermissionsPanel(item.id, item.name),
   "qq-capabilities": (item) => buildQQCapabilityTests(item.id),
   tools: toolsPage,
-  skills: (item) => skillsPage(item),
+  skills: skillsPage,
   prompts: promptsPage,
   "web-prompt": () => promptSettings("webPrompt"),
   "web-tools": () => webToolsPage(),
@@ -3106,6 +3196,7 @@ function shouldShowManagementPage(item: ExtensionView, page: ExtensionPageView):
   if (page.pageKind === "tools") return item.tools.length > 0;
   if (page.pageKind === "skills") return item.skills.length > 0 || Boolean(item.skillWarnings?.length);
   if (page.pageKind === "prompts") return Boolean(item.prompts?.length) || Boolean(item.promptWarnings?.length);
+  if (page.pageKind === "storage") return Boolean(item.storageDeclared ?? item.channel);
   if (page.pageKind === "web-prompt" || page.pageKind === "qq-capabilities" || page.pageKind === "context-scopes") {
     return Boolean(item.channel);
   }
@@ -3113,7 +3204,7 @@ function shouldShowManagementPage(item: ExtensionView, page: ExtensionPageView):
 }
 
 function registerExtensionPages(item: ExtensionView): void {
-  const ui: ExtensionUI = { sections: [], statuses: [], errors: [], fields: new Map(), enables: [], disables: [], tools: new Map(), prompts: new Map(), syncCallbacks: [] };
+  const ui: ExtensionUI = { sections: [], statuses: [], errors: [], fields: new Map(), enables: [], disables: [], tools: new Map(), skills: new Map(), prompts: new Map(), syncCallbacks: [] };
   extensionPages.set(item.id, ui);
   const rootPath = extensionPath(item.id);
   dynamicDescriptions.set(rootPath, item.description);
@@ -3556,6 +3647,14 @@ async function refreshExtensions(): Promise<void> {
         entry.toggle.textContent = tool.enabled ? "停用" : "启用";
         entry.toggle.dataset.enabled = String(tool.enabled);
         entry.toggle.disabled = pendingMigration;
+      }
+      for (const skill of item.skills) {
+        const entry = ui.skills.get(skill.id);
+        if (!entry) continue;
+        entry.status.update(resolveSkillStatusSpec(skill));
+        entry.toggle.textContent = skill.enabled ? "停用" : "启用";
+        entry.toggle.dataset.enabled = String(skill.enabled);
+        entry.toggle.disabled = !item.installed || pendingMigration;
       }
       for (const prompt of item.prompts ?? []) {
         const entry = ui.prompts.get(prompt.id);

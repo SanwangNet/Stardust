@@ -214,6 +214,7 @@ export interface ToolCapabilityDeclaration {
   description: string;
   version?: string;
   defaultEnabled?: boolean;
+  channels?: readonly ("web" | "qq" | "lifecycle")[];
   allowCrossStarcoreLifecycle?: boolean;
   legacyExtensionId?: string;
   parameters: Record<string, unknown>;
@@ -283,12 +284,50 @@ export interface StarcoreChannelService {
   runInputFlow(request: QQInputRequest): Promise<"allow" | "skip">;
 }
 
+export type SandboxInfrastructureState =
+  | "unsupported_platform"
+  | "runtime_unconfigured"
+  | "scheduler_not_ready"
+  | "unavailable"
+  | "ready";
+
+export type SandboxStatusReasonCode =
+  | "PLATFORM_UNSUPPORTED"
+  | "RUNTIME_NOT_INSTALLED"
+  | "SCHEDULER_NOT_INITIALIZED"
+  | "WORKER_UNREACHABLE"
+  | "RUNTIME_UNAVAILABLE"
+  | "SCHEDULER_DEGRADED"
+  | "COMMAND_EXEC_NOT_EXPOSED";
+
+export interface SandboxServiceCapacitySummary {
+  readonly maxConcurrentRunning: number;
+  readonly occupiedSlots: number;
+  readonly availableSlots: number;
+  readonly queuedRequests: number;
+}
+
+export interface SandboxServiceStatusProjection {
+  readonly state: SandboxInfrastructureState;
+  readonly platformSupported: boolean;
+  readonly runtimeConfigured: boolean;
+  readonly runtimeReady: boolean;
+  readonly schedulerReady: boolean;
+  readonly statusReadAvailable: true;
+  readonly commandExecAvailable: false;
+  readonly agentExposureEnabled: false;
+  readonly reasonCode: SandboxStatusReasonCode;
+  readonly commandExecReasonCode: "COMMAND_EXEC_NOT_EXPOSED";
+  readonly capacity: SandboxServiceCapacitySummary | null;
+}
+
 export interface StarcoreSandboxService {
   getExposureStatus(): {
     agentExposureEnabled: boolean;
     available: boolean;
     reason: string;
   };
+  getStatus(): SandboxServiceStatusProjection;
   executeCommand(): Promise<never>;
 }
 
@@ -569,6 +608,7 @@ export interface StarcoreView {
   lifecycles: LifecycleCapabilityView[];
   skillWarnings: string[];
   promptWarnings: string[];
+  storageDeclared?: boolean;
 }
 
 export class ExtensionError extends Error {

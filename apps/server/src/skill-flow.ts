@@ -64,7 +64,11 @@ export async function runSkillFlow(
     const text = (i.request as string).toLocaleLowerCase();
     const eligible = new Set(Object.entries(i).filter(([key]) => key.startsWith("candidate-")).map(([, value]) => value).filter((value): value is string => typeof value === "string" && !!value));
     const words = new Set(text.split(/\s+/));
-    selected = candidates.filter(item => eligible.has(item.declaration.id) && (explicit.includes(item.declaration.id) || words.has(`@${item.declaration.id}`.toLocaleLowerCase()) || item.declaration.keywords.some(word => text.includes(word.toLocaleLowerCase())))).map(item => item.declaration.id);
+    const mentions = new Set(text.match(/(?<![a-z0-9_-])@[a-z0-9-]+:[a-z0-9-]+(?![a-z0-9_:-])/g) ?? []);
+    selected = candidates.filter(item => {
+      const ref = `@${item.declaration.id}`.toLocaleLowerCase();
+      return eligible.has(item.declaration.id) && (explicit.includes(item.declaration.id) || words.has(ref) || mentions.has(ref) || item.declaration.keywords.some(word => text.includes(word.toLocaleLowerCase())));
+    }).map(item => item.declaration.id);
     return { value: selected };
   } });
   registry.register("skill-scope", {

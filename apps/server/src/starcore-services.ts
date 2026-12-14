@@ -9,7 +9,11 @@ import {
   type ContextScopeRequest,
   type LifecycleHost,
   type LifecycleServicePermission,
+  type SandboxInfrastructureState,
+  type SandboxServiceCapacitySummary,
   type SandboxServicePermission,
+  type SandboxServiceStatusProjection,
+  type SandboxStatusReasonCode,
   type StarcoreAuthorizedServices,
   type StarcoreChannelService,
   type StarcoreSandboxService,
@@ -77,7 +81,93 @@ export type ServiceBrokerProviders = {
     available: boolean;
     reason: string;
   };
+  getSandboxStatus?: () => SandboxServiceStatusProjection;
 };
+
+const VALID_SANDBOX_INFRA_STATES = new Set<SandboxInfrastructureState>([
+  "unsupported_platform",
+  "runtime_unconfigured",
+  "scheduler_not_ready",
+  "unavailable",
+  "ready",
+]);
+
+const VALID_SANDBOX_REASON_CODES = new Set<SandboxStatusReasonCode>([
+  "PLATFORM_UNSUPPORTED",
+  "RUNTIME_NOT_INSTALLED",
+  "SCHEDULER_NOT_INITIALIZED",
+  "WORKER_UNREACHABLE",
+  "RUNTIME_UNAVAILABLE",
+  "SCHEDULER_DEGRADED",
+  "COMMAND_EXEC_NOT_EXPOSED",
+]);
+
+function defaultSandboxStatusProjection(): SandboxServiceStatusProjection {
+  const linux = process.platform === "linux";
+  return Object.freeze({
+    state: linux ? "runtime_unconfigured" : "unsupported_platform",
+    platformSupported: linux,
+    runtimeConfigured: false,
+    runtimeReady: false,
+    schedulerReady: false,
+    statusReadAvailable: true,
+    commandExecAvailable: false,
+    agentExposureEnabled: false,
+    reasonCode: linux ? "RUNTIME_NOT_INSTALLED" : "PLATFORM_UNSUPPORTED",
+    commandExecReasonCode: "COMMAND_EXEC_NOT_EXPOSED",
+    capacity: null,
+  });
+}
+
+function sanitizeCapacitySummary(
+  raw: SandboxServiceCapacitySummary | null | undefined,
+): SandboxServiceCapacitySummary | null {
+  if (!raw || typeof raw !== "object") return null;
+  const { maxConcurrentRunning, occupiedSlots, availableSlots, queuedRequests } = raw;
+  if (
+    !Number.isSafeInteger(maxConcurrentRunning) ||
+    maxConcurrentRunning < 1 ||
+    !Number.isSafeInteger(occupiedSlots) ||
+    occupiedSlots < 0 ||
+    !Number.isSafeInteger(availableSlots) ||
+    availableSlots < 0 ||
+    !Number.isSafeInteger(queuedRequests) ||
+    queuedRequests < 0
+  ) {
+    return null;
+  }
+  return Object.freeze({
+    maxConcurrentRunning,
+    occupiedSlots,
+    availableSlots,
+    queuedRequests,
+  });
+}
+
+function sanitizeSandboxStatusProjection(
+  raw: SandboxServiceStatusProjection | undefined,
+): SandboxServiceStatusProjection {
+  if (!raw || typeof raw !== "object") {
+    return defaultSandboxStatusProjection();
+  }
+  const state = VALID_SANDBOX_INFRA_STATES.has(raw.state) ? raw.state : "unavailable";
+  const reasonCode = VALID_SANDBOX_REASON_CODES.has(raw.reasonCode)
+    ? raw.reasonCode
+    : "RUNTIME_UNAVAILABLE";
+  return Object.freeze({
+    state,
+    platformSupported: Boolean(raw.platformSupported),
+    runtimeConfigured: Boolean(raw.runtimeConfigured),
+    runtimeReady: Boolean(raw.runtimeReady),
+    schedulerReady: Boolean(raw.schedulerReady),
+    statusReadAvailable: true,
+    commandExecAvailable: false,
+    agentExposureEnabled: false,
+    reasonCode,
+    commandExecReasonCode: "COMMAND_EXEC_NOT_EXPOSED",
+    capacity: sanitizeCapacitySummary(raw.capacity),
+  });
+}
 
 const VALID_SERVICE_PERMISSIONS: Record<StarcoreServiceKind, ReadonlySet<string>> = {
   storage: new Set<StorageServicePermission>(["storage_access"]),
@@ -333,20 +423,26 @@ export function createStarcoreServiceBroker(
   const sandboxFacet: StarcoreSandboxService = Object.freeze({
     getExposureStatus: () => {
       assertPermission("sandbox", "status_read");
-      return (
-        providers.getSandboxExposure?.() ?? {
-          agentExposureEnabled: false,
-          available: false,
-          reason: "SANDBOX_AGENT_EXPOSURE_DISABLED",
-        }
-      );
+      const raw = providers.getSandboxExposure?.();
+      return Object.freeze({
+        agentExposureEnabled: false,
+        available: false,
+        reason:
+          typeof raw?.reason === "string" && /^[A-Z0-9_]{3,64}$/.test(raw.reason)
+            ? raw.reason
+            : "SANDBOX_AGENT_EXPOSURE_DISABLED",
+      });
+    },
+    getStatus: () => {
+      assertPermission("sandbox", "status_read");
+      return sanitizeSandboxStatusProjection(providers.getSandboxStatus?.());
     },
     executeCommand: async () => {
       assertPermission("sandbox", "command_exec");
       throw new ExtensionError(
         "SANDBOX_SERVICE_NOT_EXPOSED",
         403,
-        "S3.0 尚未开放 Sandbox Agent 命令执行服务（agentExposureEnabled = false）。",
+        "S3.1 尚未开放 Sandbox Agent 命令执行服务（agentExposureEnabled = false）。",
       );
     },
   });

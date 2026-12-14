@@ -62,6 +62,12 @@ try{
   assert.equal(overviewBody.agentExposureEnabled,false);
   const sbxScheduler=await fetch(base+'/api/v1/sandbox/scheduler',{headers:{'X-Stardust-Control-Token':token}});
   assert.equal(sbxScheduler.status,200);
+  const extRes=await fetch(base+'/api/v1/extensions');
+  assert.equal(extRes.status,200);
+  const extBody=/** @type {{ extensions: { id: string; bundled: boolean; builtin: boolean; installed: boolean; enabled: boolean }[] }} */(await extRes.json());
+  assert.deepEqual(extBody.extensions.map(e=>e.id),['web-chat','qq-bot','sandbox']);
+  const packagedSandbox=extBody.extensions.find(e=>e.id==='sandbox');
+  assert.deepEqual(packagedSandbox&&{bundled:packagedSandbox.bundled,builtin:packagedSandbox.builtin,installed:packagedSandbox.installed,enabled:packagedSandbox.enabled},{bundled:true,builtin:false,installed:false,enabled:false});
   assert.ok((await readdir(storage)).includes('config.toml'));
   if(process.platform==='linux'&&process.getuid?.()!==0){
     const unixBase=(await access('/tmp').then(()=>'/tmp',()=>tmpdir()));

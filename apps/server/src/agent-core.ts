@@ -25,10 +25,16 @@ export class AgentCore {
     const row = this.db.prepare("SELECT value FROM agent_settings WHERE key = ?").get(key);
     return typeof row?.value === "string" ? row.value : fallback;
   }
-  settings(): { agentId: string; agentPrompt: string; webPrompt: string; disabledTools: string[] } {
+  webSkillFlowEnabled(): boolean {
+    const raw = this.value("web.skillFlow", "true");
+    if (raw === "true" || raw === "1") return true;
+    if (raw === "false" || raw === "0") return false;
+    throw new Error("INVALID_SETTINGS");
+  }
+  settings(): { agentId: string; agentPrompt: string; webPrompt: string; disabledTools: string[]; webSkillFlowEnabled: boolean } {
     const parsed: unknown = JSON.parse(this.value("web.disabledTools", "[]"));
     if (!Array.isArray(parsed) || parsed.some((value) => typeof value !== "string")) throw new Error("INVALID_SETTINGS");
-    return { agentId: MAIN_AGENT_ID, agentPrompt: this.value("agent.prompt", DEFAULT_AGENT_PROMPT), webPrompt: this.value("web.prompt", DEFAULT_WEB_PROMPT), disabledTools: parsed };
+    return { agentId: MAIN_AGENT_ID, agentPrompt: this.value("agent.prompt", DEFAULT_AGENT_PROMPT), webPrompt: this.value("web.prompt", DEFAULT_WEB_PROMPT), disabledTools: parsed, webSkillFlowEnabled: this.webSkillFlowEnabled() };
   }
   instructions(channel = WEB_CHANNEL_ID, starcorePromptBlock?: string): string {
     const { agentPrompt, webPrompt } = this.settings();
@@ -49,13 +55,18 @@ export class AgentCore {
   update(input: unknown, availableTools: string[]): void {
     if (!input || typeof input !== "object" || Array.isArray(input)) throw new Error("INVALID_INPUT");
     const values = input as Record<string, unknown>;
-    if (!Object.keys(values).length || Object.keys(values).some((key) => !["agentPrompt", "webPrompt", "tool"].includes(key))) throw new Error("INVALID_INPUT");
+    if (!Object.keys(values).length || Object.keys(values).some((key) => !["agentPrompt", "webPrompt", "tool", "webSkillFlowEnabled"].includes(key))) throw new Error("INVALID_INPUT");
     const changes: [string, string | null][] = [];
     for (const [key, dbKey] of [["agentPrompt", "agent.prompt"], ["webPrompt", "web.prompt"]] as const) {
       if (!Object.hasOwn(values, key)) continue;
       const value = values[key];
       if (value !== null && (typeof value !== "string" || !value.trim() || Buffer.byteLength(value, "utf8") > 8000)) throw new Error("INVALID_INPUT");
       changes.push([dbKey, value === null ? null : (value as string).trim()]);
+    }
+    if (Object.hasOwn(values, "webSkillFlowEnabled")) {
+      const enabled = values.webSkillFlowEnabled;
+      if (typeof enabled !== "boolean") throw new Error("INVALID_INPUT");
+      changes.push(["web.skillFlow", enabled ? "true" : "false"]);
     }
     if (Object.hasOwn(values, "tool")) {
       const tool = values.tool;

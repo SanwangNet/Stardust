@@ -9,6 +9,7 @@ import { applicationRoot, loadCoreEnv, runtimePaths } from "./env.js";
 import { setupService, type SetupService } from "./setup.js";
 import { ModelError, modelService, type ModelService } from "./model.js";
 import { ExtensionError, ExtensionManager } from "./extension-manager.js";
+import type { SandboxServiceStatusProjection } from "./starcore.js";
 import { logger, type LogService, type LogEntry } from "./logger.js";
 import { isWebAccess, isTrustedLocalAccess, parseTrustedProxies } from "./local-access.js";
 import { backupId, createManagement, managementRequest } from "./management.js";
@@ -106,6 +107,8 @@ export interface AppOptions {
   };
   /** In-process test seam for read-only Sandbox deployment preflight inspection. */
   sandboxPreflightHost?: import("./sandbox-preflight.js").PreflightHostInspector;
+  /** Optional explicit override for whether a Sandbox Runtime is configured on this host (used by cross-platform tests). */
+  sandboxRuntimeConfigured?: boolean;
   sandboxSchedulerClock?: () => number;
   sandboxRetention?: SandboxRetentionOptions;
   onSandboxSchedulerReady?: (scheduler: SandboxScheduler) => void;
@@ -255,6 +258,27 @@ export function createStardustServer(options: AppOptions = {}): Server {
   const localToolOwner = "local-tool-api";
   let serverClosing = false;
   const webChannelAvailable = (): boolean => typeof extensions.channelEnabled !== "function" || !extensions.list().some((item) => item.id === "web-chat" && item.builtin) || extensions.channelEnabled("web-chat");
+  function resolveEnvSkillFlowOverride(): boolean | undefined {
+    const raw = process.env.STARDUST_WEB_SKILL_FLOW ?? loadCoreEnv().STARDUST_WEB_SKILL_FLOW;
+    if (raw === undefined || raw.trim() === "") return undefined;
+    const normalized = raw.trim().toLowerCase();
+    if (normalized === "1" || normalized === "true") return true;
+    if (normalized === "0" || normalized === "false") return false;
+    return undefined;
+  }
+  function resolveWebSkillFlowEnabled(store: ConversationService | undefined = conversations): boolean {
+    if (options.skillFlow?.enabled !== undefined) return options.skillFlow.enabled;
+    const envOverride = resolveEnvSkillFlowOverride();
+    if (envOverride !== undefined) return envOverride;
+    try {
+      if (store?.agent && typeof store.agent.webSkillFlowEnabled === "function") {
+        return store.agent.webSkillFlowEnabled();
+      }
+    } catch {
+      return false;
+    }
+    return true;
+  }
   function overviewData(canEdit: boolean) {
     const state = flowPublication.read();
     const skills = typeof extensions.skillSnapshot === "function" ? extensions.skillSnapshot() : [];
@@ -263,7 +287,7 @@ export function createStardustServer(options: AppOptions = {}): Server {
     const contextSwitch = contextConfig?.enabled ?? process.env.STARDUST_WEB_CONTEXT_FLOW === "1";
     const executionSwitch = options.toolExecutionFlow?.enabled ?? process.env.STARDUST_WEB_TOOL_EXECUTION_FLOW === "1";
     const toolSwitch = options.toolAvailabilityFlow?.enabled ?? process.env.STARDUST_WEB_TOOL_FLOW === "1";
-    const skillSwitch = options.skillFlow?.enabled ?? process.env.STARDUST_WEB_SKILL_FLOW === "1";
+    const skillSwitch = resolveWebSkillFlowEnabled();
     const graphs = { context: contextConfig?.definition ?? published.context, tools: options.toolAvailabilityFlow?.definition ?? published.tools, execution: options.toolExecutionFlow?.definition ?? builtInWebToolExecutionFlow(), skill: options.skillFlow?.definition ?? builtInSkillFlow(skills) };
     const connected = (flow: ExecutableFlow, graphId: string, from: string, to: string, port: string) => flow.graphs.find(graph => graph.id === graphId)?.edges.some(edge => edge.from.node === from && edge.from.port === "value" && edge.to.node === to && edge.to.port === port) ?? false;
     const childId = (flow: ExecutableFlow, nodeId: string) => flow.graphs.find(graph => graph.id === flow.rootId)?.nodes.find(node => node.id === nodeId && node.type === "group")?.graphId ?? "";
@@ -416,8 +440,11 @@ export function createStardustServer(options: AppOptions = {}): Server {
     Boolean(process.env.STARDUST_SANDBOX_SOCKET?.trim()) ||
     (process.platform === "linux" && existsSync(DEFAULT_SANDBOX_WORKER_SOCKET_PATH));
   const useWorkerBridge = workerConfigured || process.env.STARDUST_MANAGED_ENDPOINT === "1";
-  const hasActiveSandboxRuntime = workerConfigured ||
-    storage.sandboxAccessController.isCrossAccountSyncRequired() || Boolean(options.sandboxRuntime);
+  const hasActiveSandboxRuntime =
+    options.sandboxRuntimeConfigured ??
+    (workerConfigured ||
+      storage.sandboxAccessController.isCrossAccountSyncRequired() ||
+      Boolean(options.sandboxRuntime));
 
   // Core owns grant convergence once the scheduler is available. Pass the
   // Runtime the mount verification methods without registering a second listener.
@@ -447,6 +474,173 @@ export function createStardustServer(options: AppOptions = {}): Server {
         reason: ev.reason,
       });
     });
+  }
+
+  const isPodmanMissingError = (msg: string | null | undefined): boolean =>
+    Boolean(
+      msg &&
+        /未找到\s*podman|未检测到\s*podman|podman\s*未安装|podman binary not found|ENOENT.*\bpodman\b/i.test(
+          msg,
+        ),
+    );
+
+  function projectReadonlySandboxStatus(): SandboxServiceStatusProjection {
+    const cachedCaps =
+      typeof sandboxRuntime.getCachedCapabilities === "function"
+        ? sandboxRuntime.getCachedCapabilities()
+        : null;
+    const effectivePlatform = cachedCaps?.platform ?? process.platform;
+    if (effectivePlatform !== "linux") {
+      return Object.freeze({
+        state: "unsupported_platform",
+        platformSupported: false,
+        runtimeConfigured: false,
+        runtimeReady: false,
+        schedulerReady: false,
+        statusReadAvailable: true,
+        commandExecAvailable: false,
+        agentExposureEnabled: false,
+        reasonCode: "PLATFORM_UNSUPPORTED",
+        commandExecReasonCode: "COMMAND_EXEC_NOT_EXPOSED",
+        capacity: null,
+      });
+    }
+
+    const scheduler = sandboxScheduler;
+    const health = scheduler ? scheduler.getRuntimeHealthSnapshot() : null;
+    const caps = health?.runtimeCapabilities ?? cachedCaps;
+
+    const detectedUninstalled =
+      !hasActiveSandboxRuntime ||
+      (health !== null && !health.runtimeConfigured) ||
+      (caps !== null &&
+        !caps.workerBridge.configured &&
+        caps.probeMode !== "unprobed" &&
+        !caps.podmanInstalled) ||
+      ((caps === null || !caps.workerBridge.configured) &&
+        health?.lastRuntimeReachable === false &&
+        isPodmanMissingError(health.lastRuntimeError?.message));
+
+    if (detectedUninstalled) {
+      return Object.freeze({
+        state: "runtime_unconfigured",
+        platformSupported: true,
+        runtimeConfigured: false,
+        runtimeReady: false,
+        schedulerReady: false,
+        statusReadAvailable: true,
+        commandExecAvailable: false,
+        agentExposureEnabled: false,
+        reasonCode: "RUNTIME_NOT_INSTALLED",
+        commandExecReasonCode: "COMMAND_EXEC_NOT_EXPOSED",
+        capacity: null,
+      });
+    }
+
+    if (caps?.status === "unavailable") {
+      const workerBridgeBroken =
+        Boolean(caps.workerBridge.configured) && caps.workerBridge.connected === false;
+      return Object.freeze({
+        state: "unavailable",
+        platformSupported: true,
+        runtimeConfigured: true,
+        runtimeReady: false,
+        schedulerReady: false,
+        statusReadAvailable: true,
+        commandExecAvailable: false,
+        agentExposureEnabled: false,
+        reasonCode: workerBridgeBroken ? "WORKER_UNREACHABLE" : "RUNTIME_UNAVAILABLE",
+        commandExecReasonCode: "COMMAND_EXEC_NOT_EXPOSED",
+        capacity: null,
+      });
+    }
+
+    if (!scheduler || !health || !health.initialized || health.initializing) {
+      const runtimeProbedReady =
+        caps !== null &&
+        caps.probeMode !== "unprobed" &&
+        (caps.status === "available" || caps.status === "degraded");
+      return Object.freeze({
+        state: "scheduler_not_ready",
+        platformSupported: true,
+        runtimeConfigured: true,
+        runtimeReady: runtimeProbedReady,
+        schedulerReady: false,
+        statusReadAvailable: true,
+        commandExecAvailable: false,
+        agentExposureEnabled: false,
+        reasonCode: "SCHEDULER_NOT_INITIALIZED",
+        commandExecReasonCode: "COMMAND_EXEC_NOT_EXPOSED",
+        capacity: null,
+      });
+    }
+
+    const schedSnap = scheduler.getSchedulingSnapshot();
+    const capacity = Object.freeze({
+      maxConcurrentRunning: schedSnap.slots.maxConcurrentRunning,
+      occupiedSlots: schedSnap.slots.occupiedSlots,
+      availableSlots: schedSnap.slots.availableSlots,
+      queuedRequests: schedSnap.slots.queuedRequests,
+    });
+
+    const reconcileFailures = schedSnap.retention?.reconcileFailures ?? 0;
+    if (health.lastRuntimeReachable === false || reconcileFailures > 0) {
+      const isWorkerMode = Boolean(caps?.workerBridge.configured || useWorkerBridge);
+      return Object.freeze({
+        state: "unavailable",
+        platformSupported: true,
+        runtimeConfigured: true,
+        runtimeReady: false,
+        schedulerReady: false,
+        statusReadAvailable: true,
+        commandExecAvailable: false,
+        agentExposureEnabled: false,
+        reasonCode: isWorkerMode ? "WORKER_UNREACHABLE" : "RUNTIME_UNAVAILABLE",
+        commandExecReasonCode: "COMMAND_EXEC_NOT_EXPOSED",
+        capacity,
+      });
+    }
+
+    if (schedSnap.reclaim.lock.locked) {
+      return Object.freeze({
+        state: "unavailable",
+        platformSupported: true,
+        runtimeConfigured: true,
+        runtimeReady: true,
+        schedulerReady: false,
+        statusReadAvailable: true,
+        commandExecAvailable: false,
+        agentExposureEnabled: false,
+        reasonCode: "SCHEDULER_DEGRADED",
+        commandExecReasonCode: "COMMAND_EXEC_NOT_EXPOSED",
+        capacity,
+      });
+    }
+
+    return Object.freeze({
+      state: "ready",
+      platformSupported: true,
+      runtimeConfigured: true,
+      runtimeReady: true,
+      schedulerReady: true,
+      statusReadAvailable: true,
+      commandExecAvailable: false,
+      agentExposureEnabled: false,
+      reasonCode: "COMMAND_EXEC_NOT_EXPOSED",
+      commandExecReasonCode: "COMMAND_EXEC_NOT_EXPOSED",
+      capacity,
+    });
+  }
+
+  if (typeof (extensions as { setSandboxStatusProvider?: unknown }).setSandboxStatusProvider === "function") {
+    extensions.setSandboxStatusProvider(projectReadonlySandboxStatus);
+  }
+  if (typeof (extensions as { setSandboxExposureProvider?: unknown }).setSandboxExposureProvider === "function") {
+    extensions.setSandboxExposureProvider(() => ({
+      agentExposureEnabled: false,
+      available: false,
+      reason: "SANDBOX_AGENT_EXPOSURE_DISABLED",
+    }));
   }
 
   if (typeof extensions.setChannelObserver === "function") extensions.setChannelObserver((observation, signal) => peopleObserver.submit(observation, signal));
@@ -804,7 +998,7 @@ export function createStardustServer(options: AppOptions = {}): Server {
           const skills = typeof extensions.skillSnapshot === "function" ? extensions.skillSnapshot() : [];
           const execution = options.toolExecutionFlow?.enabled ?? process.env.STARDUST_WEB_TOOL_EXECUTION_FLOW === "1";
           const tools = execution || (options.toolAvailabilityFlow?.enabled ?? process.env.STARDUST_WEB_TOOL_FLOW === "1");
-          sendJson(response, 200, { ...state, graphs: { ...resolvePublishedGraphs(state.draft), skill: options.skillFlow?.definition ?? builtInSkillFlow(skills) }, skills: skills.map(item => ({ ...item.declaration, enabled: item.enabled, available: item.available, trusted: !!item.load, status: item.status })), skillWarnings: typeof extensions.skillWarnings === "function" ? extensions.skillWarnings() : [], active: { context: conversations?.contextFlowConfiguration().enabled ?? process.env.STARDUST_WEB_CONTEXT_FLOW === "1", tools, execution, skill: options.skillFlow?.enabled ?? process.env.STARDUST_WEB_SKILL_FLOW === "1" } }); return;
+          sendJson(response, 200, { ...state, graphs: { ...resolvePublishedGraphs(state.draft), skill: options.skillFlow?.definition ?? builtInSkillFlow(skills) }, skills: skills.map(item => ({ ...item.declaration, enabled: item.enabled, available: item.available, trusted: !!item.load, status: item.status })), skillWarnings: typeof extensions.skillWarnings === "function" ? extensions.skillWarnings() : [], active: { context: conversations?.contextFlowConfiguration().enabled ?? process.env.STARDUST_WEB_CONTEXT_FLOW === "1", tools, execution, skill: resolveWebSkillFlowEnabled() } }); return;
         }
         if (request.method !== "POST" || !/^application\/json(?:\s*;|\s*$)/i.test(request.headers["content-type"] ?? "")) { sendJson(response, 400, { error: "INVALID_INPUT" }); return; }
         const body = await readSetupBody(request, 4096);
@@ -998,7 +1192,7 @@ export function createStardustServer(options: AppOptions = {}): Server {
         if (!trusted(false) || !isSameOrigin(request) || (request.method !== "GET" && !request.headers.origin)) { sendJson(response, 403, { error: "INVALID_ORIGIN" }); return; }
         const store = await openConversations();
         const tools = [{ name: "search_history", description: "搜索授权范围内的原始聊天历史" }, ...extensions.availableTools().filter((tool) => tool.name !== "search_history").map(({ name, description }) => ({ name, description }))];
-        if (request.method === "GET") { sendJson(response, 200, { ...store.agent.settings(), tools: tools.map((tool) => ({ ...tool, enabled: store.agent.toolAllowed(tool.name) })) }); return; }
+        if (request.method === "GET") { sendJson(response, 200, { ...store.agent.settings(), webSkillFlowEnabled: resolveWebSkillFlowEnabled(store), webSkillFlowOverridden: options.skillFlow?.enabled !== undefined || resolveEnvSkillFlowOverride() !== undefined, tools: tools.map((tool) => ({ ...tool, enabled: store.agent.toolAllowed(tool.name) })) }); return; }
         if (request.method !== "PATCH" || !/^application\/json(?:\s*;|\s*$)/i.test(request.headers["content-type"] ?? "")) { sendJson(response, 400, { error: "INVALID_INPUT" }); return; }
         const body = await readSetupBody(request, 32 * 1024);
         store.agent.update(body, tools.map((tool) => tool.name));
@@ -1079,7 +1273,7 @@ export function createStardustServer(options: AppOptions = {}): Server {
           const contextDefinition = contextConfig.definition ?? publishedGraphs?.context;
           const controller = new AbortController();
           const coreAllows = (name: string) => webChannelAvailable() && store.agent.toolAllowed(name);
-          const skillEnabled = options.skillFlow?.enabled ?? process.env.STARDUST_WEB_SKILL_FLOW === "1";
+          const skillEnabled = resolveWebSkillFlowEnabled(store);
           const webCapabilities = typeof extensions.requestCapabilities === "function"
             ? extensions.requestCapabilities({
                 channel: "web",

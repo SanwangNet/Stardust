@@ -62,7 +62,7 @@ test("1. Bundled Starcore boundary: legacy type/ToolHost/ChannelInstance removed
   const { dir: root, defer } = makeTempEnv(t, "s3-bundled-");
   assert.deepEqual(
     bundledExtensions.map(item => item.manifest.id),
-    ["web-chat", "qq-bot"],
+    ["web-chat", "qq-bot", "sandbox"],
     "Test fixtures must never enter production bundledExtensions",
   );
   for (const def of bundledExtensions) {

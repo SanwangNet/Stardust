@@ -53,6 +53,7 @@ import {
   type LifecycleCapabilityView,
   type ManagementPage,
   type PromptCapabilityView,
+  type SandboxServiceStatusProjection,
   type SkillCapabilityView,
   type StarcoreAuthorizedServices,
   type StarcoreDefinition,
@@ -212,6 +213,7 @@ export class ExtensionManager {
     available: boolean;
     reason: string;
   };
+  private sandboxStatusProvider?: () => SandboxServiceStatusProjection;
 
   constructor(
     private readonly root = projectConfigRoot,
@@ -327,6 +329,14 @@ export class ExtensionManager {
       const starcoreTools: RegisteredTool[] = [];
       for (const decl of declaredTools) {
         if (!decl || typeof decl.name !== "string" || !TOOL_NAME_PATTERN.test(decl.name)) {
+          throw new Error("INVALID_TOOL_DECLARATION");
+        }
+        if (
+          decl.channels !== undefined &&
+          (!Array.isArray(decl.channels) ||
+            decl.channels.length === 0 ||
+            decl.channels.some(ch => ch !== "web" && ch !== "qq" && ch !== "lifecycle"))
+        ) {
           throw new Error("INVALID_TOOL_DECLARATION");
         }
         const localId = decl.id ?? decl.name;
@@ -507,6 +517,10 @@ export class ExtensionManager {
     provider: () => { agentExposureEnabled: boolean; available: boolean; reason: string },
   ): void {
     this.sandboxExposureProvider = provider;
+  }
+
+  setSandboxStatusProvider(provider: () => SandboxServiceStatusProjection): void {
+    this.sandboxStatusProvider = provider;
   }
 
   // ===================== Filesystem & Deterministic V1 -> V2 State Migration =====================
@@ -1606,6 +1620,11 @@ export class ExtensionManager {
       }
 
       for (const tool of toolViews) {
+        const reg = this.toolsByCapabilityId.get(tool.id);
+        const toolChannels = reg?.declaration.channels
+          ? [...reg.declaration.channels]
+          : ["web", "qq", "lifecycle"];
+        const toolScopes = [...new Set(toolChannels.map(ch => (ch === "qq" ? "channel" : ch)))];
         capabilities.push({
           id: tool.id,
           starcoreId: manifest.id,
@@ -1620,8 +1639,8 @@ export class ExtensionManager {
           enabled: tool.enabled,
           available: tool.available,
           ...(tool.unavailableReason ? { unavailableReason: tool.unavailableReason } : {}),
-          channels: ["web", "qq", "lifecycle"],
-          scopes: ["web", "channel", "lifecycle"],
+          channels: toolChannels,
+          scopes: toolScopes,
         });
       }
 
@@ -1711,6 +1730,9 @@ export class ExtensionManager {
         lifecycles: lifecycleViews,
         skillWarnings: skillsInspected.warnings,
         promptWarnings: promptsInspected.warnings,
+        storageDeclared:
+          (manifest.storage?.length ?? 0) > 0 ||
+          (manifest.services ?? []).some(s => s.service === "storage"),
       };
     });
   }
@@ -1797,9 +1819,49 @@ export class ExtensionManager {
 
     const stateMap = this.readInstalled();
     const initialCatalog = this.capabilityCatalog();
-    const visible = initialCatalog.capabilities.filter(
+    const candidateVisible = initialCatalog.capabilities.filter(
       item => item.available && allowedByPolicy(item),
     );
+
+    const provisionalIds = new Set<string>();
+    const provisionalShorthands = new Map<string, string>();
+    for (const item of candidateVisible) {
+      if (item.kind !== "skill") {
+        provisionalIds.add(item.id);
+        if (item.kind === "tool" && item.toolName) {
+          provisionalShorthands.set(`tool:${item.toolName}`, item.id);
+        }
+      }
+    }
+
+    const resolveSkillDependenciesForPolicy = (skillCapId: string): readonly string[] => {
+      const skillId = skillCapId.startsWith("skill:") ? skillCapId.slice(6) : skillCapId;
+      const ownerId = skillId.split(":")[0] ?? "";
+      const pkg = this.packages.get(ownerId);
+      const decl = pkg?.manifest.capabilities?.skills?.find(s => s.id === skillId);
+      return decl?.requiredCapabilities ?? [];
+    };
+
+    const isRequiredDepSatisfied = (
+      reqCap: string,
+      checkAuthorized: (canonicalOrShort: string) => boolean,
+    ): boolean => {
+      if (reqCap.startsWith("channel:")) {
+        return this.resolveNonSkillCapabilityAvailable(reqCap, stateMap);
+      }
+      return checkAuthorized(reqCap);
+    };
+
+    const visible = candidateVisible.filter(item => {
+      if (item.kind !== "skill") return true;
+      const reqs = resolveSkillDependenciesForPolicy(item.id);
+      return reqs.every(reqCap =>
+        isRequiredDepSatisfied(
+          reqCap,
+          id => provisionalIds.has(id) || provisionalShorthands.has(id),
+        ),
+      );
+    });
 
     const grantLeases = new Map<string, AbortSignal>();
     const shorthandToCanonical = new Map<string, string>();
@@ -1826,6 +1888,16 @@ export class ExtensionManager {
       if (!lease || lease.aborted) return false;
       const current = this.capabilityCatalog().capabilities.find(c => c.id === canonicalId);
       if (!current || !current.available || !allowedByPolicy(current)) return false;
+      if (current.kind === "skill") {
+        const reqs = resolveSkillDependenciesForPolicy(canonicalId);
+        if (
+          !reqs.every(reqCap =>
+            isRequiredDepSatisfied(reqCap, depId => depId !== canonicalId && isEligible(depId)),
+          )
+        ) {
+          return false;
+        }
+      }
       return true;
     };
 
@@ -3275,6 +3347,7 @@ export class ExtensionManager {
           available: false,
           reason: "SANDBOX_AGENT_EXPOSURE_DISABLED",
         },
+      ...(this.sandboxStatusProvider ? { getSandboxStatus: this.sandboxStatusProvider } : {}),
     };
   }
 
