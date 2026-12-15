@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -32,7 +32,7 @@ const owned = [first, second, third];
 // while it waits for FIFO activation and bound the wait with the same timer.
 const deadline = new AbortController();
 const signal = deadline.signal;
-const timeout = setTimeout(() => deadline.abort(new Error("S2.2 Linux scheduler check timed out")), 180_000);
+const timeout = setTimeout(() => deadline.abort(new Error("S2.2/S3.2 Linux scheduler check timed out")), 270_000);
 
 async function starttime(pid) {
   try {
@@ -273,54 +273,82 @@ try {
   // (a) Verify degraded Runtime on unverified shared /tmp fails closed without allowDegradedForAdminVerify bypass
   await runtime.probe({ mode: "lightweight", signal });
   const extDir = join(directory, "s32-extensions");
+  await mkdir(extDir, { recursive: true, mode: 0o700 });
   const logs = new LogService(200, () => {});
-  const extManager = new ExtensionManager(extDir, { chat: async () => "ok" }, bundledExtensions, logs);
-  await extManager.install("sandbox");
-  await extManager.enable("sandbox");
-
-  if (runtime.getCachedCapabilities().status === "degraded") {
-    const strictSvc = createSandboxAgentService({
-      sandboxRuntime: runtime,
-      hasActiveSandboxRuntime: true,
-      useWorkerBridge: false,
-      getExistingScheduler: () => scheduler,
-      ensureScheduler: async () => scheduler,
-      isSandboxStarcoreActive: () => true,
-    });
-    extManager.setSandboxServiceBackend(strictSvc);
-    const degradedCreate = await extManager.executeTool(
-      "sandbox_create",
-      { displayName: "degraded-blocked" },
-      signal,
-    );
-    assert.equal(degradedCreate.status, "failed");
-    assert.equal(degradedCreate.code, "RUNTIME_CAPABILITY_DEGRADED");
-  }
-
-  // (b) Live multi-turn ToolRuns Agent loop executing real Python 3 inside Rootless Podman container
-  // (CI /tmp lacks a dedicated loopback disk mount; wrap ONLY the CI harness adapter while executing real Podman containers & Python 3)
-  const ciVerifiedRuntime = new Proxy(runtime, {
-    get(target, prop, receiver) {
-      if (prop === "getCachedCapabilities") {
-        return () => ({ ...target.getCachedCapabilities(), status: "available", probeMode: "verified" });
-      }
-      if (prop === "create" || prop === "start" || prop === "resume" || prop === "execute") {
-        return (arg1, arg2) => {
-          if (prop === "create") {
-            assert.equal(Boolean(arg1?.allowDegradedForAdminVerify), false, "Core must never set allowDegradedForAdminVerify");
-            return target.create({ ...arg1, allowDegradedForAdminVerify: true });
-          }
-          assert.equal(Boolean(arg2?.allowDegradedForAdminVerify), false, "Core must never set allowDegradedForAdminVerify");
-          return target[prop](arg1, { ...arg2, allowDegradedForAdminVerify: true });
-        };
-      }
-      const val = Reflect.get(target, prop, receiver);
-      return typeof val === "function" ? val.bind(target) : val;
-    },
-  });
-  const s32Scheduler = new SandboxScheduler({ db, runtime: ciVerifiedRuntime });
-  await s32Scheduler.initialize({ signal });
+  let extManager = null;
+  let toolRuns = null;
+  let s32Scheduler = null;
   try {
+    extManager = new ExtensionManager(extDir, { chat: async () => "ok" }, bundledExtensions, logs);
+    await extManager.install("sandbox");
+    await extManager.enable("sandbox");
+
+    const webCallerMeta = {
+      agentId: "stardust-main",
+      source: { starcoreId: "web-chat", channelId: "web", conversationId: "s32-live" },
+    };
+
+    if (runtime.getCachedCapabilities().status === "degraded") {
+      const strictSvc = createSandboxAgentService({
+        sandboxRuntime: runtime,
+        hasActiveSandboxRuntime: true,
+        useWorkerBridge: false,
+        getExistingScheduler: () => scheduler,
+        ensureScheduler: async () => scheduler,
+        isSandboxStarcoreActive: () => true,
+      });
+      extManager.setSandboxServiceBackend(strictSvc);
+      const degradedCreate = await extManager.executeTool(
+        "sandbox_create",
+        { displayName: "degraded-blocked" },
+        signal,
+        webCallerMeta,
+      );
+      assert.equal(degradedCreate.status, "failed");
+      assert.equal(degradedCreate.code, "RUNTIME_CAPABILITY_DEGRADED");
+    }
+
+    // Stop the S2.2 scheduler instance (and its 10s/30s retention timer) before opening s32Scheduler on the same SQLite DB
+    scheduler.shutdownSync();
+
+    // (b) Live multi-turn ToolRuns Agent loop executing real Python 3 inside Rootless Podman container
+    // (CI /tmp lacks a dedicated loopback disk mount; wrap ONLY the CI harness adapter while executing real Podman containers & Python 3)
+    const ciVerifiedRuntime = new Proxy(runtime, {
+      get(target, prop, receiver) {
+        if (prop === "getCachedCapabilities") {
+          return () => ({ ...target.getCachedCapabilities(), status: "available", probeMode: "verified" });
+        }
+        if (prop === "probe") {
+          return async opts => {
+            const probed = await target.probe(opts);
+            return { ...probed, status: "available", probeMode: "verified" };
+          };
+        }
+        if (prop === "create" || prop === "start" || prop === "resume" || prop === "execute") {
+          return (arg1, arg2) => {
+            if (prop === "create") {
+              assert.equal(Boolean(arg1?.allowDegradedForAdminVerify), false, "Core must never set allowDegradedForAdminVerify");
+              if (typeof arg1?.id === "string" && !owned.includes(arg1.id)) {
+                owned.push(arg1.id);
+              }
+              return target.create({ ...arg1, allowDegradedForAdminVerify: true });
+            }
+            assert.equal(Boolean(arg2?.allowDegradedForAdminVerify), false, "Core must never set allowDegradedForAdminVerify");
+            return target[prop](arg1, { ...arg2, allowDegradedForAdminVerify: true });
+          };
+        }
+        const val = Reflect.get(target, prop, receiver);
+        return typeof val === "function" ? val.bind(target) : val;
+      },
+    });
+    s32Scheduler = new SandboxScheduler({ db, runtime: ciVerifiedRuntime });
+    await s32Scheduler.initialize({ signal });
+    s32Scheduler.updatePolicy({
+      idleFreezeSeconds: 180,
+      freezeHibernateSeconds: 600,
+      memoryPressureReclaimEnabled: false,
+    });
+
     const agentSvc = createSandboxAgentService({
       sandboxRuntime: ciVerifiedRuntime,
       hasActiveSandboxRuntime: true,
@@ -334,17 +362,29 @@ try {
 
     let createdS32Id = null;
     let modelStep = 0;
+    let modelAssertionError = null;
     const liveAgentModel = {
       async chatWithTools(messages) {
-        modelStep++;
+        try {
+          modelStep++;
         const last = messages.at(-1);
         if (modelStep === 1) {
+          return {
+            content: "",
+            toolCalls: [{ id: "c0", name: "sandbox_status", arguments: "{}" }],
+          };
+        }
+        if (modelStep === 2) {
+          const statusPayload = JSON.parse(last.content);
+          assert.equal(statusPayload.status, "completed");
+          assert.equal(statusPayload.data.state, "ready");
+          assert.equal(statusPayload.data.commandExecAvailable, true);
           return {
             content: "",
             toolCalls: [{ id: "c1", name: "sandbox_list", arguments: "{}" }],
           };
         }
-        if (modelStep === 2) {
+        if (modelStep === 3) {
           const listPayload = JSON.parse(last.content);
           assert.equal(listPayload.status, "completed");
           // Legacy S2 sandboxes (`first`, `second`, `third`) MUST NOT be enumerated as Agent-owned!
@@ -360,11 +400,27 @@ try {
             ],
           };
         }
-        if (modelStep === 3) {
+        if (modelStep === 4) {
           const createPayload = JSON.parse(last.content);
           assert.equal(createPayload.status, "completed");
           createdS32Id = createPayload.data.sandboxId;
-          owned.push(createdS32Id);
+          if (!owned.includes(createdS32Id)) owned.push(createdS32Id);
+          return {
+            content: "",
+            toolCalls: [
+              {
+                id: "c2b",
+                name: "sandbox_inspect",
+                arguments: JSON.stringify({ sandboxId: createdS32Id }),
+              },
+            ],
+          };
+        }
+        if (modelStep === 5) {
+          const inspectPayload = JSON.parse(last.content);
+          assert.equal(inspectPayload.status, "completed");
+          assert.equal(inspectPayload.data.exists, true);
+          assert.equal(inspectPayload.data.reusable, true);
           return {
             content: "",
             toolCalls: [
@@ -379,7 +435,7 @@ try {
             ],
           };
         }
-        if (modelStep === 4) {
+        if (modelStep === 6) {
           const writePayload = JSON.parse(last.content);
           assert.equal(writePayload.status, "completed");
           assert.equal(writePayload.data.exitCode, 0);
@@ -397,7 +453,7 @@ try {
             ],
           };
         }
-        if (modelStep === 5) {
+        if (modelStep === 7) {
           const runPayload = JSON.parse(last.content);
           assert.equal(runPayload.status, "completed");
           assert.equal(runPayload.data.exitCode, 0);
@@ -413,38 +469,50 @@ try {
             ],
           };
         }
-        const destroyPayload = JSON.parse(last.content);
-        assert.equal(destroyPayload.status, "completed");
-        assert.equal(destroyPayload.data.destroyed, true);
-        return { content: "Live Python OK: " + createdS32Id, toolCalls: [] };
+          const destroyPayload = JSON.parse(last.content);
+          assert.equal(destroyPayload.status, "completed");
+          assert.equal(destroyPayload.data.destroyed, true);
+          return { content: "Live Python OK: " + createdS32Id, toolCalls: [] };
+        } catch (err) {
+          modelAssertionError ??= err;
+          throw err;
+        }
       },
     };
 
-    const toolRuns = new ToolRuns(liveAgentModel, extManager, logs);
-    const runId = toolRuns.start(
-      "web:s32-live",
-      "Write and execute Python Hello World",
-      undefined,
-      {
-        searchHistory: () => [],
-        activity: () => {},
-        maxToolCalls: 10,
-      },
-      { starcoreId: "web-chat", channelId: "web", conversationId: "s32-live" },
-    );
-    while (["working", "executing"].includes(toolRuns.get("web:s32-live", runId).status)) {
-      await delay(50, undefined, { signal });
+    toolRuns = new ToolRuns(liveAgentModel, extManager, logs);
+    const onDeadlineAbort = () => toolRuns?.shutdown();
+    signal.addEventListener("abort", onDeadlineAbort, { once: true });
+    try {
+      const runId = toolRuns.start(
+        "web:s32-live",
+        "Write and execute Python Hello World",
+        undefined,
+        {
+          searchHistory: () => [],
+          activity: () => {},
+          maxToolCalls: 12,
+        },
+        { starcoreId: "web-chat", channelId: "web", conversationId: "s32-live" },
+      );
+      while (["working", "executing"].includes(toolRuns.get("web:s32-live", runId).status)) {
+        await delay(50, undefined, { signal });
+      }
+      const finalRun = toolRuns.get("web:s32-live", runId);
+      if (modelAssertionError) throw modelAssertionError;
+      assert.equal(finalRun.status, "done", finalRun.error);
+      assert.ok(createdS32Id);
+      assert.match(finalRun.reply, /^Live Python OK: sbx-/);
+    } finally {
+      signal.removeEventListener("abort", onDeadlineAbort);
     }
-    const finalRun = toolRuns.get("web:s32-live", runId);
-    assert.equal(finalRun.status, "done", finalRun.error);
-    assert.ok(createdS32Id);
-    assert.match(finalRun.reply, /^Live Python OK: sbx-/);
 
     // Unowned S2 sandbox (`first`) and destroyed S3.2 sandbox (`createdS32Id`) must both reject execution!
     const unownedExec = await extManager.executeTool(
       "sandbox_execute",
       { sandboxId: first, command: "id" },
       signal,
+      webCallerMeta,
     );
     assert.equal(unownedExec.status, "failed");
     assert.equal(unownedExec.code, "SANDBOX_OWNERSHIP_MISMATCH");
@@ -453,14 +521,16 @@ try {
       "sandbox_execute",
       { sandboxId: createdS32Id, command: "id" },
       signal,
+      webCallerMeta,
     );
     assert.equal(staleExec.status, "failed");
     assert.equal(staleExec.code, "SANDBOX_DESTROYED");
-
-    toolRuns.shutdown();
-    await extManager.shutdown();
   } finally {
-    s32Scheduler.shutdownSync();
+    toolRuns?.shutdown();
+    if (extManager) {
+      await extManager.shutdown().catch(() => {});
+    }
+    s32Scheduler?.shutdownSync();
   }
 } catch (err) {
   testError = err;

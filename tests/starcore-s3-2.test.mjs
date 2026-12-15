@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
+import { mkdir } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1732,4 +1733,212 @@ test("5. Full localhost HTTP Server + streaming SSE Mock Provider E2E: autonomou
     `复用沙盒 ${activeSandboxId} 输出一致：Hello, Stardust Sandbox S3.2!`,
   );
   assert.equal(rt.rpcCalls.filter(c => c.op === "create").length, createsBeforeReuse);
+});
+
+test("6. Linux scheduler verifier S3.2 harness regression: extDir mkdir initialization, scheduler handoff, degraded fail-closed & 6-tool Python loop", async t => {
+  const { dir: directory, defer } = makeTempEnv(t, "s3-2-linux-verifier-");
+  const signal = new AbortController().signal;
+  const logs = new LogService(200, () => {});
+
+  // Confirm uninitialized child extDir reproduces ExtensionManager.writeInstalled SAVE_FAILED (non-recursive directory boundary)
+  const uninitExt = new ExtensionManager(join(directory, "uncreated-ext"), { chat: async () => "ok" }, bundledExtensions, logs);
+  await assert.rejects(() => uninitExt.install("sandbox"), { code: "SAVE_FAILED" });
+  await uninitExt.shutdown();
+
+  // Properly initialize extDir and mirror verify-linux-scheduler.mjs S2.2 -> S3.2 handoff on shared SQLite DB
+  const db = new DatabaseSync(join(directory, "retention.sqlite"));
+  const first = "sbx-s22-legacy000001";
+  const runtime = createStatefulSandboxRuntime({
+    status: "degraded",
+    initialContainers: [[first, { state: "frozen", starcoreId: null, displayName: "s22-first" }]],
+  });
+  const scheduler = new SandboxScheduler({ db, runtime });
+  await scheduler.initialize({ signal });
+  scheduler.updatePolicy({ idleFreezeSeconds: 10, freezeHibernateSeconds: 30, memoryPressureReclaimEnabled: false });
+
+  const extDir = join(directory, "s32-extensions");
+  await mkdir(extDir, { recursive: true, mode: 0o700 });
+  const extManager = new ExtensionManager(extDir, { chat: async () => "ok" }, bundledExtensions, logs);
+  await extManager.install("sandbox");
+  await extManager.enable("sandbox");
+
+  const webCallerMeta = {
+    agentId: "stardust-main",
+    source: { starcoreId: "web-chat", channelId: "web", conversationId: "s32-live" },
+  };
+
+  // (a) Degraded runtime fails closed without allowDegradedForAdminVerify bypass
+  const strictSvc = createSandboxAgentService({
+    sandboxRuntime: runtime,
+    hasActiveSandboxRuntime: true,
+    useWorkerBridge: false,
+    getExistingScheduler: () => scheduler,
+    ensureScheduler: async () => scheduler,
+    isSandboxStarcoreActive: () => true,
+  });
+  extManager.setSandboxServiceBackend(strictSvc);
+  const degradedCreate = await extManager.executeTool(
+    SANDBOX_CREATE_TOOL_NAME,
+    { displayName: "degraded-blocked" },
+    signal,
+    webCallerMeta,
+  );
+  assert.equal(degradedCreate.status, "failed");
+  assert.equal(degradedCreate.code, "RUNTIME_CAPABILITY_DEGRADED");
+
+  // Cleanly stop S2.2 scheduler before starting s32Scheduler on the shared DB
+  scheduler.shutdownSync();
+
+  const owned = [first];
+  const ciVerifiedRuntime = new Proxy(runtime, {
+    get(target, prop, receiver) {
+      if (prop === "getCachedCapabilities") {
+        return () => ({ ...target.getCachedCapabilities(), status: "available", probeMode: "verified" });
+      }
+      if (prop === "probe") {
+        return async opts => {
+          const probed = await target.probe(opts);
+          return { ...probed, status: "available", probeMode: "verified" };
+        };
+      }
+      if (prop === "create" || prop === "start" || prop === "resume" || prop === "execute") {
+        return (arg1, arg2) => {
+          if (prop === "create") {
+            assert.equal(Boolean(arg1?.allowDegradedForAdminVerify), false);
+            if (typeof arg1?.id === "string" && !owned.includes(arg1.id)) owned.push(arg1.id);
+            return target.create({ ...arg1, allowDegradedForAdminVerify: true });
+          }
+          assert.equal(Boolean(arg2?.allowDegradedForAdminVerify), false);
+          return target[prop](arg1, { ...arg2, allowDegradedForAdminVerify: true });
+        };
+      }
+      const val = Reflect.get(target, prop, receiver);
+      return typeof val === "function" ? val.bind(target) : val;
+    },
+  });
+
+  const s32Scheduler = new SandboxScheduler({ db, runtime: ciVerifiedRuntime });
+  await s32Scheduler.initialize({ signal });
+  s32Scheduler.updatePolicy({
+    idleFreezeSeconds: 180,
+    freezeHibernateSeconds: 600,
+    memoryPressureReclaimEnabled: false,
+  });
+
+  let toolRuns = null;
+  defer(async () => {
+    toolRuns?.shutdown();
+    await extManager.shutdown();
+    s32Scheduler.shutdownSync();
+    scheduler.shutdownSync();
+    db.close();
+  });
+
+  const agentSvc = createSandboxAgentService({
+    sandboxRuntime: ciVerifiedRuntime,
+    hasActiveSandboxRuntime: true,
+    useWorkerBridge: false,
+    getExistingScheduler: () => s32Scheduler,
+    ensureScheduler: async () => s32Scheduler,
+    isSandboxStarcoreActive: () =>
+      extManager.list().some(item => item.id === "sandbox" && item.installed && item.enabled && item.loaded),
+  });
+  extManager.setSandboxServiceBackend(agentSvc);
+
+  let createdS32Id = null;
+  let modelStep = 0;
+  const liveAgentModel = {
+    async chatWithTools(messages) {
+      modelStep++;
+      const last = messages.at(-1);
+      if (modelStep === 1) {
+        return { content: "", toolCalls: [{ id: "c0", name: SANDBOX_STATUS_TOOL_NAME, arguments: "{}" }] };
+      }
+      if (modelStep === 2) {
+        const st = JSON.parse(last.content);
+        assert.equal(st.data.state, "ready");
+        assert.equal(st.data.commandExecAvailable, true);
+        return { content: "", toolCalls: [{ id: "c1", name: SANDBOX_LIST_TOOL_NAME, arguments: "{}" }] };
+      }
+      if (modelStep === 3) {
+        assert.equal(JSON.parse(last.content).data.total, 0);
+        return {
+          content: "",
+          toolCalls: [
+            {
+              id: "c2",
+              name: SANDBOX_CREATE_TOOL_NAME,
+              arguments: JSON.stringify({ displayName: "s32-live-py", purpose: "Live Python Hello World" }),
+            },
+          ],
+        };
+      }
+      if (modelStep === 4) {
+        createdS32Id = JSON.parse(last.content).data.sandboxId;
+        return {
+          content: "",
+          toolCalls: [{ id: "c2b", name: SANDBOX_INSPECT_TOOL_NAME, arguments: JSON.stringify({ sandboxId: createdS32Id }) }],
+        };
+      }
+      if (modelStep === 5) {
+        assert.equal(JSON.parse(last.content).data.reusable, true);
+        return {
+          content: "",
+          toolCalls: [
+            {
+              id: "c3",
+              name: SANDBOX_EXECUTE_TOOL_NAME,
+              arguments: JSON.stringify({
+                sandboxId: createdS32Id,
+                command: "WRITE_FILE:/home/agent/hello_s32.py:print('Hello, Stardust S3.2 from Python 3.13.0')",
+              }),
+            },
+          ],
+        };
+      }
+      if (modelStep === 6) {
+        return {
+          content: "",
+          toolCalls: [
+            {
+              id: "c4",
+              name: SANDBOX_EXECUTE_TOOL_NAME,
+              arguments: JSON.stringify({ sandboxId: createdS32Id, argv: ["python3", "/home/agent/hello_s32.py"] }),
+            },
+          ],
+        };
+      }
+      if (modelStep === 7) {
+        assert.match(JSON.parse(last.content).data.stdout, /^Hello, Stardust S3\.2 from Python 3\./);
+        return {
+          content: "",
+          toolCalls: [{ id: "c5", name: SANDBOX_DESTROY_TOOL_NAME, arguments: JSON.stringify({ sandboxId: createdS32Id }) }],
+        };
+      }
+      assert.equal(JSON.parse(last.content).data.destroyed, true);
+      return { content: "Live Python OK: " + createdS32Id, toolCalls: [] };
+    },
+  };
+
+  toolRuns = new ToolRuns(liveAgentModel, extManager, logs);
+  const runId = toolRuns.start(
+    "web:s32-live",
+    "Write and execute Python Hello World",
+    undefined,
+    { searchHistory: () => [], activity: () => {}, maxToolCalls: 12 },
+    { starcoreId: "web-chat", channelId: "web", conversationId: "s32-live" },
+  );
+  const doneRun = await waitUntil(() => {
+    const r = toolRuns.get("web:s32-live", runId);
+    return !["working", "executing"].includes(r.status) ? r : null;
+  });
+  assert.equal(doneRun.status, "done", JSON.stringify(doneRun));
+  assert.match(doneRun.reply, /^Live Python OK: sbx-/);
+  assert.equal(owned.includes(createdS32Id), true);
+
+  const unownedExec = await extManager.executeTool(SANDBOX_EXECUTE_TOOL_NAME, { sandboxId: first, command: "id" }, signal, webCallerMeta);
+  assert.equal(unownedExec.code, "SANDBOX_OWNERSHIP_MISMATCH");
+
+  const staleExec = await extManager.executeTool(SANDBOX_EXECUTE_TOOL_NAME, { sandboxId: createdS32Id, command: "id" }, signal, webCallerMeta);
+  assert.equal(staleExec.code, "SANDBOX_DESTROYED");
 });
