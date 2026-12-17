@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { constants as fsConstants } from "node:fs";
+import { constants as fsConstants, lstatSync, readFileSync } from "node:fs";
 import {
   access,
   lstat,
@@ -43,6 +43,7 @@ import {
   validateSandboxEnvMap,
   validateSandboxId,
   validateSandboxPosixCwd,
+  type AttestedVerificationReportEnvelope,
   type DiskProtectionLevel,
   type ExecConvergenceAction,
   type RootfsPreservationMode,
@@ -68,6 +69,12 @@ import {
   type VolumeBackingType,
 } from "./sandbox-runtime.js";
 import { SandboxQuarantineStore } from "./sandbox-worker-client.js";
+import {
+  computeVerificationEnvelopeDigest,
+  computeVerificationReportStatSignatureSync,
+  inspectVerificationReportFile,
+  inspectVerificationReportFileSync,
+} from "./sandbox-worker-protocol.js";
 import { computeVerifiedMountsFingerprint, type StorageService } from "./storage-service.js";
 
 const TRUSTED_PODMAN_CANDIDATES = ["/usr/bin/podman", "/usr/local/bin/podman"] as const;
@@ -1058,6 +1065,9 @@ export class PodmanRuntime implements SandboxRuntime {
   private installationId: string | null = null;
   private cachedCapabilities: RuntimeCapabilities;
   private resolvedPodmanBinary: string | null = null;
+  private attestedVerificationEnvelope: AttestedVerificationReportEnvelope | null = null;
+  private attestedVerificationDigest: string | null = null;
+  private lastProbedReportSignature: string | null = null;
 
   constructor(options: PodmanRuntimeOptions = {}) {
     this.durableRuntimeRoot = options.durableRuntimeRoot
@@ -1107,7 +1117,31 @@ export class PodmanRuntime implements SandboxRuntime {
   }
 
   bindExpectedInstallationId(installationId: string): void {
-    this.installationId = installationId.toLowerCase();
+    const normalized = installationId.toLowerCase();
+    if (this.installationId !== normalized) {
+      this.installationId = normalized;
+      if (this.cachedCapabilities.probeMode !== "unprobed") {
+        this.cachedCapabilities.probeMode = "unprobed";
+      }
+    }
+  }
+
+  bindAttestedVerificationEnvelope(envelope: AttestedVerificationReportEnvelope | null): void {
+    const nextDigest = computeVerificationEnvelopeDigest(envelope);
+    if (this.attestedVerificationDigest !== nextDigest) {
+      this.attestedVerificationEnvelope = envelope ? structuredClone(envelope) : null;
+      this.attestedVerificationDigest = nextDigest;
+      if (this.cachedCapabilities.probeMode !== "unprobed") {
+        this.cachedCapabilities.probeMode = "unprobed";
+      }
+    }
+  }
+
+  hasPendingVerificationReportChange(): boolean {
+    if (this.workerDelegatedAuthMode || this.cachedCapabilities.probeMode === "unprobed") {
+      return false;
+    }
+    return computeVerificationReportStatSignatureSync(this.verificationReportPath) !== this.lastProbedReportSignature;
   }
 
   evaluatePackageInstallBoundary(request: SandboxPackageBoundaryRequest): SandboxPackageBoundaryEvaluation {
@@ -1122,8 +1156,79 @@ export class PodmanRuntime implements SandboxRuntime {
     return this.baseImage;
   }
 
+  private readExistingInstallationIdSync(): string | null {
+    if (this.installationId) return this.installationId;
+    try {
+      const st = lstatSync(this.installationFilePath);
+      if (!st.isSymbolicLink() && st.isFile()) {
+        const parsed = JSON.parse(readFileSync(this.installationFilePath, "utf8")) as Partial<PersistedInstallationMeta>;
+        if (
+          parsed?.format === 1 &&
+          typeof parsed.installationId === "string" &&
+          /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(parsed.installationId)
+        ) {
+          this.installationId = parsed.installationId.toLowerCase();
+          return this.installationId;
+        }
+      }
+    } catch {
+      // Read-only lookup: return null if absent or unreadable.
+    }
+    return null;
+  }
+
   getCachedCapabilities(): RuntimeCapabilities {
-    return structuredClone(this.cachedCapabilities);
+    const cloned = structuredClone(this.cachedCapabilities);
+    if (!this.workerDelegatedAuthMode && cloned.status === "available" && this.hasPendingVerificationReportChange()) {
+      const env = inspectVerificationReportFileSync(this.verificationReportPath);
+      const evalRes = evaluateSandboxVerificationState({
+        report: env.report,
+        reportFilePresent: env.reportFilePresent,
+        provenanceTrusted: env.provenanceTrusted,
+        provenanceError: env.provenanceError,
+        selfCheckRunning: false,
+        current: {
+          runtimeInstalled: cloned.podmanInstalled,
+          installationId: this.readExistingInstallationIdSync(),
+          baseImage: this.baseImage,
+          baseImagePresent: cloned.baseImagePresent,
+          baseImageId: cloned.baseImageId ?? null,
+          podmanVersion: cloned.podmanVersion,
+          runtimeUid: cloned.runtimeUser.uid,
+          storageDriver: cloned.storageDriver,
+          cgroupVersion: cloned.cgroupVersion,
+          dedicatedVolumeMounted: cloned.diskProtection.dedicatedVolumeMounted,
+          graphRootDev: cloned.diskProtection.graphRootDev ?? null,
+        },
+        requireCompleteScenarios: true,
+      });
+      const report = evalRes.report;
+      const stillValid = Boolean(
+        report &&
+          evalRes.status === "passed" &&
+          report.baseImage === this.baseImage &&
+          report.podmanVersion === cloned.podmanVersion,
+      );
+      if (!stillValid) {
+        cloned.status = "degraded";
+        cloned.probeMode = "lightweight";
+        if (env.reportFilePresent && evalRes.status === "stale") {
+          if (!cloned.warnings.some((w) => w.code === "VERIFICATION_REPORT_STALE")) {
+            cloned.warnings.push({
+              code: "VERIFICATION_REPORT_STALE",
+              message: `检测到历史实机验证报告已失效：${evalRes.staleReasons[0] ?? "报告权限、所有权或场景不满足契约。"} 请重新执行实机自检。`,
+            });
+          }
+        } else if (!cloned.warnings.some((w) => w.code === "LIVE_SELF_CHECK_REQUIRED")) {
+          cloned.warnings.push({
+            code: "LIVE_SELF_CHECK_REQUIRED",
+            message:
+              "轻量只读检查已通过，但当前启动周期尚未运行真实容器级自检（验证实际 cgroup 限额、真实冻结恢复与只读挂载），暂标记为受限状态（degraded）。",
+          });
+        }
+      }
+    }
+    return cloned;
   }
 
   private async readExistingInstallationId(): Promise<string | null> {
@@ -1162,88 +1267,48 @@ export class PodmanRuntime implements SandboxRuntime {
     return freshId;
   }
 
-  private async inspectVerificationReportOnDisk(): Promise<{
+  private async resolveVerificationReportState(): Promise<{
     filePresent: boolean;
     provenanceTrusted: boolean;
     provenanceError: string | null;
     report: SandboxVerificationReport | null;
+    statSignature: string | null;
   }> {
-    let st: Awaited<ReturnType<typeof lstat>>;
-    try {
-      st = await lstat(this.verificationReportPath);
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
-        return { filePresent: false, provenanceTrusted: true, provenanceError: null, report: null };
-      }
-      return {
-        filePresent: true,
-        provenanceTrusted: false,
-        provenanceError: "自检报告文件状态无法安全核实。",
-        report: null,
-      };
-    }
-    if (st.isSymbolicLink() || !st.isFile() || st.nlink !== 1 || st.size > 512 * 1024) {
-      return {
-        filePresent: true,
-        provenanceTrusted: false,
-        provenanceError: "自检报告文件类型、硬链接计数或体积超出安全边界。",
-        report: null,
-      };
-    }
-    if (process.platform === "linux") {
-      const myUid = typeof process.getuid === "function" ? process.getuid() : null;
-      if ((st.mode & 0o077) !== 0) {
+    if (this.workerDelegatedAuthMode) {
+      // Worker service account (`stardust-sandbox`) never accesses `/opt/stardust/shared/data`
+      // and never trusts unprivileged worker-local files for admission; it evaluates ONLY
+      // the Core-attested verification envelope received over authenticated IPC.
+      if (!this.attestedVerificationEnvelope) {
         return {
-          filePresent: true,
-          provenanceTrusted: false,
-          provenanceError: "自检报告文件包含组或其他用户访问权限位，拒绝作为可信实机报告加载。",
+          filePresent: false,
+          provenanceTrusted: true,
+          provenanceError: null,
           report: null,
-        };
-      }
-      if (myUid !== null && st.uid !== myUid && st.uid !== 0) {
-        return {
-          filePresent: true,
-          provenanceTrusted: false,
-          provenanceError: `自检报告文件所有者 UID (${st.uid}) 非当前服务账户或 root，拒绝加载。`,
-          report: null,
-        };
-      }
-    }
-    try {
-      const parsed = JSON.parse(await readFile(this.verificationReportPath, "utf8")) as SandboxVerificationReport;
-      if (
-        !parsed ||
-        parsed.format !== 1 ||
-        typeof parsed.verifiedAt !== "string" ||
-        !Number.isFinite(Date.parse(parsed.verifiedAt)) ||
-        typeof parsed.overallPassed !== "boolean" ||
-        !Array.isArray(parsed.scenarios)
-      ) {
-        return {
-          filePresent: true,
-          provenanceTrusted: false,
-          provenanceError: "自检报告 JSON 结构不符合 format v1 契约。",
-          report: null,
+          statSignature: null,
         };
       }
       return {
-        filePresent: true,
-        provenanceTrusted: true,
-        provenanceError: null,
-        report: parsed,
-      };
-    } catch {
-      return {
-        filePresent: true,
-        provenanceTrusted: false,
-        provenanceError: "无法读取或解析自检报告文件内容。",
-        report: null,
+        filePresent: this.attestedVerificationEnvelope.reportFilePresent,
+        provenanceTrusted: this.attestedVerificationEnvelope.provenanceTrusted,
+        provenanceError: this.attestedVerificationEnvelope.provenanceError,
+        report: this.attestedVerificationEnvelope.report,
+        statSignature: null,
       };
     }
+
+    const statSignature = computeVerificationReportStatSignatureSync(this.verificationReportPath);
+    const inspected = await inspectVerificationReportFile(this.verificationReportPath);
+    return {
+      filePresent: inspected.reportFilePresent,
+      provenanceTrusted: inspected.provenanceTrusted,
+      provenanceError: inspected.provenanceError,
+      report: inspected.report,
+      statSignature,
+    };
   }
 
   async readVerificationReport(): Promise<SandboxVerificationReport | null> {
-    const inspected = await this.inspectVerificationReportOnDisk();
+    const inspected = await this.resolveVerificationReportState();
     return inspected.provenanceTrusted ? inspected.report : null;
   }
 
@@ -1643,6 +1708,7 @@ export class PodmanRuntime implements SandboxRuntime {
           let volumeProtectionVerified = false;
           let fsTotalBytes: number | null = null;
           let dirUsageBytes: number | null = null;
+          let observedGraphRootDev: number | null = null;
 
           if (caps.graphRoot) {
             const fsBytes = await this.host.statfsBytes(dirname(caps.graphRoot));
@@ -1656,6 +1722,7 @@ export class PodmanRuntime implements SandboxRuntime {
                 this.host.statDeviceId(dirname(caps.graphRoot)),
                 this.host.statDeviceId(this.durableRuntimeRoot),
               ]);
+              observedGraphRootDev = graphDev;
               dedicatedVolumeMounted =
                 graphDev !== null && coreDev !== null && graphDev !== coreDev;
             } else {
@@ -1708,6 +1775,7 @@ export class PodmanRuntime implements SandboxRuntime {
 
           caps.diskProtection = {
             dedicatedVolumeMounted,
+            graphRootDev: observedGraphRootDev,
             volumeBackingType,
             volumeProtectionVerified,
             runtimeTotalLimitBytes: dedicatedVolumeMounted ? fsTotalBytes : null,
@@ -1810,7 +1878,10 @@ export class PodmanRuntime implements SandboxRuntime {
     // - Base image missing or CPU/memory/PIDs/freeze unavailable -> "degraded" (or "unavailable" if base image missing prevents creation)
     // - Check if a matching live verification report from current boot exists!
     const currentBootId = (await this.host.readTextIfExists("/proc/sys/kernel/random/boot_id"))?.trim() ?? null;
-    const reportInspect = await this.inspectVerificationReportOnDisk();
+    const reportInspect = await this.resolveVerificationReportState();
+    if (!this.workerDelegatedAuthMode) {
+      this.lastProbedReportSignature = reportInspect.statSignature;
+    }
     const currentInstallId = await this.readExistingInstallationId();
     const verificationEval = evaluateSandboxVerificationState({
       report: reportInspect.report,
@@ -1830,6 +1901,7 @@ export class PodmanRuntime implements SandboxRuntime {
         storageDriver: caps.storageDriver,
         cgroupVersion: caps.cgroupVersion,
         dedicatedVolumeMounted: caps.diskProtection.dedicatedVolumeMounted,
+        graphRootDev: caps.diskProtection.graphRootDev ?? null,
       },
       requireCompleteScenarios: true,
     });
@@ -1898,10 +1970,10 @@ export class PodmanRuntime implements SandboxRuntime {
   }
 
   private async ensureRuntimePermitsOperation(allowDegraded = false, signal?: AbortSignal): Promise<RuntimeCapabilities> {
-    const caps =
-      this.cachedCapabilities.probeMode === "unprobed"
-        ? await this.probe({ signal })
-        : this.cachedCapabilities;
+    const needsFreshProbe =
+      this.cachedCapabilities.probeMode === "unprobed" ||
+      (!allowDegraded && !this.workerDelegatedAuthMode && this.hasPendingVerificationReportChange());
+    const caps = needsFreshProbe ? await this.probe({ signal }) : this.cachedCapabilities;
     if (caps.status === "unavailable") {
       const firstReason = caps.failureReasons[0]?.message ?? "当前宿主机环境不满足 Rootless Podman 安全运行条件。";
       throw new SandboxRuntimeError("SANDBOX_RUNTIME_UNAVAILABLE", 503, firstReason);

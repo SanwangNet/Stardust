@@ -23,6 +23,7 @@ import {
   encodeWorkerFrame,
   MAX_WORKER_REQUEST_FRAME_BYTES,
   parseAndValidateIncomingFrame,
+  parseAndValidateVerificationEnvelope,
   readReleaseShaMarker,
   verifyWorkerSharedToken,
   type SandboxWorkerCallFrame,
@@ -596,6 +597,18 @@ export class SandboxWorkerServer {
       this.runtime.bindExpectedInstallationId(frame.installationId);
 
       const p = frame.params;
+      if (
+        frame.method === "probe" ||
+        frame.method === "create" ||
+        frame.method === "start" ||
+        frame.method === "resume" ||
+        frame.method === "execute" ||
+        frame.method === "reconfigureMounts"
+      ) {
+        const envelope = parseAndValidateVerificationEnvelope(p.verificationEnvelope);
+        this.runtime.bindAttestedVerificationEnvelope(envelope);
+      }
+
       let result: unknown;
 
       switch (frame.method) {

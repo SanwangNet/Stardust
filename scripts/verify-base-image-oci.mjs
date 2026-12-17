@@ -71,9 +71,12 @@ assert.ok(detectedPodmanBin, "未找到真实的 /usr/bin/podman 或 /usr/local/
 const podmanBin = detectedPodmanBin;
 
 const baseTmp = existsSync("/tmp") ? "/tmp" : tmpdir();
-const runtimeRoot = realpathSync(mkdtempSync(join(baseTmp, "stardust-oci-verify-")));
+const dedicatedMountEnv = process.env.STARDUST_CI_DEDICATED_RUNTIME_MOUNT?.trim() || "";
+const runtimeParentDir =
+  dedicatedMountEnv && existsSync(dedicatedMountEnv) ? realpathSync(dedicatedMountEnv) : baseTmp;
+const runtimeRoot = realpathSync(mkdtempSync(join(runtimeParentDir, "stardust-oci-rt-")));
 const simCoreRoot = realpathSync(mkdtempSync(join(baseTmp, "stardust-oci-simcore-")));
-const runRoot = join(runtimeRoot, "runroot");
+const runRoot = realpathSync(mkdtempSync(join(baseTmp, "sd-oci-run-")));
 const graphRoot = join(runtimeRoot, "graphroot");
 const imageTag = `localhost/stardust-sandbox-base:ci-verify-${process.pid}`;
 const containerName = `stardust-oci-verify-${process.pid}`;
@@ -808,18 +811,23 @@ try {
         STARDUST_SANDBOX_RUNTIME_ROOT: runtimeRoot,
         STARDUST_SANDBOX_RUNROOT: runRoot,
         STARDUST_SANDBOX_BASE_IMAGE: imageTag,
+        STARDUST_SANDBOX_SELFCHECK_REPORT_PATH: reportPath,
       },
       encoding: "utf8",
-      timeout: 6 * 60_000,
-      maxBuffer: 8 * 1024 * 1024,
+      timeout: 8 * 60_000,
+      maxBuffer: 16 * 1024 * 1024,
     });
     if (result.stdout) process.stdout.write(result.stdout);
     if (result.stderr) process.stderr.write(result.stderr);
     assert.ifError(result.error);
-    assert.equal(result.status, 0, "Packaged S2.2 Rootless Podman scheduler check failed");
+    assert.equal(result.status, 0, "Packaged S2.2 / S3.2.1 Rootless Podman scheduler & Worker IPC check failed");
     assert.match(result.stdout, /^S2\.2 Linux scheduler check passed$/m);
     if (process.env.GITHUB_STEP_SUMMARY) {
-      appendFileSync(process.env.GITHUB_STEP_SUMMARY, "\n### Packaged S2.2 Rootless Podman scheduler check passed\n", "utf8");
+      appendFileSync(
+        process.env.GITHUB_STEP_SUMMARY,
+        "\n### Packaged S2.2 & S3.2.1 Real Worker IPC Rootless Podman check passed\n",
+        "utf8",
+      );
     }
   }
 } finally {
@@ -828,7 +836,8 @@ try {
     runPodman(["rm", "-f", "--", cName], { allowFailure: true });
   }
   runPodman(["rmi", "-f", "--", imageTag], { allowFailure: true });
-  runPodman(["unshare", "rm", "-rf", "--", runtimeRoot], { allowFailure: true });
+  runPodman(["unshare", "rm", "-rf", "--", runtimeRoot, runRoot], { allowFailure: true });
   rmSync(runtimeRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  rmSync(runRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   rmSync(simCoreRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 }

@@ -1,19 +1,27 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { spawn, spawnSync } from "node:child_process";
+import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 if (process.platform !== "linux" || process.getuid() === 0 || process.argv[2] !== "--confirm-linux-scheduler-check") {
   throw new Error("Usage as an unprivileged Linux Podman user: node --experimental-sqlite <verify-linux-scheduler.mjs> --confirm-linux-scheduler-check");
 }
 
 const dist = existsSync(new URL("./podman-runtime.js", import.meta.url))
   ? new URL("./", import.meta.url) : new URL("../../apps/server/dist/", import.meta.url);
+const distDir = fileURLToPath(dist);
+const workerEntryPath = join(distDir, "sandbox-worker.js");
+const packagedSelfCheckPath = existsSync(join(distDir, "sandbox", "scripts", "verify-linux-runtime.mjs"))
+  ? join(distDir, "sandbox", "scripts", "verify-linux-runtime.mjs")
+  : fileURLToPath(new URL("./verify-linux-runtime.mjs", import.meta.url));
 const { PodmanRuntime } = await import(new URL("podman-runtime.js", dist).href);
+const { WorkerSandboxRuntimeClient } = await import(new URL("sandbox-worker-client.js", dist).href);
 const { SandboxScheduler } = await import(new URL("sandbox-scheduler.js", dist).href);
 const { ExtensionManager } = await import(new URL("extension-manager.js", dist).href);
 const { ToolRuns } = await import(new URL("tool-runs.js", dist).href);
@@ -32,7 +40,133 @@ const owned = [first, second, third];
 // while it waits for FIFO activation and bound the wait with the same timer.
 const deadline = new AbortController();
 const signal = deadline.signal;
-const timeout = setTimeout(() => deadline.abort(new Error("S2.2/S3.2 Linux scheduler check timed out")), 270_000);
+const timeout = setTimeout(() => deadline.abort(new Error("S2.2/S3.2.1 Linux scheduler & Worker IPC check timed out")), 360_000);
+
+async function spawnRealWorkerProcess({
+  socketPath,
+  tokenFile,
+  runtimeRoot,
+  runRoot,
+  baseImage,
+  forbiddenCoreRoot,
+  allowedMountParent,
+}) {
+  const args = [
+    "--experimental-sqlite",
+    workerEntryPath,
+    "--socket",
+    socketPath,
+    "--token-file",
+    tokenFile,
+    "--runtime-root",
+    runtimeRoot,
+    "--forbidden-core-root",
+    forbiddenCoreRoot,
+    "--allowed-mount-parent",
+    allowedMountParent,
+  ];
+  if (runRoot) args.push("--runroot", runRoot);
+  if (baseImage) args.push("--base-image", baseImage);
+
+  const child = spawn(process.execPath, args, {
+    env: {
+      PATH: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+      LANG: "C.UTF-8",
+      LC_ALL: "C.UTF-8",
+      ...(process.env.XDG_RUNTIME_DIR ? { XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR } : {}),
+      ...(process.env.DBUS_SESSION_BUS_ADDRESS ? { DBUS_SESSION_BUS_ADDRESS: process.env.DBUS_SESSION_BUS_ADDRESS } : {}),
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+
+  let diagOutput = "";
+  const appendDiag = chunk => {
+    diagOutput = (diagOutput + chunk.toString("utf8")).slice(-4096);
+  };
+  child.stdout?.on("data", appendDiag);
+  child.stderr?.on("data", appendDiag);
+
+  let exitedCode = null;
+  let exitedSignal = null;
+  child.once("exit", (code, sig) => {
+    exitedCode = code;
+    exitedSignal = sig;
+  });
+
+  const startDeadline = Date.now() + 15_000;
+  while (Date.now() < startDeadline) {
+    if (exitedCode !== null || exitedSignal !== null) {
+      throw new Error(
+        `sandbox-worker.js exited prematurely (code=${exitedCode}, signal=${exitedSignal}): ${diagOutput}`,
+      );
+    }
+    try {
+      const st = await lstat(socketPath);
+      if (st.isSocket()) break;
+    } catch {
+      // Wait for socket bind.
+    }
+    await delay(40, undefined, { signal });
+  }
+  const finalSt = await lstat(socketPath).catch(() => null);
+  assert.ok(finalSt?.isSocket(), `sandbox-worker.js did not bind Unix socket at ${socketPath}: ${diagOutput}`);
+
+  return {
+    child,
+    async stop({ keepContainers = false } = {}) {
+      if (exitedCode !== null || exitedSignal !== null) return;
+      // SIGTERM triggers graceful stopManagedContainers; SIGKILL simulates abrupt crash/restart without stopping pre-existing containers.
+      child.kill(keepContainers ? "SIGKILL" : "SIGTERM");
+      const stopDeadline = Date.now() + 12_000;
+      while (exitedCode === null && exitedSignal === null && Date.now() < stopDeadline) {
+        await delay(40);
+      }
+      if (exitedCode === null && exitedSignal === null) {
+        child.kill("SIGKILL");
+      }
+      if (keepContainers) {
+        await unlink(socketPath).catch(() => {});
+      }
+    },
+  };
+}
+
+async function loadOrGenerateLiveVerificationReport({ runtimeRoot, runRoot, baseImage, forbiddenCoreRoot }) {
+  const envReportPath = process.env.STARDUST_SANDBOX_SELFCHECK_REPORT_PATH?.trim();
+  if (envReportPath && existsSync(envReportPath)) {
+    return JSON.parse(await readFile(envReportPath, "utf8"));
+  }
+  const standaloneOut = join(directory, "standalone-a-h-report.json");
+  const runArgs = [
+    "--experimental-sqlite",
+    packagedSelfCheckPath,
+    "--confirm-linux-self-check",
+    "--via-worker",
+    "--runtime-root",
+    runtimeRoot,
+    "--report-out",
+    standaloneOut,
+  ];
+  if (runRoot) runArgs.push("--runroot", runRoot);
+  if (baseImage) runArgs.push("--base-image", baseImage);
+  const res = spawnSync(process.execPath, runArgs, {
+    env: {
+      ...process.env,
+      TMPDIR: join(runtimeRoot, "tmp"),
+      STARDUST_SANDBOX_RUNTIME_ROOT: runtimeRoot,
+      ...(runRoot ? { STARDUST_SANDBOX_RUNROOT: runRoot } : {}),
+      STARDUST_SANDBOX_FORBIDDEN_CORE_ROOT: forbiddenCoreRoot,
+      STARDUST_STORAGE_ROOT: forbiddenCoreRoot,
+    },
+    encoding: "utf8",
+    timeout: 10 * 60_000,
+    maxBuffer: 32 * 1024 * 1024,
+  });
+  if (res.stdout) process.stdout.write(res.stdout);
+  if (res.stderr) process.stderr.write(res.stderr);
+  assert.equal(res.status, 0, "Standalone A–H self-check prerequisite failed");
+  return JSON.parse(await readFile(standaloneOut, "utf8"));
+}
 
 async function starttime(pid) {
   try {
@@ -269,79 +403,112 @@ try {
   await restarted.release();
   await scheduler.freezeSandbox(first, { signal });
 
-  // S3.2 live Rootless Podman + real Python 3 autonomous Agent execution check:
-  // (a) Verify degraded Runtime on unverified shared /tmp fails closed without allowDegradedForAdminVerify bypass
-  await runtime.probe({ mode: "lightweight", signal });
+  // S3.2 / S3.2.1 live Rootless Podman + REAL `sandbox-worker.js` Unix Socket IPC autonomous Agent execution check
+  // (ZERO `ciVerifiedRuntime` Proxy, ZERO `allowDegradedForAdminVerify: true` on Agent paths, ZERO capability tampering):
+  scheduler.shutdownSync();
+
+  const effectiveRuntimeRoot = resolve(
+    process.env.STARDUST_SANDBOX_RUNTIME_ROOT?.trim() || "/var/lib/stardust-sandbox",
+  );
+  const effectiveRunRoot = process.env.STARDUST_SANDBOX_RUNROOT?.trim()
+    ? resolve(process.env.STARDUST_SANDBOX_RUNROOT.trim())
+    : "";
+  const effectiveBaseImage = process.env.STARDUST_SANDBOX_BASE_IMAGE?.trim() || undefined;
+
+  const s32CoreDir = join(directory, "s32-core");
+  const s32CoreDataDir = join(s32CoreDir, "data");
+  const s32CoreStorageDir = join(s32CoreDir, "storage");
+  const s32ReportPath = join(s32CoreDataDir, "sandbox-verification-report.json");
   const extDir = join(directory, "s32-extensions");
+  const ipcDir = join(directory, "s32-ipc");
+  await mkdir(s32CoreDataDir, { recursive: true, mode: 0o700 });
+  await mkdir(s32CoreStorageDir, { recursive: true, mode: 0o700 });
   await mkdir(extDir, { recursive: true, mode: 0o700 });
+  await mkdir(ipcDir, { recursive: true, mode: 0o750 });
+
+  const [rtRootSt, coreDirSt] = await Promise.all([lstat(effectiveRuntimeRoot), lstat(s32CoreDir)]);
+  assert.notEqual(
+    rtRootSt.dev,
+    coreDirSt.dev,
+    `S3.2.1 live Agent IPC verification requires dedicated runtime volume protection (runtimeRoot=${effectiveRuntimeRoot} dev=${rtRootSt.dev} must differ from Core=${s32CoreDir} dev=${coreDirSt.dev})`,
+  );
+
+  const workerSocketPath = join(ipcDir, "worker.sock");
+  const workerTokenPath = join(ipcDir, "ipc.token");
+  await writeFile(workerTokenPath, `${randomBytes(32).toString("hex")}\n`, { mode: 0o600 });
+
   const logs = new LogService(200, () => {});
+  let activeWorkerProc = null;
+  let sharedDiskWorkerProc = null;
   let extManager = null;
   let toolRuns = null;
   let s32Scheduler = null;
-  try {
-    extManager = new ExtensionManager(extDir, { chat: async () => "ok" }, bundledExtensions, logs);
-    await extManager.install("sandbox");
-    await extManager.enable("sandbox");
+  let workerClientRef = null;
+  const s32CreatedIds = new Set();
 
-    const webCallerMeta = {
-      agentId: "stardust-main",
-      source: { starcoreId: "web-chat", channelId: "web", conversationId: "s32-live" },
-    };
-
-    if (runtime.getCachedCapabilities().status === "degraded") {
-      const strictSvc = createSandboxAgentService({
-        sandboxRuntime: runtime,
-        hasActiveSandboxRuntime: true,
-        useWorkerBridge: false,
-        getExistingScheduler: () => scheduler,
-        ensureScheduler: async () => scheduler,
-        isSandboxStarcoreActive: () => true,
-      });
-      extManager.setSandboxServiceBackend(strictSvc);
-      const degradedCreate = await extManager.executeTool(
-        "sandbox_create",
-        { displayName: "degraded-blocked" },
-        signal,
-        webCallerMeta,
-      );
-      assert.equal(degradedCreate.status, "failed");
-      assert.equal(degradedCreate.code, "RUNTIME_CAPABILITY_DEGRADED");
-    }
-
-    // Stop the S2.2 scheduler instance (and its 10s/30s retention timer) before opening s32Scheduler on the same SQLite DB
-    scheduler.shutdownSync();
-
-    // (b) Live multi-turn ToolRuns Agent loop executing real Python 3 inside Rootless Podman container
-    // (CI /tmp lacks a dedicated loopback disk mount; wrap ONLY the CI harness adapter while executing real Podman containers & Python 3)
-    const ciVerifiedRuntime = new Proxy(runtime, {
-      get(target, prop, receiver) {
-        if (prop === "getCachedCapabilities") {
-          return () => ({ ...target.getCachedCapabilities(), status: "available", probeMode: "verified" });
+  async function runToolRunsTurn(ownerKey, promptText, modelHandler) {
+    let modelAssertionError = null;
+    const wrappedModel = {
+      async chatWithTools(messages) {
+        try {
+          return await modelHandler(messages);
+        } catch (err) {
+          modelAssertionError ??= err;
+          throw err;
         }
-        if (prop === "probe") {
-          return async opts => {
-            const probed = await target.probe(opts);
-            return { ...probed, status: "available", probeMode: "verified" };
-          };
-        }
-        if (prop === "create" || prop === "start" || prop === "resume" || prop === "execute") {
-          return (arg1, arg2) => {
-            if (prop === "create") {
-              assert.equal(Boolean(arg1?.allowDegradedForAdminVerify), false, "Core must never set allowDegradedForAdminVerify");
-              if (typeof arg1?.id === "string" && !owned.includes(arg1.id)) {
-                owned.push(arg1.id);
-              }
-              return target.create({ ...arg1, allowDegradedForAdminVerify: true });
-            }
-            assert.equal(Boolean(arg2?.allowDegradedForAdminVerify), false, "Core must never set allowDegradedForAdminVerify");
-            return target[prop](arg1, { ...arg2, allowDegradedForAdminVerify: true });
-          };
-        }
-        const val = Reflect.get(target, prop, receiver);
-        return typeof val === "function" ? val.bind(target) : val;
       },
+    };
+    toolRuns = new ToolRuns(wrappedModel, extManager, logs);
+    const onDeadlineAbort = () => toolRuns?.shutdown();
+    signal.addEventListener("abort", onDeadlineAbort, { once: true });
+    try {
+      const runId = toolRuns.start(
+        ownerKey,
+        promptText,
+        undefined,
+        {
+          searchHistory: () => [],
+          activity: () => {},
+          maxToolCalls: 14,
+        },
+        { starcoreId: "web-chat", channelId: "web", conversationId: ownerKey },
+      );
+      while (["working", "executing"].includes(toolRuns.get(ownerKey, runId).status)) {
+        await delay(50, undefined, { signal });
+      }
+      const finalRun = toolRuns.get(ownerKey, runId);
+      if (modelAssertionError) throw modelAssertionError;
+      assert.equal(finalRun.status, "done", finalRun.error);
+      return finalRun;
+    } finally {
+      signal.removeEventListener("abort", onDeadlineAbort);
+      toolRuns?.shutdown();
+      toolRuns = null;
+    }
+  }
+
+  try {
+    activeWorkerProc = await spawnRealWorkerProcess({
+      socketPath: workerSocketPath,
+      tokenFile: workerTokenPath,
+      runtimeRoot: effectiveRuntimeRoot,
+      runRoot: effectiveRunRoot,
+      baseImage: effectiveBaseImage,
+      forbiddenCoreRoot: s32CoreDir,
+      allowedMountParent: s32CoreStorageDir,
     });
-    s32Scheduler = new SandboxScheduler({ db, runtime: ciVerifiedRuntime });
+
+    const workerClient = new WorkerSandboxRuntimeClient({
+      durableRuntimeRoot: s32CoreDir,
+      socketPath: workerSocketPath,
+      tokenFilePath: workerTokenPath,
+      ...(effectiveBaseImage ? { baseImage: effectiveBaseImage } : {}),
+      skipDisplacedInstallationSweep: true,
+      logs,
+    });
+    workerClientRef = workerClient;
+
+    s32Scheduler = new SandboxScheduler({ db, runtime: workerClient, logs });
     await s32Scheduler.initialize({ signal });
     s32Scheduler.updatePolicy({
       idleFreezeSeconds: 180,
@@ -349,10 +516,14 @@ try {
       memoryPressureReclaimEnabled: false,
     });
 
+    extManager = new ExtensionManager(extDir, { chat: async () => "ok" }, bundledExtensions, logs);
+    await extManager.install("sandbox");
+    await extManager.enable("sandbox");
+
     const agentSvc = createSandboxAgentService({
-      sandboxRuntime: ciVerifiedRuntime,
+      sandboxRuntime: workerClient,
       hasActiveSandboxRuntime: true,
-      useWorkerBridge: false,
+      useWorkerBridge: true,
       getExistingScheduler: () => s32Scheduler,
       ensureScheduler: async () => s32Scheduler,
       isSandboxStarcoreActive: () =>
@@ -360,21 +531,202 @@ try {
     });
     extManager.setSandboxServiceBackend(agentSvc);
 
+    const webCallerMeta = {
+      agentId: "stardust-main",
+      source: { starcoreId: "web-chat", channelId: "web", conversationId: "s321-live" },
+    };
+
+    // (a) Negative Gate 1: Missing verification report fails closed across both Agent Service and Worker IPC
+    assert.equal(workerClient.getCachedCapabilities().status, "degraded");
+    const missingReportCreate = await extManager.executeTool(
+      "sandbox_create",
+      { displayName: "missing-report-blocked" },
+      signal,
+      webCallerMeta,
+    );
+    assert.equal(missingReportCreate.status, "failed");
+    assert.equal(missingReportCreate.code, "RUNTIME_CAPABILITY_DEGRADED");
+    await assert.rejects(
+      workerClient.create({ id: "sbx-s321-norep", signal }),
+      { code: "SANDBOX_CAPABILITY_DEGRADED" },
+    );
+
+    // (b) Negative Gate 2: Corrupted report, 0644 insecure permissions, and environment identity mismatch fail closed
+    await writeFile(s32ReportPath, "{ invalid-json", { mode: 0o600 });
+    const corruptCreate = await extManager.executeTool(
+      "sandbox_create",
+      { displayName: "corrupt-report-blocked" },
+      signal,
+      webCallerMeta,
+    );
+    assert.equal(corruptCreate.status, "failed");
+    assert.equal(corruptCreate.code, "RUNTIME_CAPABILITY_DEGRADED");
+    await assert.rejects(
+      workerClient.create({ id: "sbx-s321-badjson", signal }),
+      { code: "SANDBOX_CAPABILITY_DEGRADED" },
+    );
+
+    const rawLiveReport = await loadOrGenerateLiveVerificationReport({
+      runtimeRoot: effectiveRuntimeRoot,
+      runRoot: effectiveRunRoot,
+      baseImage: effectiveBaseImage,
+      forbiddenCoreRoot: s32CoreDir,
+    });
+    assert.equal(rawLiveReport.overallPassed, true, "A–H live verification report must have overallPassed=true");
+    assert.equal(rawLiveReport.scenarios?.length, 8, "A–H live verification report must contain all 8 scenarios");
+
+    const s32InstallId = await workerClient.ensureInstallationId();
+    const initialWorkerCaps = workerClient.getCachedCapabilities();
+    const buildEnrichedReport = (overrides = {}) => ({
+      ...rawLiveReport,
+      baseImage: initialWorkerCaps.baseImageName,
+      baseImageId: initialWorkerCaps.baseImageId ?? rawLiveReport.baseImageId ?? null,
+      podmanVersion: initialWorkerCaps.podmanVersion ?? rawLiveReport.podmanVersion,
+      environmentIdentity: {
+        installationId: s32InstallId,
+        baseImageId: initialWorkerCaps.baseImageId ?? rawLiveReport.baseImageId ?? null,
+        podmanVersion: initialWorkerCaps.podmanVersion ?? rawLiveReport.podmanVersion ?? null,
+        runtimeUid: process.getuid(),
+        subuidRange: null,
+        subgidRange: null,
+        storageDriver: initialWorkerCaps.storageDriver ?? null,
+        cgroupVersion: initialWorkerCaps.cgroupVersion ?? "v2",
+        storageMode: "loopback_image",
+        graphRootDev: rtRootSt.dev,
+        ...(overrides.environmentIdentity ?? {}),
+      },
+      ...Object.fromEntries(Object.entries(overrides).filter(([k]) => k !== "environmentIdentity")),
+    });
+
+    // Insecure 0644 file mode on Linux must be rejected as untrusted provenance
+    await writeFile(s32ReportPath, `${JSON.stringify(buildEnrichedReport(), null, 2)}\n`, { mode: 0o644 });
+    await chmod(s32ReportPath, 0o644);
+    const mode644Create = await extManager.executeTool(
+      "sandbox_create",
+      { displayName: "mode644-blocked" },
+      signal,
+      webCallerMeta,
+    );
+    assert.equal(mode644Create.status, "failed");
+    assert.equal(mode644Create.code, "RUNTIME_CAPABILITY_DEGRADED");
+
+    // Mismatched installationId (environment identity drift) must be rejected as stale
+    await unlink(s32ReportPath);
+    await writeFile(
+      s32ReportPath,
+      `${JSON.stringify(
+        buildEnrichedReport({
+          environmentIdentity: { installationId: "00000000-0000-4000-8000-000000000000" },
+        }),
+        null,
+        2,
+      )}\n`,
+      { mode: 0o600 },
+    );
+    const staleIdCreate = await extManager.executeTool(
+      "sandbox_create",
+      { displayName: "stale-install-id-blocked" },
+      signal,
+      webCallerMeta,
+    );
+    assert.equal(staleIdCreate.status, "failed");
+    assert.equal(staleIdCreate.code, "RUNTIME_CAPABILITY_DEGRADED");
+    assert.ok(
+      workerClient.getCachedCapabilities().warnings.some(w => w.code === "VERIFICATION_REPORT_STALE"),
+      "Expected VERIFICATION_REPORT_STALE warning on installationId mismatch",
+    );
+
+    // (c) Negative Gate 3: Insufficient disk protection (Core & Runtime sharing same filesystem st_dev)
+    //     fails closed on real Worker IPC even when a valid 0600 Format v1 A–H report is present!
+    await mkdir(join(effectiveRuntimeRoot, "tmp"), { recursive: true, mode: 0o700 });
+    const sharedFsCoreDir = await mkdtemp(join(effectiveRuntimeRoot, "tmp", "s321-sharedfs-core-"));
+    try {
+      await mkdir(join(sharedFsCoreDir, "data"), { recursive: true, mode: 0o700 });
+      await mkdir(join(sharedFsCoreDir, "storage"), { recursive: true, mode: 0o700 });
+      const sharedIpcSocket = join(ipcDir, "worker-sharedfs.sock");
+      sharedDiskWorkerProc = await spawnRealWorkerProcess({
+        socketPath: sharedIpcSocket,
+        tokenFile: workerTokenPath,
+        runtimeRoot: effectiveRuntimeRoot,
+        runRoot: effectiveRunRoot,
+        baseImage: effectiveBaseImage,
+        forbiddenCoreRoot: sharedFsCoreDir,
+        allowedMountParent: join(sharedFsCoreDir, "storage"),
+      });
+      const sharedClient = new WorkerSandboxRuntimeClient({
+        durableRuntimeRoot: sharedFsCoreDir,
+        socketPath: sharedIpcSocket,
+        tokenFilePath: workerTokenPath,
+        ...(effectiveBaseImage ? { baseImage: effectiveBaseImage } : {}),
+        skipDisplacedInstallationSweep: true,
+        logs,
+      });
+      const sharedInstallId = await sharedClient.ensureInstallationId();
+      const sharedReport = buildEnrichedReport({
+        environmentIdentity: { installationId: sharedInstallId, storageMode: "system_disk" },
+        capabilities: {
+          ...rawLiveReport.capabilities,
+          diskProtection: {
+            ...rawLiveReport.capabilities.diskProtection,
+            dedicatedVolumeMounted: false,
+            effectiveProtectionLevel: "none",
+          },
+        },
+      });
+      await writeFile(
+        join(sharedFsCoreDir, "data", "sandbox-verification-report.json"),
+        `${JSON.stringify(sharedReport, null, 2)}\n`,
+        { mode: 0o600 },
+      );
+      const sharedCaps = await sharedClient.probe({ signal });
+      assert.equal(sharedCaps.diskProtection.effectiveProtectionLevel, "none");
+      assert.equal(
+        sharedCaps.status,
+        "degraded",
+        "Core & Worker must NEVER declare status=available when disk protection is none",
+      );
+      await assert.rejects(
+        sharedClient.create({ id: "sbx-s321-sharedfs", signal }),
+        { code: "SANDBOX_CAPABILITY_DEGRADED" },
+      );
+    } finally {
+      await sharedDiskWorkerProc?.stop({ keepContainers: true }).catch(() => {});
+      sharedDiskWorkerProc = null;
+      await rm(sharedFsCoreDir, { recursive: true, force: true }).catch(() => {});
+    }
+
+    // (d) Positive Full Production Chain:
+    //     Valid 0600 report exists ONLY in Core's `s32CoreDir/data/sandbox-verification-report.json`
+    //     (Worker's `worker-state` has ZERO report file, reproducing production privilege separation!).
+    assert.equal(
+      existsSync(join(effectiveRuntimeRoot, "worker-state", "sandbox-verification-report.json")),
+      false,
+      "Worker state directory must not contain Core's verification report file",
+    );
+    await unlink(s32ReportPath);
+    await writeFile(s32ReportPath, `${JSON.stringify(buildEnrichedReport(), null, 2)}\n`, { mode: 0o600 });
+
+    const admittedCaps = await workerClient.probe({ signal });
+    assert.equal(admittedCaps.status, "available");
+    assert.equal(admittedCaps.probeMode, "verified");
+    assert.equal(admittedCaps.workerBridge.connected, true);
+    assert.notEqual(admittedCaps.diskProtection.effectiveProtectionLevel, "none");
+
     let createdS32Id = null;
-    let modelStep = 0;
-    let modelAssertionError = null;
-    const liveAgentModel = {
-      async chatWithTools(messages) {
-        try {
-          modelStep++;
+    let step1 = 0;
+    const turn1 = await runToolRunsTurn(
+      "web:s321-turn1",
+      "Create sandbox, write Python script, and run it",
+      async messages => {
+        step1++;
         const last = messages.at(-1);
-        if (modelStep === 1) {
+        if (step1 === 1) {
           return {
             content: "",
             toolCalls: [{ id: "c0", name: "sandbox_status", arguments: "{}" }],
           };
         }
-        if (modelStep === 2) {
+        if (step1 === 2) {
           const statusPayload = JSON.parse(last.content);
           assert.equal(statusPayload.status, "completed");
           assert.equal(statusPayload.data.state, "ready");
@@ -384,10 +736,9 @@ try {
             toolCalls: [{ id: "c1", name: "sandbox_list", arguments: "{}" }],
           };
         }
-        if (modelStep === 3) {
+        if (step1 === 3) {
           const listPayload = JSON.parse(last.content);
           assert.equal(listPayload.status, "completed");
-          // Legacy S2 sandboxes (`first`, `second`, `third`) MUST NOT be enumerated as Agent-owned!
           assert.equal(listPayload.data.total, 0);
           return {
             content: "",
@@ -395,28 +746,31 @@ try {
               {
                 id: "c2",
                 name: "sandbox_create",
-                arguments: JSON.stringify({ displayName: "s32-live-py", purpose: "Live Python Hello World" }),
+                arguments: JSON.stringify({
+                  displayName: "s321-live-ipc-py",
+                  purpose: "Live Worker IPC Python 3 verification",
+                }),
               },
             ],
           };
         }
-        if (modelStep === 4) {
+        if (step1 === 4) {
           const createPayload = JSON.parse(last.content);
-          assert.equal(createPayload.status, "completed");
+          assert.equal(createPayload.status, "completed", JSON.stringify(createPayload));
           createdS32Id = createPayload.data.sandboxId;
-          if (!owned.includes(createdS32Id)) owned.push(createdS32Id);
+          s32CreatedIds.add(createdS32Id);
           return {
             content: "",
             toolCalls: [
               {
-                id: "c2b",
+                id: "c3",
                 name: "sandbox_inspect",
                 arguments: JSON.stringify({ sandboxId: createdS32Id }),
               },
             ],
           };
         }
-        if (modelStep === 5) {
+        if (step1 === 5) {
           const inspectPayload = JSON.parse(last.content);
           assert.equal(inspectPayload.status, "completed");
           assert.equal(inspectPayload.data.exists, true);
@@ -425,17 +779,18 @@ try {
             content: "",
             toolCalls: [
               {
-                id: "c3",
+                id: "c4",
                 name: "sandbox_execute",
                 arguments: JSON.stringify({
                   sandboxId: createdS32Id,
-                  command: "cat <<'EOF' > /home/agent/hello_s32.py\nimport sys\nprint('Hello, Stardust S3.2 from Python ' + sys.version.split()[0])\nEOF",
+                  command:
+                    "cat <<'EOF' > /home/agent/hello_s321.py\nimport sys\nprint('Hello, Stardust S3.2.1 over Worker IPC from Python ' + sys.version.split()[0])\nEOF",
                 }),
               },
             ],
           };
         }
-        if (modelStep === 6) {
+        if (step1 === 6) {
           const writePayload = JSON.parse(last.content);
           assert.equal(writePayload.status, "completed");
           assert.equal(writePayload.data.exitCode, 0);
@@ -443,71 +798,90 @@ try {
             content: "",
             toolCalls: [
               {
-                id: "c4",
+                id: "c5",
                 name: "sandbox_execute",
                 arguments: JSON.stringify({
                   sandboxId: createdS32Id,
-                  argv: ["python3", "/home/agent/hello_s32.py"],
+                  argv: ["python3", "/home/agent/hello_s321.py"],
                 }),
               },
             ],
           };
         }
-        if (modelStep === 7) {
-          const runPayload = JSON.parse(last.content);
-          assert.equal(runPayload.status, "completed");
-          assert.equal(runPayload.data.exitCode, 0);
-          assert.match(runPayload.data.stdout, /^Hello, Stardust S3\.2 from Python 3\./);
-          return {
-            content: "",
-            toolCalls: [
-              {
-                id: "c5",
-                name: "sandbox_destroy",
-                arguments: JSON.stringify({ sandboxId: createdS32Id }),
-              },
-            ],
-          };
-        }
-          const destroyPayload = JSON.parse(last.content);
-          assert.equal(destroyPayload.status, "completed");
-          assert.equal(destroyPayload.data.destroyed, true);
-          return { content: "Live Python OK: " + createdS32Id, toolCalls: [] };
-        } catch (err) {
-          modelAssertionError ??= err;
-          throw err;
-        }
+        const execPayload = JSON.parse(last.content);
+        assert.equal(execPayload.status, "completed");
+        assert.equal(execPayload.data.exitCode, 0);
+        assert.match(execPayload.data.stdout, /^Hello, Stardust S3\.2\.1 over Worker IPC from Python 3\./);
+        return { content: `Live IPC Python OK: ${createdS32Id}`, toolCalls: [] };
       },
-    };
+    );
+    assert.ok(createdS32Id);
+    assert.match(turn1.reply, /^Live IPC Python OK: sbx-/);
 
-    toolRuns = new ToolRuns(liveAgentModel, extManager, logs);
-    const onDeadlineAbort = () => toolRuns?.shutdown();
-    signal.addEventListener("abort", onDeadlineAbort, { once: true });
-    try {
-      const runId = toolRuns.start(
-        "web:s32-live",
-        "Write and execute Python Hello World",
-        undefined,
-        {
-          searchHistory: () => [],
-          activity: () => {},
-          maxToolCalls: 12,
-        },
-        { starcoreId: "web-chat", channelId: "web", conversationId: "s32-live" },
-      );
-      while (["working", "executing"].includes(toolRuns.get("web:s32-live", runId).status)) {
-        await delay(50, undefined, { signal });
-      }
-      const finalRun = toolRuns.get("web:s32-live", runId);
-      if (modelAssertionError) throw modelAssertionError;
-      assert.equal(finalRun.status, "done", finalRun.error);
-      assert.ok(createdS32Id);
-      assert.match(finalRun.reply, /^Live Python OK: sbx-/);
-    } finally {
-      signal.removeEventListener("abort", onDeadlineAbort);
+    // (e) Idle freeze -> kernel cgroup.events verification -> automatic resume & re-execution -> destroy over Worker IPC
+    s32Scheduler.updatePolicy({
+      idleFreezeSeconds: 10,
+      freezeHibernateSeconds: 600,
+      memoryPressureReclaimEnabled: false,
+    });
+    while (s32Scheduler.getInstance(createdS32Id)?.schedulingState !== "frozen") {
+      await delay(150, undefined, { signal });
     }
+    const frozenViaWorker = await workerClient.inspect(createdS32Id, { signal });
+    assert.equal(frozenViaWorker.state, "frozen");
+    assert.ok(frozenViaWorker.paused && !frozenViaWorker.running && frozenViaWorker.pid);
+    assert.equal(await kernelFrozen(frozenViaWorker.pid), true, "Container cgroup must be kernel-frozen");
 
-    // Unowned S2 sandbox (`first`) and destroyed S3.2 sandbox (`createdS32Id`) must both reject execution!
+    s32Scheduler.updatePolicy({
+      idleFreezeSeconds: 180,
+      freezeHibernateSeconds: 600,
+      memoryPressureReclaimEnabled: false,
+    });
+
+    let step2 = 0;
+    await runToolRunsTurn("web:s321-turn2", "Resume frozen sandbox, re-run Python, then destroy", async messages => {
+      step2++;
+      const last = messages.at(-1);
+      if (step2 === 1) {
+        return {
+          content: "",
+          toolCalls: [
+            {
+              id: "r1",
+              name: "sandbox_execute",
+              arguments: JSON.stringify({
+                sandboxId: createdS32Id,
+                argv: ["python3", "/home/agent/hello_s321.py"],
+              }),
+            },
+          ],
+        };
+      }
+      if (step2 === 2) {
+        const resumedPayload = JSON.parse(last.content);
+        assert.equal(resumedPayload.status, "completed");
+        assert.equal(resumedPayload.data.exitCode, 0);
+        assert.match(resumedPayload.data.stdout, /^Hello, Stardust S3\.2\.1 over Worker IPC from Python 3\./);
+        return {
+          content: "",
+          toolCalls: [
+            {
+              id: "r2",
+              name: "sandbox_destroy",
+              arguments: JSON.stringify({ sandboxId: createdS32Id }),
+            },
+          ],
+        };
+      }
+      const destroyPayload = JSON.parse(last.content);
+      assert.equal(destroyPayload.status, "completed");
+      assert.equal(destroyPayload.data.destroyed, true);
+      return { content: "Resumed and destroyed OK", toolCalls: [] };
+    });
+
+    await assert.rejects(workerClient.inspect(createdS32Id, { signal }), { code: "SANDBOX_NOT_FOUND" });
+    s32CreatedIds.delete(createdS32Id);
+
     const unownedExec = await extManager.executeTool(
       "sandbox_execute",
       { sandboxId: first, command: "id" },
@@ -525,12 +899,108 @@ try {
     );
     assert.equal(staleExec.status, "failed");
     assert.equal(staleExec.code, "SANDBOX_DESTROYED");
+
+    // (f) Worker process respawn (simulating systemd restart / socket-activation idle-exit respawn) WITHOUT manual re-probe,
+    //     followed by live report removal fail-closed verification
+    await activeWorkerProc.stop({ keepContainers: true });
+    activeWorkerProc = await spawnRealWorkerProcess({
+      socketPath: workerSocketPath,
+      tokenFile: workerTokenPath,
+      runtimeRoot: effectiveRuntimeRoot,
+      runRoot: effectiveRunRoot,
+      baseImage: effectiveBaseImage,
+      forbiddenCoreRoot: s32CoreDir,
+      allowedMountParent: s32CoreStorageDir,
+    });
+
+    let respawnSandboxId = null;
+    let step3 = 0;
+    await runToolRunsTurn("web:s321-turn3", "Verify cold-respawned Worker admits create/exec/destroy", async messages => {
+      step3++;
+      const last = messages.at(-1);
+      if (step3 === 1) {
+        return {
+          content: "",
+          toolCalls: [
+            {
+              id: "w1",
+              name: "sandbox_create",
+              arguments: JSON.stringify({ displayName: "s321-respawned-worker" }),
+            },
+          ],
+        };
+      }
+      if (step3 === 2) {
+        const cPayload = JSON.parse(last.content);
+        assert.equal(cPayload.status, "completed", JSON.stringify(cPayload));
+        respawnSandboxId = cPayload.data.sandboxId;
+        s32CreatedIds.add(respawnSandboxId);
+        return {
+          content: "",
+          toolCalls: [
+            {
+              id: "w2",
+              name: "sandbox_execute",
+              arguments: JSON.stringify({
+                sandboxId: respawnSandboxId,
+                argv: ["python3", "-c", "print('worker-respawn-ok')"],
+              }),
+            },
+          ],
+        };
+      }
+      if (step3 === 3) {
+        const ePayload = JSON.parse(last.content);
+        assert.equal(ePayload.status, "completed");
+        assert.equal(ePayload.data.exitCode, 0);
+        assert.equal(ePayload.data.stdout.trim(), "worker-respawn-ok");
+        return {
+          content: "",
+          toolCalls: [
+            {
+              id: "w3",
+              name: "sandbox_destroy",
+              arguments: JSON.stringify({ sandboxId: respawnSandboxId }),
+            },
+          ],
+        };
+      }
+      const dPayload = JSON.parse(last.content);
+      assert.equal(dPayload.status, "completed");
+      assert.equal(dPayload.data.destroyed, true);
+      s32CreatedIds.delete(respawnSandboxId);
+      return { content: "Worker respawn verified", toolCalls: [] };
+    });
+
+    // Deleting Core's verification report without calling probe() immediately downgrades status & blocks create
+    await unlink(s32ReportPath);
+    const statusAfterDelete = await extManager.executeTool("sandbox_status", {}, signal, webCallerMeta);
+    assert.equal(statusAfterDelete.status, "completed");
+    assert.equal(statusAfterDelete.data.state, "unavailable");
+    assert.equal(statusAfterDelete.data.reasonCode, "RUNTIME_CAPABILITY_DEGRADED");
+    assert.equal(statusAfterDelete.data.commandExecAvailable, false);
+
+    const createAfterDelete = await extManager.executeTool(
+      "sandbox_create",
+      { displayName: "after-delete-blocked" },
+      signal,
+      webCallerMeta,
+    );
+    assert.equal(createAfterDelete.status, "failed");
+    assert.equal(createAfterDelete.code, "RUNTIME_CAPABILITY_DEGRADED");
   } finally {
     toolRuns?.shutdown();
     if (extManager) {
       await extManager.shutdown().catch(() => {});
     }
     s32Scheduler?.shutdownSync();
+    if (workerClientRef) {
+      for (const sbxId of s32CreatedIds) {
+        await workerClientRef.destroy(sbxId).catch(() => {});
+      }
+    }
+    await sharedDiskWorkerProc?.stop({ keepContainers: true }).catch(() => {});
+    await activeWorkerProc?.stop({ keepContainers: true }).catch(() => {});
   }
 } catch (err) {
   testError = err;

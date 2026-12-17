@@ -278,3 +278,8 @@ V1 固定使用宿主机路径 `/var/lib/stardust-sandbox`：
 
 - **S1.1 → S1.2 平滑更新**：保持 `stardustManagerContract = 1` 与 `archive.py` 严格白名单不变，现有 S1.1 实例通过 WebUI「软件更新」即可由 `prepareManager` / `exchangeManager` 原子升级 root 管理服务至 `SANDBOX_MANAGEMENT_PROTOCOL = 1`。Core 显式核验运行中 root 管理器的协议支持标识后才允许提交 `sandbox-*` 任务。
 - **实机验证报告防伪与变更自动失效**：报告须具备受信任文件权限与所有权（`0600`、`stardust`/`root` 持有、完整 A–H 场景），并绑定 `environmentIdentity`（`installationId`、`baseImageId`、`podmanVersion`、`runtimeUid`、`subuidRange`、`storageDriver`、`cgroupVersion`、`storageMode`、`graphRootDev`）。一旦 Runtime 重装、基础镜像更新重建或隔离/存储配置变更，旧报告自动标记为 **「已失效」**，直至重新通过实机自检。
+- **Core 与 Worker 准入一致性及零重装平滑升级（S3.2.1）**：
+  - **单一可信源与账户隔离保持不变**：实机自检报告继续仅存储于 Core 私有数据目录 `/opt/stardust/shared/data/sandbox-verification-report.json`（`0600 stardust:stardust`）；`stardust-sandbox` Worker 服务账户不获得 `/opt/stardust/shared/data` 访问权限，且在 `workerDelegatedAuthMode` 下绝不信任 `/var/lib/stardust-sandbox/worker-state` 中的本地文件作为准入依据。
+  - **受认证 IPC 报告信封与双向闭锁校验**：Core 在执行 `probe`、`create`、`start`、`resume`、`execute`、`reconfigureMounts` 时核验本地报告文件来源（`0600`、非符号链接、`nlink=1`、Format v1 结构），并通过 `0660` Unix Socket + 256-bit IPC 共享令牌向 Worker 传递 `AttestedVerificationReportEnvelope`（协议层严禁传入 `verified`、`forceVerified`、`forceAvailable` 等裸布尔覆盖字段）。Worker 收到信封或 `installationId` 变更后自动失效旧缓存，结合自身实时探测的宿主 cgroup v2 / Freezer 能力、独立数据卷保护（`effectiveProtectionLevel !== "none"`）、基础镜像摘要及 `graphRootDev`（`st_dev`）独立判定准入；Core 绝不单方面将处于 `degraded` 的 Worker 提升为 `available`。
+  - **既有部署平滑升级**：已通过 A–H 8/8 实机自检的现有实例仅需执行常规版本更新（重启 `stardust.service` 及关联 `stardust-sandbox-worker`），即可直接复用既有可信 Format v1 报告达成 Core/Worker 一致准入，无需重装 Podman、重建数据卷或重复执行全部自检。
+  - **WebUI 四维状态区分**：`#/model/sandbox` 页面不再使用固定占位文案「Agent 工具：未开放」，而是如实区分运行时可用性、实机自检结果、`sandbox` 星核工具注册启用状态（默认仍不自动装载）以及当前调用主体（Web 主 Agent）操作授权状态。

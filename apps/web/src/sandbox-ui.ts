@@ -448,6 +448,172 @@ export function evaluateInstalledRuntimeStatusBadge(params: {
   return { stripText: "受限 / 待自检", cardText: "受限 / 待自检", tone: "warn", missingBaseImageOnly: false };
 }
 
+export type SandboxAgentExposureState =
+  | "unregistered"
+  | "not_installed"
+  | "starcore_disabled"
+  | "tools_disabled"
+  | "caller_unauthorized"
+  | "readonly_only"
+  | "blocked_by_runtime"
+  | "ready";
+
+export interface SandboxAgentExposureSummary {
+  state: SandboxAgentExposureState;
+  runtimeAvailable: boolean;
+  verificationPassed: boolean;
+  starcoreRegistered: boolean;
+  starcoreInstalled: boolean;
+  starcoreEnabled: boolean;
+  totalTools: number;
+  enabledTools: number;
+  executeToolEnabled: boolean;
+  callerAuthorized: boolean;
+  authorizedTools: number;
+  executeToolAuthorized: boolean;
+  autonomousExecReady: boolean;
+}
+
+export interface AgentExposureUiDescription {
+  stripText: string;
+  stripKind: "status" | "attr";
+  stripTone?: StatusTagTone;
+  registrationKv: KvItem;
+  authorizationKv: KvItem;
+}
+
+export function describeAgentExposureForUi(
+  exposure: SandboxAgentExposureSummary | undefined | null,
+  fallbackEnabled = false,
+): AgentExposureUiDescription {
+  if (!exposure) {
+    return fallbackEnabled
+      ? {
+          stripText: "Agent 工具：已开放",
+          stripKind: "status",
+          stripTone: "ok",
+          registrationKv: { key: "Agent 工具注册", value: "已开放" },
+          authorizationKv: { key: "调用主体与自主执行", value: "已授权" },
+        }
+      : {
+          stripText: "Agent 工具：未开放",
+          stripKind: "attr",
+          registrationKv: { key: "Agent 工具注册", value: "未开放" },
+          authorizationKv: { key: "调用主体与自主执行", value: "未开放" },
+        };
+  }
+
+  const registrationValue = !exposure.starcoreRegistered
+    ? "未注册沙盒星核"
+    : !exposure.starcoreInstalled
+      ? "未装载（可在「星核」页装载）"
+      : !exposure.starcoreEnabled
+        ? "已装载 · 星核未启用"
+        : exposure.enabledTools === 0
+          ? "星核已启用 · 工具已全部关闭"
+          : `已开放（${exposure.enabledTools}/${exposure.totalTools} 项启用${
+              exposure.executeToolEnabled ? "" : " · 命令执行已关闭"
+            }）`;
+
+  const registrationKv: KvItem = {
+    key: "Agent 工具注册",
+    value: registrationValue,
+    ...(exposure.starcoreEnabled && exposure.enabledTools === 0 ? { tone: "warn" as const } : {}),
+  };
+
+  switch (exposure.state) {
+    case "ready":
+      return {
+        stripText: "Agent 工具：已开放",
+        stripKind: "status",
+        stripTone: "ok",
+        registrationKv,
+        authorizationKv: {
+          key: "调用主体与自主执行",
+          value: `Web 主 Agent 已授权（${exposure.authorizedTools}/${exposure.totalTools} 项 · 自主执行就绪）`,
+        },
+      };
+    case "readonly_only":
+      return {
+        stripText: "Agent 工具：仅只读开放",
+        stripKind: "status",
+        stripTone: "active",
+        registrationKv,
+        authorizationKv: {
+          key: "调用主体与自主执行",
+          value: `Web 主 Agent 仅获只读授权（${exposure.authorizedTools} 项）`,
+        },
+      };
+    case "blocked_by_runtime":
+      return {
+        stripText: "Agent 工具：受运行时阻断",
+        stripKind: "status",
+        stripTone: "warn",
+        registrationKv,
+        authorizationKv: {
+          key: "调用主体与自主执行",
+          value: !exposure.verificationPassed
+            ? "Web 主 Agent 已授权 · 待实机自检通过后放行"
+            : "Web 主 Agent 已授权 · 受运行时状态阻断",
+          tone: "warn",
+        },
+      };
+    case "caller_unauthorized":
+      return {
+        stripText: "Agent 工具：调用未授权",
+        stripKind: "status",
+        stripTone: "warn",
+        registrationKv,
+        authorizationKv: {
+          key: "调用主体与自主执行",
+          value: "Web 主 Agent 未获调用授权",
+          tone: "warn",
+        },
+      };
+    case "tools_disabled":
+      return {
+        stripText: "Agent 工具：工具已停用",
+        stripKind: "attr",
+        registrationKv,
+        authorizationKv: {
+          key: "调用主体与自主执行",
+          value: "未开放（沙盒星核工具已关闭）",
+        },
+      };
+    case "starcore_disabled":
+      return {
+        stripText: "Agent 工具：星核未启用",
+        stripKind: "attr",
+        registrationKv,
+        authorizationKv: {
+          key: "调用主体与自主执行",
+          value: "未开放（沙盒星核未启用）",
+        },
+      };
+    case "not_installed":
+      return {
+        stripText: "Agent 工具：星核未装载",
+        stripKind: "attr",
+        registrationKv,
+        authorizationKv: {
+          key: "调用主体与自主执行",
+          value: "未开放（沙盒星核未装载）",
+        },
+      };
+    case "unregistered":
+    default:
+      return {
+        stripText: "Agent 工具：未开放",
+        stripKind: "attr",
+        registrationKv,
+        authorizationKv: {
+          key: "调用主体与自主执行",
+          value: "未开放",
+        },
+      };
+  }
+}
+
 export function selectRecommendedStorageMode(
   options: readonly StorageModeOptionView[],
 ): SandboxStorageMode | null {
@@ -470,7 +636,8 @@ interface VerificationScenarioView {
 
 interface SandboxOverviewData {
   stage: string;
-  agentExposureEnabled: false;
+  agentExposureEnabled: boolean;
+  agentExposure?: SandboxAgentExposureSummary;
   installed: boolean;
   preflight: {
     checkedAt: string;
@@ -959,7 +1126,11 @@ export function initializeSandboxUI(): { refresh: () => Promise<void> } | undefi
         `实机自检：${data.verification.statusLabel}`,
         toneForVerificationStatus(data.verification.status),
       );
-      const agentTag = createAttrTag("Agent 工具：未开放");
+      const exposureDesc = describeAgentExposureForUi(data.agentExposure, data.agentExposureEnabled);
+      const agentTag =
+        exposureDesc.stripKind === "status" && exposureDesc.stripTone
+          ? createStatusTag(exposureDesc.stripText, exposureDesc.stripTone)
+          : createAttrTag(exposureDesc.stripText);
       statusStripEl.append(runtimeTag, verifTag, agentTag);
     }
 
@@ -2036,6 +2207,7 @@ export function initializeSandboxUI(): { refresh: () => Promise<void> } | undefi
         ? `${isOnDemand ? "按需启动" : "常驻运行"} · 待机就绪`
         : "未连接（建议执行修复 Runtime）";
 
+    const exposureDesc = describeAgentExposureForUi(data.agentExposure, data.agentExposureEnabled);
     const rtKv = createKvGrid(
       [
         {
@@ -2044,7 +2216,8 @@ export function initializeSandboxUI(): { refresh: () => Promise<void> } | undefi
           ...(!wb.connected && !dep.workerSocketPresent ? { tone: "err" as const } : wb.versionMatched === false ? { tone: "warn" as const } : {}),
         },
         { key: "受管沙盒容器", value: instanceSummary },
-        { key: "Agent 自动执行", value: "未开放" },
+        exposureDesc.registrationKv,
+        exposureDesc.authorizationKv,
       ],
       { extraClass: "is-compact sandbox-card-kv" },
     );

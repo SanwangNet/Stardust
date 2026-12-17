@@ -403,10 +403,12 @@ S3.2 在保持 Core 独占唯一 `SandboxRuntime`、`SandboxScheduler`、SQLite 
 
 ### 11A.3 安全准入、取消传播、`unknown_outcome` 与本阶段明确排除项
 
-- **`degraded` 运行时严格闭锁**：当 `SandboxRuntime` 处于不满足安全准入的 `degraded` 状态（如无独立磁盘保护的系统盘模式）时，Agent 服务返回 `RUNTIME_CAPABILITY_DEGRADED`，所有调用均显式传入 `allowDegradedForAdminVerify: false`，严禁借用管理员自检旁路。
+- **`degraded` 运行时严格闭锁与 Core/Worker 准入一致性（S3.2.1）**：
+  - 实机自检报告单一可信源固定位于 Core 私有目录 `/opt/stardust/shared/data/sandbox-verification-report.json`（`0600`），Worker 服务账户不访问 Core 数据目录，也不信任 `worker-state` 本地文件。
+  - Core 通过受认证 Unix Socket IPC 向 Worker 传递 `AttestedVerificationReportEnvelope`（协议层严禁 `verified` / `forceAvailable` 等裸声明覆盖字段）；Worker 独立校验 A–H 8 项场景完整性、`environmentIdentity`（`installationId`、`baseImageId`、`podmanVersion`、`runtimeUid`、`storageDriver`、`cgroupVersion`、`graphRootDev`）、实时 cgroup v2 / Freezer 与独立磁盘保护（`effectiveProtectionLevel !== "none"`）。Core 绝不单方面将处于 `degraded` 的 Worker 提升为 `available`；报告缺失、损坏、权限不安全或环境漂移时，Core 与 Worker 同步闭锁拒绝（`RUNTIME_CAPABILITY_DEGRADED` / `SANDBOX_CAPABILITY_DEGRADED`），且普通 Agent 路径永不设置 `allowDegradedForAdminVerify: true`。
 - **全链路取消与撤销收敛**：用户停止生成、请求取消、单 Tool 停用、主 Agent 渠道 Tool 权限关闭（`toolRuns.revokeTool`）、`sandbox` 星核停用/卸载或服务关闭时，复合 `AbortSignal` 直达 `SandboxScheduler`（排队请求立即取消零容器副作用；在途命令中止并触发进程/容器停机收敛，释放执行租约）。停用 `sandbox` 星核不自动销毁已有沙盒，也不停止 Core `SandboxScheduler`。
 - **`unknown_outcome` 禁止自动重放**：命令尚未下发（`execDispatched = false`）时中断按取消或未执行失败处理；命令已下发至 Worker/容器（`execDispatched = true`）后遇 Worker 失联或 Core 重启，统一返回/对账为 `unknown_outcome`（`UNKNOWN_OUTCOME`），绝不自动重放。
-- **WebUI 与 `sandbox:usage` Skill 同步**：`sandbox:usage` 升级至 `v1.1.0`，声明 `requiredAnyCapabilities` 绑定六项 Sandbox Tool；Web 对话实时展示自动工具进度与结果（`等待调度`、`准备沙盒`、`执行中`、`已完成`、`失败`、`已取消`、`结果未知`），不弹出人工审批卡片；`#/model/sandbox/scheduler` 实时同步实例、槽位、请求与租约。
+- **WebUI 与 `sandbox:usage` Skill 同步**：`sandbox:usage` 升级至 `v1.1.0`，声明 `requiredAnyCapabilities` 绑定六项 Sandbox Tool；Web 对话实时展示自动工具进度与结果（`等待调度`、`准备沙盒`、`执行中`、`已完成`、`失败`、`已取消`、`结果未知`），不弹出人工审批卡片；`#/model/sandbox` 运行时管理页如实区分运行时可用性、实机自检状态、`sandbox` 星核工具注册启用状态与 Web 主 Agent 调用授权状态；`#/model/sandbox/scheduler` 实时同步实例、槽位、请求与租约。
 - **尚未开放的能力（后续独立阶段）**：沙盒文件附件发送、产物导出至用户 Storage、完整文件识别与多模态理解（留待 S3.3）；基于空闲 3h / 1d / 3d / 5d / 7d 的 LLM 保留评估与用户确认自动销毁生命周期（留待 S3.4，本阶段不采用休眠超时自动销毁替代）。
 
 ---

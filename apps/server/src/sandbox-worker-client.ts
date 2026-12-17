@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { constants as fsConstants } from "node:fs";
+import { constants as fsConstants, lstatSync, readFileSync } from "node:fs";
 import { lstat, mkdir, open, readFile, rename, unlink, type FileHandle } from "node:fs/promises";
 import { connect, type Socket } from "node:net";
 import { dirname, isAbsolute, join, resolve } from "node:path";
@@ -19,6 +19,7 @@ import {
   validateSandboxId,
   WORKER_CREATE_RPC_TIMEOUT_MS,
   WORKER_RECONFIGURE_MOUNTS_RPC_TIMEOUT_MS,
+  type AttestedVerificationReportEnvelope,
   type RuntimeCapabilities,
   type RuntimeProbeOptions,
   type SandboxCreateRequest,
@@ -32,11 +33,15 @@ import {
   type SandboxRuntime,
   type SandboxRuntimeInstance,
   type SandboxRuntimeState,
+  type SandboxVerificationEvaluation,
   type SandboxVerificationReport,
   type VerifiedReadonlyMount,
 } from "./sandbox-runtime.js";
 import {
+  computeVerificationReportStatSignatureSync,
   encodeWorkerFrame,
+  inspectVerificationReportFile,
+  inspectVerificationReportFileSync,
   MAX_WORKER_RESPONSE_FRAME_BYTES,
   readReleaseShaMarker,
   type SandboxWorkerMethod,
@@ -197,6 +202,7 @@ export class WorkerSandboxRuntimeClient implements SandboxRuntime {
 
   private installationId: string | null = null;
   private cachedCapabilities: RuntimeCapabilities;
+  private lastProbedReportSignature: string | null = null;
 
   constructor(options: WorkerSandboxRuntimeClientOptions = {}) {
     this.durableRuntimeRoot = options.durableRuntimeRoot
@@ -249,8 +255,113 @@ export class WorkerSandboxRuntimeClient implements SandboxRuntime {
     return this.baseImage;
   }
 
+  hasPendingVerificationReportChange(): boolean {
+    if (this.cachedCapabilities.probeMode === "unprobed") {
+      return false;
+    }
+    return computeVerificationReportStatSignatureSync(this.verificationReportPath) !== this.lastProbedReportSignature;
+  }
+
+  private readExistingInstallationIdSync(): string | null {
+    if (this.installationId) return this.installationId;
+    try {
+      const st = lstatSync(this.installationFilePath);
+      if (!st.isSymbolicLink() && st.isFile()) {
+        const parsed = JSON.parse(readFileSync(this.installationFilePath, "utf8")) as Partial<PersistedInstallationMeta>;
+        if (
+          parsed?.format === 1 &&
+          typeof parsed.installationId === "string" &&
+          /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(parsed.installationId)
+        ) {
+          this.installationId = parsed.installationId.toLowerCase();
+          return this.installationId;
+        }
+      }
+    } catch {
+      // Read-only lookup: return null if absent or unreadable.
+    }
+    return null;
+  }
+
+  private evaluateCapabilitiesAgainstEnvelope(
+    caps: RuntimeCapabilities,
+    envelope: AttestedVerificationReportEnvelope,
+    installationId: string | null,
+  ): SandboxVerificationEvaluation {
+    return evaluateSandboxVerificationState({
+      report: envelope.report,
+      reportFilePresent: envelope.reportFilePresent,
+      provenanceTrusted: envelope.provenanceTrusted,
+      provenanceError: envelope.provenanceError,
+      selfCheckRunning: false,
+      current: {
+        runtimeInstalled: caps.podmanInstalled,
+        installationId,
+        baseImage: this.baseImage,
+        baseImagePresent: caps.baseImagePresent,
+        baseImageId: caps.baseImageId ?? null,
+        podmanVersion: caps.podmanVersion,
+        runtimeUid: caps.runtimeUser.uid,
+        storageDriver: caps.storageDriver,
+        cgroupVersion: caps.cgroupVersion,
+        dedicatedVolumeMounted: caps.diskProtection.dedicatedVolumeMounted,
+        graphRootDev: caps.diskProtection.graphRootDev ?? null,
+      },
+      requireCompleteScenarios: true,
+    });
+  }
+
+  private applyFailClosedVerificationDowngrade(
+    target: RuntimeCapabilities,
+    envelope: AttestedVerificationReportEnvelope,
+    verificationEval: SandboxVerificationEvaluation,
+  ): void {
+    const report = verificationEval.report;
+    const verifiedValid = Boolean(
+      report &&
+        verificationEval.status === "passed" &&
+        report.baseImage === this.baseImage &&
+        report.podmanVersion === target.podmanVersion &&
+        target.diskProtection.effectiveProtectionLevel !== "none",
+    );
+    if (
+      envelope.reportFilePresent &&
+      verificationEval.status === "stale" &&
+      !target.warnings.some((w) => w.code === "VERIFICATION_REPORT_STALE")
+    ) {
+      target.warnings.push({
+        code: "VERIFICATION_REPORT_STALE",
+        message: `检测到历史实机验证报告已失效：${verificationEval.staleReasons[0] ?? "报告权限、所有权或场景不满足契约。"} 请重新执行实机自检。`,
+      });
+    }
+    if (target.status === "available" && !verifiedValid) {
+      target.status = "degraded";
+      target.probeMode = "lightweight";
+      if (
+        !envelope.reportFilePresent &&
+        !target.warnings.some((w) => w.code === "LIVE_SELF_CHECK_REQUIRED")
+      ) {
+        target.warnings.push({
+          code: "LIVE_SELF_CHECK_REQUIRED",
+          message:
+            "轻量只读检查已通过，但当前启动周期尚未运行真实容器级自检（验证实际 cgroup 限额、真实冻结恢复与只读挂载），暂标记为受限状态（degraded）。",
+        });
+      }
+    }
+  }
+
   getCachedCapabilities(): RuntimeCapabilities {
-    return structuredClone(this.cachedCapabilities);
+    const cloned = structuredClone(this.cachedCapabilities);
+    if (cloned.status === "available" && this.hasPendingVerificationReportChange()) {
+      const env = inspectVerificationReportFileSync(this.verificationReportPath);
+      const evalRes = this.evaluateCapabilitiesAgainstEnvelope(
+        cloned,
+        env,
+        this.readExistingInstallationIdSync(),
+      );
+      this.applyFailClosedVerificationDowngrade(cloned, env, evalRes);
+    }
+    return cloned;
   }
 
   evaluatePackageInstallBoundary(request: SandboxPackageBoundaryRequest): SandboxPackageBoundaryEvaluation {
@@ -292,88 +403,22 @@ export class WorkerSandboxRuntimeClient implements SandboxRuntime {
     return fresh;
   }
 
-  private async inspectVerificationReportOnDisk(): Promise<{
-    filePresent: boolean;
-    provenanceTrusted: boolean;
-    provenanceError: string | null;
-    report: SandboxVerificationReport | null;
+  private async prepareVerificationEnvelopeForRpc(): Promise<{
+    envelope: AttestedVerificationReportEnvelope;
+    statSignature: string;
   }> {
-    let st: Awaited<ReturnType<typeof lstat>>;
-    try {
-      st = await lstat(this.verificationReportPath);
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
-        return { filePresent: false, provenanceTrusted: true, provenanceError: null, report: null };
-      }
-      return {
-        filePresent: true,
-        provenanceTrusted: false,
-        provenanceError: "自检报告文件状态无法安全核实。",
-        report: null,
-      };
+    const statSignature = computeVerificationReportStatSignatureSync(this.verificationReportPath);
+    const envelope = await inspectVerificationReportFile(this.verificationReportPath);
+    if (this.cachedCapabilities.status === "available" && statSignature !== this.lastProbedReportSignature) {
+      const installId = await this.readExistingInstallationId();
+      const evalRes = this.evaluateCapabilitiesAgainstEnvelope(this.cachedCapabilities, envelope, installId);
+      this.applyFailClosedVerificationDowngrade(this.cachedCapabilities, envelope, evalRes);
     }
-    if (st.isSymbolicLink() || !st.isFile() || st.nlink !== 1 || st.size > 512 * 1024) {
-      return {
-        filePresent: true,
-        provenanceTrusted: false,
-        provenanceError: "自检报告文件类型、硬链接计数或体积超出安全边界。",
-        report: null,
-      };
-    }
-    if (process.platform === "linux") {
-      const myUid = typeof process.getuid === "function" ? process.getuid() : null;
-      if ((st.mode & 0o077) !== 0) {
-        return {
-          filePresent: true,
-          provenanceTrusted: false,
-          provenanceError: "自检报告文件包含组或其他用户访问权限位，拒绝作为可信实机报告加载。",
-          report: null,
-        };
-      }
-      if (myUid !== null && st.uid !== myUid && st.uid !== 0) {
-        return {
-          filePresent: true,
-          provenanceTrusted: false,
-          provenanceError: `自检报告文件所有者 UID (${st.uid}) 非当前服务账户或 root，拒绝加载。`,
-          report: null,
-        };
-      }
-    }
-    try {
-      const parsed = JSON.parse(await readFile(this.verificationReportPath, "utf8")) as SandboxVerificationReport;
-      if (
-        !parsed ||
-        parsed.format !== 1 ||
-        typeof parsed.verifiedAt !== "string" ||
-        !Number.isFinite(Date.parse(parsed.verifiedAt)) ||
-        typeof parsed.overallPassed !== "boolean" ||
-        !Array.isArray(parsed.scenarios)
-      ) {
-        return {
-          filePresent: true,
-          provenanceTrusted: false,
-          provenanceError: "自检报告 JSON 结构不符合 format v1 契约。",
-          report: null,
-        };
-      }
-      return {
-        filePresent: true,
-        provenanceTrusted: true,
-        provenanceError: null,
-        report: parsed,
-      };
-    } catch {
-      return {
-        filePresent: true,
-        provenanceTrusted: false,
-        provenanceError: "无法读取或解析自检报告文件内容。",
-        report: null,
-      };
-    }
+    return { envelope, statSignature };
   }
 
   async readVerificationReport(): Promise<SandboxVerificationReport | null> {
-    const inspected = await this.inspectVerificationReportOnDisk();
+    const inspected = await inspectVerificationReportFile(this.verificationReportPath);
     return inspected.provenanceTrusted ? inspected.report : null;
   }
 
@@ -714,9 +759,10 @@ export class WorkerSandboxRuntimeClient implements SandboxRuntime {
     }
 
     try {
+      const { envelope: verificationEnvelope, statSignature } = await this.prepareVerificationEnvelopeForRpc();
       const { result: workerCaps, workerMeta } = await this.rpcCall<RuntimeCapabilities>(
         "probe",
-        { mode: "lightweight" },
+        { mode: "lightweight", verificationEnvelope },
         { timeoutMs: 18_000, ...(options.signal ? { signal: options.signal } : {}) },
       );
 
@@ -751,61 +797,12 @@ export class WorkerSandboxRuntimeClient implements SandboxRuntime {
         });
       }
 
-      // Check Core's verification report with unified provenance, A–H completeness & drift validation
-      const reportInspect = await this.inspectVerificationReportOnDisk();
+      // Defense-in-depth Core cross-check: Core NEVER unilaterally upgrades a `degraded` Worker to `available`;
+      // `available` requires BOTH Worker live runtime admission AND Core's trusted verification report evaluation.
       const installId = await this.readExistingInstallationId();
-      const verificationEval = evaluateSandboxVerificationState({
-        report: reportInspect.report,
-        reportFilePresent: reportInspect.filePresent,
-        provenanceTrusted: reportInspect.provenanceTrusted,
-        provenanceError: reportInspect.provenanceError,
-        selfCheckRunning: false,
-        current: {
-          runtimeInstalled: merged.podmanInstalled,
-          installationId: installId,
-          baseImage: this.baseImage,
-          baseImagePresent: merged.baseImagePresent,
-          baseImageId: merged.baseImageId ?? null,
-          podmanVersion: merged.podmanVersion,
-          runtimeUid: merged.runtimeUser.uid,
-          storageDriver: merged.storageDriver,
-          cgroupVersion: merged.cgroupVersion,
-          dedicatedVolumeMounted: merged.diskProtection.dedicatedVolumeMounted,
-        },
-        requireCompleteScenarios: true,
-      });
-      if (
-        reportInspect.filePresent &&
-        verificationEval.status === "stale" &&
-        !merged.warnings.some((w) => w.code === "VERIFICATION_REPORT_STALE")
-      ) {
-        merged.warnings.push({
-          code: "VERIFICATION_REPORT_STALE",
-          message: `检测到历史实机验证报告已失效：${verificationEval.staleReasons[0] ?? "报告权限、所有权或场景不满足契约。"} 请重新执行实机自检。`,
-        });
-      }
-      const coreReport = verificationEval.report;
-      if (
-        merged.status === "degraded" &&
-        merged.failureReasons.length === 0 &&
-        merged.baseImagePresent &&
-        merged.cpuLimitAvailable &&
-        merged.memoryLimitAvailable &&
-        merged.pidsLimitAvailable &&
-        merged.freezeResumeAvailable &&
-        merged.diskProtection.effectiveProtectionLevel !== "none" &&
-        coreReport !== null &&
-        verificationEval.status === "passed" &&
-        coreReport.baseImage === this.baseImage &&
-        coreReport.podmanVersion === merged.podmanVersion
-      ) {
-        merged.status = "available";
-        merged.probeMode = "verified";
-        merged.warnings = merged.warnings.filter((w) => w.code !== "LIVE_SELF_CHECK_REQUIRED");
-      } else if (merged.status === "available" && verificationEval.status !== "passed") {
-        merged.status = "degraded";
-        merged.probeMode = "lightweight";
-      }
+      const verificationEval = this.evaluateCapabilitiesAgainstEnvelope(merged, verificationEnvelope, installId);
+      this.applyFailClosedVerificationDowngrade(merged, verificationEnvelope, verificationEval);
+      this.lastProbedReportSignature = statSignature;
 
       this.cachedCapabilities = merged;
       // Opportunistically retry stopping any previously quarantined sandboxes when Worker comes back online!
@@ -874,7 +871,10 @@ export class WorkerSandboxRuntimeClient implements SandboxRuntime {
     const id = validateSandboxId(request.id);
     const starcoreId =
       typeof request.starcoreId === "string" && request.starcoreId.trim() ? request.starcoreId.trim() : null;
-    const { mounts } = await this.resolveCoreVerifiedMounts(starcoreId, request.explicitVerifiedMounts);
+    const [{ mounts }, { envelope: verificationEnvelope }] = await Promise.all([
+      this.resolveCoreVerifiedMounts(starcoreId, request.explicitVerifiedMounts),
+      this.prepareVerificationEnvelopeForRpc(),
+    ]);
 
     const { result } = await this.rpcCall<SandboxRuntimeInstance>(
       "create",
@@ -886,6 +886,7 @@ export class WorkerSandboxRuntimeClient implements SandboxRuntime {
         ...(request.resources ? { resources: request.resources } : {}),
         networkMode: "none",
         allowDegradedForAdminVerify: Boolean(request.allowDegradedForAdminVerify),
+        verificationEnvelope,
       },
       { timeoutMs: WORKER_CREATE_RPC_TIMEOUT_MS, ...(request.signal ? { signal: request.signal } : {}) },
     );
@@ -924,13 +925,17 @@ export class WorkerSandboxRuntimeClient implements SandboxRuntime {
 
   async start(id: string, options: { signal?: AbortSignal; allowDegradedForAdminVerify?: boolean } = {}): Promise<void> {
     const validId = validateSandboxId(id);
-    const current = await this.enforceFreshMountBeforeAction(validId, options.signal);
+    const [current, { envelope: verificationEnvelope }] = await Promise.all([
+      this.enforceFreshMountBeforeAction(validId, options.signal),
+      this.prepareVerificationEnvelopeForRpc(),
+    ]);
     await this.rpcCall(
       "start",
       {
         id: validId,
         expectedMountFingerprint: current.mountStatus.appliedFingerprint,
         allowDegradedForAdminVerify: Boolean(options.allowDegradedForAdminVerify),
+        verificationEnvelope,
       },
       { timeoutMs: 30_000, ...(options.signal ? { signal: options.signal } : {}) },
     );
@@ -943,13 +948,17 @@ export class WorkerSandboxRuntimeClient implements SandboxRuntime {
 
   async resume(id: string, options: { signal?: AbortSignal; allowDegradedForAdminVerify?: boolean } = {}): Promise<void> {
     const validId = validateSandboxId(id);
-    const current = await this.enforceFreshMountBeforeAction(validId, options.signal);
+    const [current, { envelope: verificationEnvelope }] = await Promise.all([
+      this.enforceFreshMountBeforeAction(validId, options.signal),
+      this.prepareVerificationEnvelopeForRpc(),
+    ]);
     await this.rpcCall(
       "resume",
       {
         id: validId,
         expectedMountFingerprint: current.mountStatus.appliedFingerprint,
         allowDegradedForAdminVerify: Boolean(options.allowDegradedForAdminVerify),
+        verificationEnvelope,
       },
       { timeoutMs: 25_000, ...(options.signal ? { signal: options.signal } : {}) },
     );
@@ -983,7 +992,10 @@ export class WorkerSandboxRuntimeClient implements SandboxRuntime {
 
   async execute(id: string, request: SandboxExecuteRequest): Promise<SandboxExecuteResult> {
     const validId = validateSandboxId(id);
-    const current = await this.enforceFreshMountBeforeAction(validId, request.signal);
+    const [current, { envelope: verificationEnvelope }] = await Promise.all([
+      this.enforceFreshMountBeforeAction(validId, request.signal),
+      this.prepareVerificationEnvelopeForRpc(),
+    ]);
 
     const execTimeout =
       request.timeoutMs !== undefined
@@ -1014,6 +1026,7 @@ export class WorkerSandboxRuntimeClient implements SandboxRuntime {
         ...(request.maxOutputBytes !== undefined ? { maxOutputBytes: request.maxOutputBytes } : {}),
         streamChunks,
         allowDegradedForAdminVerify: Boolean(request.allowDegradedForAdminVerify),
+        verificationEnvelope,
       },
       {
         timeoutMs: execTimeout + 20_000,
@@ -1035,10 +1048,13 @@ export class WorkerSandboxRuntimeClient implements SandboxRuntime {
   ): Promise<SandboxRuntimeInstance> {
     const validId = validateSandboxId(id);
     const current = await this.rpcCall<SandboxRuntimeState>("inspect", { id: validId }, { timeoutMs: 20_000 });
-    const { mounts } = await this.resolveCoreVerifiedMounts(
-      current.result.starcoreId,
-      options.explicitVerifiedMounts,
-    );
+    const [{ mounts }, { envelope: verificationEnvelope }] = await Promise.all([
+      this.resolveCoreVerifiedMounts(
+        current.result.starcoreId,
+        options.explicitVerifiedMounts,
+      ),
+      this.prepareVerificationEnvelopeForRpc(),
+    ]);
 
     const { result } = await this.rpcCall<SandboxRuntimeInstance>(
       "reconfigureMounts",
@@ -1046,6 +1062,7 @@ export class WorkerSandboxRuntimeClient implements SandboxRuntime {
         id: validId,
         explicitVerifiedMounts: mounts,
         allowDegradedForAdminVerify: Boolean(options.allowDegradedForAdminVerify),
+        verificationEnvelope,
       },
       { timeoutMs: WORKER_RECONFIGURE_MOUNTS_RPC_TIMEOUT_MS, ...(options.signal ? { signal: options.signal } : {}) },
     );
@@ -1224,6 +1241,15 @@ export class WorkerSandboxRuntimeClient implements SandboxRuntime {
 
   async list(options: { signal?: AbortSignal } = {}): Promise<SandboxRuntimeInstance[]> {
     try {
+      if (this.cachedCapabilities.probeMode === "unprobed") {
+        const probed = await this.probe({
+          mode: "lightweight",
+          ...(options.signal ? { signal: options.signal } : {}),
+        });
+        if (!probed.workerBridge.connected) {
+          return [];
+        }
+      }
       const { result } = await this.rpcCall<SandboxRuntimeInstance[]>(
         "list",
         {},

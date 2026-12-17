@@ -291,6 +291,8 @@ export type VolumeBackingType =
 export interface RuntimeDiskProtectionInfo {
   /** True when Podman graphroot resides on a separate mount point (st_dev) from Core SQLite & Storage. */
   dedicatedVolumeMounted: boolean;
+  /** Observed mount device ID (st_dev) of the Sandbox Runtime root directory when available. */
+  graphRootDev?: number | null;
   /** Physical backing classification of the volume (explicitly distinguishes sparse vs preallocated loopback!). */
   volumeBackingType?: VolumeBackingType;
   /** True ONLY when the dedicated volume is confirmed non-sparse / physically isolated from Core's filesystem. */
@@ -492,9 +494,27 @@ export interface SandboxVerificationEvaluation {
   report: SandboxVerificationReport | null;
 }
 
+/**
+ * Core-attested verification report envelope transmitted over authenticated IPC
+ * (`stardust` Core -> `stardust-sandbox` Worker) so Worker never reads `/opt/stardust/shared/data`
+ * while forming a 100% consistent fail-closed runtime admission decision with Core.
+ */
+export interface AttestedVerificationReportEnvelope {
+  reportFilePresent: boolean;
+  provenanceTrusted: boolean;
+  provenanceError: string | null;
+  report: SandboxVerificationReport | null;
+}
+
 export interface SandboxRuntime {
   /** Return last cached capabilities (status = "unknown" before first probe). */
   getCachedCapabilities(): RuntimeCapabilities;
+
+  /**
+   * True when the on-disk verification report file metadata changed since the last `probe()`,
+   * requiring a fresh lightweight probe before admitting normal Agent operations.
+   */
+  hasPendingVerificationReportChange?(): boolean;
 
   /** Probe actual host, userns, cgroup v2, freezer, storage driver, disk isolation, and Worker/Podman state. */
   probe(options?: RuntimeProbeOptions): Promise<RuntimeCapabilities>;

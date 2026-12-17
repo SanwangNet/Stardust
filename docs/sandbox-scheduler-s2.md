@@ -301,13 +301,13 @@ rm -rf "$work_tmp"
 node --experimental-sqlite scripts/sandbox/verify-linux-runtime.mjs --confirm-linux-self-check
 ```
 
-3. **S2 / S2.2.1 / S3.2 真实容器调度、cgroup v2 观测、压力回收、FIFO 排队、取消竞争、重启恢复与真实 Python 3 Agent 自主执行验收**：
+3. **S2 / S2.2.1 / S3.2 / S3.2.1 真实容器调度、cgroup v2 观测、压力回收、FIFO 排队、取消竞争、重启恢复与真实 Worker IPC + Python 3 Agent 自主执行验收**：
 
 ```sh
 node --experimental-sqlite scripts/sandbox/verify-linux-scheduler.mjs --confirm-linux-scheduler-check
 ```
 
-> 说明：自 S3.2 起，`SandboxSchedulerStore` 新增 `sandbox_agent_ownership` 持久化归属表，记录并核验主 Agent 沙盒归属（区分 `owner_agent_id`、`provider_starcore_id`、`storage_starcore_id` 与创建来源），且 `destroySandbox` 支持 `rejectIfPendingRequests: true` 与 `"destroying"` 独占状态屏障以消除销毁与新执行请求间的竞态。`verify-linux-scheduler.mjs` 在保留全部 S2/S2.2.1 断言的基础上，新增验证 `degraded` Runtime 对普通 Agent 的闭锁保护，以及通过 `ToolRuns → ExtensionManager → CoreServiceBroker → SandboxScheduler → PodmanRuntime` 在真实 Rootless Podman 容器内自主创建沙盒、写入并执行 Python 3 脚本、校验非归属实例隔离与主动销毁的完整闭环。
+> 说明：自 S3.2 起，`SandboxSchedulerStore` 新增 `sandbox_agent_ownership` 持久化归属表，记录并核验主 Agent 沙盒归属（区分 `owner_agent_id`、`provider_starcore_id`、`storage_starcore_id` 与创建来源），且 `destroySandbox` 支持 `rejectIfPendingRequests: true` 与 `"destroying"` 独占状态屏障以消除销毁与新执行请求间的竞态。自 S3.2.1 起，`verify-linux-scheduler.mjs`（以及 GitHub Actions `release.yml` 预分配独立 `ext4` 回环卷实机流程）移除 `ciVerifiedRuntime` 代理，完整启动真实 `sandbox-worker.js` 子进程并通过 Unix Domain Socket IPC 执行 `ToolRuns → SandboxAgentService → SandboxScheduler → WorkerSandboxRuntimeClient → Worker IPC → PodmanRuntime → Rootless Podman` 全链路：覆盖报告缺失/损坏/`0644`/环境身份漂移/共享系统盘闭锁拒绝，以及有效 `0600` 报告下的自主沙盒创建、文件写入、Python 3 实际执行、状态与详情查询、空闲自动冻结与内核 `cgroup.events` 校验、自动唤醒再执行、Worker 进程重启后免重探测恢复、沙盒销毁及报告删除即时降级。
 
 4. **已部署独立测试节点（使用 `stardust-sandbox` 服务账户与打包产物）执行方式**：
 
@@ -338,10 +338,10 @@ sudo runuser -u stardust-sandbox -- env \
 
 ---
 
-## 十、S3.0 星核架构衔接与 S3.1 只读接入状态
+## 十、S3 星核架构衔接与演进状态
 
-S3.0 已完成无渠道星核生命周期、统一 Capability Registry 与 Core Service Broker，S3.1 已正式在 `bundledExtensions` 中接入首枚无渠道能力型星核 `sandbox`（`apps/server/src/extensions/sandbox.ts`），详见 [星核统一架构规范](starcore-architecture-s3.md)：
+S3.0 已完成无渠道星核生命周期、统一 Capability Registry 与 Core Service Broker；S3.1–S3.2.1 已在 `bundledExtensions` 中正式接入并完善无渠道能力型星核 `sandbox`（`apps/server/src/extensions/sandbox.ts`），详见 [星核统一架构规范](starcore-architecture-s3.md)：
 
 - **职责分离**：Rootless Podman Runtime 与唯一 `SandboxScheduler` 单例继续由 Core 独占持有，管理端 `#/model/sandbox`（「沙盒运行时」）与 `#/model/sandbox/scheduler`（「调度管理」）继续作为 Core 基础设施管理页面运行。
-- **默认未装载与受限只读链路**：`sandbox` 星核默认未安装（`installed: false`）；管理员主动装载并启用后，仅通过 `sandbox.status_read` 服务权限向 Web 对话提供无副作用只读状态查询 Tool `sandbox_status`（需人工审批）与按需加载的使用指南 Skill `sandbox:usage`（依赖 `tool:sandbox:sandbox_status` 实时授权，不扩大 QQ 或 Lifecycle 授权范围）。
-- **命令执行继续闭锁**：S3.1 仍严格保持 `agentExposureEnabled = false`、`commandExecAvailable = false`（`StarcoreSandboxService.executeCommand()` 继续闭锁返回 `403 SANDBOX_SERVICE_NOT_EXPOSED`），不创建、不唤醒、不修改任何沙盒容器；沙盒归属、创建复用、执行租约申请与真实命令执行留待 S3.2 单独设计。
+- **默认未装载与四维状态可观测性**：`sandbox` 星核默认未安装（`installed: false`，`agentExposureEnabled = false`）；`#/model/sandbox` 概览接口与页面明确区分运行时可用性、实机自检状态、沙盒星核工具注册启用状态以及 Web 主 Agent 调用授权状态，绝不为修复展示而自动扩大 Agent 权限。
+- **Core ↔ Worker 统一安全准入（S3.2.1）**：管理员装载并启用 `sandbox` 星核后，仅当 Core 持有受信任的 A–H 8/8 实机验证报告且 Worker 经受认证 IPC 信封独立核验当前环境身份、cgroup v2 / Freezer 与独立磁盘保护全部通过时，才对受授权的 Web 主 Agent 放行 `sandbox_create` / `sandbox_execute` / `sandbox_destroy` 等自主沙盒操作。

@@ -28,9 +28,62 @@ import {
   type SandboxVerificationReport,
 } from "./sandbox-runtime.js";
 
+export type SandboxAgentExposureState =
+  | "unregistered"
+  | "not_installed"
+  | "starcore_disabled"
+  | "tools_disabled"
+  | "caller_unauthorized"
+  | "readonly_only"
+  | "blocked_by_runtime"
+  | "ready";
+
+export interface SandboxAgentExposureSummary {
+  state: SandboxAgentExposureState;
+  /** (1) Runtime execution admission currently satisfied (`capabilities.status === "available"` and scheduler healthy). */
+  runtimeAvailable: boolean;
+  /** (2) Live Linux A–H self-check verification passed and matches current environment. */
+  verificationPassed: boolean;
+  /** (3) Whether Sandbox Starcore & its Agent tools are registered and enabled. */
+  starcoreRegistered: boolean;
+  starcoreInstalled: boolean;
+  starcoreEnabled: boolean;
+  totalTools: number;
+  enabledTools: number;
+  executeToolEnabled: boolean;
+  /** (4) Whether the current primary caller (Web main Agent & tool flow) is authorized to invoke Sandbox tools. */
+  callerAuthorized: boolean;
+  authorizedTools: number;
+  executeToolAuthorized: boolean;
+  /** True ONLY when runtimeAvailable && verificationPassed && starcoreEnabled && executeToolAuthorized. */
+  autonomousExecReady: boolean;
+}
+
+export function createDefaultUnregisteredAgentExposure(params: {
+  runtimeAvailable: boolean;
+  verificationPassed: boolean;
+}): SandboxAgentExposureSummary {
+  return {
+    state: "unregistered",
+    runtimeAvailable: params.runtimeAvailable,
+    verificationPassed: params.verificationPassed,
+    starcoreRegistered: false,
+    starcoreInstalled: false,
+    starcoreEnabled: false,
+    totalTools: 0,
+    enabledTools: 0,
+    executeToolEnabled: false,
+    callerAuthorized: false,
+    authorizedTools: 0,
+    executeToolAuthorized: false,
+    autonomousExecReady: false,
+  };
+}
+
 export interface SandboxRuntimeStatusResponse {
   stage: "s1-runtime-only";
-  agentExposureEnabled: false;
+  agentExposureEnabled: boolean;
+  agentExposure: SandboxAgentExposureSummary;
   capabilities: RuntimeCapabilities;
   verificationReport: SandboxVerificationReport | null;
   discoveredInstances: {
@@ -68,7 +121,8 @@ export interface SandboxManagementStateView {
 
 export interface SandboxOverviewResponse {
   stage: "s1.2-webui-deployment";
-  agentExposureEnabled: false;
+  agentExposureEnabled: boolean;
+  agentExposure: SandboxAgentExposureSummary;
   installed: boolean;
   preflight: SandboxPreflightReport;
   runtime: SandboxRuntimeStatusResponse;
@@ -88,6 +142,10 @@ export interface SandboxApiContext {
   };
   management: ReturnType<typeof createManagement>;
   preflightHost?: PreflightHostInspector;
+  resolveAgentExposure?: (params: {
+    capabilities: RuntimeCapabilities;
+    verificationPassed: boolean;
+  }) => SandboxAgentExposureSummary;
   controlAuthorized: () => boolean;
   readJsonBody: (maxBytes?: number) => Promise<unknown>;
   sendJson: (statusCode: number, body: unknown) => void;
@@ -96,6 +154,8 @@ export interface SandboxApiContext {
 async function buildStatusPayload(
   sandboxRuntime: SandboxApiContext["sandboxRuntime"],
   runLightweightProbe: boolean,
+  resolveAgentExposure?: SandboxApiContext["resolveAgentExposure"],
+  verificationPassedOverride?: boolean,
   signal?: AbortSignal,
 ): Promise<SandboxRuntimeStatusResponse> {
   const capabilities = runLightweightProbe
@@ -121,9 +181,21 @@ async function buildStatusPayload(
     }
   }
 
+  const verificationPassed =
+    verificationPassedOverride ??
+    Boolean(capabilities.status === "available" && capabilities.probeMode === "verified");
+  const agentExposure = resolveAgentExposure
+    ? resolveAgentExposure({ capabilities, verificationPassed })
+    : createDefaultUnregisteredAgentExposure({
+        runtimeAvailable: capabilities.status === "available",
+        verificationPassed,
+      });
+  const agentExposureEnabled = Boolean(agentExposure.starcoreEnabled && agentExposure.callerAuthorized);
+
   return {
     stage: "s1-runtime-only",
-    agentExposureEnabled: false,
+    agentExposureEnabled,
+    agentExposure,
     capabilities,
     verificationReport,
     discoveredInstances: instances.map((item) => ({
@@ -265,7 +337,13 @@ async function buildOverviewPayload(
       !mgmt.busy &&
       (cachedCaps.probeMode === "unprobed" || staleAfterJob || retryUnavailableDue));
 
-  const runtime = await buildStatusPayload(ctx.sandboxRuntime, shouldProbe, signal);
+  const runtime = await buildStatusPayload(
+    ctx.sandboxRuntime,
+    shouldProbe,
+    ctx.resolveAgentExposure,
+    undefined,
+    signal,
+  );
   if (shouldProbe && completedJobKey) {
     probedJobKeyByRuntime.set(ctx.sandboxRuntime, completedJobKey);
   }
@@ -292,6 +370,17 @@ async function buildOverviewPayload(
       })
     : initialPreflight;
 
+  const verificationPassed = preflight.verification.status === "passed";
+  const agentExposure = ctx.resolveAgentExposure
+    ? ctx.resolveAgentExposure({ capabilities: cachedCaps, verificationPassed })
+    : createDefaultUnregisteredAgentExposure({
+        runtimeAvailable: cachedCaps.status === "available",
+        verificationPassed,
+      });
+  const agentExposureEnabled = Boolean(agentExposure.starcoreEnabled && agentExposure.callerAuthorized);
+  runtime.agentExposure = agentExposure;
+  runtime.agentExposureEnabled = agentExposureEnabled;
+
   const installed = Boolean(
     preflight.deployment.installed ||
       (cachedCaps.platform === "linux" &&
@@ -301,7 +390,8 @@ async function buildOverviewPayload(
 
   return {
     stage: "s1.2-webui-deployment",
-    agentExposureEnabled: false,
+    agentExposureEnabled,
+    agentExposure,
     installed,
     preflight,
     runtime,
@@ -340,7 +430,13 @@ export async function handleSandboxRuntimeApi(ctx: SandboxApiContext): Promise<v
         sendJson(405, { error: "METHOD_NOT_ALLOWED", message: "仅支持 GET 读取沙盒运行时状态。" });
         return;
       }
-      const payload = await buildStatusPayload(sandboxRuntime, false, abortController.signal);
+      const payload = await buildStatusPayload(
+        sandboxRuntime,
+        false,
+        ctx.resolveAgentExposure,
+        undefined,
+        abortController.signal,
+      );
       sendJson(200, payload);
       return;
     }
@@ -350,7 +446,13 @@ export async function handleSandboxRuntimeApi(ctx: SandboxApiContext): Promise<v
         sendJson(405, { error: "METHOD_NOT_ALLOWED", message: "仅支持 POST 触发轻量运行时能力探测。" });
         return;
       }
-      const payload = await buildStatusPayload(sandboxRuntime, true, abortController.signal);
+      const payload = await buildStatusPayload(
+        sandboxRuntime,
+        true,
+        ctx.resolveAgentExposure,
+        undefined,
+        abortController.signal,
+      );
       sendJson(200, payload);
       return;
     }

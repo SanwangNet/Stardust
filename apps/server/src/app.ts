@@ -4,8 +4,9 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { fileURLToPath } from "node:url";
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { AlreadyInitializedError, ConfigValidationError, validateConfigUpdate, type ConfigUpdate } from "./config.js";
-import { applicationRoot, loadCoreEnv, runtimePaths } from "./env.js";
+import { applicationRoot, loadCoreEnv, projectConfigRoot, runtimePaths } from "./env.js";
 import { setupService, type SetupService } from "./setup.js";
 import { ModelError, modelService, type ModelService } from "./model.js";
 import { ExtensionError, ExtensionManager } from "./extension-manager.js";
@@ -43,7 +44,11 @@ import { PromptCapabilityError } from "./prompt-capability.js";
 import { buildFlowOverview } from "./flow-overview.js";
 import { createStorageDownloadTicketStore, handleStorageApi } from "./storage-api.js";
 import { StorageService } from "./storage-service.js";
-import { handleSandboxRuntimeApi } from "./sandbox-api.js";
+import {
+  createDefaultUnregisteredAgentExposure,
+  handleSandboxRuntimeApi,
+  type SandboxAgentExposureSummary,
+} from "./sandbox-api.js";
 import { handleSandboxSchedulerApi } from "./sandbox-scheduler-api.js";
 import { PodmanRuntime } from "./podman-runtime.js";
 import {
@@ -504,6 +509,233 @@ export function createStardustServer(options: AppOptions = {}): Server {
     ...(options.sandboxSchedulerClock ? { clock: options.sandboxSchedulerClock } : {}),
     ...(options.sandboxAgentLimits ? { limits: options.sandboxAgentLimits } : {}),
   });
+
+  function readWebDisabledToolsReadonly(): ReadonlySet<string> {
+    if (conversations) {
+      try {
+        return new Set(conversations.agent.settings().disabledTools);
+      } catch {
+        return new Set();
+      }
+    }
+    const dbPath = join(projectConfigRoot, "data", "conversations.sqlite");
+    if (!existsSync(dbPath)) {
+      return new Set();
+    }
+    let readonlyDb: DatabaseSync | null = null;
+    try {
+      readonlyDb = new DatabaseSync(dbPath, { readOnly: true });
+      const row = readonlyDb
+        .prepare("SELECT value FROM agent_settings WHERE key = 'web.disabledTools'")
+        .get() as { value?: unknown } | undefined;
+      if (typeof row?.value === "string") {
+        const parsed = JSON.parse(row.value) as unknown;
+        if (Array.isArray(parsed) && parsed.every((v) => typeof v === "string")) {
+          return new Set(parsed);
+        }
+      }
+    } catch {
+      // Unmigrated or locked DB falls back safely without mutating state.
+    } finally {
+      try {
+        readonlyDb?.close();
+      } catch {
+        // Ignore close errors.
+      }
+    }
+    return new Set();
+  }
+
+  function resolveSandboxAgentExposure(params: {
+    capabilities: ReturnType<SandboxRuntime["getCachedCapabilities"]>;
+    verificationPassed: boolean;
+  }): SandboxAgentExposureSummary {
+    const proj = sandboxAgentService.projectReadonlyStatus();
+    const runtimeAvailable =
+      params.capabilities.status === "available" &&
+      (proj.state === "ready" || proj.state === "scheduler_not_ready");
+    const verificationPassed = Boolean(params.verificationPassed);
+
+    const sandboxStarcore =
+      typeof extensions.list === "function"
+        ? extensions.list().find((item) => item.id === SANDBOX_PROVIDER_STARCORE_ID)
+        : undefined;
+
+    if (!sandboxStarcore) {
+      return createDefaultUnregisteredAgentExposure({ runtimeAvailable, verificationPassed });
+    }
+
+    const totalTools = sandboxStarcore.tools.length;
+    if (!sandboxStarcore.installed) {
+      return {
+        state: "not_installed",
+        runtimeAvailable,
+        verificationPassed,
+        starcoreRegistered: true,
+        starcoreInstalled: false,
+        starcoreEnabled: false,
+        totalTools,
+        enabledTools: 0,
+        executeToolEnabled: false,
+        callerAuthorized: false,
+        authorizedTools: 0,
+        executeToolAuthorized: false,
+        autonomousExecReady: false,
+      };
+    }
+
+    const starcoreEnabled = Boolean(sandboxStarcore.enabled && sandboxStarcore.loaded);
+    if (!starcoreEnabled) {
+      return {
+        state: "starcore_disabled",
+        runtimeAvailable,
+        verificationPassed,
+        starcoreRegistered: true,
+        starcoreInstalled: true,
+        starcoreEnabled: false,
+        totalTools,
+        enabledTools: 0,
+        executeToolEnabled: false,
+        callerAuthorized: false,
+        authorizedTools: 0,
+        executeToolAuthorized: false,
+        autonomousExecReady: false,
+      };
+    }
+
+    const enabledToolViews = sandboxStarcore.tools.filter((t) => t.enabled && t.trusted);
+    const enabledTools = enabledToolViews.length;
+    const executeToolEnabled = enabledToolViews.some((t) => t.name === "sandbox_execute");
+    if (enabledTools === 0) {
+      return {
+        state: "tools_disabled",
+        runtimeAvailable,
+        verificationPassed,
+        starcoreRegistered: true,
+        starcoreInstalled: true,
+        starcoreEnabled: true,
+        totalTools,
+        enabledTools: 0,
+        executeToolEnabled: false,
+        callerAuthorized: false,
+        authorizedTools: 0,
+        executeToolAuthorized: false,
+        autonomousExecReady: false,
+      };
+    }
+
+    const state = flowPublication.read();
+    const published = resolvePublishedGraphs(state.published.connections);
+    const executionSwitch =
+      options.toolExecutionFlow?.enabled ?? process.env.STARDUST_WEB_TOOL_EXECUTION_FLOW === "1";
+    const toolSwitch =
+      options.toolAvailabilityFlow?.enabled ?? process.env.STARDUST_WEB_TOOL_FLOW === "1";
+    const toolGraphActive = toolSwitch || executionSwitch;
+    const toolsFlow = options.toolAvailabilityFlow?.definition ?? published.tools;
+    const toolsChildId =
+      toolsFlow.graphs
+        .find((g) => g.id === toolsFlow.rootId)
+        ?.nodes.find((n) => n.id === "tools" && n.type === "group")?.graphId ?? "";
+    const extensionToolsConnected =
+      !toolGraphActive ||
+      (toolsFlow.graphs
+        .find((g) => g.id === toolsChildId)
+        ?.edges.some(
+          (e) =>
+            e.from.node === "extensions" &&
+            e.from.port === "value" &&
+            e.to.node === "filter" &&
+            e.to.port === "extensions",
+        ) ??
+        false);
+
+    const webAvailable = webChannelAvailable();
+    const toolSupported = typeof model.chatWithTools === "function";
+    const disabledTools = readWebDisabledToolsReadonly();
+    const authorizedToolViews =
+      webAvailable && toolSupported && extensionToolsConnected
+        ? enabledToolViews.filter((t) => !disabledTools.has(t.name))
+        : [];
+    const authorizedTools = authorizedToolViews.length;
+    const callerAuthorized = authorizedTools > 0;
+    const executeToolAuthorized = authorizedToolViews.some((t) => t.name === "sandbox_execute");
+    const mutationToolsAuthorized = authorizedToolViews.some(
+      (t) =>
+        t.name === "sandbox_create" ||
+        t.name === "sandbox_execute" ||
+        t.name === "sandbox_destroy",
+    );
+
+    if (!callerAuthorized) {
+      return {
+        state: "caller_unauthorized",
+        runtimeAvailable,
+        verificationPassed,
+        starcoreRegistered: true,
+        starcoreInstalled: true,
+        starcoreEnabled: true,
+        totalTools,
+        enabledTools,
+        executeToolEnabled,
+        callerAuthorized: false,
+        authorizedTools: 0,
+        executeToolAuthorized: false,
+        autonomousExecReady: false,
+      };
+    }
+
+    if (!executeToolAuthorized || !mutationToolsAuthorized) {
+      return {
+        state: "readonly_only",
+        runtimeAvailable,
+        verificationPassed,
+        starcoreRegistered: true,
+        starcoreInstalled: true,
+        starcoreEnabled: true,
+        totalTools,
+        enabledTools,
+        executeToolEnabled,
+        callerAuthorized: true,
+        authorizedTools,
+        executeToolAuthorized: false,
+        autonomousExecReady: false,
+      };
+    }
+
+    if (!runtimeAvailable || !verificationPassed) {
+      return {
+        state: "blocked_by_runtime",
+        runtimeAvailable,
+        verificationPassed,
+        starcoreRegistered: true,
+        starcoreInstalled: true,
+        starcoreEnabled: true,
+        totalTools,
+        enabledTools,
+        executeToolEnabled,
+        callerAuthorized: true,
+        authorizedTools,
+        executeToolAuthorized: true,
+        autonomousExecReady: false,
+      };
+    }
+
+    return {
+      state: "ready",
+      runtimeAvailable: true,
+      verificationPassed: true,
+      starcoreRegistered: true,
+      starcoreInstalled: true,
+      starcoreEnabled: true,
+      totalTools,
+      enabledTools,
+      executeToolEnabled,
+      callerAuthorized: true,
+      authorizedTools,
+      executeToolAuthorized: true,
+      autonomousExecReady: true,
+    };
+  }
 
   if (
     typeof (extensions as { setSandboxServiceBackend?: unknown }).setSandboxServiceBackend ===
@@ -972,6 +1204,7 @@ export function createStardustServer(options: AppOptions = {}): Server {
         sandboxRuntime,
         management,
         ...(options.sandboxPreflightHost ? { preflightHost: options.sandboxPreflightHost } : {}),
+        resolveAgentExposure: resolveSandboxAgentExposure,
         controlAuthorized,
         readJsonBody: (limit) => readSetupBody(request, limit),
         sendJson: (statusCode, body) => sendJson(response, statusCode, body),

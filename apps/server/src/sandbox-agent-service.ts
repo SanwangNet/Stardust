@@ -389,7 +389,13 @@ export function createSandboxAgentService(
       });
     }
 
-    if (!scheduler || !health || !health.initialized || health.initializing) {
+    if (
+      !scheduler ||
+      !health ||
+      !health.initialized ||
+      health.initializing ||
+      (caps !== null && (caps.probeMode === "unprobed" || caps.status === "unknown"))
+    ) {
       const runtimeProbedReady =
         caps !== null && caps.probeMode !== "unprobed" && caps.status === "available";
       return buildProjection({
@@ -478,6 +484,21 @@ export function createSandboxAgentService(
 
     if (opts?.allowReadWhenNotReady) {
       return scheduler;
+    }
+
+    const postInitCaps =
+      typeof options.sandboxRuntime.getCachedCapabilities === "function"
+        ? options.sandboxRuntime.getCachedCapabilities()
+        : null;
+    if (
+      (postInitCaps !== null &&
+        (postInitCaps.probeMode === "unprobed" || postInitCaps.status === "unknown") &&
+        typeof options.sandboxRuntime.probe === "function") ||
+      (typeof options.sandboxRuntime.hasPendingVerificationReportChange === "function" &&
+        options.sandboxRuntime.hasPendingVerificationReportChange())
+    ) {
+      await options.sandboxRuntime.probe({ mode: "lightweight", signal });
+      signal.throwIfAborted();
     }
 
     const status = projectReadonlyStatus();

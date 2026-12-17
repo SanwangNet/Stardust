@@ -70,7 +70,7 @@ jobs:
       - name: Run live Sandbox A-H and packaged S2.2 checks (Rootless Podman)
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends podman uidmap passt slirp4netns fuse-overlayfs acl dbus-user-session
+          sudo apt-get install -y --no-install-recommends podman uidmap passt slirp4netns fuse-overlayfs acl dbus-user-session e2fsprogs
           if ! grep -Eq "^$(id -un):" /etc/subuid; then
             sudo usermod --add-subuids 200000-265535 "$(id -un)"
           fi
@@ -82,6 +82,21 @@ jobs:
           sudo systemctl daemon-reload
           sudo loginctl enable-linger "$(id -un)"
           sudo systemctl restart "user@$(id -u).service"
+          loop_img="$RUNNER_TEMP/stardust-ci-sbx.ext4"
+          loop_mnt="/tmp/sd-sbx-mnt"
+          rm -rf "$loop_mnt" "$loop_img"
+          mkdir -p "$loop_mnt"
+          cleanup_ci_loop() {
+            sudo umount -l "$loop_mnt" >/dev/null 2>&1 || true
+            rm -rf "$loop_mnt" "$loop_img" >/dev/null 2>&1 || true
+          }
+          trap cleanup_ci_loop EXIT
+          fallocate -l 6G "$loop_img"
+          mkfs.ext4 -q -F -m 0 -E nodiscard "$loop_img"
+          sudo mount -o loop,nosuid,nodev,acl,nodiscard "$loop_img" "$loop_mnt"
+          sudo chown "$(id -u):$(id -g)" "$loop_mnt"
+          chmod 0700 "$loop_mnt"
+          STARDUST_CI_DEDICATED_RUNTIME_MOUNT="$loop_mnt" \
           XDG_RUNTIME_DIR="/run/user/$(id -u)" \
           DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u)/bus" \
           node --experimental-sqlite scripts/verify-base-image-oci.mjs \
