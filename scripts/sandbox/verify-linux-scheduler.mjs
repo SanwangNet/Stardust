@@ -2,10 +2,10 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
-import { chmod, lstat, mkdir, mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises";
+import { existsSync, realpathSync } from "node:fs";
+import { access, chmod, constants as fsConstants, lstat, mkdir, mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -41,6 +41,230 @@ const owned = [first, second, third];
 const deadline = new AbortController();
 const signal = deadline.signal;
 const timeout = setTimeout(() => deadline.abort(new Error("S2.2/S3.2.1 Linux scheduler & Worker IPC check timed out")), 360_000);
+
+function canonicalizeExistingOrResolved(targetPath) {
+  try {
+    return realpathSync(targetPath);
+  } catch {
+    return resolve(targetPath);
+  }
+}
+
+function isInsideOrSamePath(parentPath, candidatePath) {
+  const parentResolved = canonicalizeExistingOrResolved(parentPath);
+  const candidateResolved = canonicalizeExistingOrResolved(candidatePath);
+  const rel = relative(parentResolved, candidateResolved);
+  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+}
+
+function assertStrictlyDisjointPaths(labelA, pathA, labelB, pathB) {
+  assert.equal(
+    isInsideOrSamePath(pathA, pathB) || isInsideOrSamePath(pathB, pathA),
+    false,
+    `Expected strictly non-nested paths (${labelA}=${pathA}, ${labelB}=${pathB})`,
+  );
+}
+
+function sanitizeDiagString(raw) {
+  if (typeof raw !== "string") return "";
+  return raw
+    .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, "$1[REDACTED]")
+    .replace(/\b([A-Za-z0-9_]*(?:TOKEN|SECRET|PASSWORD|API_KEY|ACCESS_KEY)\s*[=:]\s*)([^\s,;'"`]+)/gi, "$1[REDACTED]")
+    .replace(/\b(?!sha256:)[0-9a-f]{48,128}\b/gi, "[REDACTED_HEX]")
+    .slice(0, 360);
+}
+
+function formatSanitizedCapabilitiesDiag(caps) {
+  if (!caps || typeof caps !== "object") return "capabilities=<null>";
+  return JSON.stringify(
+    {
+      status: caps.status,
+      probeMode: caps.probeMode,
+      podmanInstalled: caps.podmanInstalled,
+      podmanVersion: caps.podmanVersion,
+      rootless: caps.rootless,
+      cgroupVersion: caps.cgroupVersion,
+      cgroupControllers: caps.cgroupControllers,
+      limits: {
+        cpu: caps.cpuLimitAvailable,
+        memory: caps.memoryLimitAvailable,
+        pids: caps.pidsLimitAvailable,
+        freeze: caps.freezeResumeAvailable,
+      },
+      baseImageName: caps.baseImageName,
+      baseImagePresent: caps.baseImagePresent,
+      workerBridge: caps.workerBridge
+        ? {
+            configured: caps.workerBridge.configured,
+            connected: caps.workerBridge.connected,
+            protocolVersion: caps.workerBridge.protocolVersion,
+            versionMatched: caps.workerBridge.versionMatched,
+            socketActivation: caps.workerBridge.socketActivation,
+          }
+        : null,
+      diskProtection: caps.diskProtection
+        ? {
+            dedicatedVolumeMounted: caps.diskProtection.dedicatedVolumeMounted,
+            graphRootDev: caps.diskProtection.graphRootDev ?? null,
+            volumeBackingType: caps.diskProtection.volumeBackingType ?? null,
+            volumeProtectionVerified: caps.diskProtection.volumeProtectionVerified ?? null,
+            perSandboxHardQuotaAvailable: caps.diskProtection.perSandboxHardQuotaAvailable,
+            effectiveProtectionLevel: caps.diskProtection.effectiveProtectionLevel,
+            runtimeTotalLimitBytes: caps.diskProtection.runtimeTotalLimitBytes,
+            filesystemAvailableBytes: caps.diskProtection.filesystemAvailableBytes,
+          }
+        : null,
+      warnings: Array.isArray(caps.warnings)
+        ? caps.warnings.map(w => ({ code: w.code, message: sanitizeDiagString(w.message) }))
+        : [],
+      failureReasons: Array.isArray(caps.failureReasons)
+        ? caps.failureReasons.map(f => ({ code: f.code, message: sanitizeDiagString(f.message) }))
+        : [],
+    },
+    null,
+    2,
+  );
+}
+
+async function prepareSharedFilesystemTestEnv({
+  effectiveRuntimeRoot,
+  effectiveRunRoot,
+  rtRootDev,
+  podmanBinary,
+  baseImageName,
+}) {
+  const runtimeParent = dirname(effectiveRuntimeRoot);
+  if (runtimeParent && runtimeParent !== effectiveRuntimeRoot) {
+    const parentSt = await lstat(runtimeParent).catch(() => null);
+    const parentWritable = await access(runtimeParent, fsConstants.W_OK | fsConstants.X_OK)
+      .then(() => true)
+      .catch(() => false);
+    if (parentSt && parentSt.dev === rtRootDev && parentWritable) {
+      let siblingCoreDir = null;
+      try {
+        siblingCoreDir = await mkdtemp(join(runtimeParent, "s321-sharedfs-core-"));
+        const siblingSt = await lstat(siblingCoreDir);
+        if (
+          siblingSt.dev === rtRootDev &&
+          !isInsideOrSamePath(siblingCoreDir, effectiveRuntimeRoot) &&
+          !isInsideOrSamePath(effectiveRuntimeRoot, siblingCoreDir) &&
+          !isInsideOrSamePath(distDir, siblingCoreDir)
+        ) {
+          return {
+            mode: "sibling_on_runtime_fs",
+            coreDir: siblingCoreDir,
+            runtimeRoot: effectiveRuntimeRoot,
+            runRoot: effectiveRunRoot,
+            async cleanup() {
+              await rm(siblingCoreDir, { recursive: true, force: true }).catch(() => {});
+            },
+          };
+        }
+        await rm(siblingCoreDir, { recursive: true, force: true }).catch(() => {});
+      } catch {
+        if (siblingCoreDir) {
+          await rm(siblingCoreDir, { recursive: true, force: true }).catch(() => {});
+        }
+      }
+    }
+  }
+
+  // Standalone mountpoint topology (e.g. `/var/lib/stardust-sandbox` is itself the mount root, so its parent `/var/lib`
+  // is on a different filesystem or owned by root): construct a dedicated non-nested `{ core, runtime, runroot }`
+  // arena on `directory`'s filesystem and seed ONLY the official base image into `arena/runtime`.
+  assert.ok(podmanBinary, "Expected resolved Podman binary for standalone shared-filesystem test arena");
+  assert.ok(baseImageName, "Expected base image name for standalone shared-filesystem test arena");
+  const arenaDir = await mkdtemp(join(directory, "s321-sharedfs-arena-"));
+  const arenaCoreDir = join(arenaDir, "core");
+  const arenaRuntimeRoot = join(arenaDir, "runtime");
+  const arenaRunRoot = join(arenaDir, "runroot");
+  const imageArchivePath = join(arenaDir, "base-image.tar");
+  await mkdir(arenaCoreDir, { recursive: true, mode: 0o700 });
+  for (const sub of ["home", "xdg-data", "xdg-config", "tmp", "graphroot", "runroot"]) {
+    await mkdir(join(arenaRuntimeRoot, sub), { recursive: true, mode: 0o700 });
+  }
+  await mkdir(arenaRunRoot, { recursive: true, mode: 0o700 });
+
+  const baseEnv = {
+    PATH: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    LANG: "C.UTF-8",
+    LC_ALL: "C.UTF-8",
+    ...(process.env.XDG_RUNTIME_DIR ? { XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR } : {}),
+    ...(process.env.DBUS_SESSION_BUS_ADDRESS ? { DBUS_SESSION_BUS_ADDRESS: process.env.DBUS_SESSION_BUS_ADDRESS } : {}),
+  };
+  const srcGlobalArgs = [
+    "--events-backend=file",
+    "--syslog=false",
+    "--root",
+    join(effectiveRuntimeRoot, "graphroot"),
+    ...(effectiveRunRoot ? ["--runroot", effectiveRunRoot] : ["--runroot", join(effectiveRuntimeRoot, "runroot")]),
+  ];
+  const dstGlobalArgs = [
+    "--events-backend=file",
+    "--syslog=false",
+    "--root",
+    join(arenaRuntimeRoot, "graphroot"),
+    "--runroot",
+    arenaRunRoot,
+  ];
+  try {
+    const saveRes = spawnSync(
+      podmanBinary,
+      [...srcGlobalArgs, "image", "save", "-o", imageArchivePath, "--", baseImageName],
+      {
+        env: {
+          ...baseEnv,
+          HOME: join(effectiveRuntimeRoot, "home"),
+          XDG_DATA_HOME: join(effectiveRuntimeRoot, "xdg-data"),
+          XDG_CONFIG_HOME: join(effectiveRuntimeRoot, "xdg-config"),
+          TMPDIR: join(arenaDir),
+        },
+        encoding: "utf8",
+        timeout: 180_000,
+      },
+    );
+    assert.equal(saveRes.status, 0, `podman image save failed for shared-fs arena: ${saveRes.stderr}`);
+
+    const loadRes = spawnSync(
+      podmanBinary,
+      [...dstGlobalArgs, "image", "load", "-i", imageArchivePath],
+      {
+        env: {
+          ...baseEnv,
+          HOME: join(arenaRuntimeRoot, "home"),
+          XDG_DATA_HOME: join(arenaRuntimeRoot, "xdg-data"),
+          XDG_CONFIG_HOME: join(arenaRuntimeRoot, "xdg-config"),
+          TMPDIR: join(arenaRuntimeRoot, "tmp"),
+        },
+        encoding: "utf8",
+        timeout: 180_000,
+      },
+    );
+    assert.equal(loadRes.status, 0, `podman image load failed for shared-fs arena: ${loadRes.stderr}`);
+    await unlink(imageArchivePath).catch(() => {});
+  } catch (err) {
+    spawnSync(podmanBinary, [...dstGlobalArgs, "unshare", "rm", "-rf", "--", arenaRuntimeRoot, arenaRunRoot], {
+      env: { ...baseEnv, HOME: join(arenaRuntimeRoot, "home") },
+      timeout: 30_000,
+    });
+    await rm(arenaDir, { recursive: true, force: true }).catch(() => {});
+    throw err;
+  }
+
+  return {
+    mode: "isolated_same_fs_arena",
+    coreDir: arenaCoreDir,
+    runtimeRoot: arenaRuntimeRoot,
+    runRoot: arenaRunRoot,
+    async cleanup() {
+      spawnSync(podmanBinary, [...dstGlobalArgs, "unshare", "rm", "-rf", "--", arenaRuntimeRoot, arenaRunRoot], {
+        env: { ...baseEnv, HOME: join(arenaRuntimeRoot, "home") },
+        timeout: 30_000,
+      });
+      await rm(arenaDir, { recursive: true, force: true }).catch(() => {});
+    },
+  };
+}
 
 async function spawnRealWorkerProcess({
   socketPath,
@@ -439,12 +663,20 @@ try {
 
   const logs = new LogService(200, () => {});
   let activeWorkerProc = null;
+  let nestedWorkerProc = null;
   let sharedDiskWorkerProc = null;
   let extManager = null;
   let toolRuns = null;
   let s32Scheduler = null;
   let workerClientRef = null;
+  let currentS32Stage = "init";
+  let lastObservedCaps = null;
   const s32CreatedIds = new Set();
+
+  function logS32Stage(stageId, description) {
+    currentS32Stage = stageId;
+    console.log(`[S3.2.1 Live IPC] ${description}`);
+  }
 
   async function runToolRunsTurn(ownerKey, promptText, modelHandler) {
     let modelAssertionError = null;
@@ -537,7 +769,13 @@ try {
     };
 
     // (a) Negative Gate 1: Missing verification report fails closed across both Agent Service and Worker IPC
-    assert.equal(workerClient.getCachedCapabilities().status, "degraded");
+    logS32Stage("gate1-missing-report", "1/7 验证缺失实机报告闭锁拒绝（Negative Gate 1）…");
+    lastObservedCaps = workerClient.getCachedCapabilities();
+    assert.equal(
+      lastObservedCaps.status,
+      "degraded",
+      `Expected degraded status when verification report is absent:\n${formatSanitizedCapabilitiesDiag(lastObservedCaps)}`,
+    );
     const missingReportCreate = await extManager.executeTool(
       "sandbox_create",
       { displayName: "missing-report-blocked" },
@@ -552,6 +790,7 @@ try {
     );
 
     // (b) Negative Gate 2: Corrupted report, 0644 insecure permissions, and environment identity mismatch fail closed
+    logS32Stage("gate2-invalid-and-stale-report", "2/7 验证损坏报告、0644 权限与环境身份漂移闭锁拒绝（Negative Gate 2）…");
     await writeFile(s32ReportPath, "{ invalid-json", { mode: 0o600 });
     const corruptCreate = await extManager.executeTool(
       "sandbox_create",
@@ -577,11 +816,37 @@ try {
 
     const s32InstallId = await workerClient.ensureInstallationId();
     const initialWorkerCaps = workerClient.getCachedCapabilities();
+    lastObservedCaps = initialWorkerCaps;
+    assert.equal(
+      initialWorkerCaps.workerBridge.connected,
+      true,
+      `Primary Worker IPC bridge must be connected:\n${formatSanitizedCapabilitiesDiag(initialWorkerCaps)}`,
+    );
+    assert.equal(
+      initialWorkerCaps.podmanInstalled,
+      true,
+      `Podman must be detected by Worker:\n${formatSanitizedCapabilitiesDiag(initialWorkerCaps)}`,
+    );
+    assert.equal(
+      initialWorkerCaps.baseImagePresent,
+      true,
+      `Official base image must be present in Worker Podman store:\n${formatSanitizedCapabilitiesDiag(initialWorkerCaps)}`,
+    );
+
     const buildEnrichedReport = (overrides = {}) => ({
       ...rawLiveReport,
       baseImage: initialWorkerCaps.baseImageName,
       baseImageId: initialWorkerCaps.baseImageId ?? rawLiveReport.baseImageId ?? null,
       podmanVersion: initialWorkerCaps.podmanVersion ?? rawLiveReport.podmanVersion,
+      capabilities: {
+        ...rawLiveReport.capabilities,
+        ...(overrides.capabilities ?? {}),
+        diskProtection: {
+          ...(rawLiveReport.capabilities?.diskProtection ?? {}),
+          dedicatedVolumeMounted: initialWorkerCaps.diskProtection.dedicatedVolumeMounted,
+          ...(overrides.capabilities?.diskProtection ?? {}),
+        },
+      },
       environmentIdentity: {
         installationId: s32InstallId,
         baseImageId: initialWorkerCaps.baseImageId ?? rawLiveReport.baseImageId ?? null,
@@ -592,10 +857,12 @@ try {
         storageDriver: initialWorkerCaps.storageDriver ?? null,
         cgroupVersion: initialWorkerCaps.cgroupVersion ?? "v2",
         storageMode: "loopback_image",
-        graphRootDev: rtRootSt.dev,
+        graphRootDev: initialWorkerCaps.diskProtection.graphRootDev ?? rtRootSt.dev,
         ...(overrides.environmentIdentity ?? {}),
       },
-      ...Object.fromEntries(Object.entries(overrides).filter(([k]) => k !== "environmentIdentity")),
+      ...Object.fromEntries(
+        Object.entries(overrides).filter(([k]) => k !== "environmentIdentity" && k !== "capabilities"),
+      ),
     });
 
     // Insecure 0644 file mode on Linux must be rejected as untrusted provenance
@@ -631,24 +898,103 @@ try {
     );
     assert.equal(staleIdCreate.status, "failed");
     assert.equal(staleIdCreate.code, "RUNTIME_CAPABILITY_DEGRADED");
+    lastObservedCaps = workerClient.getCachedCapabilities();
     assert.ok(
-      workerClient.getCachedCapabilities().warnings.some(w => w.code === "VERIFICATION_REPORT_STALE"),
-      "Expected VERIFICATION_REPORT_STALE warning on installationId mismatch",
+      lastObservedCaps.warnings.some(w => w.code === "VERIFICATION_REPORT_STALE"),
+      `Expected VERIFICATION_REPORT_STALE warning on installationId mismatch:\n${formatSanitizedCapabilitiesDiag(lastObservedCaps)}`,
     );
 
-    // (c) Negative Gate 3: Insufficient disk protection (Core & Runtime sharing same filesystem st_dev)
-    //     fails closed on real Worker IPC even when a valid 0600 Format v1 A–H report is present!
-    await mkdir(join(effectiveRuntimeRoot, "tmp"), { recursive: true, mode: 0o700 });
-    const sharedFsCoreDir = await mkdtemp(join(effectiveRuntimeRoot, "tmp", "s321-sharedfs-core-"));
+    // (c1) Negative Gate 3a: Nested Core & Runtime root overlap MUST fail closed as `unavailable`
+    //      with `INVALID_SANDBOX_RUNTIME_ROOT` (isolated inside `directory` on /tmp, never touching `effectiveRuntimeRoot`).
+    logS32Stage(
+      "gate3a-nested-root-overlap",
+      "3/7 验证 Core 与 Runtime 目录嵌套重叠保护（Negative Gate 3a: INVALID_SANDBOX_RUNTIME_ROOT）…",
+    );
+    const nestedOuterCoreDir = await mkdtemp(join(directory, "s321-nested-core-"));
     try {
+      const nestedInnerRuntimeDir = join(nestedOuterCoreDir, "nested-runtime");
+      await mkdir(join(nestedOuterCoreDir, "data"), { recursive: true, mode: 0o700 });
+      await mkdir(join(nestedOuterCoreDir, "storage"), { recursive: true, mode: 0o700 });
+      await mkdir(nestedInnerRuntimeDir, { recursive: true, mode: 0o700 });
+      assert.equal(isInsideOrSamePath(nestedOuterCoreDir, nestedInnerRuntimeDir), true);
+
+      const nestedIpcSocket = join(ipcDir, "worker-nested.sock");
+      nestedWorkerProc = await spawnRealWorkerProcess({
+        socketPath: nestedIpcSocket,
+        tokenFile: workerTokenPath,
+        runtimeRoot: nestedInnerRuntimeDir,
+        runRoot: effectiveRunRoot,
+        baseImage: effectiveBaseImage,
+        forbiddenCoreRoot: nestedOuterCoreDir,
+        allowedMountParent: join(nestedOuterCoreDir, "storage"),
+      });
+      const nestedClient = new WorkerSandboxRuntimeClient({
+        durableRuntimeRoot: nestedOuterCoreDir,
+        socketPath: nestedIpcSocket,
+        tokenFilePath: workerTokenPath,
+        ...(effectiveBaseImage ? { baseImage: effectiveBaseImage } : {}),
+        skipDisplacedInstallationSweep: true,
+        logs,
+      });
+      const nestedCaps = await nestedClient.probe({ signal });
+      lastObservedCaps = nestedCaps;
+      assert.equal(nestedCaps.workerBridge.connected, true);
+      assert.equal(
+        nestedCaps.status,
+        "unavailable",
+        `Nested Core/Runtime root must report status=unavailable:\n${formatSanitizedCapabilitiesDiag(nestedCaps)}`,
+      );
+      assert.ok(
+        nestedCaps.failureReasons.some(f => f.code === "INVALID_SANDBOX_RUNTIME_ROOT"),
+        `Nested Core/Runtime root must emit INVALID_SANDBOX_RUNTIME_ROOT:\n${formatSanitizedCapabilitiesDiag(nestedCaps)}`,
+      );
+      await assert.rejects(
+        nestedClient.create({ id: "sbx-s321-nested", signal }),
+        { code: "SANDBOX_RUNTIME_UNAVAILABLE" },
+      );
+    } finally {
+      await nestedWorkerProc?.stop({ keepContainers: true }).catch(() => {});
+      nestedWorkerProc = null;
+      await rm(nestedOuterCoreDir, { recursive: true, force: true }).catch(() => {});
+    }
+
+    // (c2) Negative Gate 3b: Non-nested Core & Runtime on the SAME filesystem (`st_dev` identical)
+    //      with Podman + official base image healthy MUST report `shared_filesystem` / `effectiveProtectionLevel === "none"`
+    //      and `status === "degraded"`, rejecting normal create with `SANDBOX_CAPABILITY_DEGRADED` even when a valid 0600 report exists!
+    logS32Stage(
+      "gate3b-shared-filesystem-degraded",
+      "4/7 验证同文件系统非嵌套目录无独立磁盘保护闭锁拒绝（Negative Gate 3b: shared_filesystem -> degraded）…",
+    );
+    const sharedFsEnv = await prepareSharedFilesystemTestEnv({
+      effectiveRuntimeRoot,
+      effectiveRunRoot,
+      rtRootDev: rtRootSt.dev,
+      podmanBinary: initialWorkerCaps.podmanBinary,
+      baseImageName: initialWorkerCaps.baseImageName,
+    });
+    try {
+      const sharedFsCoreDir = sharedFsEnv.coreDir;
+      const sharedTestRuntimeRoot = sharedFsEnv.runtimeRoot;
+      const sharedTestRunRoot = sharedFsEnv.runRoot;
+      assertStrictlyDisjointPaths("sharedFsCoreDir", sharedFsCoreDir, "sharedTestRuntimeRoot", sharedTestRuntimeRoot);
+      assertStrictlyDisjointPaths("sharedFsCoreDir", sharedFsCoreDir, "distDir", distDir);
+
       await mkdir(join(sharedFsCoreDir, "data"), { recursive: true, mode: 0o700 });
       await mkdir(join(sharedFsCoreDir, "storage"), { recursive: true, mode: 0o700 });
+
+      const [sharedCoreSt, sharedRtSt] = await Promise.all([lstat(sharedFsCoreDir), lstat(sharedTestRuntimeRoot)]);
+      assert.equal(
+        sharedCoreSt.dev,
+        sharedRtSt.dev,
+        `Shared-FS test precondition failed: Core (${sharedFsCoreDir} dev=${sharedCoreSt.dev}) and Runtime (${sharedTestRuntimeRoot} dev=${sharedRtSt.dev}) must reside on the same filesystem`,
+      );
+
       const sharedIpcSocket = join(ipcDir, "worker-sharedfs.sock");
       sharedDiskWorkerProc = await spawnRealWorkerProcess({
         socketPath: sharedIpcSocket,
         tokenFile: workerTokenPath,
-        runtimeRoot: effectiveRuntimeRoot,
-        runRoot: effectiveRunRoot,
+        runtimeRoot: sharedTestRuntimeRoot,
+        runRoot: sharedTestRunRoot,
         baseImage: effectiveBaseImage,
         forbiddenCoreRoot: sharedFsCoreDir,
         allowedMountParent: join(sharedFsCoreDir, "storage"),
@@ -663,12 +1009,16 @@ try {
       });
       const sharedInstallId = await sharedClient.ensureInstallationId();
       const sharedReport = buildEnrichedReport({
-        environmentIdentity: { installationId: sharedInstallId, storageMode: "system_disk" },
+        environmentIdentity: {
+          installationId: sharedInstallId,
+          storageMode: "system_disk",
+          graphRootDev: sharedRtSt.dev,
+        },
         capabilities: {
-          ...rawLiveReport.capabilities,
           diskProtection: {
-            ...rawLiveReport.capabilities.diskProtection,
             dedicatedVolumeMounted: false,
+            volumeBackingType: "shared_filesystem",
+            volumeProtectionVerified: false,
             effectiveProtectionLevel: "none",
           },
         },
@@ -678,12 +1028,52 @@ try {
         `${JSON.stringify(sharedReport, null, 2)}\n`,
         { mode: 0o600 },
       );
+
       const sharedCaps = await sharedClient.probe({ signal });
-      assert.equal(sharedCaps.diskProtection.effectiveProtectionLevel, "none");
+      lastObservedCaps = sharedCaps;
+      const sharedDiag = formatSanitizedCapabilitiesDiag(sharedCaps);
+
+      assert.equal(sharedCaps.workerBridge.connected, true, `Worker IPC must be connected:\n${sharedDiag}`);
+      assert.equal(sharedCaps.podmanInstalled, true, `Podman must be installed:\n${sharedDiag}`);
+      assert.equal(sharedCaps.baseImagePresent, true, `Base image must be present:\n${sharedDiag}`);
+      assert.deepEqual(
+        sharedCaps.failureReasons,
+        [],
+        `Shared-FS check must have zero fatal failureReasons (mode=${sharedFsEnv.mode}):\n${sharedDiag}`,
+      );
+      assert.ok(sharedCaps.graphRoot, `Expected resolved Podman graphRoot:\n${sharedDiag}`);
+      assertStrictlyDisjointPaths("sharedFsCoreDir", sharedFsCoreDir, "sharedCaps.graphRoot", sharedCaps.graphRoot);
+
+      const [actualGraphSt, actualGraphParentSt] = await Promise.all([
+        lstat(sharedCaps.graphRoot),
+        lstat(dirname(sharedCaps.graphRoot)),
+      ]);
+      assert.equal(
+        sharedCoreSt.dev,
+        actualGraphSt.dev,
+        `Core st_dev (${sharedCoreSt.dev}) must equal actual Podman graphroot st_dev (${actualGraphSt.dev}):\n${sharedDiag}`,
+      );
+      assert.equal(
+        sharedCoreSt.dev,
+        actualGraphParentSt.dev,
+        `Core st_dev (${sharedCoreSt.dev}) must equal graphroot parent st_dev (${actualGraphParentSt.dev}):\n${sharedDiag}`,
+      );
+
+      assert.equal(sharedCaps.diskProtection.dedicatedVolumeMounted, false, `Expected dedicatedVolumeMounted=false:\n${sharedDiag}`);
+      assert.equal(
+        sharedCaps.diskProtection.volumeBackingType,
+        "shared_filesystem",
+        `Expected volumeBackingType=shared_filesystem:\n${sharedDiag}`,
+      );
+      assert.equal(
+        sharedCaps.diskProtection.effectiveProtectionLevel,
+        "none",
+        `Expected effectiveProtectionLevel=none:\n${sharedDiag}`,
+      );
       assert.equal(
         sharedCaps.status,
         "degraded",
-        "Core & Worker must NEVER declare status=available when disk protection is none",
+        `Shared-FS runtime with valid report must be strictly status=degraded:\n${sharedDiag}`,
       );
       await assert.rejects(
         sharedClient.create({ id: "sbx-s321-sharedfs", signal }),
@@ -692,12 +1082,16 @@ try {
     } finally {
       await sharedDiskWorkerProc?.stop({ keepContainers: true }).catch(() => {});
       sharedDiskWorkerProc = null;
-      await rm(sharedFsCoreDir, { recursive: true, force: true }).catch(() => {});
+      await sharedFsEnv.cleanup();
     }
 
     // (d) Positive Full Production Chain:
     //     Valid 0600 report exists ONLY in Core's `s32CoreDir/data/sandbox-verification-report.json`
     //     (Worker's `worker-state` has ZERO report file, reproducing production privilege separation!).
+    logS32Stage(
+      "positive-worker-ipc-chain",
+      "5/7 验证有效 0600 报告下真实 Worker IPC 全链路创建、文件写入与 Python 3 实际执行…",
+    );
     assert.equal(
       existsSync(join(effectiveRuntimeRoot, "worker-state", "sandbox-verification-report.json")),
       false,
@@ -707,10 +1101,16 @@ try {
     await writeFile(s32ReportPath, `${JSON.stringify(buildEnrichedReport(), null, 2)}\n`, { mode: 0o600 });
 
     const admittedCaps = await workerClient.probe({ signal });
-    assert.equal(admittedCaps.status, "available");
-    assert.equal(admittedCaps.probeMode, "verified");
-    assert.equal(admittedCaps.workerBridge.connected, true);
-    assert.notEqual(admittedCaps.diskProtection.effectiveProtectionLevel, "none");
+    lastObservedCaps = admittedCaps;
+    const admittedDiag = formatSanitizedCapabilitiesDiag(admittedCaps);
+    assert.equal(admittedCaps.status, "available", `Expected status=available after valid 0600 report:\n${admittedDiag}`);
+    assert.equal(admittedCaps.probeMode, "verified", `Expected probeMode=verified:\n${admittedDiag}`);
+    assert.equal(admittedCaps.workerBridge.connected, true, `Expected workerBridge.connected=true:\n${admittedDiag}`);
+    assert.notEqual(
+      admittedCaps.diskProtection.effectiveProtectionLevel,
+      "none",
+      `Expected dedicated volume disk protection:\n${admittedDiag}`,
+    );
 
     let createdS32Id = null;
     let step1 = 0;
@@ -819,6 +1219,10 @@ try {
     assert.match(turn1.reply, /^Live IPC Python OK: sbx-/);
 
     // (e) Idle freeze -> kernel cgroup.events verification -> automatic resume & re-execution -> destroy over Worker IPC
+    logS32Stage(
+      "positive-freeze-resume-destroy",
+      "6/7 验证真实 Worker IPC 空闲自动冻结、内核 cgroup.events 校验、自动恢复再执行与销毁清理…",
+    );
     s32Scheduler.updatePolicy({
       idleFreezeSeconds: 10,
       freezeHibernateSeconds: 600,
@@ -902,6 +1306,10 @@ try {
 
     // (f) Worker process respawn (simulating systemd restart / socket-activation idle-exit respawn) WITHOUT manual re-probe,
     //     followed by live report removal fail-closed verification
+    logS32Stage(
+      "positive-worker-respawn-and-report-revoke",
+      "7/7 验证 Worker 进程重启免手工探测恢复与报告删除即时降级闭锁…",
+    );
     await activeWorkerProc.stop({ keepContainers: true });
     activeWorkerProc = await spawnRealWorkerProcess({
       socketPath: workerSocketPath,
@@ -988,6 +1396,13 @@ try {
     );
     assert.equal(createAfterDelete.status, "failed");
     assert.equal(createAfterDelete.code, "RUNTIME_CAPABILITY_DEGRADED");
+    console.log("[S3.2.1 Live IPC] 全部 7 阶段真实 Worker IPC 正反向实机验收通过。");
+  } catch (s32Err) {
+    const latestCaps = workerClientRef ? workerClientRef.getCachedCapabilities() : lastObservedCaps;
+    console.error(
+      `[S3.2.1 Live IPC] 阶段 '${currentS32Stage}' 验收失败，脱敏运行时诊断快照：\n${formatSanitizedCapabilitiesDiag(latestCaps)}`,
+    );
+    throw s32Err;
   } finally {
     toolRuns?.shutdown();
     if (extManager) {
@@ -995,12 +1410,30 @@ try {
     }
     s32Scheduler?.shutdownSync();
     if (workerClientRef) {
-      for (const sbxId of s32CreatedIds) {
-        await workerClientRef.destroy(sbxId).catch(() => {});
+      for (const sbxId of [...s32CreatedIds]) {
+        const destroyedViaIpc = await workerClientRef
+          .destroy(sbxId)
+          .then(() => true)
+          .catch(err => err?.code === "SANDBOX_NOT_FOUND");
+        if (destroyedViaIpc) {
+          s32CreatedIds.delete(sbxId);
+        }
       }
     }
+    await nestedWorkerProc?.stop({ keepContainers: true }).catch(() => {});
     await sharedDiskWorkerProc?.stop({ keepContainers: true }).catch(() => {});
     await activeWorkerProc?.stop({ keepContainers: true }).catch(() => {});
+    if (s32CreatedIds.size > 0) {
+      const s32FallbackCleanupRt = new PodmanRuntime({
+        durableRuntimeRoot: s32CoreDir,
+        sandboxRuntimeRoot: effectiveRuntimeRoot,
+        ...(effectiveRunRoot ? { sandboxRunRoot: effectiveRunRoot } : {}),
+        ...(effectiveBaseImage ? { baseImage: effectiveBaseImage } : {}),
+      });
+      for (const sbxId of [...s32CreatedIds]) {
+        await s32FallbackCleanupRt.destroy(sbxId).catch(() => {});
+      }
+    }
   }
 } catch (err) {
   testError = err;

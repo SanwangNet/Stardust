@@ -892,7 +892,47 @@ test("2. S3.2.1 Negative security regressions & restart/cache consistency across
   await assert.rejects(client.create({ id: "sbx-sec-nofreeze" }), { code: "SANDBOX_CAPABILITY_DEGRADED" });
   harness.setFreezeSupported(true);
 
-  // 2.5 Insufficient disk protection (`shared_filesystem` AND `sparse_loopback`) -> fail closed
+  // 2.5a Nested Core/Runtime root overlap -> strictly `unavailable` (`INVALID_SANDBOX_RUNTIME_ROOT`)
+  {
+    const nestedOuterCore = join(workDir, "nested-core-overlap");
+    const nestedInnerRt = join(nestedOuterCore, "nested-rt");
+    mkdirSync(join(nestedOuterCore, "data"), { recursive: true, mode: 0o700 });
+    mkdirSync(join(nestedOuterCore, "storage"), { recursive: true, mode: 0o700 });
+    mkdirSync(nestedInnerRt, { recursive: true, mode: 0o700 });
+    const nestedIpc = makeTestIpcEndpoint(workDir);
+    const nestedWorker = new SandboxWorkerServer({
+      socketPath: nestedIpc.socketPath,
+      allowWindowsNamedPipeForTest: nestedIpc.allowWindowsNamedPipeForTest,
+      authToken: sharedToken,
+      sandboxRuntimeRoot: nestedInnerRt,
+      allowedMountParent: join(nestedOuterCore, "storage"),
+      forbiddenCoreRoot: nestedOuterCore,
+      podmanOptions: {
+        runner: harness.runner,
+        hostInspector: harness.hostInspector,
+      },
+    });
+    await nestedWorker.start();
+    try {
+      const nestedClient = new WorkerSandboxRuntimeClient({
+        durableRuntimeRoot: nestedOuterCore,
+        socketPath: nestedIpc.socketPath,
+        tokenFilePath: tokenFile,
+        allowWindowsNamedPipeForTest: nestedIpc.allowWindowsNamedPipeForTest,
+      });
+      const nestedCaps = await nestedClient.probe();
+      assert.equal(nestedCaps.workerBridge.connected, true);
+      assert.equal(nestedCaps.status, "unavailable");
+      assert.ok(nestedCaps.failureReasons.some((f) => f.code === "INVALID_SANDBOX_RUNTIME_ROOT"));
+      await assert.rejects(nestedClient.create({ id: "sbx-sec-nested" }), {
+        code: "SANDBOX_RUNTIME_UNAVAILABLE",
+      });
+    } finally {
+      await nestedWorker.stop().catch(() => {});
+    }
+  }
+
+  // 2.5b Non-nested Core & Runtime on same filesystem (`shared_filesystem`) AND `sparse_loopback` -> strictly `degraded`
   harness.setSharedFilesystem(true);
   writeMockVerificationReport(client.verificationReportFilePath, await client.probe(), {
     installationId: installId,
@@ -901,6 +941,12 @@ test("2. S3.2.1 Negative security regressions & restart/cache consistency across
     effectiveProtectionLevel: "none",
   });
   const sharedDiskCaps = await client.probe();
+  assert.equal(sharedDiskCaps.workerBridge.connected, true);
+  assert.equal(sharedDiskCaps.podmanInstalled, true);
+  assert.equal(sharedDiskCaps.baseImagePresent, true);
+  assert.deepEqual(sharedDiskCaps.failureReasons, []);
+  assert.equal(sharedDiskCaps.diskProtection.dedicatedVolumeMounted, false);
+  assert.equal(sharedDiskCaps.diskProtection.volumeBackingType, "shared_filesystem");
   assert.equal(sharedDiskCaps.diskProtection.effectiveProtectionLevel, "none");
   assert.equal(sharedDiskCaps.status, "degraded");
   await assert.rejects(client.create({ id: "sbx-sec-shareddisk" }), { code: "SANDBOX_CAPABILITY_DEGRADED" });
