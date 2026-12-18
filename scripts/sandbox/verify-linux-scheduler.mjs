@@ -126,6 +126,77 @@ function formatSanitizedCapabilitiesDiag(caps) {
   );
 }
 
+async function inspectLiveBackingTelemetry(stageLabel, runtimePath, corePath) {
+  const [rtSt, coreSt] = await Promise.all([lstat(runtimePath), lstat(corePath)]);
+  const mountInfoRaw = await readFile("/proc/self/mountinfo", "utf8").catch(() => "");
+  const mounts = [];
+  for (const rawLine of mountInfoRaw.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const sepIdx = line.indexOf(" - ");
+    if (sepIdx === -1) continue;
+    const left = line.slice(0, sepIdx).trim().split(/\s+/);
+    const right = line.slice(sepIdx + 3).trim().split(/\s+/);
+    const mp = (left[4] ?? "").replace(/\\040/g, " ");
+    if (!mp) continue;
+    mounts.push({
+      mountPoint: mp,
+      fsType: right[0] ?? "unknown",
+      source: (right[1] ?? "").replace(/\\040/g, " "),
+      options: `${left[5] ?? ""};sb=${right[2] ?? ""}`,
+    });
+  }
+  const findMount = target => {
+    const resolvedTarget = canonicalizeExistingOrResolved(target);
+    let best = null;
+    for (const m of mounts) {
+      if (resolvedTarget === m.mountPoint || m.mountPoint === "/" || resolvedTarget.startsWith(`${m.mountPoint}/`)) {
+        if (!best || m.mountPoint.length >= best.mountPoint.length) best = m;
+      }
+    }
+    return best;
+  };
+
+  const rtMount = findMount(runtimePath);
+  let loopBacking = null;
+  if (rtMount && /^\/dev\/(loop\d+)$/.test(rtMount.source)) {
+    const loopName = /^\/dev\/(loop\d+)$/.exec(rtMount.source)[1];
+    const backingPath = (await readFile(`/sys/block/${loopName}/loop/backing_file`, "utf8").catch(() => "")).trim();
+    if (backingPath) {
+      const bSt = await lstat(backingPath).catch(() => null);
+      const bMount = findMount(backingPath);
+      const allocatedBytes = bSt && typeof bSt.blocks === "number" ? bSt.blocks * 512 : null;
+      loopBacking = {
+        loopDevice: rtMount.source,
+        sysfsBackingFile: backingPath,
+        st_dev: bSt?.dev ?? null,
+        st_size: bSt?.size ?? null,
+        st_blocks: bSt?.blocks ?? null,
+        allocatedBytes,
+        shortfallBytes: bSt && allocatedBytes !== null ? Math.max(0, bSt.size - allocatedBytes) : null,
+        backingFsType: bMount?.fsType ?? null,
+        backingMountOptions: bMount?.options ?? null,
+      };
+    }
+  }
+
+  const telemetry = {
+    stage: stageLabel,
+    runtimeDev: rtSt.dev,
+    coreDev: coreSt.dev,
+    dedicatedMount: rtSt.dev !== coreSt.dev,
+    runtimeMount: rtMount,
+    loopBacking,
+  };
+  console.log(`[S3.2.1 Live IPC] 磁盘与回环卷物理块核验 (${stageLabel})：${JSON.stringify(telemetry)}`);
+  if (loopBacking && loopBacking.st_dev === coreSt.dev && loopBacking.allocatedBytes < loopBacking.st_size) {
+    throw new Error(
+      `[S3.2.1 Live IPC] 回环数据卷物理块不足 (${stageLabel})：allocatedBytes=${loopBacking.allocatedBytes} < st_size=${loopBacking.st_size}`,
+    );
+  }
+  return telemetry;
+}
+
 async function prepareSharedFilesystemTestEnv({
   effectiveRuntimeRoot,
   effectiveRunRoot,
@@ -656,6 +727,7 @@ try {
     coreDirSt.dev,
     `S3.2.1 live Agent IPC verification requires dedicated runtime volume protection (runtimeRoot=${effectiveRuntimeRoot} dev=${rtRootSt.dev} must differ from Core=${s32CoreDir} dev=${coreDirSt.dev})`,
   );
+  await inspectLiveBackingTelemetry("before-s321-gates", effectiveRuntimeRoot, s32CoreDir);
 
   const workerSocketPath = join(ipcDir, "worker.sock");
   const workerTokenPath = join(ipcDir, "ipc.token");
@@ -1092,6 +1164,7 @@ try {
       "positive-worker-ipc-chain",
       "5/7 验证有效 0600 报告下真实 Worker IPC 全链路创建、文件写入与 Python 3 实际执行…",
     );
+    await inspectLiveBackingTelemetry("5-before-s321-positive-ipc", effectiveRuntimeRoot, s32CoreDir);
     assert.equal(
       existsSync(join(effectiveRuntimeRoot, "worker-state", "sandbox-verification-report.json")),
       false,

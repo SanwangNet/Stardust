@@ -84,18 +84,201 @@ jobs:
           sudo systemctl restart "user@$(id -u).service"
           loop_img="$RUNNER_TEMP/stardust-ci-sbx.ext4"
           loop_mnt="/tmp/sd-sbx-mnt"
-          rm -rf "$loop_mnt" "$loop_img"
+          inspect_py="$RUNNER_TEMP/stardust-ci-loop-inspect.py"
+          solidify_py="$RUNNER_TEMP/stardust-ci-loop-solidify.py"
+          rm -rf "$loop_mnt" "$loop_img" "$inspect_py" "$solidify_py"
           mkdir -p "$loop_mnt"
           cleanup_ci_loop() {
             sudo umount -l "$loop_mnt" >/dev/null 2>&1 || true
-            rm -rf "$loop_mnt" "$loop_img" >/dev/null 2>&1 || true
+            rm -rf "$loop_mnt" "$loop_img" "$inspect_py" "$solidify_py" >/dev/null 2>&1 || true
           }
           trap cleanup_ci_loop EXIT
+          cat > "$inspect_py" <<'PYINSPECT'
+          import json, os, sys
+
+          stage, img_path, mnt_path, mode = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+
+          def parse_mountinfo():
+              out = []
+              try:
+                  with open("/proc/self/mountinfo", "r", encoding="utf-8") as fh:
+                      for raw in fh:
+                          line = raw.strip()
+                          if not line or " - " not in line:
+                              continue
+                          left_s, right_s = line.split(" - ", 1)
+                          left = left_s.split()
+                          right = right_s.split()
+                          if len(left) >= 6 and len(right) >= 3:
+                              mp = left[4].replace("\\040", " ")
+                              src = right[1].replace("\\040", " ")
+                              out.append((mp, right[0], src, f"{left[5]};sb={right[2]}"))
+              except OSError:
+                  pass
+              return out
+
+          def governing_mount(path, mounts):
+              target = os.path.realpath(path)
+              best = None
+              for entry in mounts:
+                  mp = entry[0]
+                  if target == mp or mp == "/" or target.startswith(mp + "/"):
+                      if best is None or len(mp) >= len(best[0]):
+                          best = entry
+              return best
+
+          mounts = parse_mountinfo()
+          st = os.lstat(img_path)
+          st_blocks_val = getattr(st, "st_blocks", 0)
+          alloc_bytes = st_blocks_val * 512
+          img_mnt = governing_mount(img_path, mounts)
+          loop_mnt_info = governing_mount(mnt_path, mounts) if mnt_path and os.path.exists(mnt_path) else None
+          loop_dev = None
+          sysfs_backing = None
+          if loop_mnt_info and loop_mnt_info[2].startswith("/dev/loop"):
+              loop_dev = loop_mnt_info[2]
+              bf_path = f"/sys/block/{os.path.basename(loop_dev)}/loop/backing_file"
+              if os.path.exists(bf_path):
+                  with open(bf_path, "r", encoding="utf-8") as fh:
+                      sysfs_backing = fh.read().strip()
+
+          report = {
+              "stage": stage,
+              "backingFile": os.path.realpath(img_path),
+              "st_size": st.st_size,
+              "st_blocks": st_blocks_val,
+              "allocatedBytes": alloc_bytes,
+              "shortfallBytes": max(0, st.st_size - alloc_bytes),
+              "st_dev": st.st_dev,
+              "backingFsType": img_mnt[1] if img_mnt else None,
+              "backingMountPoint": img_mnt[0] if img_mnt else None,
+              "backingMountOptions": img_mnt[3] if img_mnt else None,
+              "loopMountPoint": loop_mnt_info[0] if loop_mnt_info else None,
+              "loopFsType": loop_mnt_info[1] if loop_mnt_info else None,
+              "loopMountOptions": loop_mnt_info[3] if loop_mnt_info else None,
+              "loopDevice": loop_dev,
+              "sysfsBackingFile": sysfs_backing,
+          }
+          print(f"[CI Loopback Telemetry] {json.dumps(report, ensure_ascii=False)}", flush=True)
+
+          if mode == "assert_full":
+              if alloc_bytes < st.st_size:
+                  print(
+                      f"[CI Loopback Telemetry] FATAL at '{stage}': allocatedBytes ({alloc_bytes}) < st_size ({st.st_size})",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+              if mnt_path:
+                  expected_mnt = os.path.realpath(mnt_path)
+                  if not loop_mnt_info or loop_mnt_info[0] != expected_mnt:
+                      print(f"[CI Loopback Telemetry] FATAL at '{stage}': mountpoint {expected_mnt} not active", file=sys.stderr)
+                      sys.exit(1)
+                  if not loop_dev or not sysfs_backing or os.path.realpath(sysfs_backing) != os.path.realpath(img_path):
+                      print(
+                          f"[CI Loopback Telemetry] FATAL at '{stage}': loop backing_file mismatch (loop={loop_dev}, sysfs={sysfs_backing})",
+                          file=sys.stderr,
+                      )
+                      sys.exit(1)
+          PYINSPECT
+          cat > "$solidify_py" <<'PYSOLIDIFY'
+          import errno, os, sys
+
+          img_path = sys.argv[1]
+          chunk_size = 4 * 1024 * 1024
+          zero_chunk = b"\x00" * chunk_size
+
+          def write_at(fd, buf, offset):
+              if hasattr(os, "pwrite"):
+                  return os.pwrite(fd, buf, offset)
+              os.lseek(fd, offset, os.SEEK_SET)
+              return os.write(fd, buf)
+
+          def read_at(fd, length, offset):
+              if hasattr(os, "pread"):
+                  return os.pread(fd, length, offset)
+              os.lseek(fd, offset, os.SEEK_SET)
+              return os.read(fd, length)
+
+          fd = os.open(img_path, os.O_RDWR | getattr(os, "O_BINARY", 0))
+          try:
+              st0 = os.fstat(fd)
+              size = st0.st_size
+              blocks0 = getattr(st0, "st_blocks", 0)
+              holes_filled_bytes = 0
+              if blocks0 * 512 < size and hasattr(os, "SEEK_HOLE") and hasattr(os, "SEEK_DATA"):
+                  pos = 0
+                  while pos < size:
+                      try:
+                          hole_start = os.lseek(fd, pos, os.SEEK_HOLE)
+                      except OSError:
+                          break
+                      if hole_start >= size:
+                          break
+                      try:
+                          hole_end = os.lseek(fd, hole_start, os.SEEK_DATA)
+                      except OSError as exc:
+                          if exc.errno == errno.ENXIO:
+                              hole_end = size
+                          else:
+                              raise
+                      cur = hole_start
+                      while cur < hole_end:
+                          step = min(chunk_size, hole_end - cur)
+                          buf = zero_chunk if step == chunk_size else zero_chunk[:step]
+                          written = write_at(fd, buf, cur)
+                          if written <= 0:
+                              raise OSError(errno.EIO, "short write while filling sparse hole")
+                          cur += written
+                          holes_filled_bytes += written
+                      pos = hole_end
+                  os.fsync(fd)
+
+              st1 = os.fstat(fd)
+              blocks1 = getattr(st1, "st_blocks", 0)
+              full_rewrite_triggered = False
+              if blocks1 * 512 < size:
+                  full_rewrite_triggered = True
+                  cur = 0
+                  while cur < size:
+                      data = read_at(fd, min(chunk_size, size - cur), cur)
+                      if not data:
+                          break
+                      off = 0
+                      while off < len(data):
+                          w = write_at(fd, data[off:], cur + off)
+                          if w <= 0:
+                              raise OSError(errno.EIO, "short write during full physical materialization")
+                          off += w
+                      cur += len(data)
+                  os.fsync(fd)
+
+              st2 = os.fstat(fd)
+              blocks2 = getattr(st2, "st_blocks", 0)
+              print(
+                  f"[CI Loopback Solidify] holesFilledBytes={holes_filled_bytes} "
+                  f"fullRewrite={full_rewrite_triggered} st_size={st2.st_size} "
+                  f"st_blocks={blocks2} allocatedBytes={blocks2 * 512}",
+                  flush=True,
+              )
+          finally:
+              os.close(fd)
+          PYSOLIDIFY
           fallocate -l 6G "$loop_img"
-          mkfs.ext4 -q -F -m 0 -E nodiscard "$loop_img"
+          python3 "$inspect_py" "1-after-fallocate" "$loop_img" "" "observe"
+          if (( $(stat -c %b "$loop_img") * 512 < $(stat -c %s "$loop_img") )); then
+            echo "[CI Loopback] fallocate left unallocated blocks; writing physical zeroes via dd..."
+            dd if=/dev/zero of="$loop_img" bs=4M count=1536 conv=fsync status=none
+            python3 "$inspect_py" "1b-after-dd-full-write" "$loop_img" "" "observe"
+          fi
+          mkfs.ext4 -q -F -m 0 -E nodiscard,lazy_itable_init=0,lazy_journal_init=0 "$loop_img"
+          python3 "$inspect_py" "2-after-mkfs-ext4" "$loop_img" "" "observe"
+          python3 "$solidify_py" "$loop_img"
+          e2fsck -fn "$loop_img"
+          python3 "$inspect_py" "2b-after-hole-refill-and-fsck" "$loop_img" "" "assert_full"
           sudo mount -o loop,nosuid,nodev,acl,nodiscard "$loop_img" "$loop_mnt"
           sudo chown "$(id -u):$(id -g)" "$loop_mnt"
           chmod 0700 "$loop_mnt"
+          python3 "$inspect_py" "3-after-mount" "$loop_img" "$loop_mnt" "assert_full"
           STARDUST_CI_DEDICATED_RUNTIME_MOUNT="$loop_mnt" \
           XDG_RUNTIME_DIR="/run/user/$(id -u)" \
           DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u)/bus" \

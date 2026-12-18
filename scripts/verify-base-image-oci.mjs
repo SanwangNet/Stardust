@@ -23,6 +23,7 @@ import {
   appendFileSync,
   copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -211,7 +212,130 @@ function listSelfCheckTempEntries(dirPath) {
   }
 }
 
+/**
+ * Inspect live `/proc/self/mountinfo`, loop sysfs `backing_file`, and physical block allocation (`st_blocks * 512` vs `st_size`)
+ * matching `PodmanRuntime.inspectVolumeBacking()` semantics, and fail fast before expensive OCI builds when required.
+ *
+ * @param {{ stage: string; runtimePath: string; corePath: string; requireProtected: boolean }} params
+ */
+function inspectAndAssertDiskProtection(params) {
+  const { stage, runtimePath, corePath, requireProtected } = params;
+  const rtResolved = realpathSync(runtimePath);
+  const coreResolved = realpathSync(corePath);
+  const rtSt = lstatSync(rtResolved);
+  const coreSt = lstatSync(coreResolved);
+  const dedicatedMount = rtSt.dev !== coreSt.dev;
+
+  /** @type {Array<{ mountPoint: string; fsType: string; source: string; options: string }>} */
+  const mounts = [];
+  const mountInfoRaw = existsSync("/proc/self/mountinfo") ? readFileSync("/proc/self/mountinfo", "utf8") : "";
+  for (const rawLine of mountInfoRaw.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const sepIdx = line.indexOf(" - ");
+    if (sepIdx === -1) continue;
+    const left = line.slice(0, sepIdx).trim().split(/\s+/);
+    const right = line.slice(sepIdx + 3).trim().split(/\s+/);
+    const mp = (left[4] ?? "").replace(/\\040/g, " ");
+    if (!mp) continue;
+    mounts.push({
+      mountPoint: mp,
+      fsType: right[0] ?? "unknown",
+      source: (right[1] ?? "").replace(/\\040/g, " "),
+      options: `${left[5] ?? ""};sb=${right[2] ?? ""}`,
+    });
+  }
+
+  /** @param {string} target */
+  const findMount = (target) => {
+    /** @type {{ mountPoint: string; fsType: string; source: string; options: string } | null} */
+    let best = null;
+    for (const m of mounts) {
+      if (target === m.mountPoint || m.mountPoint === "/" || target.startsWith(`${m.mountPoint}/`)) {
+        if (!best || m.mountPoint.length >= best.mountPoint.length) {
+          best = m;
+        }
+      }
+    }
+    return best;
+  };
+
+  const rtMount = findMount(rtResolved);
+  let classifiedBackingType = dedicatedMount ? "dedicated_block_device" : "shared_filesystem";
+  let volumeProtectionVerified = dedicatedMount;
+  /** @type {Record<string, unknown> | null} */
+  let loopBacking = null;
+
+  if (dedicatedMount && rtMount) {
+    const loopMatch = /^\/dev\/(loop\d+)$/.exec(rtMount.source);
+    if (loopMatch) {
+      const loopName = loopMatch[1];
+      const sysfsPath = `/sys/block/${loopName}/loop/backing_file`;
+      const backingPath = existsSync(sysfsPath) ? readFileSync(sysfsPath, "utf8").trim() : "";
+      if (!backingPath || !existsSync(backingPath)) {
+        classifiedBackingType = "unverified_mount";
+        volumeProtectionVerified = false;
+        loopBacking = { loopDevice: rtMount.source, sysfsBackingFile: backingPath || null, error: "BACKING_FILE_UNREADABLE" };
+      } else {
+        const bSt = lstatSync(backingPath);
+        const bMount = findMount(realpathSync(backingPath));
+        const allocatedBytes = typeof bSt.blocks === "number" ? bSt.blocks * 512 : 0;
+        const isSparseOnCoreDev = bSt.dev === coreSt.dev && allocatedBytes < bSt.size;
+        classifiedBackingType = isSparseOnCoreDev ? "sparse_loopback" : "preallocated_loopback";
+        volumeProtectionVerified = !isSparseOnCoreDev;
+        loopBacking = {
+          loopDevice: rtMount.source,
+          sysfsBackingFile: backingPath,
+          st_dev: bSt.dev,
+          st_size: bSt.size,
+          st_blocks: bSt.blocks,
+          allocatedBytes,
+          shortfallBytes: Math.max(0, bSt.size - allocatedBytes),
+          backingFsType: bMount?.fsType ?? null,
+          backingMountPoint: bMount?.mountPoint ?? null,
+          backingMountOptions: bMount?.options ?? null,
+        };
+      }
+    }
+  } else if (dedicatedMount && !rtMount) {
+    classifiedBackingType = "unverified_mount";
+    volumeProtectionVerified = false;
+  }
+
+  const effectiveProtectionLevel =
+    dedicatedMount && volumeProtectionVerified ? "dedicated_runtime_volume" : "none";
+
+  const summary = {
+    stage,
+    runtimePath: rtResolved,
+    runtimeDev: rtSt.dev,
+    corePath: coreResolved,
+    coreDev: coreSt.dev,
+    dedicatedMount,
+    runtimeMount: rtMount,
+    loopBacking,
+    classifiedBackingType,
+    volumeProtectionVerified,
+    effectiveProtectionLevel,
+  };
+  console.log(`[Stardust OCI Verify] 磁盘保护状态检查 (${stage})：${JSON.stringify(summary)}`);
+
+  if (requireProtected && effectiveProtectionLevel === "none") {
+    throw new Error(
+      `[Stardust OCI Verify] 前置磁盘保护校验未通过 (${stage})：effectiveProtectionLevel=none (backingType=${classifiedBackingType})，已提前中止以避免耗时容器构建：\n${JSON.stringify(summary, null, 2)}`,
+    );
+  }
+}
+
 try {
+  // 0. Early fail-fast disk protection check BEFORE expensive OCI base image build & A–H container self-check
+  inspectAndAssertDiskProtection({
+    stage: "0-before-oci-build",
+    runtimePath: runtimeRoot,
+    corePath: simCoreRoot,
+    requireProtected: Boolean(dedicatedMountEnv || schedulerCheckPath),
+  });
+
   // 1. Confirm real Rootless Podman (not rootful, not mocked)
   console.log(`[Stardust OCI Verify] 1/6 校验非特权 Rootless Podman 环境 (UID=${process.getuid?.()})…`);
   const infoRes = runPodman(["info", "--format", "json"]);
@@ -802,6 +926,12 @@ try {
   console.log(
     `[Stardust OCI Verify] 全部真实 Rootless Podman OCI 基础镜像与 A–H 实机自检验收通过（镜像大小：${sizeBytes} bytes / ${sizeMiB} MiB，A–H 耗时：${selfCheckDurationSec}s）。`,
   );
+  inspectAndAssertDiskProtection({
+    stage: "4-after-a-h-selfcheck",
+    runtimePath: runtimeRoot,
+    corePath: simCoreRoot,
+    requireProtected: Boolean(dedicatedMountEnv || schedulerCheckPath),
+  });
   if (schedulerCheckPath) {
     const result = spawnSync(process.execPath, [
       "--experimental-sqlite", schedulerCheckPath, "--confirm-linux-scheduler-check",

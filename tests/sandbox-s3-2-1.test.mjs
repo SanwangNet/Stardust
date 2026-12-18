@@ -1,15 +1,21 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { spawnSync } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import {
   chmodSync,
+  closeSync,
   existsSync,
+  ftruncateSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readFileSync,
   rmSync,
   unlinkSync,
   writeFileSync,
+  writeSync,
 } from "node:fs";
 import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
@@ -1492,4 +1498,108 @@ test("3. S3.2.1 WebUI & /api/v1/sandbox/overview accurately distinguish runtime 
   assert.equal(ovDisabled.agentExposureEnabled, false);
   assert.equal(ovDisabled.agentExposure.state, "starcore_disabled");
   assert.equal(describeAgentExposureForUi(ovDisabled.agentExposure).stripText, "Agent 工具：星核未启用");
+});
+
+test("4. CI #59 loopback physical block solidifier, telemetry inspector, and strict allocatedBytes >= st_size security contract", (t) => {
+  const workDir = makeTempDir("stardust-s321-loop-");
+  t.after(() => safeRm(workDir));
+
+  // Verify release.yml uses lazy_itable_init=0,lazy_journal_init=0, e2fsck -fn, multi-stage telemetry, and physical block solidifier
+  const releaseYml = readFileSync(join(process.cwd(), ".github", "workflows", "release.yml"), "utf8");
+  assert.match(releaseYml, /mkfs\.ext4 -q -F -m 0 -E nodiscard,lazy_itable_init=0,lazy_journal_init=0 "\$loop_img"/);
+  assert.match(releaseYml, /e2fsck -fn "\$loop_img"/);
+  assert.match(releaseYml, /"1-after-fallocate"/);
+  assert.match(releaseYml, /"2-after-mkfs-ext4"/);
+  assert.match(releaseYml, /"2b-after-hole-refill-and-fsck" "\$loop_img" "" "assert_full"/);
+  assert.match(releaseYml, /"3-after-mount" "\$loop_img" "\$loop_mnt" "assert_full"/);
+
+  // Extract embedded PYINSPECT and PYSOLIDIFY after stripping the 10-space YAML `run: |` indentation
+  const unindentedLines = releaseYml
+    .split(/\r?\n/)
+    .map((line) => (line.startsWith("          ") ? line.slice(10) : line));
+  const unindentedShell = unindentedLines.join("\n");
+
+  const pyInspectMatch = /cat > "\$inspect_py" <<'PYINSPECT'\n([\s\S]*?)\nPYINSPECT/.exec(unindentedShell);
+  const pySolidifyMatch = /cat > "\$solidify_py" <<'PYSOLIDIFY'\n([\s\S]*?)\nPYSOLIDIFY/.exec(unindentedShell);
+  assert.ok(pyInspectMatch, "Expected unindented PYINSPECT heredoc in release.yml");
+  assert.ok(pySolidifyMatch, "Expected unindented PYSOLIDIFY heredoc in release.yml");
+
+  // Verify PodmanRuntime never weakened `allocatedBytes < backingSt.size` check
+  const podmanRuntimeSrc = readFileSync(join(process.cwd(), "apps", "server", "src", "podman-runtime.ts"), "utf8");
+  assert.match(podmanRuntimeSrc, /const allocatedBytes = backingSt\.blocks \* 512;/);
+  assert.match(podmanRuntimeSrc, /if \(backingSt\.dev === coreSt\.dev && allocatedBytes < backingSt\.size\)/);
+
+  const pyCandidates = process.platform === "win32" ? ["python", "python3"] : ["python3", "python"];
+  const pyBin = pyCandidates.find((cand) => {
+    const r = spawnSync(cand, ["-I", "-c", "print('ok')"], { encoding: "utf8" });
+    return r.status === 0 && r.stdout.trim() === "ok";
+  });
+  assert.ok(pyBin, "Expected Python 3 interpreter to validate embedded loopback scripts");
+
+  const inspectScriptPath = join(workDir, "inspect_loop.py");
+  const solidifyScriptPath = join(workDir, "solidify_loop.py");
+  writeFileSync(inspectScriptPath, pyInspectMatch[1], "utf8");
+  writeFileSync(solidifyScriptPath, pySolidifyMatch[1], "utf8");
+
+  // Create a 12 MiB sparse image file with non-zero superblock/metadata regions and large sparse holes in between
+  const imgPath = join(workDir, "test-sparse-ext4.img");
+  const totalBytes = 12 * 1024 * 1024;
+  const fd = openSync(imgPath, "w+");
+  try {
+    ftruncateSync(fd, totalBytes);
+    const metaA = Buffer.alloc(65536, 0x5a);
+    const metaB = Buffer.alloc(65536, 0xa5);
+    const metaTail = Buffer.alloc(16384, 0x3c);
+    writeSync(fd, metaA, 0, metaA.length, 1024);
+    writeSync(fd, metaB, 0, metaB.length, 5 * 1024 * 1024);
+    writeSync(fd, metaTail, 0, metaTail.length, totalBytes - metaTail.length);
+  } finally {
+    closeSync(fd);
+  }
+
+  const shaBefore = createHash("sha256").update(readFileSync(imgPath)).digest("hex");
+
+  // Observe telemetry before solidification
+  const obsBefore = spawnSync(pyBin, ["-I", inspectScriptPath, "before-solidify", imgPath, "", "observe"], {
+    encoding: "utf8",
+    timeout: 15_000,
+  });
+  assert.equal(obsBefore.status, 0, obsBefore.stderr);
+  assert.match(obsBefore.stdout, /\[CI Loopback Telemetry\] \{/);
+
+  if (process.platform === "linux") {
+    const stBefore = lstatSync(imgPath);
+    if (stBefore.blocks * 512 < stBefore.size) {
+      const failAssert = spawnSync(pyBin, ["-I", inspectScriptPath, "sparse-must-fail", imgPath, "", "assert_full"], {
+        encoding: "utf8",
+        timeout: 15_000,
+      });
+      assert.notEqual(failAssert.status, 0, "assert_full MUST reject sparse image when allocatedBytes < st_size");
+    }
+  }
+
+  // Run physical block solidifier -> must preserve 100% of logical bytes (SHA-256 unchanged!) and physically allocate all blocks on Linux
+  const solidifyRes = spawnSync(pyBin, ["-I", solidifyScriptPath, imgPath], {
+    encoding: "utf8",
+    timeout: 30_000,
+  });
+  assert.equal(solidifyRes.status, 0, solidifyRes.stderr);
+  assert.match(solidifyRes.stdout, /\[CI Loopback Solidify\]/);
+
+  const shaAfter = createHash("sha256").update(readFileSync(imgPath)).digest("hex");
+  assert.equal(shaAfter, shaBefore, "Physical zero-hole solidification must preserve 100% of formatted filesystem bytes");
+  assert.equal(lstatSync(imgPath).size, totalBytes);
+
+  if (process.platform === "linux") {
+    const stAfter = lstatSync(imgPath);
+    assert.ok(
+      stAfter.blocks * 512 >= stAfter.size,
+      `Expected physical allocatedBytes (${stAfter.blocks * 512}) >= st_size (${stAfter.size}) after solidify`,
+    );
+    const passAssert = spawnSync(pyBin, ["-I", inspectScriptPath, "after-solidify", imgPath, "", "assert_full"], {
+      encoding: "utf8",
+      timeout: 15_000,
+    });
+    assert.equal(passAssert.status, 0, passAssert.stderr);
+  }
 });
