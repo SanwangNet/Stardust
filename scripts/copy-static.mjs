@@ -16,6 +16,7 @@ const sandboxAssets = [
   ["scripts/sandbox/install-linux-runtime.sh", "scripts/install-linux-runtime.sh"],
   ["scripts/sandbox/build-base-image.sh", "scripts/build-base-image.sh"],
   ["scripts/sandbox/verify-linux-runtime.mjs", "scripts/verify-linux-runtime.mjs"],
+  ["scripts/sandbox/verify-linux-worker-unit.mjs", "scripts/verify-linux-worker-unit.mjs"],
   ["containers/sandbox-base/Containerfile", "containers/sandbox-base/Containerfile"],
   ["containers/sandbox-base/stardust-sandbox-hold", "containers/sandbox-base/stardust-sandbox-hold"],
   ["docs/sandbox-runtime-s1.md", "docs/sandbox-runtime-s1.md"],

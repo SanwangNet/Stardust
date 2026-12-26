@@ -28,7 +28,7 @@ Stardust Core (User=stardust, Delegate=no, CapBnd=CAP_NET_BIND_SERVICE)
     ▼
 Sandbox Runtime Worker (User=stardust-sandbox, 独立非特权账户)
     │
-    │ 净室环境变量 + 结构化参数校验 (禁止宿主机 Shell 与任意 Podman argv)
+    │ systemd 用户级 Socket/Service（stardust-sandbox 的 user@UID.service 下，Delegate=cpu memory pids）
     ▼
 Rootless Podman (独立 graphroot + tmpfs runroot + UserNS + cgroup v2)
 ```
@@ -42,10 +42,10 @@ Rootless Podman (独立 graphroot + tmpfs runroot + UserNS + cgroup v2)
 - **有界帧长、超时与并发**：单帧请求上限 `512 KiB`、响应上限 `10 MiB`；Worker 内置全局最大并发请求数（默认 `16`）与最大并发 `execute` 数（默认 `4`），支持流式 `stdout`/`stderr` 分块回传、显式 `cancel` 帧取消及连接断开时自动中止在途执行。
 - **异常退出恢复、生命周期停机收敛与版本兼容**：
   - Core 在 `shared/data/sandbox-installation.json` 中持久化唯一 `installationId`，每次 RPC 调用显式绑定该标识；Worker 进程异常崩溃（`SIGKILL`）并自动拉起后，可根据容器标签重新发现并接管当前 `installationId` 下挂载仍然有效的已有沙盒实例。
-  - **Core 停止 / 软件更新 / 回滚 / 备份 / 恢复期间的容器同步停机**：`stardust-sandbox-worker.service` 配置了 `PartOf=stardust.service`、`After=stardust.service` 与 `ExecStop=... --stop-active-containers`（Socket Activation 模式下同步额外部署 `stardust-sandbox-stop-guard.service`）。当管理员或 `manage.mjs` 执行 `systemctl stop stardust.service` 时，`systemd` 按反向顺序**先完整停止 Worker 并强制停止全部处于 `running` 或 `frozen` 的沙盒容器**（释放所有对 `/opt/stardust/shared/storage/*` 的内核 bind mount，保留容器自身持久文件系统），随后才停止 `stardust.service`，绝不会在更新或备份恢复期间遗留继续持有旧目录授权的后台容器。
+  - **用户级 cgroup 委派与生命周期协调**：Worker service 和可选 Worker socket 安装在 `/etc/systemd/user/`，由 `stardust-sandbox` 的 user manager 管理。`Delegate=cpu memory pids` 使 Worker 与 Rootless Podman 位于 `user@UID.service` 委派子树内，避免从 `system.slice` 跨层级迁移容器进程。系统级 `stardust-sandbox-stop-guard.service` 只负责通过专用账户的 user manager 启停 Worker，不依赖跨 manager 的 `PartOf` 或 Socket Activation。Worker unit 自身的 `ExecStop` 收敛运行/冻结容器，保留容器和持久卷。
   - 每次握手交换 `coreSha` 与 `workerSha`；随 Stardust 软件更新重启后自动切换至新版本 `current/`，若检测到版本不一致则生成 `WORKER_VERSION_MISMATCH` 告警。
 - **`systemd` Socket Activation 评估结论与按需支持**：
-  - **可行性评估**：Node.js 原生支持监听 `systemd` 传递的 `LISTEN_FDS=1`（文件描述符 `fd: 3`）。通过 `/etc/tmpfiles.d/stardust-sandbox.conf` 与 `ExecStartPre` 确保父目录 `/run/stardust-sandbox` 始终为 `2750`（`stardust-sandbox:stardust-sandbox-ipc`，避免默认 `0750 root:root` 阻断 `stardust` 遍历或在 Worker 空闲退出时被未保留的 `RuntimeDirectory=` 误删），再由配置了 `Before=stardust.service` 的 `stardust-sandbox-worker.socket` 预先以 `0660`（`stardust-sandbox:stardust-sandbox-ipc`）创建 `/run/stardust-sandbox/worker.sock`，配合 Worker 的 `--idle-exit-ms 300000` 参数，可在无沙盒任务时保持 **0 常驻内存占用**，且在 Core 平滑重启或基础镜像构建失败后套接字仍稳定可连。
+  - **用户级按需 Socket Activation**：专用账户 user manager 管理 Worker socket 与 service。Socket 以 `0660 stardust-sandbox:stardust-sandbox-ipc` 绑定 `/run/stardust-sandbox/worker.sock`，父目录由 tmpfiles 保持 `2750`。Worker 空闲 300 秒退出后 user socket 仍保留并可再次激活 Worker。
   - **部署模式**：`install-linux-runtime.sh` 同时支持 Socket Activation（WebUI 默认推荐，按需唤醒 + `300` 秒空闲自动退出）与 `--resident-worker` 常驻模式。
 - **Rootless 镜像构建期网络后端依赖（`passt` / `pasta`）与运行期无网隔离**：
   - Debian 13 上的 Podman 5.x 默认使用 `pasta`（由 `passt` 软件包提供）作为 Rootless 网络后端，在**管理员构建官方基础镜像（`podman build`）**阶段配置构建容器网络命名空间。预检（`sandbox-preflight.ts`）、安装（`install`）、修复（`repair`）与镜像构建脚本（`build-base-image.sh`）均显式检查 `passt`、`pasta` 可执行文件以及 `/dev/net/tun` 字符设备的实际非特权读写打开能力。
@@ -201,8 +201,9 @@ sudo bash /opt/stardust/current/apps/server/dist/sandbox/scripts/install-linux-r
 # 查看账户、subuid、Node 24 路径、独立卷物理预分配状态、Unix Socket 权限与 Core/Worker 服务状态
 sudo bash /opt/stardust/current/apps/server/dist/sandbox/scripts/install-linux-runtime.sh status
 
-# 查看 Worker 运行日志
-sudo journalctl -u stardust-sandbox-worker.service -n 50 --no-pager
+# 查看专用账户的 Worker user unit 状态与日志
+sudo -u stardust-sandbox env XDG_RUNTIME_DIR=/run/user/$(id -u stardust-sandbox) DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u stardust-sandbox)/bus systemctl --user status stardust-sandbox-worker.service
+journalctl --user-unit=stardust-sandbox-worker.service -n 50 --no-pager
 
 # 核实 stardust.service 安全边界未被放宽（应输出 Delegate=no 与 CapabilityBoundingSet=cap_net_bind_service）
 systemctl show stardust.service -p User -p Delegate -p CapabilityBoundingSet -p EnvironmentFiles
@@ -231,10 +232,11 @@ sudo bash /opt/stardust/current/apps/server/dist/sandbox/scripts/install-linux-r
 ### 9.5 故障恢复与卸载说明
 
 1. **Worker 异常停止、`start-limit-hit` 限流或版本不匹配恢复**：
-   管理员可直接在 WebUI 点击 **「修复 Runtime」**（或在宿主机执行 `sudo bash /opt/stardust/current/apps/server/dist/sandbox/scripts/install-linux-runtime.sh repair --install-packages`）。修复流程会在确认旧 Worker 实例已安全停止后，仅对固定的 Sandbox 单元（`stardust-sandbox-worker.service`、`stardust-sandbox-worker.socket`、`stardust-sandbox-stop-guard.service`）执行受控 `systemctl reset-failed`（不关闭 `systemd` 启动频率保护），重新启用套接字并执行端到端握手校验；若握手失败，会自动将上述固定单元的 `ActiveState`、`Result`、`ExecMainCode`、`ExecMainStatus` 及最近 25 条脱敏 `journal` 摘要追加至有界任务日志。重启或修复 Worker 不会清空现有沙盒持久数据，也不影响 Stardust Core 对话服务。
+   管理员可在 WebUI 点击 **「修复 Runtime」**。升级或修复会先停止旧 Worker 并停止运行/冻结容器，确认旧系统级 Worker 退出后，再切换到用户级 unit。容器、卷、installationId、Core 调度数据库和用户数据均保留。新 Worker 使用相同 graphroot/runroot；后续 Scheduler 对账恢复实例状态。关机时系统 stop-guard 通过专用账户 user manager 停止 Worker。
 2. **解除 `SANDBOX_ADMIN_INTERVENTION_REQUIRED` 隔离锁**：
    当某沙盒在撤销 Storage 授权时因 Worker 离线未能完成停机收敛而被锁定时，先确认 `stardust-sandbox-worker.service` 已恢复运行，随后重新保存一次对应星核的沙盒目录授权（或对目标沙盒执行 `stop` / `reconfigureMounts`），系统在确认旧容器停止后将自动清除 `shared/data/sandbox-quarantine.json` 中的锁定记录。
-3. **卸载 Sandbox Runtime（不影响 Stardust Core 与用户 Storage 文件）**：
+3. **实际部署单元验收**：安装或修复成功且 A–H 验证报告已通过后，可执行 `install-linux-runtime.sh repair --run-worker-unit-check`。该检查仅连接 `/etc/systemd/user/stardust-sandbox-worker.service`，核验 Worker PID 位于 `user@UID.service` 委派子树，并通过该部署单元执行创建、命令执行、冻结、唤醒、Worker 重启、再次执行和销毁。
+4. **卸载 Sandbox Runtime（不影响 Stardust Core 与用户 Storage 文件）**：
    ```bash
    # 先停止活跃沙盒容器，卸载 Worker 服务、Unix Socket 配置并剥离 Storage 跨账户 ACL（保留持久沙盒数据卷）
    sudo bash /opt/stardust/current/apps/server/dist/sandbox/scripts/install-linux-runtime.sh uninstall

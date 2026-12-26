@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -39,12 +40,22 @@ function makeTempDir(t, prefix) {
   const root = mkdtempSync(join(tmpdir(), prefix));
   const cleanups = [];
   t.after(async () => {
+    const cleanupErrors = [];
     for (const fn of cleanups.reverse()) {
       try {
         await fn();
-      } catch {}
+      } catch (error) {
+        cleanupErrors.push(error);
+      }
     }
-    rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    try {
+      await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    } catch (error) {
+      cleanupErrors.push(error);
+    }
+    if (cleanupErrors.length > 0) {
+      throw new AggregateError(cleanupErrors, `Failed to clean temporary test directory ${root}`);
+    }
   });
   return {
     root,
@@ -663,9 +674,10 @@ test("Items 14, 15, 16, 17, 18, 19: Same-nickname isolation, person rename prese
   const origin = `http://127.0.0.1:${server.address().port}`;
   defer(async () => {
     server.closeAllConnections();
-    await new Promise(resolve => server.close(resolve));
     await extensions.shutdown();
-    store.close();
+    await new Promise((resolve, reject) => {
+      server.close(error => error ? reject(error) : resolve());
+    });
   });
 
   let controlToken = "";
@@ -919,9 +931,10 @@ test("Items 20, 22, 23, 24: Main Agent 5-part <memory> injection (Web & QQ), loa
   const origin = `http://127.0.0.1:${server.address().port}`;
   defer(async () => {
     server.closeAllConnections();
-    await new Promise(resolve => server.close(resolve));
     await extensions.shutdown();
-    store.close();
+    await new Promise((resolve, reject) => {
+      server.close(error => error ? reject(error) : resolve());
+    });
   });
 
   await extensions.install("qq-bot");

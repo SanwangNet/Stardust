@@ -220,6 +220,7 @@ export async function verifyTrustedSandboxReleaseAssets(root,activeSha,owner=0){
       [join(releaseRoot,'apps','server','dist','sandbox','scripts','install-linux-runtime.sh'),512*1024],
       [join(releaseRoot,'apps','server','dist','sandbox','scripts','build-base-image.sh'),256*1024],
       [join(releaseRoot,'apps','server','dist','sandbox','scripts','verify-linux-runtime.mjs'),512*1024],
+      [join(releaseRoot,'apps','server','dist','sandbox','scripts','verify-linux-worker-unit.mjs'),512*1024],
       [join(releaseRoot,'apps','server','dist','sandbox','containers','sandbox-base','Containerfile'),256*1024],
       [join(releaseRoot,'apps','server','dist','sandbox','containers','sandbox-base','stardust-sandbox-hold'),64*1024],
     ];

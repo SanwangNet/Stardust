@@ -1948,6 +1948,38 @@ export function createStardustServer(options: AppOptions = {}): Server {
           if (!serverClosing && (hasActiveSandboxRuntime || options.startConversations || options.conversationService)) {
             try { await openConversations(); } catch { logs.write("ERROR", "global-context", "无法打开会话数据库。"); }
           }
+          if (
+            !serverClosing &&
+            process.platform === "linux" &&
+            process.env.STARDUST_MANAGED_ENDPOINT === "1" &&
+            management.enabled &&
+            (existsSync("/etc/systemd/system/stardust-sandbox-worker.service") ||
+              existsSync("/etc/systemd/system/stardust-sandbox-worker.socket"))
+          ) {
+            for (let attempt = 0; attempt < 12 && !serverClosing; attempt++) {
+              try {
+                const state = await management.status();
+                if (state.pending || state.job?.result === "running") {
+                  await new Promise((resolve) => setTimeout(resolve, 5_000));
+                  continue;
+                }
+                await management.submit({ operation: "sandbox-repair" });
+                logs.write("INFO", "sandbox", "检测到旧版系统级 Worker 单元，已排队迁移至专用用户级 systemd。", {
+                  code: "SANDBOX_WORKER_UNIT_MIGRATION_QUEUED",
+                });
+                break;
+              } catch (error) {
+                if (error instanceof Error && error.message === "MANAGEMENT_BUSY") {
+                  await new Promise((resolve) => setTimeout(resolve, 5_000));
+                  continue;
+                }
+                logs.write("ERROR", "sandbox", "无法自动排队旧版 Worker 单元迁移，请在 Sandbox 管理页执行 Runtime 修复。", {
+                  code: "SANDBOX_WORKER_UNIT_MIGRATION_QUEUE_FAILED",
+                });
+                break;
+              }
+            }
+          }
         })();
       }
     } catch { logs.write("ERROR", "server", "读取初始化状态失败。"); }

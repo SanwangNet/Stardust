@@ -21,6 +21,7 @@ SANDBOX_DIST_FILES = {
     "apps/server/dist/sandbox/scripts/install-linux-runtime.sh",
     "apps/server/dist/sandbox/scripts/build-base-image.sh",
     "apps/server/dist/sandbox/scripts/verify-linux-runtime.mjs",
+    "apps/server/dist/sandbox/scripts/verify-linux-worker-unit.mjs",
     "apps/server/dist/sandbox/containers/sandbox-base/Containerfile",
     "apps/server/dist/sandbox/containers/sandbox-base/stardust-sandbox-hold",
     "apps/server/dist/sandbox/docs/sandbox-runtime-s1.md",

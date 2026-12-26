@@ -66,6 +66,7 @@ jobs:
           bash -n "$unpacked/apps/server/dist/sandbox/scripts/install-linux-runtime.sh"
           bash -n "$unpacked/apps/server/dist/sandbox/scripts/build-base-image.sh"
           node --check "$unpacked/apps/server/dist/sandbox/scripts/verify-linux-runtime.mjs"
+          node --check "$unpacked/apps/server/dist/sandbox/scripts/verify-linux-worker-unit.mjs"
           node --check "$unpacked/apps/server/dist/verify-linux-scheduler.mjs"
       - name: Run live Sandbox A-H and packaged S2.2 checks (Rootless Podman)
         run: |
@@ -283,7 +284,8 @@ jobs:
           XDG_RUNTIME_DIR="/run/user/$(id -u)" \
           DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u)/bus" \
           node --experimental-sqlite scripts/verify-base-image-oci.mjs \
-            "$RUNNER_TEMP/stardust-unpacked/apps/server/dist/verify-linux-scheduler.mjs"
+            "$RUNNER_TEMP/stardust-unpacked/apps/server/dist/verify-linux-scheduler.mjs" \
+            "$RUNNER_TEMP/stardust-unpacked/apps/server/dist/sandbox/scripts/verify-linux-worker-unit.mjs"
       - name: Archive structured Sandbox A-H self-check report
         if: always()
         uses: actions/upload-artifact@v4

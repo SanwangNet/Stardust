@@ -1298,8 +1298,9 @@ test("3. S3.2.1 WebUI & /api/v1/sandbox/overview accurately distinguish runtime 
         return { exists: true, isFile: true, isDirectory: false, isSocket: false, isCharacterDevice: false, isSymbolicLink: false, mode: 0o600, uid, gid: uid, size: raw.byteLength, nlink: 1, dev: 28 };
       }
       if (
-        p === "/etc/systemd/system/stardust-sandbox-worker.service" ||
-        p === "/etc/systemd/system/stardust-sandbox-worker.socket" ||
+        p === "/etc/systemd/user/stardust-sandbox-worker.service" ||
+        p === "/etc/systemd/user/stardust-sandbox-worker.socket" ||
+        p === "/etc/systemd/system/stardust-sandbox-stop-guard.service" ||
         p === "/etc/systemd/system/stardust.service.d/sandbox.conf" ||
         p === "/etc/stardust-sandbox/deployment.json"
       ) {

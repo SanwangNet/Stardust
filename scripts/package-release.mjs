@@ -23,6 +23,7 @@ const sandboxBundle=[
   ['./sandbox/install-linux-runtime.sh','scripts/install-linux-runtime.sh'],
   ['./sandbox/build-base-image.sh','scripts/build-base-image.sh'],
   ['./sandbox/verify-linux-runtime.mjs','scripts/verify-linux-runtime.mjs'],
+  ['./sandbox/verify-linux-worker-unit.mjs','scripts/verify-linux-worker-unit.mjs'],
   ['../containers/sandbox-base/Containerfile','containers/sandbox-base/Containerfile'],
   ['../containers/sandbox-base/stardust-sandbox-hold','containers/sandbox-base/stardust-sandbox-hold'],
   ['../docs/sandbox-runtime-s1.md','docs/sandbox-runtime-s1.md'],

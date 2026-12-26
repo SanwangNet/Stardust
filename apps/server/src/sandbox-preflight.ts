@@ -1023,6 +1023,7 @@ export async function runSandboxDeploymentPreflight(
     rootDirStat,
     workerServiceStat,
     workerSocketUnitStat,
+    workerStopGuardStat,
     coreDropinStat,
     workerSockStat,
   ] = await Promise.all([
@@ -1056,8 +1057,9 @@ export async function runSandboxDeploymentPreflight(
     host.statPath(runtimeRoot),
     host.statPath(sharedRoot),
     host.statPath("/"),
-    host.statPath("/etc/systemd/system/stardust-sandbox-worker.service"),
-    host.statPath("/etc/systemd/system/stardust-sandbox-worker.socket"),
+    host.statPath("/etc/systemd/user/stardust-sandbox-worker.service"),
+    host.statPath("/etc/systemd/user/stardust-sandbox-worker.socket"),
+    host.statPath("/etc/systemd/system/stardust-sandbox-stop-guard.service"),
     host.statPath("/etc/systemd/system/stardust.service.d/sandbox.conf"),
     host.statPath(workerSocketPath),
   ]);
@@ -1299,6 +1301,7 @@ export async function runSandboxDeploymentPreflight(
     isLinux &&
       sandboxUser &&
       (workerServiceStat.isFile || workerSocketUnitStat.isFile) &&
+      workerStopGuardStat.isFile &&
       coreDropinStat.isFile,
   );
   const socketActivationEnabled =
@@ -1310,7 +1313,7 @@ export async function runSandboxDeploymentPreflight(
 
   const deployment: SandboxDeploymentStateSummary = {
     installed: runtimeInstalled,
-    workerConfigured: coreDropinStat.isFile,
+    workerConfigured: coreDropinStat.isFile && workerStopGuardStat.isFile,
     workerSocketPresent: workerSockStat.isSocket,
     workerUnitPresent: workerServiceStat.isFile,
     workerSocketUnitPresent: workerSocketUnitStat.isFile,

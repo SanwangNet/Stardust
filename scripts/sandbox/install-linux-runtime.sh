@@ -32,6 +32,7 @@ install_packages=false
 socket_activation=""
 build_base_image=false
 run_self_check=false
+run_worker_unit_check=false
 install_report=false
 purge_data=false
 internal_test_producer=""
@@ -47,11 +48,21 @@ socket_dir=/run/stardust-sandbox
 socket_path=$socket_dir/worker.sock
 tmpfiles_conf=/etc/tmpfiles.d/stardust-sandbox.conf
 systemd_dir=/etc/systemd/system
+systemd_user_dir=/etc/systemd/user
 worker_service=stardust-sandbox-worker.service
 worker_socket=stardust-sandbox-worker.socket
 stop_guard_service=stardust-sandbox-stop-guard.service
 core_dropin_dir=$systemd_dir/stardust.service.d
 core_dropin_file=$core_dropin_dir/sandbox.conf
+
+as_sandbox_user_systemctl() {
+  local sb_uid
+  sb_uid=$(id -u "$sandbox_user") || return 1
+  runuser -u "$sandbox_user" -- env \
+    XDG_RUNTIME_DIR="/run/user/$sb_uid" \
+    DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$sb_uid/bus" \
+    systemctl --user "$@"
+}
 
 emit_stage() {
   printf '@@STARDUST_STAGE:%s@@\n' "$1"
@@ -95,6 +106,7 @@ install 选项：
   --resident-worker         启用常驻 stardust-sandbox-worker.service 模式
   --build-base-image        在安装完成后以 stardust-sandbox 账户构建官方基础镜像
   --run-self-check          在基础镜像构建完成后自动执行 A–H 实机自检并写入验证报告
+  --run-worker-unit-check   通过已安装的专用用户级 Worker 单元验收 create/exec/freeze/wake/restart/destroy
 
 self-check 选项：
   --install-report          将结构化实机验证结果（含运行环境身份摘要）以 0600 权限写入 shared/data/sandbox-verification-report.json
@@ -140,6 +152,9 @@ while (($#)); do
       ;;
     --run-self-check)
       run_self_check=true
+      ;;
+    --run-worker-unit-check)
+      run_worker_unit_check=true
       ;;
     --install-report)
       install_report=true
@@ -575,8 +590,8 @@ show_status() {
   fi
   printf 'cgroup v2 控制器:     %s\n' "$( [[ -r /sys/fs/cgroup/cgroup.controllers ]] && cat /sys/fs/cgroup/cgroup.controllers || printf '非 cgroup v2' )"
   printf '独立磁盘空间保护:     %s\n' "$(describe_volume_protection)"
-  printf 'Worker Socket 服务:   %s\n' "$(systemctl is-active "$worker_socket" 2>/dev/null || printf 'inactive')"
-  printf 'Worker 进程服务:      %s\n' "$(systemctl is-active "$worker_service" 2>/dev/null || printf 'inactive')"
+  printf 'Worker Socket 服务:   %s\n' "$(as_sandbox_user_systemctl is-active "$worker_socket" 2>/dev/null || printf 'inactive')"
+  printf 'Worker 进程服务:      %s\n' "$(as_sandbox_user_systemctl is-active "$worker_service" 2>/dev/null || printf 'inactive')"
   printf 'Core 服务状态:        %s (Delegate=%s, CapBnd=%s)\n' \
     "$(systemctl is-active stardust.service 2>/dev/null || printf 'inactive')" \
     "$(systemctl show stardust.service --property=Delegate --value 2>/dev/null || printf 'n/a')" \
@@ -588,48 +603,11 @@ show_status() {
 # Fixed-unit-only systemd & journal diagnostic collector (NEVER accepts dynamic unit names or arbitrary commands,
 # NEVER reads Core files/env, redacts tokens/credentials, and enforces strict line/byte caps).
 summarize_sandbox_worker_unit_state() {
-  python3 - "$token_file" <<'PYUNITBRIEF' 2>/dev/null || :
-import shutil, subprocess, sys
-if hasattr(sys.stdout, "reconfigure"):
-    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-
-FIXED_SERVICE = "stardust-sandbox-worker.service"
-FIXED_SOCKET = "stardust-sandbox-worker.socket"
-SYSTEMCTL_BIN = shutil.which("systemctl") or "systemctl"
-
-def show_props(unit, keys):
-    try:
-        res = subprocess.run(
-            [SYSTEMCTL_BIN, "show", unit, f"--property={','.join(keys)}"],
-            capture_output=True,
-            text=True,
-            timeout=4,
-            check=False,
-        )
-        out = {}
-        for ln in (res.stdout or "").splitlines():
-            if "=" in ln:
-                k, v = ln.split("=", 1)
-                out[k.strip()] = v.strip()
-        return out
-    except Exception:
-        return {}
-
-svc = show_props(FIXED_SERVICE, ["ActiveState", "SubState", "Result", "ExecMainCode", "ExecMainStatus"])
-sock = show_props(FIXED_SOCKET, ["ActiveState", "SubState", "Result"])
-parts = []
-if svc:
-    parts.append(
-        f"worker.service={svc.get('ActiveState','?')}/{svc.get('SubState','?')} "
-        f"Result={svc.get('Result','?')} ExecMainCode={svc.get('ExecMainCode','?')} ExecMainStatus={svc.get('ExecMainStatus','?')}"
-    )
-if sock:
-    parts.append(
-        f"worker.socket={sock.get('ActiveState','?')}/{sock.get('SubState','?')} Result={sock.get('Result','?')}"
-    )
-if parts:
-    print("[" + "; ".join(parts) + "]")
-PYUNITBRIEF
+  local svc sock guard
+  svc=$(as_sandbox_user_systemctl show "$worker_service" --property=ActiveState,SubState,Result,ExecMainCode,ExecMainStatus 2>/dev/null | tr '\n' ' ' || printf 'unavailable')
+  sock=$(as_sandbox_user_systemctl show "$worker_socket" --property=ActiveState,SubState,Result 2>/dev/null | tr '\n' ' ' || printf 'unavailable')
+  guard=$(systemctl show "$stop_guard_service" --property=ActiveState,SubState,Result 2>/dev/null | tr '\n' ' ' || printf 'unavailable')
+  printf '[user worker.service=%s; user worker.socket=%s; system stop-guard=%s]' "$svc" "$sock" "$guard"
 }
 
 dump_sandbox_worker_systemd_diagnostics() {
@@ -652,6 +630,7 @@ FIXED_SERVICE = "stardust-sandbox-worker.service"
 FIXED_SOCKET = "stardust-sandbox-worker.socket"
 FIXED_GUARD = "stardust-sandbox-stop-guard.service"
 SYSTEMCTL_BIN = shutil.which("systemctl") or "systemctl"
+RUNUSER_BIN = shutil.which("runuser") or "/usr/sbin/runuser"
 JOURNALCTL_BIN = shutil.which("journalctl") or "journalctl"
 
 secrets = []
@@ -707,6 +686,26 @@ def query_unit(unit: str) -> dict:
     except Exception as exc:
         return {"ActiveState": f"query-error({redact(str(exc))[:60]})"}
 
+def query_user_unit(unit: str) -> dict:
+    try:
+        uid = str(pwd.getpwnam("stardust-sandbox").pw_uid) if pwd else ""
+        runtime_dir = f"/run/user/{uid}"
+        res = subprocess.run(
+            [RUNUSER_BIN, "-u", "stardust-sandbox", "--", "env",
+             f"XDG_RUNTIME_DIR={runtime_dir}", f"DBUS_SESSION_BUS_ADDRESS=unix:path={runtime_dir}/bus",
+             SYSTEMCTL_BIN, "--user", "show", unit,
+             "--property=ActiveState,SubState,Result,ExecMainCode,ExecMainStatus,NRestarts"],
+            capture_output=True, text=True, timeout=4, check=False,
+        )
+        data = {}
+        for ln in (res.stdout or "").splitlines():
+            if "=" in ln:
+                k, v = ln.split("=", 1)
+                data[k.strip()] = redact(v.strip())
+        return data
+    except Exception as exc:
+        return {"ActiveState": f"query-error({redact(str(exc))[:60]})"}
+
 def stat_summary(p: str) -> str:
     try:
         st = os.lstat(p)
@@ -726,8 +725,8 @@ def stat_summary(p: str) -> str:
     except OSError as exc:
         return f"stat失败({exc.errno})"
 
-svc = query_unit(FIXED_SERVICE)
-sock = query_unit(FIXED_SOCKET)
+svc = query_user_unit(FIXED_SERVICE)
+sock = query_user_unit(FIXED_SOCKET)
 guard = query_unit(FIXED_GUARD)
 
 lines = [
@@ -739,13 +738,20 @@ lines = [
 ]
 
 try:
+    uid = str(pwd.getpwnam("stardust-sandbox").pw_uid) if pwd else ""
+    runtime_dir = f"/run/user/{uid}"
     jres = subprocess.run(
         [
+            RUNUSER_BIN,
+            "-u",
+            "stardust-sandbox",
+            "--",
+            "env",
+            f"XDG_RUNTIME_DIR={runtime_dir}",
+            f"DBUS_SESSION_BUS_ADDRESS=unix:path={runtime_dir}/bus",
             JOURNALCTL_BIN,
-            "-u",
+            "--user-unit",
             FIXED_SERVICE,
-            "-u",
-            FIXED_SOCKET,
             "--no-pager",
             "-n",
             "25",
@@ -776,33 +782,57 @@ PYWORKERDIAG
 }
 
 reset_failed_sandbox_units_safely() {
-  # Confirm any previous worker process is cleanly stopped before resetting failed / start-limit-hit state.
-  # Never disables systemd StartLimitIntervalSec / StartLimitBurst, and never runs global `systemctl reset-failed`.
-  local active_st main_pid
-  active_st=$(systemctl show "$worker_service" --property=ActiveState --value 2>/dev/null || printf 'inactive')
-  if [[ $active_st == active || $active_st == activating || $active_st == reloading ]]; then
-    systemctl stop "$worker_service" >/dev/null 2>&1 || true
+  # Drain legacy system-manager units, then the delegated user-manager units.
+  local active_st main_pid fixed_unit
+  if [[ -e $systemd_dir/$worker_socket ]]; then
+    systemctl stop "$worker_socket" || fail_code WORKER_START_FAILED '无法停止遗留系统级 Worker Socket。'
   fi
-  for _ in {1..10}; do
-    main_pid=$(systemctl show "$worker_service" --property=MainPID --value 2>/dev/null || printf '0')
-    active_st=$(systemctl show "$worker_service" --property=ActiveState --value 2>/dev/null || printf 'inactive')
-    if [[ ($main_pid == 0 || -z $main_pid) && ($active_st == inactive || $active_st == failed) ]]; then
-      break
+  if [[ -e $systemd_dir/$worker_service ]]; then
+    active_st=$(systemctl show "$worker_service" --property=ActiveState --value 2>/dev/null) || fail_code WORKER_START_FAILED '无法查询遗留系统级 Worker 状态。'
+    if [[ $active_st == active || $active_st == activating || $active_st == reloading ]]; then
+      systemctl stop "$worker_service" >/dev/null 2>&1 || fail_code WORKER_START_FAILED '无法停止遗留系统级 Worker。'
     fi
-    sleep 0.3
-  done
-  main_pid=$(systemctl show "$worker_service" --property=MainPID --value 2>/dev/null || printf '0')
-  active_st=$(systemctl show "$worker_service" --property=ActiveState --value 2>/dev/null || printf 'inactive')
-  if [[ $main_pid != 0 && -n $main_pid ]] || [[ $active_st == active || $active_st == activating || $active_st == deactivating ]]; then
-    dump_sandbox_worker_systemd_diagnostics
-    fail_code WORKER_START_FAILED "旧的 $worker_service 实例尚未完全停止（ActiveState=$active_st, MainPID=$main_pid），已中止恢复操作。"
+    for _ in {1..10}; do
+      main_pid=$(systemctl show "$worker_service" --property=MainPID --value 2>/dev/null) || fail_code WORKER_START_FAILED '无法查询遗留系统级 Worker PID。'
+      active_st=$(systemctl show "$worker_service" --property=ActiveState --value 2>/dev/null) || fail_code WORKER_START_FAILED '无法查询遗留系统级 Worker 状态。'
+      if [[ ($main_pid == 0 || -z $main_pid) && ($active_st == inactive || $active_st == failed) ]]; then
+        break
+      fi
+      sleep 0.3
+    done
+    main_pid=$(systemctl show "$worker_service" --property=MainPID --value 2>/dev/null) || fail_code WORKER_START_FAILED '无法查询遗留系统级 Worker PID。'
+    active_st=$(systemctl show "$worker_service" --property=ActiveState --value 2>/dev/null) || fail_code WORKER_START_FAILED '无法查询遗留系统级 Worker 状态。'
+    if [[ $main_pid != 0 && -n $main_pid ]] || [[ $active_st == active || $active_st == activating || $active_st == deactivating ]]; then
+      dump_sandbox_worker_systemd_diagnostics
+      fail_code WORKER_START_FAILED "旧的 $worker_service 实例尚未完全停止（ActiveState=$active_st, MainPID=$main_pid），已中止恢复操作。"
+    fi
+  fi
+  if [[ -e $systemd_dir/$stop_guard_service ]]; then
+    systemctl stop "$stop_guard_service" || fail_code WORKER_START_FAILED '无法停止系统级 Worker 生命周期协调单元。'
+  fi
+  if getent passwd "$sandbox_user" >/dev/null; then
+    local user_bus="/run/user/$(id -u "$sandbox_user")/bus"
+    [[ -S $user_bus ]] || fail_code WORKER_START_FAILED "专用账户 user@$(id -u "$sandbox_user").service 的 D-Bus 不可用，无法确认旧 Worker 已停止。"
+    if ! as_sandbox_user_systemctl stop "$worker_socket" "$worker_service" >/dev/null 2>&1; then
+      dump_sandbox_worker_systemd_diagnostics
+      fail_code WORKER_START_FAILED '无法停止专用用户管理器中的旧 Worker 与 Socket。'
+    fi
+    for _ in {1..20}; do
+      active_st=$(as_sandbox_user_systemctl show "$worker_service" --property=ActiveState --value 2>/dev/null) || fail_code WORKER_START_FAILED '无法查询专用用户管理器中的 Worker 状态。'
+      main_pid=$(as_sandbox_user_systemctl show "$worker_service" --property=MainPID --value 2>/dev/null) || fail_code WORKER_START_FAILED '无法查询专用用户管理器中的 Worker PID。'
+      if [[ $main_pid == 0 && ( $active_st == inactive || $active_st == failed ) ]]; then break; fi
+      sleep 0.25
+    done
+    if [[ $main_pid != 0 || $active_st == active || $active_st == activating || $active_st == deactivating ]]; then
+      fail_code WORKER_START_FAILED "user@$(id -u "$sandbox_user").service 中的旧 Worker 尚未完全停止。"
+    fi
+    for fixed_unit in "$worker_service" "$worker_socket"; do
+      if as_sandbox_user_systemctl is-failed --quiet "$fixed_unit" 2>/dev/null; then
+        as_sandbox_user_systemctl reset-failed "$fixed_unit" >/dev/null 2>&1 || true
+      fi
+    done
   fi
 
-  if [[ $socket_activation != true ]]; then
-    systemctl stop "$worker_socket" "$stop_guard_service" >/dev/null 2>&1 || true
-  fi
-
-  local fixed_unit
   for fixed_unit in "$worker_service" "$worker_socket" "$stop_guard_service"; do
     if systemctl is-failed --quiet "$fixed_unit" 2>/dev/null; then
       info "检测到固定沙盒单元 $fixed_unit 处于 failed / start-limit-hit 状态（旧进程已确认停止），正在执行受控 reset-failed…"
@@ -1618,6 +1648,32 @@ run_live_self_check() {
     "$subgid_rng"
 }
 
+run_worker_unit_acceptance() {
+  local sb_uid node_bin worker_unit_check
+  sb_uid=$(id -u "$sandbox_user")
+  node_bin=$(resolve_node24 || :)
+  [[ -n $node_bin ]] || fail_code NODE24_NOT_FOUND '未找到 Stardust 所用的 Node.js 24 可执行文件。'
+  worker_unit_check="$stardust_root/current/apps/server/dist/sandbox/scripts/verify-linux-worker-unit.mjs"
+  [[ -f $worker_unit_check && ! -L $worker_unit_check ]] || fail_code WORKER_UNIT_CHECK_MISSING '正式发行包中缺少生产 Worker unit 验收脚本。'
+  emit_stage VERIFY_WORKER_UNIT
+  info '通过已安装的 stardust-sandbox-worker 用户级 systemd 单元验收真实容器生命周期…'
+  if ! runuser -u "$sandbox_user" -- env \
+    PATH=/usr/local/bin:/usr/bin:/bin \
+    HOME="$runtime_root/home" \
+    XDG_RUNTIME_DIR="/run/user/$sb_uid" \
+    DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$sb_uid/bus" \
+    XDG_DATA_HOME="$runtime_root/xdg-data" \
+    XDG_CONFIG_HOME="$runtime_root/xdg-config" \
+    TMPDIR="$runtime_root/tmp" \
+    STARDUST_SANDBOX_SOCKET="$socket_path" \
+    STARDUST_SANDBOX_TOKEN_FILE="$token_file" \
+    STARDUST_SANDBOX_RUNTIME_ROOT="$runtime_root" \
+    STARDUST_SANDBOX_RUNROOT="/run/user/$sb_uid/stardust-podman-runroot" \
+    "$node_bin" --experimental-sqlite "$worker_unit_check"; then
+    fail_code WORKER_UNIT_CHECK_FAILED '已安装 Worker 用户级 systemd 单元的真实生命周期验收失败。'
+  fi
+}
+
 if [[ $is_internal_report_handoff_test == true ]]; then
   [[ -n $internal_test_producer && -f $internal_test_producer ]] || fail '--producer-script 无效。'
   test_uid=$(id -u)
@@ -1674,6 +1730,9 @@ if [[ $action == self-check ]]; then
   emit_stage PREFLIGHT
   check_host_baseline
   run_live_self_check "$install_report"
+  if $install_report; then
+    run_worker_unit_acceptance
+  fi
   exit 0
 fi
 
@@ -1685,15 +1744,56 @@ if [[ $action == uninstall ]]; then
 
   emit_stage UNINSTALL
   info '容器已全部安全停止，正在移除 Sandbox Runtime Worker 服务与 Core 连接配置…'
-  systemctl disable --now "$stop_guard_service" >/dev/null 2>&1 || true
-  systemctl disable --now "$worker_socket" >/dev/null 2>&1 || true
-  systemctl disable --now "$worker_service" >/dev/null 2>&1 || true
+  if [[ -e $systemd_dir/$stop_guard_service ]]; then
+    systemctl disable --now "$stop_guard_service" >/dev/null 2>&1 || fail_code WORKER_START_FAILED '无法停止系统级 Worker 生命周期协调单元。'
+  fi
+  user_manager_bus_available=false
+  if getent passwd "$sandbox_user" >/dev/null; then
+    sb_uid=$(id -u "$sandbox_user")
+    if [[ -S /run/user/$sb_uid/bus ]]; then
+      user_manager_bus_available=true
+      as_sandbox_user_systemctl daemon-reload || fail_code WORKER_START_FAILED '无法重新载入专用用户管理器中的 Worker 单元。'
+      if [[ -f $systemd_user_dir/$worker_service && -f $systemd_user_dir/$worker_socket ]]; then
+        as_sandbox_user_systemctl disable --now "$worker_socket" "$worker_service" >/dev/null 2>&1 || fail_code WORKER_START_FAILED '无法停止并禁用专用用户管理器中的 Worker 单元。'
+      elif [[ -f $systemd_user_dir/$worker_service ]]; then
+        as_sandbox_user_systemctl disable --now "$worker_service" >/dev/null 2>&1 || fail_code WORKER_START_FAILED '无法停止并禁用专用用户管理器中的 Worker 服务。'
+      elif [[ -f $systemd_user_dir/$worker_socket ]]; then
+        as_sandbox_user_systemctl disable --now "$worker_socket" >/dev/null 2>&1 || fail_code WORKER_START_FAILED '无法停止并禁用专用用户管理器中的 Worker Socket。'
+      fi
+    else
+      user_manager_unit="user@"$sb_uid".service"
+      user_manager_state=$(systemctl show "$user_manager_unit" --property=ActiveState --value 2>/dev/null || printf 'inactive')
+      if [[ $user_manager_state == active || $user_manager_state == activating || $user_manager_state == deactivating ]]; then
+        systemctl stop "$user_manager_unit" || fail_code WORKER_START_FAILED "无法安全停止 D-Bus 不可用的 $user_manager_unit。"
+        for _ in {1..20}; do
+          user_manager_state=$(systemctl show "$user_manager_unit" --property=ActiveState --value 2>/dev/null || printf 'unknown')
+          [[ $user_manager_state == inactive || $user_manager_state == failed ]] && break
+          sleep 0.25
+        done
+        [[ $user_manager_state == inactive || $user_manager_state == failed ]] || fail_code WORKER_START_FAILED "$user_manager_unit 未能停止，拒绝移除 Worker 单元。"
+      fi
+    fi
+  fi
+  if [[ -f $systemd_dir/$worker_service && -f $systemd_dir/$worker_socket ]]; then
+    systemctl disable --now "$worker_socket" "$worker_service" >/dev/null 2>&1 || fail_code WORKER_START_FAILED '无法停止并禁用遗留系统级 Worker 单元。'
+  elif [[ -f $systemd_dir/$worker_service ]]; then
+    systemctl disable --now "$worker_service" >/dev/null 2>&1 || fail_code WORKER_START_FAILED '无法停止并禁用遗留系统级 Worker 服务。'
+  elif [[ -f $systemd_dir/$worker_socket ]]; then
+    systemctl disable --now "$worker_socket" >/dev/null 2>&1 || fail_code WORKER_START_FAILED '无法停止并禁用遗留系统级 Worker Socket。'
+  fi
+  rm -f -- "$runtime_root/home/.config/systemd/user/default.target.wants/$worker_service" \
+    "$runtime_root/home/.config/systemd/user/sockets.target.wants/$worker_socket"
   rm -f -- "$systemd_dir/$stop_guard_service" "$systemd_dir/$worker_socket" "$systemd_dir/$worker_service" "$core_dropin_file" "$tmpfiles_conf"
+  rm -f -- "$systemd_user_dir/$worker_service" "$systemd_user_dir/$worker_socket"
+  if $user_manager_bus_available; then
+    as_sandbox_user_systemctl daemon-reload || fail_code WORKER_START_FAILED '删除 Worker 单元后无法重新载入专用用户管理器。'
+  fi
   rm -rf -- "$socket_dir" "$etc_dir"
 
   if getent passwd "$sandbox_user" >/dev/null; then
     sb_uid=$(id -u "$sandbox_user")
-    rm -rf -- "$systemd_dir/user@${sb_uid}.service.d"
+    rm -f -- "$systemd_dir/user@${sb_uid}.service.d/stardust-sandbox-delegate.conf"
+    rmdir -- "$systemd_dir/user@${sb_uid}.service.d" 2>/dev/null || true
     # Strip cross-account POSIX ACLs granted to stardust-sandbox on Storage (never following symlinks)
     if command -v setfacl >/dev/null && [[ -d $stardust_root/shared ]]; then
       setfacl -x "u:${sb_uid}" -- "$stardust_root/shared" 2>/dev/null || true
@@ -1761,7 +1861,7 @@ if [[ $action == repair ]]; then
     fi
   fi
   if [[ -z $socket_activation ]]; then
-    if [[ -f $systemd_dir/$worker_socket ]]; then
+    if [[ -f $systemd_user_dir/$worker_socket ]]; then
       socket_activation=true
     else
       socket_activation=false
@@ -1998,6 +2098,7 @@ if command -v mountpoint >/dev/null && mountpoint -q "$runtime_root"; then
 fi
 
 install_bin=$(command -v install 2>/dev/null || printf '/usr/bin/install')
+install -d -o root -g root -m 0755 "$systemd_user_dir"
 
 # Ensure /run/stardust-sandbox is owned by stardust-sandbox:stardust-sandbox-ipc (2750) across boots,
 # socket activation restarts, and worker idle-exits — NEVER 0750 root:root (which blocks Core `stardust` with EACCES)
@@ -2015,87 +2116,45 @@ chown "$sandbox_user:$ipc_group" "$socket_dir"
 chmod 2750 "$socket_dir"
 
 idle_arg=""
-worker_after_core=""
 if [[ $socket_activation == true ]]; then
   idle_arg=" --idle-exit-ms 300000"
-  cat > "$systemd_dir/$worker_socket" <<EOF
+  cat > "$systemd_user_dir/$worker_socket" <<EOF
 [Unit]
 Description=Stardust Sandbox Runtime Worker Unix Socket
-PartOf=stardust.service
-Before=stardust.service
 ConditionPathExists=$stardust_root/current/apps/server/dist/sandbox-worker.js
 
 [Socket]
-ExecStartPre=$install_bin -d -o $sandbox_user -g $ipc_group -m 2750 $socket_dir
 ListenStream=$socket_path
 DirectoryMode=2750
 SocketMode=0660
 SocketUser=$sandbox_user
 SocketGroup=$ipc_group
 RemoveOnStop=yes
+Service=$worker_service
 
 [Install]
 WantedBy=sockets.target
 EOF
-
-  cat > "$systemd_dir/$stop_guard_service" <<EOF
-[Unit]
-Description=Stop Active Stardust Sandbox Containers When Core Stops
-PartOf=stardust.service
-After=network.target user@${sb_uid}.service stardust.service
-ConditionPathExists=$stardust_root/current/apps/server/dist/sandbox-worker.js
-$requires_mount_line
-
-[Service]
-Type=oneshot
-RemainAfterExit=yes
-User=$sandbox_user
-Group=$sandbox_user
-SupplementaryGroups=$ipc_group
-WorkingDirectory=$stardust_root/current
-Environment=PATH=/usr/local/bin:/usr/bin:/bin
-Environment=HOME=$runtime_root/home
-Environment=XDG_RUNTIME_DIR=$xdg_runtime_dir
-Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=$xdg_runtime_dir/bus
-Environment=XDG_DATA_HOME=$runtime_root/xdg-data
-Environment=XDG_CONFIG_HOME=$runtime_root/xdg-config
-Environment=TMPDIR=$runtime_root/tmp
-Environment=STARDUST_SANDBOX_RUNTIME_ROOT=$runtime_root
-Environment=STARDUST_SANDBOX_RUNROOT=$podman_runroot
-Environment=STARDUST_SANDBOX_FORBIDDEN_CORE_ROOT=$stardust_root/shared
-CapabilityBoundingSet=CAP_SETUID CAP_SETGID
-NoNewPrivileges=no
-ExecStart=/bin/true
-ExecStop=$node_bin --experimental-sqlite $stardust_root/current/apps/server/dist/sandbox-worker.js --stop-active-containers
-TimeoutStopSec=30s
-
-[Install]
-WantedBy=multi-user.target
-EOF
 else
-  worker_after_core=" stardust.service"
-  systemctl disable --now "$stop_guard_service" >/dev/null 2>&1 || true
-  systemctl disable --now "$worker_socket" >/dev/null 2>&1 || true
-  rm -f -- "$systemd_dir/$stop_guard_service" "$systemd_dir/$worker_socket"
+  as_sandbox_user_systemctl disable --now "$worker_socket" >/dev/null 2>&1 || true
+  rm -f -- "$systemd_user_dir/$worker_socket"
 fi
 
-cat > "$systemd_dir/$worker_service" <<EOF
+user_service_partof=""
+if [[ $socket_activation == true ]]; then
+  user_service_partof="PartOf=$worker_socket"
+fi
+cat > "$systemd_user_dir/$worker_service" <<EOF
 [Unit]
 Description=Stardust Sandbox Runtime Worker (Rootless Podman Bridge)
-After=network.target user@${sb_uid}.service${worker_after_core}
-Wants=user@${sb_uid}.service
-PartOf=stardust.service
+After=network.target
+$user_service_partof
 ConditionPathExists=$stardust_root/current/apps/server/dist/sandbox-worker.js
-$requires_mount_line
 
 [Service]
 Type=simple
-User=$sandbox_user
-Group=$sandbox_user
-SupplementaryGroups=$ipc_group
 WorkingDirectory=$stardust_root/current
 UMask=0007
-ExecStartPre=+$install_bin -d -o $sandbox_user -g $ipc_group -m 2750 $socket_dir
 Environment=PATH=/usr/local/bin:/usr/bin:/bin
 Environment=HOME=$runtime_root/home
 Environment=XDG_RUNTIME_DIR=$xdg_runtime_dir
@@ -2109,16 +2168,51 @@ Environment=STARDUST_SANDBOX_RUNTIME_ROOT=$runtime_root
 Environment=STARDUST_SANDBOX_RUNROOT=$podman_runroot
 Environment=STARDUST_SANDBOX_MOUNT_PARENT=$stardust_root/shared/storage
 Environment=STARDUST_SANDBOX_FORBIDDEN_CORE_ROOT=$stardust_root/shared
-CapabilityBoundingSet=CAP_SETUID CAP_SETGID
-NoNewPrivileges=no
 PrivateTmp=yes
 Delegate=cpu memory pids
-KillMode=process
+KillMode=control-group
 TimeoutStopSec=30s
 Restart=on-failure
 RestartSec=2s
 ExecStart=$node_bin --experimental-sqlite $stardust_root/current/apps/server/dist/sandbox-worker.js${idle_arg}
 ExecStop=$node_bin --experimental-sqlite $stardust_root/current/apps/server/dist/sandbox-worker.js --stop-active-containers
+
+[Install]
+WantedBy=default.target
+EOF
+
+user_start_unit="$worker_service"
+core_stop_worker_commands="ExecStop=+/usr/sbin/runuser -u $sandbox_user -- /usr/bin/env XDG_RUNTIME_DIR=$xdg_runtime_dir DBUS_SESSION_BUS_ADDRESS=unix:path=$xdg_runtime_dir/bus /usr/bin/systemctl --user stop $worker_service"
+guard_stop_worker_commands="ExecStop=/usr/sbin/runuser -u $sandbox_user -- /usr/bin/env XDG_RUNTIME_DIR=$xdg_runtime_dir DBUS_SESSION_BUS_ADDRESS=unix:path=$xdg_runtime_dir/bus /usr/bin/systemctl --user stop $worker_service"
+if [[ $socket_activation == true ]]; then
+  user_start_unit="$worker_socket"
+  core_stop_worker_commands="ExecStop=+/usr/sbin/runuser -u $sandbox_user -- /usr/bin/env XDG_RUNTIME_DIR=$xdg_runtime_dir DBUS_SESSION_BUS_ADDRESS=unix:path=$xdg_runtime_dir/bus /usr/bin/systemctl --user stop $worker_socket
+ExecStop=+/usr/sbin/runuser -u $sandbox_user -- /usr/bin/env XDG_RUNTIME_DIR=$xdg_runtime_dir DBUS_SESSION_BUS_ADDRESS=unix:path=$xdg_runtime_dir/bus /usr/bin/systemctl --user stop $worker_service"
+  guard_stop_worker_commands="ExecStop=/usr/sbin/runuser -u $sandbox_user -- /usr/bin/env XDG_RUNTIME_DIR=$xdg_runtime_dir DBUS_SESSION_BUS_ADDRESS=unix:path=$xdg_runtime_dir/bus /usr/bin/systemctl --user stop $worker_socket
+ExecStop=/usr/sbin/runuser -u $sandbox_user -- /usr/bin/env XDG_RUNTIME_DIR=$xdg_runtime_dir DBUS_SESSION_BUS_ADDRESS=unix:path=$xdg_runtime_dir/bus /usr/bin/systemctl --user stop $worker_service"
+fi
+
+# Start the Worker before Core becomes available. Core's synchronous ExecStop
+# stops the user unit while Core is still in its controlled shutdown phase.
+# The guard repeats that stop as an idempotent shutdown fallback and keeps the
+# dedicated user manager alive until Worker cleanup has completed.
+cat > "$systemd_dir/$stop_guard_service" <<EOF
+[Unit]
+Description=Coordinate Stardust Sandbox Worker with the system Stardust Core service
+PartOf=stardust.service
+Before=stardust.service
+After=user@${sb_uid}.service network.target
+Requires=user@${sb_uid}.service
+ConditionPathExists=$stardust_root/current/apps/server/dist/sandbox-worker.js
+$requires_mount_line
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/runuser -u $sandbox_user -- /usr/bin/env XDG_RUNTIME_DIR=$xdg_runtime_dir DBUS_SESSION_BUS_ADDRESS=unix:path=$xdg_runtime_dir/bus /usr/bin/systemctl --user start $user_start_unit
+$guard_stop_worker_commands
+TimeoutStartSec=30s
+TimeoutStopSec=45s
 
 [Install]
 WantedBy=multi-user.target
@@ -2127,11 +2221,7 @@ EOF
 # Core drop-in: preserves User=stardust, Group=stardust, Delegate=no,
 # CapabilityBoundingSet=CAP_NET_BIND_SERVICE, KillMode=control-group, and empty EnvironmentFiles!
 install -d -o root -g root -m 0755 "$core_dropin_dir"
-if [[ $socket_activation == true ]]; then
-  wants_units="$worker_socket $stop_guard_service"
-else
-  wants_units="$worker_service"
-fi
+wants_units="$stop_guard_service"
 
 new_dropin_content="[Unit]
 Wants=$wants_units
@@ -2141,7 +2231,9 @@ SupplementaryGroups=$ipc_group
 Environment=STARDUST_SANDBOX_SOCKET=$socket_path
 Environment=STARDUST_SANDBOX_TOKEN_FILE=$token_file
 Environment=STARDUST_SANDBOX_USER=$sandbox_user
-Environment=STARDUST_SANDBOX_UID=$sb_uid"
+Environment=STARDUST_SANDBOX_UID=$sb_uid
+$core_stop_worker_commands
+TimeoutStopSec=60s"
 
 dropin_changed=true
 if [[ -f $core_dropin_file ]] && [[ "$(cat "$core_dropin_file")" == "$new_dropin_content" ]]; then
@@ -2155,6 +2247,12 @@ info '启动并检测 Runtime Worker 与 Core 受控通信桥接…'
 systemctl daemon-reload
 loginctl enable-linger "$sandbox_user"
 systemctl start "user@${sb_uid}.service" || info "提示：user@${sb_uid}.service 启动受限，Worker 将自动评估 cgroup 状态。"
+for _ in {1..20}; do
+  [[ -S $xdg_runtime_dir/bus ]] && break
+  sleep 0.25
+done
+[[ -S $xdg_runtime_dir/bus ]] || fail_code WORKER_START_FAILED "专用账户 user@${sb_uid}.service D-Bus 未就绪，无法启动委派 Worker。"
+as_sandbox_user_systemctl daemon-reload || fail_code WORKER_START_FAILED '无法重新载入 stardust-sandbox 用户级 systemd 单元。'
 user_cg_ctrls="/sys/fs/cgroup/user.slice/user-${sb_uid}.slice/user@${sb_uid}.service/cgroup.controllers"
 if [[ -r $user_cg_ctrls ]] && ! grep -qw cpu "$user_cg_ctrls"; then
   active_sbx=$(runuser -u "$sandbox_user" -- env \
@@ -2171,19 +2269,34 @@ fi
 
 reset_failed_sandbox_units_safely
 
+# Remove the previous system-manager Worker units only after their ExecStop
+# converged active containers. Their names are reused by the user manager.
+systemctl disable --now "$worker_socket" "$worker_service" "$stop_guard_service" >/dev/null 2>&1 || true
+legacy_worker_state=$(systemctl show "$worker_service" --property=ActiveState --value 2>/dev/null || printf 'inactive')
+legacy_worker_pid=$(systemctl show "$worker_service" --property=MainPID --value 2>/dev/null || printf '0')
+if [[ $legacy_worker_pid != 0 || $legacy_worker_state == active || $legacy_worker_state == activating || $legacy_worker_state == deactivating ]]; then
+  fail_code WORKER_START_FAILED "旧系统级 Worker 未确认停止（ActiveState=$legacy_worker_state, MainPID=$legacy_worker_pid），拒绝移除旧单元定义。"
+fi
+rm -f -- "$systemd_dir/$worker_service" "$systemd_dir/$worker_socket"
+systemctl daemon-reload
+
 if [[ $socket_activation == true ]]; then
-  systemctl disable "$worker_service" >/dev/null 2>&1 || true
-  if ! systemctl enable --now "$worker_socket" "$stop_guard_service"; then
+  as_sandbox_user_systemctl disable "$worker_service" >/dev/null 2>&1 || true
+  if ! as_sandbox_user_systemctl enable --now "$worker_socket"; then
     unit_brief=$(summarize_sandbox_worker_unit_state)
     dump_sandbox_worker_systemd_diagnostics
     fail_code WORKER_START_FAILED "启动 stardust-sandbox-worker.socket 失败。${unit_brief:+ $unit_brief}"
   fi
 else
-  if ! systemctl enable --now "$worker_service"; then
+  as_sandbox_user_systemctl disable "$worker_socket" >/dev/null 2>&1 || true
+  if ! as_sandbox_user_systemctl enable --now "$worker_service"; then
     unit_brief=$(summarize_sandbox_worker_unit_state)
     dump_sandbox_worker_systemd_diagnostics
     fail_code WORKER_START_FAILED "启动 stardust-sandbox-worker.service 失败。${unit_brief:+ $unit_brief}"
   fi
+fi
+if ! systemctl enable --now "$stop_guard_service"; then
+  fail_code WORKER_START_FAILED "启动 Core 与专用用户级 Worker 生命周期协调单元失败。"
 fi
 
 if systemctl is-active --quiet stardust.service; then
@@ -2209,25 +2322,25 @@ fi
 
 # Ensure socket unit / service is active after Core restart and socket directory retains IPC group traversal
 if [[ $socket_activation == true ]]; then
-  if ! systemctl is-active --quiet "$worker_socket"; then
-    if systemctl is-failed --quiet "$worker_service" 2>/dev/null && [[ $(systemctl show "$worker_service" --property=MainPID --value 2>/dev/null || printf '0') == 0 ]]; then
-      systemctl reset-failed "$worker_service" >/dev/null 2>&1 || true
+  if ! as_sandbox_user_systemctl is-active --quiet "$worker_socket"; then
+    if as_sandbox_user_systemctl is-failed --quiet "$worker_service" 2>/dev/null && [[ $(as_sandbox_user_systemctl show "$worker_service" --property=MainPID --value 2>/dev/null || printf '0') == 0 ]]; then
+      as_sandbox_user_systemctl reset-failed "$worker_service" >/dev/null 2>&1 || true
     fi
-    if systemctl is-failed --quiet "$worker_socket" 2>/dev/null; then
-      systemctl reset-failed "$worker_socket" >/dev/null 2>&1 || true
+    if as_sandbox_user_systemctl is-failed --quiet "$worker_socket" 2>/dev/null; then
+      as_sandbox_user_systemctl reset-failed "$worker_socket" >/dev/null 2>&1 || true
     fi
-    if ! systemctl start "$worker_socket"; then
+    if ! as_sandbox_user_systemctl start "$worker_socket"; then
       unit_brief=$(summarize_sandbox_worker_unit_state)
       dump_sandbox_worker_systemd_diagnostics
       fail_code WORKER_START_FAILED "重启后恢复 stardust-sandbox-worker.socket 失败。${unit_brief:+ $unit_brief}"
     fi
   fi
 else
-  if ! systemctl is-active --quiet "$worker_service"; then
-    if systemctl is-failed --quiet "$worker_service" 2>/dev/null && [[ $(systemctl show "$worker_service" --property=MainPID --value 2>/dev/null || printf '0') == 0 ]]; then
-      systemctl reset-failed "$worker_service" >/dev/null 2>&1 || true
+  if ! as_sandbox_user_systemctl is-active --quiet "$worker_service"; then
+    if as_sandbox_user_systemctl is-failed --quiet "$worker_service" 2>/dev/null && [[ $(as_sandbox_user_systemctl show "$worker_service" --property=MainPID --value 2>/dev/null || printf '0') == 0 ]]; then
+      as_sandbox_user_systemctl reset-failed "$worker_service" >/dev/null 2>&1 || true
     fi
-    if ! systemctl start "$worker_service"; then
+    if ! as_sandbox_user_systemctl start "$worker_service"; then
       unit_brief=$(summarize_sandbox_worker_unit_state)
       dump_sandbox_worker_systemd_diagnostics
       fail_code WORKER_START_FAILED "重启后恢复 stardust-sandbox-worker.service 失败。${unit_brief:+ $unit_brief}"
@@ -2287,6 +2400,11 @@ fi
 
 if $run_self_check; then
   run_live_self_check true
+  run_worker_unit_acceptance
+fi
+
+if $run_worker_unit_check; then
+  run_worker_unit_acceptance
 fi
 
 info '部署步骤已完成，当前运行状态如下：'

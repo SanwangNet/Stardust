@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -33,12 +34,22 @@ function makeTempDir(t, prefix) {
   const root = mkdtempSync(join(tmpdir(), prefix));
   const cleanups = [];
   t.after(async () => {
+    const cleanupErrors = [];
     for (const fn of cleanups.reverse()) {
       try {
         await fn();
-      } catch {}
+      } catch (error) {
+        cleanupErrors.push(error);
+      }
     }
-    rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    try {
+      await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    } catch (error) {
+      cleanupErrors.push(error);
+    }
+    if (cleanupErrors.length > 0) {
+      throw new AggregateError(cleanupErrors, `Failed to clean temporary test directory ${root}`);
+    }
   });
   return {
     root,
@@ -225,9 +236,10 @@ async function setupHarness(t, opts = {}) {
   await once(server, "listening");
   defer(async () => {
     server.closeAllConnections();
-    await new Promise(resolve => server.close(resolve));
     await extensions.shutdown();
-    store.close();
+    await new Promise((resolve, reject) => {
+      server.close(error => error ? reject(error) : resolve());
+    });
   });
 
   await extensions.install("qq-bot");

@@ -18,6 +18,7 @@
  *      and pre-existing external / running / frozen containers, Worker state, and Core data remain untouched.
  */
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import {
   appendFileSync,
@@ -55,9 +56,10 @@ if (typeof process.getuid === "function" && process.getuid() === 0) {
 
 // CI supplies the copy extracted from the production archive. With no
 // argument, this remains the standalone S1 A–H entry point.
-const [schedulerCheckArg, ...extraArgs] = process.argv.slice(2);
-assert.equal(extraArgs.length, 0, "Usage: verify-base-image-oci.mjs [packaged-verify-linux-scheduler.mjs]");
+const [schedulerCheckArg, workerUnitCheckArg, ...extraArgs] = process.argv.slice(2);
+assert.equal(extraArgs.length, 0, "Usage: verify-base-image-oci.mjs [packaged-verify-linux-scheduler.mjs] [packaged-verify-linux-worker-unit.mjs]");
 const schedulerCheckPath = schedulerCheckArg ? realpathSync(schedulerCheckArg) : null;
+const workerUnitCheckPath = workerUnitCheckArg ? realpathSync(workerUnitCheckArg) : null;
 
 const repoRoot = process.cwd();
 const buildScriptPath = resolve(repoRoot, "scripts", "sandbox", "build-base-image.sh");
@@ -128,6 +130,212 @@ function runPodman(args, opts = {}) {
     );
   }
   return res;
+}
+
+/** @param {string[]} args @param {{ allowFailure?: boolean }} [options] */
+function runUserSystemctl(args, options = {}) {
+  const uid = process.getuid?.();
+  assert.ok(typeof uid === "number" && uid > 0, "Worker unit acceptance requires a non-root Linux user");
+  const env = {
+    ...process.env,
+    XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR || "/run/user/" + uid,
+    DBUS_SESSION_BUS_ADDRESS:
+      process.env.DBUS_SESSION_BUS_ADDRESS || "unix:path=/run/user/" + uid + "/bus",
+  };
+  const result = spawnSync("systemctl", ["--user", ...args], {
+    env,
+    encoding: "utf8",
+    timeout: 60_000,
+  });
+  if (!options.allowFailure) {
+    assert.ifError(result.error);
+    assert.equal(
+      result.status,
+      0,
+      "systemctl --user " + args.join(" ") + " failed: " + (result.stderr || "").slice(0, 800),
+    );
+  }
+  return result;
+}
+
+/** @param {string} value */
+function systemdQuote(value) {
+  assert.equal(/[\r\n]/.test(value), false, "systemd unit values must not contain line breaks");
+  return "\"" + value.replaceAll("\\", "\\\\").replaceAll("\"", "\\\"") + "\"";
+}
+
+/** @param {string} workerUnitScriptPath */
+function verifyPackagedWorkerThroughUserUnit(workerUnitScriptPath) {
+  const uid = process.getuid?.();
+  assert.ok(typeof uid === "number" && uid > 0, "Worker unit acceptance requires a non-root Linux user");
+  const nodeExecutable = process.execPath;
+  assert.ok(nodeExecutable, "Node.js executable path is unavailable");
+  const unitName = "stardust-sandbox-worker";
+  const workerScriptPath = resolve(repoRoot, "apps", "server", "dist", "sandbox-worker.js");
+  assert.equal(existsSync(workerScriptPath), true, "Missing built Worker entrypoint: " + workerScriptPath);
+
+  const ipcDir = join(runtimeRoot, "worker-unit-ipc");
+  const socketPath = join(ipcDir, "worker.sock");
+  const tokenFilePath = join(ipcDir, "ipc.token");
+  const unitDirectory = "/etc/systemd/user";
+  const serviceUnitPath = join(unitDirectory, unitName + ".service");
+  const socketUnitPath = join(unitDirectory, unitName + ".socket");
+  mkdirSync(ipcDir, { recursive: true, mode: 0o700 });
+  mkdirSync(join(runtimeRoot, "home"), { recursive: true, mode: 0o700 });
+  mkdirSync(join(runtimeRoot, "xdg-data"), { recursive: true, mode: 0o700 });
+  mkdirSync(join(runtimeRoot, "xdg-config"), { recursive: true, mode: 0o700 });
+  writeFileSync(tokenFilePath, randomBytes(32).toString("hex") + "\n", { mode: 0o600 });
+
+  const existingUnit = spawnSync("sudo", ["test", "!", "-e", serviceUnitPath], {
+    encoding: "utf8",
+    timeout: 10_000,
+  });
+  assert.ifError(existingUnit.error);
+  assert.equal(existingUnit.status, 0, "Refusing to replace an existing user Worker unit");
+  const existingSocketUnit = spawnSync("sudo", ["test", "!", "-e", socketUnitPath], {
+    encoding: "utf8",
+    timeout: 10_000,
+  });
+  assert.ifError(existingSocketUnit.error);
+  assert.equal(existingSocketUnit.status, 0, "Refusing to replace an existing user Worker socket unit");
+
+  const serviceUnit = [
+    "[Unit]",
+    "Description=Stardust Sandbox Runtime Worker (Rootless Podman Bridge)",
+    "PartOf=" + unitName + ".socket",
+    "ConditionPathExists=" + systemdQuote(workerScriptPath),
+    "",
+    "[Service]",
+    "Type=simple",
+    "WorkingDirectory=" + systemdQuote(repoRoot),
+    "UMask=0007",
+    "Environment=" + systemdQuote("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"),
+    "Environment=" + systemdQuote("HOME=" + join(runtimeRoot, "home")),
+    "Environment=" + systemdQuote("XDG_RUNTIME_DIR=/run/user/" + uid),
+    "Environment=" + systemdQuote("DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/" + uid + "/bus"),
+    "Environment=" + systemdQuote("XDG_DATA_HOME=" + join(runtimeRoot, "xdg-data")),
+    "Environment=" + systemdQuote("XDG_CONFIG_HOME=" + join(runtimeRoot, "xdg-config")),
+    "Environment=" + systemdQuote("TMPDIR=" + join(runtimeRoot, "tmp")),
+    "Environment=" + systemdQuote("STARDUST_SANDBOX_SOCKET=" + socketPath),
+    "Environment=" + systemdQuote("STARDUST_SANDBOX_TOKEN_FILE=" + tokenFilePath),
+    "Environment=" + systemdQuote("STARDUST_SANDBOX_RUNTIME_ROOT=" + runtimeRoot),
+    "Environment=" + systemdQuote("STARDUST_SANDBOX_RUNROOT=" + runRoot),
+    "Environment=" + systemdQuote("STARDUST_SANDBOX_BASE_IMAGE=" + imageTag),
+    "Environment=" + systemdQuote("STARDUST_SANDBOX_MOUNT_PARENT=" + join(simCoreRoot, "shared", "storage")),
+    "Environment=" + systemdQuote("STARDUST_SANDBOX_FORBIDDEN_CORE_ROOT=" + simCoreRoot),
+    "PrivateTmp=yes",
+    "Delegate=cpu memory pids",
+    "KillMode=control-group",
+    "TimeoutStopSec=60s",
+    "Restart=on-failure",
+    "RestartSec=2s",
+    "ExecStart=" + [process.execPath, "--experimental-sqlite", workerScriptPath].map(systemdQuote).join(" "),
+    "ExecStop=" +
+      [process.execPath, "--experimental-sqlite", workerScriptPath, "--stop-active-containers"]
+        .map(systemdQuote)
+        .join(" "),
+    "",
+    "[Install]",
+    "WantedBy=sockets.target",
+    "",
+  ].join("\n");
+  const socketUnit = [
+    "[Unit]",
+    "Description=Stardust Sandbox Runtime Worker Unix Socket",
+    "ConditionPathExists=" + systemdQuote(workerScriptPath),
+    "",
+    "[Socket]",
+    "ListenStream=" + systemdQuote(socketPath),
+    "DirectoryMode=0700",
+    "SocketMode=0600",
+    "RemoveOnStop=yes",
+    "Service=" + unitName + ".service",
+    "",
+    "[Install]",
+    "WantedBy=sockets.target",
+    "",
+  ].join("\n");
+
+  let unitFilesWritten = false;
+  /** @type {Error | null} */
+  let acceptanceFailure = null;
+  try {
+    unitFilesWritten = true;
+    for (const entry of [
+      { path: serviceUnitPath, contents: serviceUnit },
+      { path: socketUnitPath, contents: socketUnit },
+    ]) {
+      const writeResult = spawnSync("sudo", ["tee", entry.path], {
+        input: entry.contents,
+        encoding: "utf8",
+        timeout: 10_000,
+      });
+      assert.ifError(writeResult.error);
+      assert.equal(writeResult.status, 0, "Could not install deployed unit file " + entry.path);
+    }
+    runUserSystemctl(["daemon-reload"]);
+    runUserSystemctl(["enable", "--now", unitName + ".socket"]);
+
+    console.log("[Stardust OCI Verify] 生产等价验收：通过已部署的用户级 systemd Worker unit 执行完整生命周期…");
+    const acceptance = spawnSync(nodeExecutable, ["--experimental-sqlite", workerUnitScriptPath], {
+      cwd: repoRoot,
+      env: {
+        ...process.env,
+        XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR || "/run/user/" + uid,
+        DBUS_SESSION_BUS_ADDRESS:
+          process.env.DBUS_SESSION_BUS_ADDRESS || "unix:path=/run/user/" + uid + "/bus",
+        HOME: join(runtimeRoot, "home"),
+        TMPDIR: join(runtimeRoot, "tmp"),
+        STARDUST_SANDBOX_SOCKET: socketPath,
+        STARDUST_SANDBOX_TOKEN_FILE: tokenFilePath,
+        STARDUST_SANDBOX_RUNTIME_ROOT: runtimeRoot,
+        STARDUST_SANDBOX_RUNROOT: runRoot,
+      },
+      encoding: "utf8",
+      timeout: 8 * 60_000,
+      maxBuffer: 16 * 1024 * 1024,
+    });
+    if (acceptance.stdout) process.stdout.write(acceptance.stdout);
+    if (acceptance.stderr) process.stderr.write(acceptance.stderr);
+    assert.ifError(acceptance.error);
+    assert.equal(acceptance.status, 0, "Packaged Worker user-unit lifecycle acceptance failed");
+    assert.match(acceptance.stdout, /Production user-unit Worker acceptance passed/);
+  } catch (error) {
+    acceptanceFailure = error instanceof Error ? error : new Error(String(error));
+  } finally {
+    if (unitFilesWritten) {
+      const stopResult = runUserSystemctl(["disable", "--now", unitName + ".socket", unitName + ".service"], {
+        allowFailure: true,
+      });
+      const cleanupErrors = [];
+      if (stopResult.error) cleanupErrors.push("stopping temporary Worker user units: " + stopResult.error.message);
+      if (stopResult.status !== 0) {
+        cleanupErrors.push("systemctl --user disable --now returned " + stopResult.status + ": " + (stopResult.stderr || "").slice(0, 400));
+      }
+      const removeResult = spawnSync("sudo", ["rm", "-f", serviceUnitPath, socketUnitPath], {
+        encoding: "utf8",
+        timeout: 10_000,
+      });
+      if (removeResult.error) cleanupErrors.push("removing temporary Worker unit files: " + removeResult.error.message);
+      if (removeResult.status !== 0) {
+        cleanupErrors.push("sudo rm of temporary Worker unit files returned " + removeResult.status);
+      }
+      const reloadResult = runUserSystemctl(["daemon-reload"], { allowFailure: true });
+      if (reloadResult.error) cleanupErrors.push("reloading the user manager: " + reloadResult.error.message);
+      if (reloadResult.status !== 0) {
+        cleanupErrors.push("systemctl --user daemon-reload returned " + reloadResult.status);
+      }
+      if (cleanupErrors.length > 0) {
+        const cleanupFailure = new Error("Temporary Worker unit cleanup failed: " + cleanupErrors.join("; "));
+        if (acceptanceFailure) {
+          acceptanceFailure.message += " (cleanup also failed: " + cleanupErrors.join("; ") + ")";
+        } else {
+          acceptanceFailure = cleanupFailure;
+        }
+      }
+    }
+  }
+  if (acceptanceFailure) throw acceptanceFailure;
 }
 
 /**
@@ -956,6 +1164,16 @@ try {
       appendFileSync(
         process.env.GITHUB_STEP_SUMMARY,
         "\n### Packaged S2.2 & S3.2.1 Real Worker IPC Rootless Podman check passed\n",
+        "utf8",
+      );
+    }
+  }
+  if (workerUnitCheckPath) {
+    verifyPackagedWorkerThroughUserUnit(workerUnitCheckPath);
+    if (process.env.GITHUB_STEP_SUMMARY) {
+      appendFileSync(
+        process.env.GITHUB_STEP_SUMMARY,
+        "\n### Packaged Worker systemd user-unit lifecycle acceptance passed\n",
         "utf8",
       );
     }

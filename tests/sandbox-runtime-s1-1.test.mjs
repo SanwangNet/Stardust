@@ -1344,6 +1344,7 @@ test("9. Official release package includes Worker, sandbox scripts, Containerfil
     "apps/server/dist/sandbox/scripts/install-linux-runtime.sh",
     "apps/server/dist/sandbox/scripts/build-base-image.sh",
     "apps/server/dist/sandbox/scripts/verify-linux-runtime.mjs",
+    "apps/server/dist/sandbox/scripts/verify-linux-worker-unit.mjs",
     "apps/server/dist/sandbox/containers/sandbox-base/Containerfile",
     "apps/server/dist/sandbox/containers/sandbox-base/stardust-sandbox-hold",
     "apps/server/dist/sandbox/docs/sandbox-runtime-s1.md",
@@ -1760,8 +1761,9 @@ test("12. Post-BUILD_IMAGE failure & Socket Activation recovery: overview auto-r
     },
     statPath: async (p) => {
       if (
-        p === "/etc/systemd/system/stardust-sandbox-worker.service" ||
-        p === "/etc/systemd/system/stardust-sandbox-worker.socket" ||
+        p === "/etc/systemd/user/stardust-sandbox-worker.service" ||
+        p === "/etc/systemd/user/stardust-sandbox-worker.socket" ||
+        p === "/etc/systemd/system/stardust-sandbox-stop-guard.service" ||
         p === "/etc/systemd/system/stardust.service.d/sandbox.conf"
       ) {
         return { exists: true, isFile: true, isDirectory: false, isSocket: false, isCharacterDevice: false, isSymbolicLink: false, mode: 0o644, uid: 0, gid: 0, size: 128, nlink: 1, dev: 1 };
