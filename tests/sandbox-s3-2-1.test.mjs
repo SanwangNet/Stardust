@@ -53,6 +53,48 @@ function makeTempDir(prefix = "stardust-s321-") {
   return mkdtempSync(join(tmpdir(), prefix));
 }
 
+test("S3.2.1 installation identities use isolated scheduler databases", async t => {
+  const root = makeTempDir("stardust-s321-db-isolation-");
+  const coreA = join(root, "core-a");
+  const coreB = join(root, "core-b");
+  mkdirSync(join(coreA, "data"), { recursive: true, mode: 0o700 });
+  mkdirSync(join(coreB, "data"), { recursive: true, mode: 0o700 });
+  const clientA = new WorkerSandboxRuntimeClient({ durableRuntimeRoot: coreA, allowWindowsNamedPipeForTest: true });
+  const clientB = new WorkerSandboxRuntimeClient({ durableRuntimeRoot: coreB, allowWindowsNamedPipeForTest: true });
+  const installationA = await clientA.ensureInstallationId();
+  const installationB = await clientB.ensureInstallationId();
+  assert.notEqual(installationA, installationB);
+  const dbA = new DatabaseSync(join(coreA, "data", "retention.sqlite"));
+  const dbB = new DatabaseSync(join(coreB, "data", "retention.sqlite"));
+  const runtime = {
+    getCachedCapabilities() { return clientA.getCachedCapabilities(); },
+    async list() { return []; },
+  };
+  const schedulerA = new SandboxScheduler({ db: dbA, runtime });
+  const schedulerB = new SandboxScheduler({ db: dbB, runtime });
+  try {
+    await schedulerA.initialize();
+    await schedulerB.initialize();
+    schedulerA.store.upsertInstance({
+      sandboxId: "sbx-s321-db-a",
+      physicalState: "created",
+      schedulingState: "provisioning",
+      slotHeld: false,
+      lastErrorCode: "TEST_ISOLATED_DB",
+      lastErrorMessage: "installation A only",
+    }, Date.now());
+    assert.ok(schedulerA.getInstance("sbx-s321-db-a"));
+    assert.equal(schedulerB.getInstance("sbx-s321-db-a"), null);
+  } finally {
+    schedulerA.shutdownSync();
+    schedulerB.shutdownSync();
+    dbA.close();
+    dbB.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+});
+
 function safeRm(dir) {
   const rel = relative(tmpdir(), dir);
   assert.ok(rel && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));

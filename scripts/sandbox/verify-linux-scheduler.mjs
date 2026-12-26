@@ -714,6 +714,18 @@ try {
 
   // S3.2 / S3.2.1 live Rootless Podman + REAL `sandbox-worker.js` Unix Socket IPC autonomous Agent execution check
   // (ZERO `ciVerifiedRuntime` Proxy, ZERO `allowDegradedForAdminVerify: true` on Agent paths, ZERO capability tampering):
+  const s22InstallId = await runtime.ensureInstallationId();
+  const s22OldInstances = scheduler.getSchedulingSnapshot().instances
+    .filter(item => item.sandboxId.startsWith("sbx-s22-"))
+    .map(item => {
+      const detail = scheduler.getInstance(item.sandboxId);
+      return {
+        sandboxId: item.sandboxId,
+        lastErrorCode: detail?.lastErrorCode ?? null,
+        lastErrorMessage: detail?.lastErrorMessage ?? null,
+      };
+    });
+  console.log(`[S3.2.1] S2.2 installation=${s22InstallId} oldInstances=${JSON.stringify(sanitizeAgentDiagnostic(s22OldInstances))}`);
   scheduler.shutdownSync();
 
   const effectiveRuntimeRoot = resolve(
@@ -727,6 +739,7 @@ try {
   const s32CoreDir = join(directory, "s32-core");
   const s32CoreDataDir = join(s32CoreDir, "data");
   const s32CoreStorageDir = join(s32CoreDir, "storage");
+  const s32SchedulerDbPath = join(s32CoreDataDir, "retention.sqlite");
   const s32ReportPath = join(s32CoreDataDir, "sandbox-verification-report.json");
   const extDir = join(directory, "s32-extensions");
   const ipcDir = join(directory, "s32-ipc");
@@ -754,6 +767,7 @@ try {
   let extManager = null;
   let toolRuns = null;
   let s32Scheduler = null;
+  let s32Db = null;
   let workerClientRef = null;
   let currentS32Stage = "init";
   let lastObservedCaps = null;
@@ -825,8 +839,15 @@ try {
       logs,
     });
     workerClientRef = workerClient;
+    const s32InstallId = await workerClient.ensureInstallationId();
+    assert.notEqual(s22InstallId, s32InstallId, "S2.2 and S3.2.1 must use distinct installation identities");
+    console.log(`[S3.2.1] isolated installation identities: S2.2=${s22InstallId} S3.2.1=${s32InstallId}`);
 
-    s32Scheduler = new SandboxScheduler({ db, runtime: workerClient, logs });
+    // S2.2 and S3.2.1 deliberately use different installation roots. Their
+    // scheduler state must never be shared, even though S2.2 keeps its own
+    // containers alive until the outer cleanup below.
+    s32Db = new DatabaseSync(s32SchedulerDbPath);
+    s32Scheduler = new SandboxScheduler({ db: s32Db, runtime: workerClient, logs });
     await s32Scheduler.initialize({ signal });
     s32Scheduler.updatePolicy({
       idleFreezeSeconds: 180,
@@ -900,7 +921,6 @@ try {
     assert.equal(rawLiveReport.overallPassed, true, "A–H live verification report must have overallPassed=true");
     assert.equal(rawLiveReport.scenarios?.length, 8, "A–H live verification report must contain all 8 scenarios");
 
-    const s32InstallId = await workerClient.ensureInstallationId();
     const initialWorkerCaps = workerClient.getCachedCapabilities();
     lastObservedCaps = initialWorkerCaps;
     assert.equal(
@@ -1201,7 +1221,23 @@ try {
 
     // Worker capability recovery is independent from Scheduler reconciliation.
     // Confirm physical/runtime state before Agent admission after the negative gates.
-    await s32Scheduler.reconcile({ signal });
+    const positiveReconcile = await s32Scheduler.reconcile({ signal });
+    const positiveScheduling = s32Scheduler.getSchedulingSnapshot();
+    const abnormalInstances = positiveScheduling.instances
+      .filter(item => item.schedulingState === "degraded_unknown" || item.physicalState === "unknown")
+      .map(item => ({
+        sandboxId: item.sandboxId,
+        lastErrorCode: s32Scheduler.getInstance(item.sandboxId)?.lastErrorCode ?? null,
+        lastErrorMessage: s32Scheduler.getInstance(item.sandboxId)?.lastErrorMessage ?? null,
+      }));
+    assert.equal(positiveReconcile.runtimeReachable, true, JSON.stringify({
+      reconcile: positiveReconcile,
+      abnormalInstances,
+    }));
+    assert.equal(positiveScheduling.retention?.reconcileFailures ?? 0, 0, JSON.stringify({
+      reconcile: positiveReconcile,
+      abnormalInstances,
+    }));
 
     let createdS32Id = null;
     let step1 = 0;
@@ -1512,6 +1548,7 @@ try {
       await extManager.shutdown().catch(() => {});
     }
     s32Scheduler?.shutdownSync();
+    s32Db?.close();
     if (workerClientRef) {
       for (const sbxId of [...s32CreatedIds]) {
         const destroyedViaIpc = await workerClientRef
