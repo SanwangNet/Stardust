@@ -1109,6 +1109,40 @@ test("2. S3.2.1 Negative security regressions & restart/cache consistency across
   assert.equal(execAfterWorkerRestart.status, "completed", JSON.stringify(execAfterWorkerRestart));
   assert.equal(worker.underlyingRuntime.getCachedCapabilities().status, "available");
 
+  // A capability probe alone must not clear stale Scheduler reachability or retention state.
+  await worker.stop();
+  const failedReconcile = await scheduler.reconcile();
+  assert.equal(failedReconcile.runtimeReachable, false);
+  worker = new SandboxWorkerServer({
+    socketPath: ipc.socketPath,
+    allowWindowsNamedPipeForTest: ipc.allowWindowsNamedPipeForTest,
+    authToken: sharedToken,
+    sandboxRuntimeRoot: workerRtRoot,
+    allowedMountParent: join(coreShared, "storage"),
+    forbiddenCoreRoot: coreShared,
+    podmanOptions: {
+      runner: harness.runner,
+      hostInspector: harness.hostInspector,
+    },
+  });
+  await worker.start();
+  writeValidBaselineReport();
+  assert.equal((await client.probe()).status, "available");
+  const recoveredExecution = await extensions.executeTool(
+    "sandbox_execute",
+    { sandboxId: autoSandboxId, command: "echo scheduler-recovery-after-worker-outage" },
+    signal,
+    webCaller,
+  );
+  assert.equal(recoveredExecution.status, "completed", JSON.stringify({
+    result: recoveredExecution,
+    schedulerHealth: scheduler.getRuntimeHealthSnapshot(),
+    scheduling: scheduler.getSchedulingSnapshot(),
+    workerCapabilities: client.getCachedCapabilities(),
+  }));
+  assert.equal(scheduler.getRuntimeHealthSnapshot().lastRuntimeReachable, true);
+  assert.equal(scheduler.getSchedulingSnapshot().retention?.reconcileFailures, 0);
+
   // Simulate Core service restart on the same `coreShared` data directory
   scheduler.shutdownSync();
   client = new WorkerSandboxRuntimeClient({

@@ -74,6 +74,20 @@ function sanitizeDiagString(raw) {
     .slice(0, 360);
 }
 
+function sanitizeAgentDiagnostic(value, key = "") {
+  if (/(?:path|root|token|secret|password)/i.test(key)) return "[REDACTED]";
+  if (typeof value === "string") {
+    return sanitizeDiagString(value).replace(/(?:[A-Za-z]:\\|\/)[^\s"'`,]+/g, "[PATH]");
+  }
+  if (Array.isArray(value)) return value.map(item => sanitizeAgentDiagnostic(item));
+  if (value && typeof value === "object") {
+    return Object.fromEntries(
+      Object.entries(value).map(([childKey, childValue]) => [childKey, sanitizeAgentDiagnostic(childValue, childKey)]),
+    );
+  }
+  return value;
+}
+
 function formatSanitizedCapabilitiesDiag(caps) {
   if (!caps || typeof caps !== "object") return "capabilities=<null>";
   return JSON.stringify(
@@ -1185,6 +1199,10 @@ try {
       `Expected dedicated volume disk protection:\n${admittedDiag}`,
     );
 
+    // Worker capability recovery is independent from Scheduler reconciliation.
+    // Confirm physical/runtime state before Agent admission after the negative gates.
+    await s32Scheduler.reconcile({ signal });
+
     let createdS32Id = null;
     let step1 = 0;
     const turn1 = await runToolRunsTurn(
@@ -1201,9 +1219,21 @@ try {
         }
         if (step1 === 2) {
           const statusPayload = JSON.parse(last.content);
-          assert.equal(statusPayload.status, "completed");
-          assert.equal(statusPayload.data.state, "ready");
-          assert.equal(statusPayload.data.commandExecAvailable, true);
+          const schedulerHealth = s32Scheduler.getRuntimeHealthSnapshot();
+          const scheduling = s32Scheduler.getSchedulingSnapshot();
+          const agentStatusDiag = JSON.stringify(sanitizeAgentDiagnostic({
+            sandboxStatus: statusPayload,
+            reasonCode: statusPayload?.data?.reasonCode ?? statusPayload?.code ?? null,
+            commandExecReasonCode: statusPayload?.data?.commandExecReasonCode ?? null,
+            schedulerRuntimeHealth: schedulerHealth,
+            schedulingSnapshot: scheduling,
+            reconcileFailures: scheduling.retention?.reconcileFailures ?? null,
+            reclaimLock: scheduling.reclaim?.lock ?? null,
+            workerCapabilities: workerClient.getCachedCapabilities(),
+          }), null, 2);
+          assert.equal(statusPayload.status, "completed", agentStatusDiag);
+          assert.equal(statusPayload.data.state, "ready", agentStatusDiag);
+          assert.equal(statusPayload.data.commandExecAvailable, true, agentStatusDiag);
           return {
             content: "",
             toolCalls: [{ id: "c1", name: "sandbox_list", arguments: "{}" }],

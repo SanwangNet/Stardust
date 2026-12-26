@@ -501,7 +501,22 @@ export function createSandboxAgentService(
       signal.throwIfAborted();
     }
 
-    const status = projectReadonlyStatus();
+    let status = projectReadonlyStatus();
+    const recoveredCaps =
+      typeof options.sandboxRuntime.getCachedCapabilities === "function"
+        ? options.sandboxRuntime.getCachedCapabilities()
+        : null;
+    if (
+      recoveredCaps?.status === "available" &&
+      recoveredCaps.probeMode === "verified" &&
+      (status.reasonCode === "WORKER_UNREACHABLE" || status.reasonCode === "SCHEDULER_DEGRADED")
+    ) {
+      // A successful runtime probe does not reconcile scheduler state. Reconcile through
+      // the real Runtime before clearing stale reachability or retention failure state.
+      await scheduler.reconcile({ signal });
+      signal.throwIfAborted();
+      status = projectReadonlyStatus();
+    }
     if (status.state !== "ready") {
       throw new SandboxAgentServiceError(
         status.reasonCode,
