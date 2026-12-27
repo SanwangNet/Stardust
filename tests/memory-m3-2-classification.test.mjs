@@ -309,7 +309,7 @@ test("M3.2 migrates an on-disk Schema 21 database without rewriting history or v
       ALTER TABLE memory_versions DROP COLUMN kind; PRAGMA user_version=21`);
   } finally { old.close(); }
   service = open();
-  assert.equal(service.db.prepare("PRAGMA user_version").get().user_version, 22);
+  assert.equal(service.db.prepare("PRAGMA user_version").get().user_version, 23);
   assert.deepEqual(service.db.prepare("PRAGMA foreign_key_check").all(), []);
   assert.deepEqual(service.db.prepare("SELECT * FROM memory_vectors ORDER BY entry_id").all(), before);
   const detail = service.memory.entryDetail("legacy");

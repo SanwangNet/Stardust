@@ -205,7 +205,7 @@ test("Cloudflare Workers AI (@cf/baai/bge-m3) OpenAI-compatible lifecycle: Schem
     `);
     assert.equal(rawDb.prepare("PRAGMA user_version").get().user_version, 18);
     migrateContextLibrary(rawDb);
-    assert.equal(rawDb.prepare("PRAGMA user_version").get().user_version, 22);
+    assert.equal(rawDb.prepare("PRAGMA user_version").get().user_version, 23);
     rawDb.close();
   }
 

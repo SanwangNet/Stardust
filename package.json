@@ -2,7 +2,7 @@
   "name": "stardust",
   "private": true,
   "version": "0.1.0",
-  "stardustDataFormat": 3,
+  "stardustDataFormat": 4,
   "description": "Stardust — minimal TypeScript server and web client",
   "type": "module",
   "engines": {

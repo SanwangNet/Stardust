@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import { installConsolidationTables } from "./memory-consolidation-store.js";
 import { contextAlias, personRef, redactContextText } from "./context-common.js";
 import { ELIGIBLE_CONTEXT_RECORD_SQL } from "./context-lifecycle.js";
 import { contextConversationId, escapeContextXml } from "./context-xml.js";
@@ -15,6 +16,11 @@ export const DEFAULT_MEMORY_MAX_OUTPUT_TOKENS = 3_000;
 export const DEFAULT_MEMORY_LOAD_BUDGET_BYTES = 12_000;
 
 export type MemorySettings = {
+  autoConsolidate: boolean;
+  consolidationIntervalHours: number;
+  consolidationInputBudgetBytes: number;
+  consolidationBatchSize: number;
+  consolidationModelId: string;
   autoReflect: boolean;
   intervalHours: number;
   modelId: string;
@@ -32,6 +38,11 @@ export type MemorySettings = {
 };
 
 export const defaultMemorySettings: MemorySettings = {
+  autoConsolidate: false,
+  consolidationIntervalHours: 168,
+  consolidationInputBudgetBytes: 32_000,
+  consolidationBatchSize: 8,
+  consolidationModelId: "",
   autoReflect: true,
   intervalHours: DEFAULT_MEMORY_INTERVAL_HOURS,
   modelId: "",
@@ -272,6 +283,7 @@ export function installMemoryTriggers(db: DatabaseSync): void {
 }
 
 export function installMemoryTables(db: DatabaseSync, nowMs = Date.now()): void {
+  installConsolidationTables(db);
   const nowIso = new Date(nowMs).toISOString();
   db.exec(`
     CREATE TABLE IF NOT EXISTS memory_state (
@@ -546,7 +558,9 @@ export function readMemorySettingsFromDb(db: DatabaseSync): MemorySettings {
             ? raw.loadBudgetBytes
             : defaultMemorySettings.loadBudgetBytes,
         semanticEnabled: typeof raw.semanticEnabled === "boolean" ? raw.semanticEnabled : defaultMemorySettings.semanticEnabled,
-        ...memoryRetrievalNumbers(raw, defaultMemorySettings, false),
+        autoConsolidate: raw.autoConsolidate === true,
+        consolidationModelId: validMemoryModelId(raw.consolidationModelId) ? raw.consolidationModelId.trim() : "",
+        ...readNumericMemorySettings(raw, defaultMemorySettings, false),
       };
     }
   } catch {
@@ -555,18 +569,25 @@ export function readMemorySettingsFromDb(db: DatabaseSync): MemorySettings {
   return { ...defaultMemorySettings };
 }
 
-const retrievalSettingRanges = {
+function validMemoryModelId(value: unknown): value is string {
+  return typeof value === "string" && value.length <= 256 && !/[\x00-\x1f\x7f]/.test(value);
+}
+
+const numericSettingRanges = {
+  consolidationIntervalHours: [1, 720],
+  consolidationInputBudgetBytes: [4096, 200_000],
+  consolidationBatchSize: [1, 32],
   candidateLimit: [1, 64],
   minimumSimilarity: [-1, 1],
   queryBudgetBytes: [128, 8000],
   reflectionCandidateBudgetBytes: [0, 200_000],
 } as const;
 
-function memoryRetrievalNumbers(raw: Record<string, unknown>, defaults: MemorySettings, strict: boolean) {
-  const values = {} as Pick<MemorySettings, keyof typeof retrievalSettingRanges>;
-  for (const key of Object.keys(retrievalSettingRanges) as (keyof typeof retrievalSettingRanges)[]) {
+function readNumericMemorySettings(raw: Record<string, unknown>, defaults: MemorySettings, strict: boolean) {
+  const values = {} as Pick<MemorySettings, keyof typeof numericSettingRanges>;
+  for (const key of Object.keys(numericSettingRanges) as (keyof typeof numericSettingRanges)[]) {
     const value = raw[key];
-    const [min, max] = retrievalSettingRanges[key];
+    const [min, max] = numericSettingRanges[key];
     if (
       typeof value === "number" && Number.isFinite(value) && value >= min && value <= max &&
       (key === "minimumSimilarity" || Number.isSafeInteger(value))
@@ -584,6 +605,8 @@ export function validateMemorySettingsInput(input: unknown, current: MemorySetti
   if (!input || typeof input !== "object" || Array.isArray(input)) throw new Error("INVALID_INPUT");
   const raw = input as Record<string, unknown>;
   const allowed = new Set([
+    "autoConsolidate",
+    "consolidationModelId",
     "autoReflect",
     "intervalHours",
     "modelId",
@@ -594,11 +617,14 @@ export function validateMemorySettingsInput(input: unknown, current: MemorySetti
     "maxOutputTokens",
     "loadBudgetBytes",
     "semanticEnabled",
-    ...Object.keys(retrievalSettingRanges),
+    ...Object.keys(numericSettingRanges),
   ]);
   if (!Object.keys(raw).length || Object.keys(raw).some(k => !allowed.has(k))) {
     throw new Error("INVALID_INPUT");
   }
+  const autoConsolidate = raw.autoConsolidate === undefined ? current.autoConsolidate : raw.autoConsolidate;
+  const consolidationModelId = raw.consolidationModelId === undefined ? current.consolidationModelId : raw.consolidationModelId;
+  if (typeof autoConsolidate !== "boolean" || !validMemoryModelId(consolidationModelId)) throw new Error("INVALID_INPUT");
   const autoReflect = raw.autoReflect === undefined ? current.autoReflect : raw.autoReflect;
   const intervalHours = raw.intervalHours === undefined ? current.intervalHours : raw.intervalHours;
   const modelId = raw.modelId === undefined ? current.modelId : raw.modelId;
@@ -643,6 +669,8 @@ export function validateMemorySettingsInput(input: unknown, current: MemorySetti
   }
 
   return {
+    autoConsolidate,
+    consolidationModelId: consolidationModelId.trim(),
     autoReflect,
     intervalHours,
     modelId: modelId.trim(),
@@ -653,7 +681,7 @@ export function validateMemorySettingsInput(input: unknown, current: MemorySetti
     maxOutputTokens,
     loadBudgetBytes,
     semanticEnabled,
-    ...memoryRetrievalNumbers(raw, current, true),
+    ...readNumericMemorySettings(raw, current, true),
   };
 }
 

@@ -347,7 +347,7 @@ function existingEvidencePersonRefs(item: MemoryExistingItem, explicitClassifica
 export function validateMemorySynthesisPlan(
   input: MemoryPlanValidationInput,
   rawResponse: unknown,
-  options: { allowSplit?: boolean; reflection?: boolean } = {},
+  options: { allowSplit?: boolean; reflection?: boolean; consolidation?: boolean } = {},
 ): ValidatedMemoryOperation[] {
   const parsed = parseJsonOrFail(rawResponse, 48_000);
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
@@ -382,6 +382,11 @@ export function validateMemorySynthesisPlan(
         operationType: typeof type === "string" ? type : undefined,
         message: `第 ${i + 1} 项操作的 type 无效，仅允许 create、update、merge、forget、omit${options.allowSplit ? "、split" : ""}`,
       });
+    }
+
+    if (options.consolidation && type !== "split" && type !== "merge" && type !== "update") {
+      fail({ code: "INVALID_OPERATION_TYPE", operationIndex: i, operationType: type,
+        message: "整理只允许 split、merge、update 或空计划。" });
     }
 
     if (type === "split") {

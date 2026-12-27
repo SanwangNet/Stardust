@@ -73,6 +73,27 @@ export async function routeMemoryApi(input: Input): Promise<Result | null> {
       return { status: 202, body: started };
     }
 
+    if (pathname === "/api/v1/memory/consolidation" && method === "GET") {
+      return { status: 200, body: memory.consolidationOverview() };
+    }
+
+    if (pathname === "/api/v1/memory/consolidate" && method === "POST") {
+      return { status: 202, body: memory.consolidateNow() };
+    }
+
+    const consolidationMatch = /^\/api\/v1\/memory\/consolidation\/cycles\/([0-9a-f-]{36})(?:\/(retry))?$/i.exec(pathname);
+    if (consolidationMatch) {
+      const [, cycleId, action] = consolidationMatch;
+      if (!action && method === "GET") {
+        return { status: 200, body: memory.consolidationDetail(cycleId!) };
+      }
+      if (action === "retry" && method === "POST") {
+        memory.retryConsolidation(cycleId!);
+        return { status: 200, body: { ok: true } };
+      }
+      return { status: 405, body: { error: "METHOD_NOT_ALLOWED" } };
+    }
+
     if (pathname === "/api/v1/memory/service/resume" && method === "POST") {
       memory.resumeService();
       return { status: 200, body: { ok: true } };
@@ -141,8 +162,14 @@ export async function routeMemoryApi(input: Input): Promise<Result | null> {
     if (code === "MEMORY_CYCLE_IN_PROGRESS") {
       return { status: 409, body: { error: code, message: "当前已有正在执行的记忆反思周期，请等待完成后再试。" } };
     }
+    if (code === "CONSOLIDATION_MODEL_NOT_CONFIGURED") {
+      return { status: 409, body: { error: code, message: "请先配置可用于记忆整理的模型。" } };
+    }
+    if (code === "CONSOLIDATION_IN_PROGRESS") {
+      return { status: 409, body: { error: code, message: "当前已有记忆整理周期。" } };
+    }
     if (
-      ["MEMORY_VERSION_CONFLICT", "MEMORY_NOT_ACTIVE", "MEMORY_EVIDENCE_INVALID", "CYCLE_NOT_RETRYABLE", "CYCLE_NOT_CANCELLABLE"].includes(code)
+      ["MEMORY_VERSION_CONFLICT", "MEMORY_NOT_ACTIVE", "MEMORY_EVIDENCE_INVALID", "CYCLE_NOT_RETRYABLE", "CYCLE_NOT_CANCELLABLE", "CONSOLIDATION_NOT_RETRYABLE"].includes(code)
     ) {
       return { status: 409, body: { error: code, message: "记忆状态或版本已发生变化，请刷新后重试。" } };
     }
