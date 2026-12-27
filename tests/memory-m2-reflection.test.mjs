@@ -39,7 +39,9 @@ function seed(store, messageId, body, options = {}) {
   ).run(id, body, now);
   store.db.prepare("INSERT INTO memory_sources(entry_id, version, message_id) VALUES(?, 1, ?)").run(id, messageId);
   if (options.personId) {
-    store.db.prepare("INSERT INTO memory_entry_people(entry_id,version,person_id) VALUES(?, 1, ?)").run(id, options.personId);
+    store.db.prepare("UPDATE memory_entries SET kind='person' WHERE id=?").run(id);
+    store.db.prepare("UPDATE memory_versions SET kind='person' WHERE entry_id=?").run(id);
+    store.db.prepare("INSERT INTO memory_entry_subjects(entry_id,version,person_id) VALUES(?, 1, ?)").run(id, options.personId);
   }
   return id;
 }

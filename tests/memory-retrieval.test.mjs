@@ -32,7 +32,7 @@ function fixture(t, options = {}, closeStore = true) {
   const store = new ConversationService(model, ":memory:", undefined, undefined, options);
   if (closeStore) t.after(() => store.close());
   const evidence = store.create("独立证据");
-  function add(body, { personId, source } = {}) {
+  function add(body, { subjectId, personId, source } = {}) {
     const id = randomUUID();
     const sourceId = source ?? randomUUID();
     const db = store.db;
@@ -46,6 +46,11 @@ function fixture(t, options = {}, closeStore = true) {
         VALUES(?,1,?,'active','reflection',1,?)`).run(id, body, now);
       db.prepare("INSERT INTO memory_sources(entry_id,version,message_id) VALUES(?,1,?)").run(id, sourceId);
       if (personId) db.prepare("INSERT INTO memory_entry_people(entry_id,version,person_id) VALUES(?,1,?)").run(id, personId);
+      if (subjectId) {
+        db.prepare("UPDATE memory_entries SET kind='person' WHERE id=?").run(id);
+        db.prepare("UPDATE memory_versions SET kind='person' WHERE entry_id=?").run(id);
+        db.prepare("INSERT INTO memory_entry_subjects(entry_id,version,person_id) VALUES(?,1,?)").run(id, subjectId);
+      }
       db.exec("COMMIT");
       return id;
     } catch (error) { db.exec("ROLLBACK"); throw error; }
@@ -141,13 +146,19 @@ test("QQ reuses retrieval and distinguishes trusted same-name people by stable P
   }).identity.personId;
   const a = person("fixture-sender-a"), b = person("fixture-sender-b");
   assert.notEqual(a, b);
-  const first = f.add(`[[person:${a}]]负责服务端索引。`, { personId: a });
-  const second = f.add(`[[person:${b}]]负责艺术创作。`, { personId: b });
+  const evidence = sender => {
+    f.store.recordQQ(event(sender, "🙂"));
+    return f.store.db.prepare("SELECT message_id AS id FROM message_provenance WHERE sender_key=?").get(sender).id;
+  };
+  const first = f.add(`[[person:${a}]]负责服务端索引。`, { subjectId: a, source: evidence("fixture-sender-a") });
+  const second = f.add(`[[person:${b}]]负责艺术创作。`, { subjectId: b, source: evidence("fixture-sender-b") });
+  const related = f.add("仅有普通人物关联的记录。", { personId: a });
   f.add("某条超大而无关的记录。" + "冬日晴朗。".repeat(100));
   f.store.memory.configure({ loadBudgetBytes: 512 });
   const snapshot = await f.store.context.forQQ(event("fixture-sender-a", "🙂")).prepare();
   assert.deepEqual(snapshot.selectedMemoryIds, [first]);
   assert.ok(!snapshot.selectedMemoryIds.includes(second));
+  assert.ok(!snapshot.selectedMemoryIds.includes(related));
   assert.match(snapshot.messages[2].content, new RegExp(memoryPersonRef(a)));
   assert.doesNotMatch(snapshot.messages[2].content, new RegExp(memoryPersonRef(b)));
   assert.equal(snapshot.selection.memory.fallbackReason, "empty_query");

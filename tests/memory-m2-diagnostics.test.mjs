@@ -205,11 +205,11 @@ test("Cloudflare Workers AI (@cf/baai/bge-m3) OpenAI-compatible lifecycle: Schem
     `);
     assert.equal(rawDb.prepare("PRAGMA user_version").get().user_version, 18);
     migrateContextLibrary(rawDb);
-    assert.equal(rawDb.prepare("PRAGMA user_version").get().user_version, 20);
+    assert.equal(rawDb.prepare("PRAGMA user_version").get().user_version, 22);
     rawDb.close();
   }
 
-  // Step B: Start server with Schema 19 DB BEFORE configuring Embedding Provider ("先部署，再配置 Embedding Provider")
+  // Step B: Start server after migration to the current schema, before configuring Embedding Provider.
   const config = createConfigStore(dir);
   const setup = new SetupService(config);
   await setup.completeInitialization({});
@@ -631,7 +631,7 @@ test("Memory reflection diagnostics cover synthesize, impression, and overview a
             {
               type: "create",
               sources: msgIds,
-              ...(personRefs[0] ? { people: [personRefs[0]] } : {}),
+              ...(personRefs[0] ? { kind: "person", subjects: [personRefs[0]] } : {}),
               content: fact,
             },
           ],

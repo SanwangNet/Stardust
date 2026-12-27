@@ -64,7 +64,7 @@ function embeddingFixture() {
   return { model, calls, setProfile: value => { profile = value; }, mock: value => { respond = value; } };
 }
 
-test("Schema 18 to 19 preserves memory and history and backfills the derived index on demand", async t => {
+test("Schema 18 migration preserves memory and history and backfills the derived index on demand", async t => {
   const f = fixture(t);
   const e = embeddingFixture();
   f.db.exec(`DROP TRIGGER memory_vector_entry_insert; DROP TRIGGER memory_vector_entry_change;
@@ -76,7 +76,7 @@ test("Schema 18 to 19 preserves memory and history and backfills the derived ind
   const oldMemories = f.db.prepare("SELECT id, version, status, content FROM memory_entries ORDER BY id").all();
   migrateContextLibrary(f.db);
   migrateContextLibrary(f.db);
-  assert.equal(f.db.prepare("PRAGMA user_version").get().user_version, 20);
+  assert.equal(f.db.prepare("PRAGMA user_version").get().user_version, 22);
   assert.deepEqual(f.db.prepare("SELECT id, content FROM messages ORDER BY sequence").all(), oldMessages);
   assert.deepEqual(f.db.prepare("SELECT id, version, status, content FROM memory_entries ORDER BY id").all(), oldMemories);
   assert.deepEqual(f.db.prepare("PRAGMA foreign_key_check").all(), []);

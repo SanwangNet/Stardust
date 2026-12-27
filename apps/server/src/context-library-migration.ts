@@ -1,6 +1,12 @@
 import type { DatabaseSync } from "node:sqlite";
 import { ensureContextAttemptDiagnosticColumns, installContextLibraryTables, installContextLibraryTriggers } from "./context-library.js";
-import { ensureMemoryDiagnosticColumns, hasMemoryDiagnosticColumns, hasMemoryTables, installMemoryTables } from "./memory-store.js";
+import {
+  ensureMemoryDiagnosticColumns,
+  hasMemoryDiagnosticColumns,
+  hasMemoryTables,
+  installMemoryTables,
+  migrateMemorySplitStatus,
+} from "./memory-store.js";
 import { ensureMemoryIndexDiagnosticColumns, hasMemoryIndexDiagnosticColumns, hasMemoryIndexTables, installMemoryIndexTables } from "./memory-index-schema.js";
 import { hasLifecycleTables, installLifecycleTables } from "./lifecycle-store.js";
 import { hasSandboxSchedulerTables, installSandboxSchedulerTables } from "./sandbox-scheduler-store.js";
@@ -561,8 +567,11 @@ export function migrateContextLibrary(db: DatabaseSync): void {
     return;
   }
 
-  db.exec("BEGIN IMMEDIATE");
+  const splitStatusMigration = currentVersion >= 18 && currentVersion < 21;
+  const restoreForeignKeys = splitStatusMigration && Number(db.prepare("PRAGMA foreign_keys").get()?.foreign_keys) === 1;
+  if (restoreForeignKeys) db.exec("PRAGMA foreign_keys=OFF");
   try {
+    db.exec("BEGIN IMMEDIATE");
     const version = Number(db.prepare("PRAGMA user_version").get()?.user_version);
     if (version === CONTEXT_LIBRARY_SCHEMA) {
       if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='context_scopes'").get()) {
@@ -585,24 +594,17 @@ export function migrateContextLibrary(db: DatabaseSync): void {
       return;
     }
 
-    if (version === 19) {
-      if (!hasMemoryTables(db)) installMemoryTables(db);
+    if (version >= 18 && version < CONTEXT_LIBRARY_SCHEMA) {
+      if (version < 21 && hasMemoryTables(db)) migrateMemorySplitStatus(db);
+      installMemoryTables(db);
       installMemoryIndexTables(db);
       ensureMemoryDiagnosticColumns(db);
       ensureMemoryIndexDiagnosticColumns(db);
       installLifecycleTables(db);
       installSandboxSchedulerTables(db);
-      db.exec(`PRAGMA user_version=${CONTEXT_LIBRARY_SCHEMA}; COMMIT`);
-      return;
-    }
-
-    if (version === 18) {
-      if (!hasMemoryTables(db)) installMemoryTables(db);
-      installMemoryIndexTables(db);
-      ensureMemoryDiagnosticColumns(db);
-      ensureMemoryIndexDiagnosticColumns(db);
-      installLifecycleTables(db);
-      installSandboxSchedulerTables(db);
+      if (db.prepare("PRAGMA foreign_key_check").all().length > 0) {
+        throw new Error("MEMORY_MIGRATION_FOREIGN_KEY_CHECK_FAILED");
+      }
       db.exec(`PRAGMA user_version=${CONTEXT_LIBRARY_SCHEMA}; COMMIT`);
       return;
     }
@@ -734,7 +736,9 @@ export function migrateContextLibrary(db: DatabaseSync): void {
     installSandboxSchedulerTables(db);
     db.exec(`PRAGMA user_version=${CONTEXT_LIBRARY_SCHEMA}; COMMIT`);
   } catch (error) {
-    db.exec("ROLLBACK");
+    if (db.isTransaction) db.exec("ROLLBACK");
     throw error;
+  } finally {
+    if (restoreForeignKeys) db.exec("PRAGMA foreign_keys=ON");
   }
 }

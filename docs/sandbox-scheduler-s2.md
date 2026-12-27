@@ -129,7 +129,7 @@ Sandbox Runtime Worker (User=stardust-sandbox) -> Rootless Podman (cgroup v2 + U
 
 ### 4.1 表结构设计（复用 Core 主 SQLite 数据库，保持回滚兼容）
 
-为不引入外部数据库且与现有备份/恢复机制（`conversations.sqlite`）原子一致，S2.1 在 Core SQLite 数据库中以幂等附加表方式安装以下 4 张表（保持 `CONTEXT_LIBRARY_SCHEMA = 20` 与 `stardustDataFormat = 2` 不变，确保 WebUI 回滚兼容性，同时支持测试注入独立 `DatabaseSync`）：
+为不引入外部数据库且与现有备份/恢复机制（`conversations.sqlite`）原子一致，S2.1 在当时的 Core Schema 20 SQLite 数据库中以幂等附加表方式安装以下 4 张表（当时保持 `stardustDataFormat = 2` 不变，确保 WebUI 回滚兼容性，同时支持测试注入独立 `DatabaseSync`）。当前 Schema 21 保留这些表并增加 Memory split 结构：
 
 1. **`sandbox_scheduler_policy`**：单行配置表（`id = 1`），持久化 `max_concurrent_running`、`idle_freeze_seconds`、`freeze_hibernate_seconds`、`memory_pressure_reclaim_enabled`、`updated_at`。
 2. **`sandbox_scheduler_instances`**：沙盒调度状态表

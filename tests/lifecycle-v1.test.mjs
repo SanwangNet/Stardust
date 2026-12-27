@@ -563,8 +563,8 @@ test("Scenario E: Lifecycle runs independently when Context autoOrganize and Mem
   assert.equal((await v.getVerifierHost().lifecycle.getTask(task.id)).status, "completed");
 });
 
-test("Schema 19 database migrates losslessly and idempotently to Schema 20 with lifecycle tables", async t => {
-  const dir = mkdtempSync(join(tmpdir(), "stardust-schema19-to-20-"));
+test("Schema 19 database migrates losslessly and idempotently to Schema 22 with lifecycle tables", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "stardust-schema19-to-21-"));
   const dbPath = join(dir, "conversations.sqlite");
   let store = new ConversationService({ chatContext: async () => "答复" }, dbPath);
   t.after(() => {
@@ -589,7 +589,7 @@ test("Schema 19 database migrates losslessly and idempotently to Schema 20 with 
   migrateContextLibrary(rawDb);
   migrateContextLibrary(rawDb);
 
-  assert.equal(rawDb.prepare("PRAGMA user_version").get().user_version, 20);
+  assert.equal(rawDb.prepare("PRAGMA user_version").get().user_version, 22);
   assert.equal(
     rawDb.prepare("SELECT count(*) AS n FROM sqlite_master WHERE type='table' AND name IN ('lifecycle_tasks','lifecycle_runs','lifecycle_attempts')").get().n,
     3,

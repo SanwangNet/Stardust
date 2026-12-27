@@ -91,7 +91,7 @@ function buildValidStructuredOutput(userXml, label = "标准响应") {
         {
           type: "create",
           sources: ids,
-          people: pRef ? [pRef] : [],
+          ...(pRef ? { kind: "person", subjects: [pRef] } : {}),
           content,
         },
       ],

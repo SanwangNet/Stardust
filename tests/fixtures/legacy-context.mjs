@@ -20,6 +20,7 @@ export function removeContextSchemaForFixture(db) {
     DROP TABLE IF EXISTS memory_vectors; DROP TABLE IF EXISTS memory_vector_state;
     DROP TABLE IF EXISTS memory_attempts; DROP TABLE IF EXISTS memory_cycles; DROP TABLE IF EXISTS memory_overview;
     DROP TABLE IF EXISTS memory_impression_entries; DROP TABLE IF EXISTS memory_person_impressions;
+    DROP TABLE IF EXISTS memory_entry_subjects; DROP TABLE IF EXISTS memory_split_children; DROP TABLE IF EXISTS memory_splits;
     DROP TABLE IF EXISTS memory_entry_people; DROP TABLE IF EXISTS memory_sources; DROP TABLE IF EXISTS memory_versions;
     DROP TABLE IF EXISTS memory_entries; DROP TABLE IF EXISTS memory_state;
     DROP TABLE IF EXISTS context_library_job_records; DROP TABLE IF EXISTS context_library_people; DROP TABLE IF EXISTS context_library_sources;

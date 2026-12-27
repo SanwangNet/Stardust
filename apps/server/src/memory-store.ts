@@ -3,6 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { contextAlias, personRef, redactContextText } from "./context-common.js";
 import { ELIGIBLE_CONTEXT_RECORD_SQL } from "./context-lifecycle.js";
 import { contextConversationId, escapeContextXml } from "./context-xml.js";
+import type { MemoryClassification, MemoryKind } from "./memory-plan.js";
 
 export const MEMORY_SETTINGS_KEY = "memory.v1";
 export const DEFAULT_MEMORY_INTERVAL_HOURS = 72;
@@ -71,13 +72,15 @@ export type MemoryEntryView = {
   version: number;
   content: string;
   rawContent: string;
-  status: "active" | "forgotten" | "merged" | "invalid";
+  status: "active" | "forgotten" | "merged" | "split" | "invalid";
   origin: "reflection" | "user_corrected";
   userCorrectedSequence: number | null;
   forgottenBy: "model" | "user" | null;
   mergedIntoId: string | null;
   sourceCount: number;
   people: MemoryPersonSummary[];
+  kind: MemoryKind;
+  subjects: MemoryPersonSummary[];
   createdAt: string;
   updatedAt: string;
 };
@@ -116,6 +119,12 @@ export function ensureMemoryDiagnosticColumns(db: DatabaseSync): void {
 }
 
 export function installMemoryTriggers(db: DatabaseSync): void {
+  const affectedPeople = (messageId: string) => `
+    SELECT p.person_id
+    FROM memory_entry_subjects p
+    JOIN memory_entries e ON e.id=p.entry_id AND e.version=p.version
+    JOIN memory_sources s ON s.entry_id=e.id AND s.version=e.version
+    WHERE e.status='active' AND s.message_id=${messageId}`;
   db.exec(`
     DROP TRIGGER IF EXISTS memory_message_deleted;
     DROP TRIGGER IF EXISTS memory_message_changed;
@@ -132,6 +141,8 @@ export function installMemoryTriggers(db: DatabaseSync): void {
           JOIN memory_entries e ON e.id = mep.entry_id AND e.version = mep.version
           JOIN memory_sources s ON s.entry_id = e.id AND s.version = e.version
           WHERE e.status = 'active' AND s.message_id = OLD.id
+          UNION
+          ${affectedPeople("OLD.id")}
           UNION
           SELECT ie.person_id
           FROM memory_impression_entries ie
@@ -176,6 +187,8 @@ export function installMemoryTriggers(db: DatabaseSync): void {
           JOIN memory_entries e ON e.id = mep.entry_id AND e.version = mep.version
           JOIN memory_sources s ON s.entry_id = e.id AND s.version = e.version
           WHERE e.status = 'active' AND s.message_id = NEW.id
+          UNION
+          ${affectedPeople("NEW.id")}
           UNION
           SELECT ie.person_id
           FROM memory_impression_entries ie
@@ -222,6 +235,8 @@ export function installMemoryTriggers(db: DatabaseSync): void {
           JOIN memory_entries e ON e.id = mep.entry_id AND e.version = mep.version
           JOIN memory_sources s ON s.entry_id = e.id AND s.version = e.version
           WHERE e.status = 'active' AND s.message_id = NEW.message_id
+          UNION
+          ${affectedPeople("NEW.message_id")}
           UNION
           SELECT ie.person_id
           FROM memory_impression_entries ie
@@ -276,7 +291,7 @@ export function installMemoryTables(db: DatabaseSync, nowMs = Date.now()): void 
       id TEXT PRIMARY KEY,
       version INTEGER NOT NULL CHECK(version > 0),
       content TEXT NOT NULL,
-      status TEXT NOT NULL CHECK(status IN ('active', 'forgotten', 'merged', 'invalid')),
+      status TEXT NOT NULL CHECK(status IN ('active', 'forgotten', 'merged', 'split', 'invalid')),
       origin TEXT NOT NULL DEFAULT 'reflection' CHECK(origin IN ('reflection', 'user_corrected')),
       user_corrected_sequence INTEGER,
       forgotten_by TEXT CHECK(forgotten_by IN ('model', 'user')),
@@ -316,6 +331,30 @@ export function installMemoryTables(db: DatabaseSync, nowMs = Date.now()): void 
       FOREIGN KEY(entry_id, version) REFERENCES memory_versions(entry_id, version) ON DELETE CASCADE
     );
     CREATE INDEX IF NOT EXISTS memory_entry_people_person ON memory_entry_people(person_id, entry_id);
+
+    CREATE TABLE IF NOT EXISTS memory_splits (
+      id TEXT PRIMARY KEY,
+      parent_entry_id TEXT NOT NULL,
+      parent_version INTEGER NOT NULL CHECK(parent_version > 0),
+      parent_split_version INTEGER NOT NULL CHECK(parent_split_version = parent_version + 1),
+      split_at TEXT NOT NULL,
+      actor TEXT NOT NULL CHECK(actor IN ('reflection', 'user', 'system')),
+      cycle_id TEXT,
+      UNIQUE(parent_entry_id),
+      FOREIGN KEY(parent_entry_id, parent_version) REFERENCES memory_versions(entry_id, version) ON DELETE CASCADE,
+      FOREIGN KEY(parent_entry_id, parent_split_version) REFERENCES memory_versions(entry_id, version) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS memory_splits_parent ON memory_splits(parent_entry_id, parent_version);
+
+    CREATE TABLE IF NOT EXISTS memory_split_children (
+      split_id TEXT NOT NULL REFERENCES memory_splits(id) ON DELETE CASCADE,
+      child_entry_id TEXT NOT NULL,
+      child_version INTEGER NOT NULL CHECK(child_version > 0),
+      PRIMARY KEY(split_id, child_entry_id),
+      UNIQUE(child_entry_id, child_version),
+      FOREIGN KEY(child_entry_id, child_version) REFERENCES memory_versions(entry_id, version) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS memory_split_children_entry ON memory_split_children(child_entry_id, child_version);
 
     CREATE TABLE IF NOT EXISTS memory_person_impressions (
       person_id TEXT PRIMARY KEY REFERENCES people(id) ON DELETE CASCADE,
@@ -391,6 +430,35 @@ export function installMemoryTables(db: DatabaseSync, nowMs = Date.now()): void 
     );
     CREATE INDEX IF NOT EXISTS memory_attempts_cycle ON memory_attempts(cycle_id, attempt_number DESC);
   `);
+  const kindColumn = "TEXT NOT NULL DEFAULT 'unclassified' CHECK(kind IN ('unclassified','global','person','relationship'))";
+  let upgraded = false;
+  for (const table of ["memory_entries", "memory_versions"]) {
+    if (db.prepare(`PRAGMA table_info(${table})`).all().some(column => column.name === "kind")) continue;
+    db.exec(`ALTER TABLE ${table} ADD COLUMN kind ${kindColumn}`);
+    upgraded = true;
+  }
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS memory_entry_subjects (
+      entry_id TEXT NOT NULL,
+      version INTEGER NOT NULL,
+      person_id TEXT NOT NULL REFERENCES people(id) ON DELETE RESTRICT,
+      PRIMARY KEY(entry_id, version, person_id),
+      FOREIGN KEY(entry_id, version) REFERENCES memory_versions(entry_id, version) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS memory_entry_subjects_person ON memory_entry_subjects(person_id, entry_id, version);
+  `);
+  if (!db.prepare("PRAGMA table_info(memory_person_impressions)").all().some(column => column.name === "legacy_content")) {
+    db.exec(`ALTER TABLE memory_person_impressions ADD COLUMN legacy_content TEXT;
+      ALTER TABLE memory_person_impressions ADD COLUMN legacy_updated_at TEXT;`);
+  }
+  if (upgraded) {
+    db.exec(`UPDATE memory_person_impressions
+      SET legacy_content=content, legacy_updated_at=updated_at,
+          status=CASE WHEN status='active' THEN 'stale' ELSE status END,
+          needs_refresh=CASE WHEN status='active' THEN 1 ELSE needs_refresh END
+      WHERE trim(content)!=''`);
+    db.exec("UPDATE memory_overview SET status='stale' WHERE status='active'");
+  }
   ensureMemoryDiagnosticColumns(db);
   installMemoryTriggers(db);
 
@@ -403,6 +471,45 @@ export function installMemoryTables(db: DatabaseSync, nowMs = Date.now()): void 
     VALUES(1, 0, 0, ?, ?)`).run(initialNext, nowIso);
   db.prepare(`INSERT OR IGNORE INTO memory_overview(id, content, status, based_on_revision, updated_at)
     VALUES(1, '', 'empty', 0, ?)`).run(nowIso);
+}
+
+/** Rebuilds only the entry table so existing version/source/people foreign keys keep their target name. */
+export function migrateMemorySplitStatus(db: DatabaseSync): void {
+  if (!hasMemoryTables(db)) return;
+  const schema = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='memory_entries'").get();
+  if (typeof schema?.sql === "string" && /'split'/.test(schema.sql)) return;
+  const foreignKeys = Number(db.prepare("PRAGMA foreign_keys").get()?.foreign_keys ?? 0);
+  if (foreignKeys !== 0) throw new Error("MEMORY_SPLIT_MIGRATION_REQUIRES_FOREIGN_KEYS_OFF");
+
+  db.exec(`
+    DROP TRIGGER IF EXISTS memory_message_deleted;
+    DROP TRIGGER IF EXISTS memory_message_changed;
+    DROP TRIGGER IF EXISTS memory_provenance_changed;
+    CREATE TABLE memory_entries_m3_1 (
+      id TEXT PRIMARY KEY,
+      version INTEGER NOT NULL CHECK(version > 0),
+      content TEXT NOT NULL,
+      status TEXT NOT NULL CHECK(status IN ('active', 'forgotten', 'merged', 'split', 'invalid')),
+      origin TEXT NOT NULL DEFAULT 'reflection' CHECK(origin IN ('reflection', 'user_corrected')),
+      user_corrected_sequence INTEGER,
+      forgotten_by TEXT CHECK(forgotten_by IN ('model', 'user')),
+      merged_into_id TEXT REFERENCES memory_entries_m3_1(id) ON DELETE SET NULL,
+      source_count INTEGER NOT NULL DEFAULT 0 CHECK(source_count >= 0),
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    INSERT INTO memory_entries_m3_1(
+      id, version, content, status, origin, user_corrected_sequence, forgotten_by,
+      merged_into_id, source_count, created_at, updated_at
+    )
+    SELECT
+      id, version, content, status, origin, user_corrected_sequence, forgotten_by,
+      merged_into_id, source_count, created_at, updated_at
+    FROM memory_entries;
+    DROP TABLE memory_entries;
+    ALTER TABLE memory_entries_m3_1 RENAME TO memory_entries;
+    CREATE INDEX memory_entries_status ON memory_entries(status, updated_at DESC, id);
+  `);
 }
 
 export function readMemorySettingsFromDb(db: DatabaseSync): MemorySettings {
@@ -717,6 +824,42 @@ export function memorySourceStillValid(db: DatabaseSync, messageId: string): boo
   return Boolean(db.prepare(VALID_MEMORY_SOURCE_SQL).get(messageId));
 }
 
+export function readMemorySubjectIds(db: DatabaseSync, entryId: string, version: number): string[] {
+  return db.prepare(
+    "SELECT person_id FROM memory_entry_subjects WHERE entry_id=? AND version=? ORDER BY person_id",
+  ).all(entryId, version).map(row => String(row.person_id));
+}
+
+function subjectsHaveEvidence(db: DatabaseSync, entryId: string, version: number, subjectIds: readonly string[]): boolean {
+  if (!subjectIds.length) return true;
+  const sources = db.prepare("SELECT message_id FROM memory_sources WHERE entry_id=? AND version=?").all(entryId, version);
+  const evidence = db.prepare(VALID_MEMORY_SOURCE_SQL);
+  const people = new Set(sources.map(source => {
+    const row = evidence.get(String(source.message_id));
+    return row ? resolveMessagePersonId(db, row) : null;
+  }));
+  return subjectIds.every(id => people.has(id));
+}
+
+/** Called after the version and its evidence have been written, under the same write transaction. */
+export function writeMemoryClassification(
+  db: DatabaseSync, entryId: string, version: number, classification: MemoryClassification,
+): void {
+  if (!subjectsHaveEvidence(db, entryId, version, classification.subjectIds)) throw new Error("MEMORY_SUBJECT_EVIDENCE_CHANGED");
+  db.prepare("UPDATE memory_entries SET kind=? WHERE id=? AND version=?").run(classification.kind, entryId, version);
+  db.prepare("UPDATE memory_versions SET kind=? WHERE entry_id=? AND version=?").run(classification.kind, entryId, version);
+  const insert = db.prepare("INSERT INTO memory_entry_subjects(entry_id, version, person_id) VALUES(?,?,?)");
+  for (const id of classification.subjectIds) insert.run(entryId, version, id);
+}
+
+export function copyMemoryClassification(db: DatabaseSync, entryId: string, from: number, to: number): void {
+  db.prepare(`UPDATE memory_versions SET kind=(
+    SELECT kind FROM memory_versions WHERE entry_id=? AND version=?
+  ) WHERE entry_id=? AND version=?`).run(entryId, from, entryId, to);
+  db.prepare(`INSERT INTO memory_entry_subjects(entry_id, version, person_id)
+    SELECT entry_id, ?, person_id FROM memory_entry_subjects WHERE entry_id=? AND version=?`).run(to, entryId, from);
+}
+
 export function resolveMessageIdentityAndPerson(
   db: DatabaseSync,
   row: {
@@ -820,6 +963,22 @@ export function revalidateMemoryOnPeopleChange(
 ): void {
   if (!hasMemoryTables(db)) return;
   const now = change.kind === "merge" && change.mergedAt ? change.mergedAt : new Date().toISOString();
+  const affectedPeople = change.kind === "identity_change" ? change.personIds : [change.sourcePersonId, change.targetPersonId];
+  const subjectEntries = db.prepare(
+    `SELECT DISTINCT e.id, e.version FROM memory_entry_subjects s
+     JOIN memory_entries e ON e.id=s.entry_id AND e.version=s.version
+     WHERE e.status='active' AND s.person_id IN (SELECT value FROM json_each(?))`,
+  ).all(JSON.stringify(affectedPeople));
+  for (const entry of subjectEntries) {
+    const id = String(entry.id);
+    const version = Number(entry.version);
+    const subjects = readMemorySubjectIds(db, id, version);
+    if (subjectsHaveEvidence(db, id, version, subjects)) continue;
+    db.prepare("UPDATE memory_entries SET status='invalid', updated_at=? WHERE id=?").run(now, id);
+    db.prepare(`UPDATE memory_person_impressions SET status='stale', needs_refresh=1, updated_at=?
+      WHERE status='active' AND person_id IN (SELECT value FROM json_each(?))`).run(now, JSON.stringify(subjects));
+    db.prepare("UPDATE memory_overview SET status='stale', updated_at=? WHERE status='active'").run(now);
+  }
   if (change.kind === "merge") {
     const { sourcePersonId, targetPersonId } = change;
     const affectedEntries = db
@@ -835,11 +994,11 @@ export function revalidateMemoryOnPeopleChange(
       const entryId = String(entry.id);
       const version = Number(entry.version);
       const updatedContent = String(entry.content).split(`[[person:${sourcePersonId}]]`).join(`[[person:${targetPersonId}]]`);
-      db.prepare("INSERT OR IGNORE INTO memory_entry_people(entry_id, version, person_id) VALUES(?, ?, ?)").run(
-        entryId,
-        version,
-        targetPersonId,
-      );
+      if (!readMemorySubjectIds(db, entryId, version).includes(targetPersonId)) {
+        db.prepare("INSERT OR IGNORE INTO memory_entry_people(entry_id, version, person_id) VALUES(?, ?, ?)").run(
+          entryId, version, targetPersonId,
+        );
+      }
       db.prepare("DELETE FROM memory_entry_people WHERE entry_id=? AND version=? AND person_id=?").run(
         entryId,
         version,
@@ -859,7 +1018,7 @@ export function revalidateMemoryOnPeopleChange(
     const targetHasMemories = Boolean(
       db
         .prepare(
-          `SELECT 1 FROM memory_entry_people mep
+          `SELECT 1 FROM memory_entry_subjects mep
            JOIN memory_entries e ON e.id = mep.entry_id AND e.version = mep.version
            WHERE e.status = 'active' AND mep.person_id = ? LIMIT 1`,
         )
@@ -972,7 +1131,7 @@ export function revalidateMemoryOnPeopleChange(
       const linkedRows = db
         .prepare("SELECT person_id AS personId FROM memory_entry_people WHERE entry_id=? AND version=?")
         .all(entryId, version);
-      const linkedIds = linkedRows.map(r => String(r.personId));
+      const linkedIds = [...linkedRows.map(r => String(r.personId)), ...readMemorySubjectIds(db, entryId, version)];
       const linkedSet = new Set(linkedIds);
       const resolvedPersons = new Set<string>();
       let movedSourceMismatch = false;
@@ -995,7 +1154,7 @@ export function revalidateMemoryOnPeopleChange(
     const hasMemories = Boolean(
       db
         .prepare(
-          `SELECT 1 FROM memory_entry_people mep
+          `SELECT 1 FROM memory_entry_subjects mep
            JOIN memory_entries e ON e.id = mep.entry_id AND e.version = mep.version
            WHERE e.status = 'active' AND mep.person_id = ? LIMIT 1`,
         )
@@ -1049,7 +1208,7 @@ export function isPersonImpressionValid(db: DatabaseSync, personId: string): boo
     if (b.currentStatus !== "active" || Number(b.currentVersion) !== Number(b.entryVersion)) return false;
     if (!entryHasValidEvidence(db, String(b.entryId), Number(b.currentVersion), Number(b.sourceCount))) return false;
     const stillLinked = db
-      .prepare("SELECT 1 FROM memory_entry_people WHERE entry_id=? AND version=? AND person_id=?")
+      .prepare("SELECT 1 FROM memory_entry_subjects WHERE entry_id=? AND version=? AND person_id=?")
       .get(String(b.entryId), Number(b.currentVersion), personId);
     if (!stillLinked) return false;
   }
@@ -1065,7 +1224,8 @@ export function readPersonMemoryProfile(db: DatabaseSync, personId: string) {
   }
   const secrets = collectPlatformSecrets(db);
   const impRow = db
-    .prepare("SELECT content, status, needs_refresh AS needsRefresh, updated_at AS updatedAt FROM memory_person_impressions WHERE person_id=?")
+    .prepare(`SELECT content, status, updated_at AS updatedAt, legacy_content AS legacyContent,
+      legacy_updated_at AS legacyUpdatedAt FROM memory_person_impressions WHERE person_id=?`)
     .get(personId);
 
   let impStatus: "active" | "stale" | "empty" = "empty";
@@ -1075,16 +1235,16 @@ export function readPersonMemoryProfile(db: DatabaseSync, personId: string) {
     if (isPersonImpressionValid(db, personId)) {
       impStatus = "active";
       impContent = renderMemoryTextForDisplay(db, String(impRow.content), secrets);
-    } else if (impRow.status === "stale" || (impRow.status === "active" && !isPersonImpressionValid(db, personId))) {
+    } else if (impRow.status === "stale" || impRow.status === "active") {
       impStatus = "stale";
     }
   }
 
   const memRows = db
     .prepare(
-      `SELECT e.id, e.version, e.content, e.updated_at AS updatedAt, e.source_count AS sourceCount, e.origin
+      `SELECT e.id, e.version, e.kind, e.content, e.updated_at AS updatedAt, e.source_count AS sourceCount, e.origin
        FROM memory_entries e
-       JOIN memory_entry_people mep ON mep.entry_id = e.id AND mep.version = e.version
+       JOIN memory_entry_subjects mep ON mep.entry_id = e.id AND mep.version = e.version
        WHERE e.status = 'active' AND mep.person_id = ?
        ORDER BY e.updated_at DESC, e.id ASC
        LIMIT 100`,
@@ -1100,6 +1260,7 @@ export function readPersonMemoryProfile(db: DatabaseSync, personId: string) {
       updatedAt: String(row.updatedAt),
       sourceCount: Number(row.sourceCount),
       origin: String(row.origin),
+      kind: row.kind as MemoryKind,
     }));
 
   return {
@@ -1108,11 +1269,18 @@ export function readPersonMemoryProfile(db: DatabaseSync, personId: string) {
       content: impContent,
       updatedAt: impUpdatedAt,
     },
+    legacyImpression: typeof impRow?.legacyContent === "string" ? {
+      content: renderMemoryTextForDisplay(db, impRow.legacyContent, secrets),
+      updatedAt: typeof impRow.legacyUpdatedAt === "string" ? impRow.legacyUpdatedAt : null,
+    } : null,
     memories,
   };
 }
 
-export type AgentMemoryEntry = { id: string; version: number; content: string; personIds: readonly string[]; updatedAt: string };
+export type AgentMemoryEntry = {
+  id: string; version: number; content: string; personIds: readonly string[]; updatedAt: string;
+  kind: MemoryKind; subjectIds: readonly string[];
+};
 export type AgentMemoryImpression = { personId: string; content: string };
 export const EMPTY_MEMORY_XML = "<memory></memory>";
 
@@ -1126,11 +1294,14 @@ export function memoryXmlSerializer(db: DatabaseSync, secrets: readonly string[]
     }
     return cached;
   };
-  const entry = (entry: Pick<AgentMemoryEntry, "content" | "personIds">) => {
+  const entry = (entry: Pick<AgentMemoryEntry, "content" | "personIds"> & Partial<Pick<AgentMemoryEntry, "kind" | "subjectIds">>) => {
     for (const pid of entry.personIds) ensurePerson(pid);
     const inlineIds = new Set([...entry.content.matchAll(/\[\[person:([^\]\[]+)\]\]/g)].map(m => m[1]!));
     const extraRefs = entry.personIds.filter(pid => !inlineIds.has(pid)).map(pid => ensurePerson(pid).ref);
-    return `<entry${extraRefs.length ? attr("people", extraRefs.join(",")) : ""}>${renderMemoryTextForXml(
+    const classified = entry.kind && entry.kind !== "unclassified"
+      ? attr("kind", entry.kind) + attr("subjects", entry.subjectIds?.map(id => ensurePerson(id).ref).join(","))
+      : "";
+    return `<entry${classified}${extraRefs.length ? attr("people", extraRefs.join(",")) : ""}>${renderMemoryTextForXml(
       db,
       entry.content,
       secrets,
@@ -1164,7 +1335,9 @@ export function serializeMemoryXml(
 export function readAgentMemoryEntries(db: DatabaseSync, limit = -1): AgentMemoryEntry[] {
   return db
     .prepare(
-      `SELECT e.id, e.version, e.content, e.updated_at AS updatedAt,
+      `SELECT e.id, e.version, e.kind, e.content, e.updated_at AS updatedAt,
+          (SELECT json_group_array(person_id ORDER BY person_id) FROM memory_entry_subjects ep
+           WHERE ep.entry_id=e.id AND ep.version=e.version) AS subjectIds,
           (SELECT json_group_array(person_id ORDER BY person_id)
            FROM memory_entry_people ep JOIN people person ON person.id=ep.person_id AND person.merged_into_id IS NULL
            WHERE ep.entry_id=e.id AND ep.version=e.version) AS personIds
@@ -1176,6 +1349,7 @@ export function readAgentMemoryEntries(db: DatabaseSync, limit = -1): AgentMemor
     .map(row => ({
       id: String(row.id), version: Number(row.version), content: String(row.content),
       updatedAt: String(row.updatedAt), personIds: JSON.parse(String(row.personIds)) as string[],
+      kind: row.kind as MemoryKind, subjectIds: JSON.parse(String(row.subjectIds)) as string[],
     }));
 }
 
@@ -1232,7 +1406,7 @@ export function listMemoryEntriesForAdmin(
   const statusMode = filter.status ?? "all";
   const rows = db
     .prepare(
-      `SELECT id, version, content, status, origin,
+      `SELECT id, version, kind, content, status, origin,
               user_corrected_sequence AS userCorrectedSequence,
               forgotten_by AS forgottenBy,
               merged_into_id AS mergedIntoId,
@@ -1244,11 +1418,14 @@ export function listMemoryEntriesForAdmin(
          AND (? IS NULL OR EXISTS (
            SELECT 1 FROM memory_entry_people mep
            WHERE mep.entry_id = memory_entries.id AND mep.version = memory_entries.version AND mep.person_id = ?
+           UNION ALL
+           SELECT 1 FROM memory_entry_subjects mep
+           WHERE mep.entry_id = memory_entries.id AND mep.version = memory_entries.version AND mep.person_id = ?
          ))
        ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END, updated_at DESC, id ASC
        LIMIT 300`,
     )
-    .all(statusMode, statusMode, statusMode, filter.personId ?? null, filter.personId ?? null);
+    .all(statusMode, statusMode, statusMode, filter.personId ?? null, filter.personId ?? null, filter.personId ?? null);
 
   return rows.map(row => {
     const entryId = String(row.id);
@@ -1277,16 +1454,25 @@ export function listMemoryEntriesForAdmin(
       mergedIntoId: typeof row.mergedIntoId === "string" ? row.mergedIntoId : null,
       sourceCount,
       people,
+      kind: row.kind as MemoryKind,
+      subjects: readMemorySubjects(db, entryId, version, secrets),
       createdAt: String(row.createdAt),
       updatedAt: String(row.updatedAt),
     };
   });
 }
 
+function readMemorySubjects(db: DatabaseSync, entryId: string, version: number, secrets: readonly string[]) {
+  return readMemorySubjectIds(db, entryId, version).flatMap(id => {
+    const summary = resolvePersonSummary(db, id, secrets);
+    return summary ? [summary] : [];
+  });
+}
+
 export function getMemoryEntryDetailForAdmin(db: DatabaseSync, entryId: string) {
   const row = db
     .prepare(
-      `SELECT id, version, content, status, origin,
+      `SELECT id, version, kind, content, status, origin,
               user_corrected_sequence AS userCorrectedSequence,
               forgotten_by AS forgottenBy,
               merged_into_id AS mergedIntoId,
@@ -1315,7 +1501,7 @@ export function getMemoryEntryDetailForAdmin(db: DatabaseSync, entryId: string) 
 
   const versions = db
     .prepare(
-      `SELECT version, content, status, actor, cycle_id AS cycleId, source_count AS sourceCount, created_at AS createdAt
+      `SELECT version, kind, content, status, actor, cycle_id AS cycleId, source_count AS sourceCount, created_at AS createdAt
        FROM memory_versions
        WHERE entry_id = ?
        ORDER BY version DESC`,
@@ -1323,6 +1509,8 @@ export function getMemoryEntryDetailForAdmin(db: DatabaseSync, entryId: string) 
     .all(entryId)
     .map(v => ({
       version: Number(v.version),
+      kind: v.kind as MemoryKind,
+      subjects: readMemorySubjects(db, entryId, Number(v.version), secrets),
       content: renderMemoryTextForDisplay(db, String(v.content), secrets),
       status: String(v.status),
       actor: String(v.actor),
@@ -1379,6 +1567,47 @@ export function getMemoryEntryDetailForAdmin(db: DatabaseSync, entryId: string) 
       };
     });
 
+  const splitParents = db.prepare(
+    `SELECT s.id AS splitId, s.parent_version AS parentVersion, s.parent_split_version AS parentSplitVersion,
+            s.split_at AS splitAt, s.actor, s.cycle_id AS cycleId
+     FROM memory_splits s WHERE s.parent_entry_id=? ORDER BY s.split_at, s.id`,
+  ).all(entryId).map(split => ({
+    splitId: String(split.splitId),
+    parentVersion: Number(split.parentVersion),
+    parentSplitVersion: Number(split.parentSplitVersion),
+    splitAt: String(split.splitAt),
+    actor: String(split.actor),
+    cycleId: typeof split.cycleId === "string" ? split.cycleId : null,
+    children: db.prepare(
+      `SELECT c.child_entry_id AS entryId, c.child_version AS initialVersion,
+              e.version AS currentVersion, e.status, e.content
+       FROM memory_split_children c JOIN memory_entries e ON e.id=c.child_entry_id
+       WHERE c.split_id=? ORDER BY c.child_entry_id`,
+    ).all(String(split.splitId)).map(child => ({
+      entryId: String(child.entryId),
+      initialVersion: Number(child.initialVersion),
+      currentVersion: Number(child.currentVersion),
+      status: String(child.status),
+      content: renderMemoryTextForDisplay(db, String(child.content), secrets),
+    })),
+  }));
+  const splitOrigins = db.prepare(
+    `SELECT s.id AS splitId, s.parent_entry_id AS parentEntryId,
+            s.parent_version AS parentVersion, s.parent_split_version AS parentSplitVersion,
+            c.child_version AS initialVersion, s.split_at AS splitAt, s.actor, s.cycle_id AS cycleId
+     FROM memory_split_children c JOIN memory_splits s ON s.id=c.split_id
+     WHERE c.child_entry_id=? ORDER BY s.split_at, s.id`,
+  ).all(entryId).map(split => ({
+    splitId: String(split.splitId),
+    parentEntryId: String(split.parentEntryId),
+    parentVersion: Number(split.parentVersion),
+    parentSplitVersion: Number(split.parentSplitVersion),
+    initialVersion: Number(split.initialVersion),
+    splitAt: String(split.splitAt),
+    actor: String(split.actor),
+    cycleId: typeof split.cycleId === "string" ? split.cycleId : null,
+  }));
+
   return {
     entry: {
       id: entryId,
@@ -1392,11 +1621,14 @@ export function getMemoryEntryDetailForAdmin(db: DatabaseSync, entryId: string) 
       mergedIntoId: typeof row.mergedIntoId === "string" ? row.mergedIntoId : null,
       sourceCount,
       people,
+      kind: row.kind as MemoryKind,
+      subjects: readMemorySubjects(db, entryId, version, secrets),
       createdAt: String(row.createdAt),
       updatedAt: String(row.updatedAt),
     },
     versions,
     sources,
+    splitLineage: { origins: splitOrigins, splits: splitParents },
   };
 }
 
@@ -1457,10 +1689,11 @@ export function correctMemoryEntryByUser(
        SELECT entry_id, ?, person_id FROM memory_entry_people WHERE entry_id = ? AND version = ?`,
     ).run(nextVersion, entryId, currentVersion);
 
-    const linkedPersons = db
+    copyMemoryClassification(db, entryId, currentVersion, nextVersion);
+    const linkedPersons = [...readMemorySubjectIds(db, entryId, nextVersion), ...db
       .prepare("SELECT person_id AS personId FROM memory_entry_people WHERE entry_id=? AND version=?")
       .all(entryId, nextVersion)
-      .map(r => String(r.personId));
+      .map(r => String(r.personId))];
 
     for (const pid of linkedPersons) {
       db.prepare(
@@ -1504,37 +1737,58 @@ export function forgetMemoryEntryByUser(
       return;
     }
 
-    const nextVersion = currentVersion + 1;
-    const sourceCount = Number(row.sourceCount);
     const now = new Date().toISOString();
+    const affectedIds = new Set<string>();
+    const pendingIds = [entryId];
+    const splitChildren = db.prepare(
+      "SELECT c.child_entry_id AS entryId FROM memory_splits s JOIN memory_split_children c ON c.split_id=s.id WHERE s.parent_entry_id=?",
+    );
+    const mergedTarget = db.prepare("SELECT merged_into_id AS mergedIntoId FROM memory_entries WHERE id=?");
+    while (pendingIds.length) {
+      const currentId = pendingIds.pop()!;
+      if (affectedIds.has(currentId)) continue;
+      affectedIds.add(currentId);
+      for (const child of splitChildren.all(currentId)) {
+        if (typeof child.entryId === "string") pendingIds.push(child.entryId);
+      }
+      const merged = mergedTarget.get(currentId)?.mergedIntoId;
+      if (typeof merged === "string") pendingIds.push(merged);
+    }
 
-    const linkedPersons = db
-      .prepare("SELECT person_id AS personId FROM memory_entry_people WHERE entry_id=? AND version=?")
-      .all(entryId, currentVersion)
-      .map(r => String(r.personId));
+    const dirtyPersons = new Set<string>();
+    for (const affectedId of affectedIds) {
+      const affected = db.prepare(
+        "SELECT version, content, status, forgotten_by AS forgottenBy, source_count AS sourceCount FROM memory_entries WHERE id=?",
+      ).get(affectedId);
+      if (!affected || affected.forgottenBy === "user") continue;
+      const version = Number(affected.version);
+      const nextVersion = version + 1;
+      const sourceCount = Number(affected.sourceCount);
+      for (const id of readMemorySubjectIds(db, affectedId, version)) dirtyPersons.add(id);
+      for (const person of db.prepare(
+        "SELECT person_id AS personId FROM memory_entry_people WHERE entry_id=? AND version=?",
+      ).all(affectedId, version)) dirtyPersons.add(String(person.personId));
+      db.prepare(
+        `UPDATE memory_entries
+         SET version=?, status='forgotten', forgotten_by='user', updated_at=?
+         WHERE id=? AND version=?`,
+      ).run(nextVersion, now, affectedId, version);
+      db.prepare(
+        `INSERT INTO memory_versions(entry_id, version, content, status, actor, cycle_id, source_count, created_at)
+         VALUES(?, ?, ?, 'forgotten', 'user', NULL, ?, ?)`,
+      ).run(affectedId, nextVersion, String(affected.content), sourceCount, now);
+      db.prepare(
+        `INSERT INTO memory_sources(entry_id, version, message_id)
+         SELECT entry_id, ?, message_id FROM memory_sources WHERE entry_id=? AND version=?`,
+      ).run(nextVersion, affectedId, version);
+      copyMemoryClassification(db, affectedId, version, nextVersion);
+      db.prepare(
+        `INSERT INTO memory_entry_people(entry_id, version, person_id)
+         SELECT entry_id, ?, person_id FROM memory_entry_people WHERE entry_id=? AND version=?`,
+      ).run(nextVersion, affectedId, version);
+    }
 
-    db.prepare(
-      `UPDATE memory_entries
-       SET version = ?, status = 'forgotten', forgotten_by = 'user', updated_at = ?
-       WHERE id = ?`,
-    ).run(nextVersion, now, entryId);
-
-    db.prepare(
-      `INSERT INTO memory_versions(entry_id, version, content, status, actor, cycle_id, source_count, created_at)
-       VALUES(?, ?, ?, 'forgotten', 'user', NULL, ?, ?)`,
-    ).run(entryId, nextVersion, String(row.content), sourceCount, now);
-
-    db.prepare(
-      `INSERT INTO memory_sources(entry_id, version, message_id)
-       SELECT entry_id, ?, message_id FROM memory_sources WHERE entry_id = ? AND version = ?`,
-    ).run(nextVersion, entryId, currentVersion);
-
-    db.prepare(
-      `INSERT INTO memory_entry_people(entry_id, version, person_id)
-       SELECT entry_id, ?, person_id FROM memory_entry_people WHERE entry_id = ? AND version = ?`,
-    ).run(nextVersion, entryId, currentVersion);
-
-    for (const pid of linkedPersons) {
+    for (const pid of dirtyPersons) {
       db.prepare(
         "UPDATE memory_person_impressions SET status = CASE WHEN status='active' THEN 'stale' ELSE status END, needs_refresh = 1, updated_at = ? WHERE person_id = ?",
       ).run(now, pid);

@@ -116,14 +116,14 @@ await host.ensureContextScope?.(
 - 长期整理阈值（`organizeThreshold`）仅用于触发后台长期整理，不作为主 Agent 硬性输入上限。
 - Core 先计算包括空 `<memory>` 槽位的完整消息数组 JSON 字节数。必需内容超出 `assemblyBudgetBytes` 时返回 `CONTEXT_TOO_LARGE`，附带实际输入字节数与安全预算。Memory 同时服从独立 XML 预算和总请求剩余 JSON 预算。没有空间容纳完整条目时，Memory 容器可以为空。
 
-## 生命周期隔离与 Schema 19 迁移
+## 生命周期隔离与 Schema 22 迁移
 
 全局感知不等于跨会话综合：
 
 - 综合模型与长期整理模型继续严格按真实来源会话边界工作，禁止跨真实会话合并经历或混用来源消息。
 - 单域进入短期综合周期（或综合异常待重试）时，**仅暂停该域的 `<long-term>` 读取**并保留该域有效 `<short-term>`；其他所有上下文域的短期与长期上下文以及独立 `<memory>` 均不受影响，综合完成后立即恢复该域长期上下文。
 
-应用启动时将旧版数据库版本化迁移至 **Schema 19**。Schema 17 清理 `context_grants` 并统一组装预算，Schema 18 引入独立 `memory_*` 主表和重验触发器，Schema 19 新增可重建的向量索引。迁移保留原始历史、上下文域、反思进度和早期 `global_context_*` 数据。见 [Memory M1](./memory-m1.md) 和 [Memory M2](./memory-m2.md)。
+应用启动时将旧版数据库迁移至当前 **Schema 22**。Schema 17 清理 `context_grants` 并统一组装预算，Schema 18 引入独立 `memory_*` 主表和重验触发器，Schema 19 新增可重建的向量索引，Schema 20 增加生命周期表，Schema 21 增加 Memory split 状态与父子谱系。Schema 22 为 Memory 写入版本化分类与主体，并保留原始历史、上下文域、记忆版本、来源、普通人物关联及向量。见 [Memory M1](./memory-m1.md) 和 [Memory M2](./memory-m2.md)。
 
 ## WebUI 视图
 

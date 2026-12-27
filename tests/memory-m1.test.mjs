@@ -631,7 +631,8 @@ test("Items 14, 15, 16, 17, 18, 19: Same-nickname isolation, person rename prese
         const ops = msgMatches.map(m => ({
           type: "create",
           sources: [m[1]],
-          people: [m[2]],
+          kind: "person",
+          subjects: [m[2]],
           content: m[3].includes("Tokio")
             ? `[[person:${m[2]}]]正在优化 Rust Tokio 调度延迟。`
             : m[3].includes("Rust")
@@ -890,7 +891,8 @@ test("Items 20, 22, 23, 24: Main Agent 5-part <memory> injection (Web & QQ), loa
               {
                 type: "create",
                 sources: [m[1]],
-                people: [m[2]],
+                kind: "person",
+                subjects: [m[2]],
                 content: `[[person:${m[2]}]]负责星尘网关压测，约定周五前补充基准报告。`,
               },
             ],
@@ -1005,7 +1007,7 @@ test("Items 20, 22, 23, 24: Main Agent 5-part <memory> injection (Web & QQ), loa
   assert.ok(webMsgs.indexOf(webCtxMsg) < webMsgs.indexOf(webMemMsg));
   assert.ok(webMsgs.indexOf(webMemMsg) < webMsgs.indexOf(webEnvMsg));
   assert.ok(webMsgs.indexOf(webEnvMsg) < webMsgs.length - 1);
-  assert.match(webMemMsg.content, new RegExp(`<entry><person ref="${qingRef}">小青</person>负责星尘网关压测`));
+  assert.match(webMemMsg.content, new RegExp(`<entry kind="person" subjects="${qingRef}"><person ref="${qingRef}">小青</person>负责星尘网关压测`));
   assert.match(webMemMsg.content, new RegExp(`<person ref="${qingRef}" name="小青" aliases="${qingAlias}"><impression><person ref="${qingRef}">小青</person>行事严谨`));
   assert.equal(webEnvMsg.content, `<trigger-environment channel="web" conversation="${contextConversationId(webConv.id)}" type="web"/>`);
   assert.equal(webMsgs.at(-1).content, "目前压测工作是谁跟进？");
@@ -1127,6 +1129,9 @@ test("Item 26: Temporary DB migration from Schema 16/17 with legacy global_conte
     DROP TABLE IF EXISTS memory_attempts;
     DROP TABLE IF EXISTS memory_cycles;
     DROP TABLE IF EXISTS memory_overview;
+    DROP TABLE IF EXISTS memory_entry_subjects;
+    DROP TABLE IF EXISTS memory_split_children;
+    DROP TABLE IF EXISTS memory_splits;
     DROP TABLE IF EXISTS memory_impression_entries;
     DROP TABLE IF EXISTS memory_person_impressions;
     DROP TABLE IF EXISTS memory_entry_people;
@@ -1148,7 +1153,7 @@ test("Item 26: Temporary DB migration from Schema 16/17 with legacy global_conte
   // Run migrateContextLibrary twice for idempotency!
   migrateContextLibrary(db);
   migrateContextLibrary(db);
-  assert.equal(Number(db.prepare("PRAGMA user_version").get().user_version), 20);
+  assert.equal(Number(db.prepare("PRAGMA user_version").get().user_version), 22);
   assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
   for (const [tbl, n] of Object.entries(preCounts)) {
     assert.equal(db.prepare(`SELECT count(*) AS n FROM ${tbl}`).get().n, n, `Table ${tbl} row count must be preserved`);

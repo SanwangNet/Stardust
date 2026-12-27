@@ -141,8 +141,8 @@ function rankEntries(
       .slice(0, limit)
       .forEach(({ entry }, rank) => add(entry, "text", rank));
   }
-  const direct = (entry: AgentMemoryEntry) => people.current !== null && entry.personIds.includes(people.current);
-  const topical = entries.filter(entry => candidates.has(entry.id) && (direct(entry) || entry.personIds.some(id => people.near.has(id))));
+  const direct = (entry: AgentMemoryEntry) => people.current !== null && entry.subjectIds.includes(people.current);
+  const topical = entries.filter(entry => candidates.has(entry.id) && (direct(entry) || entry.subjectIds.some(id => people.near.has(id))));
   topical.sort((a, b) => Number(direct(b)) - Number(direct(a)) ||
     candidates.get(b.id)!.rankScore - candidates.get(a.id)!.rankScore || stable(a, b))
     .slice(0, limit).forEach((entry, rank) => add(entry, "person", rank));
@@ -318,7 +318,7 @@ function retrieveFromSnapshot(db: DatabaseSync, input: MemoryQueryInput, options
       if (result !== "selected") return;
       selectedMemoryIds.push(candidate.entry.id);
       entryXml.push(fragment);
-      for (const id of candidate.entry.personIds) relatedPeople.add(id);
+      for (const id of candidate.entry.subjectIds) relatedPeople.add(id);
     });
     let otherImpressions = 0;
     for (const id of relatedPeople) {

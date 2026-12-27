@@ -35,6 +35,8 @@ flowchart LR
 
 索引和主表同库，事务边界可以同时保证记忆写入、旧索引失效和待处理登记。首版使用 Node 原有的 `node:sqlite`、Float32 BLOB 和 TypeScript 精确扫描，未新增运行依赖。托管 Retrieval 的向量存储还有独立的上传、索引和删除生命周期，本项目的 Memory 版本和来源撤销已经在 SQLite 事务内实现。Windows 验证用的 Node 26.2.0、SQLite 3.53.1 内置 FTS5，未内置 Vec1。FTS5 的 Unicode 分词不适合直接为连续中文提供本轮所需的词片匹配。Vec1 支持精确与近似搜索，采用它还要为实际 Node 平台验证扩展装载、Windows 和 Linux 二进制、数据布局和构建。测量结果见末节。向量查询封装在 `MemoryIndex.search`，将来可在这个接口下替换扫描实现。原始历史、Skill 和文件检索目前没有接入 Embedding。[OpenAI Embedding 文档](https://developers.openai.com/api/docs/guides/embeddings) · [OpenAI Retrieval 文档](https://developers.openai.com/api/docs/guides/retrieval) · [SQLite FTS5 分词器](https://sqlite.org/fts5.html#tokenizers) · [SQLite Vec1 文档](https://sqlite.org/vec1doc.html)
 
+Schema 21 的 split 操作沿用这套索引机制。父项切换为 `split` 时，状态触发器立即删除其向量且不登记新向量；每个新建的 active 子项分别登记 `pending`。向量请求完成后仍会复核当前版本、状态和证据，迟到的父项结果无法重新进入检索。纯文字检索和完整加载也只选择 `active` 条目，因此子项可以在 Embedding 未配置或失败时立即使用。
+
 ## B. 一条记忆怎样获得向量
 
 以合成记忆“小白正在开发 Stardust，最近正在研究长期记忆系统。”为例。如果“小白”在正文里是普通字面文本，向量化保留这段文本。如果由可信人物关系引用，实际保存的正文形如 `[[person:<Person ID>]]正在开发 Stardust……`，向量化使用“该人物”替代内部引用。当前显示名通过 SQLite 人物关系和 XML 渲染即时读取。改名无需重建向量，身份改绑或来源变更按 Memory 有效性规则重验。
@@ -63,7 +65,7 @@ Content-Type: application/json
 
 单条实时查询的 `input` 是字符串。只有用户填写维度且服务支持时才另外发送 `dimensions`。该接口使用普通 JSON，没有流式 Chat 协议。API Key 位于认证头。它不属于被向量化的业务数据。[OpenAI Embeddings API](https://developers.openai.com/api/reference/resources/embeddings/methods/create)
 
-## C. Schema 19 与模型身份
+## C. Schema 19 向量表与 Schema 21 拆分
 
 Schema 18 到 19 在 `migrateContextLibrary` 下事务性升级。Memory 原有表保留，新增定义在 `apps/server/src/memory-index-schema.ts`。以下是与实际 SQL 等效的字段表。
 
@@ -91,6 +93,10 @@ CHECK (
 ```
 
 SQLite 索引 `memory_vectors_ready` 支持按代数和条目 ID 分页读取就绪行，`memory_vectors_due` 支持待处理和退避队列，`memory_vector_backfill` 支持有效 Memory 扫描。向量每维 4 字节。1,536 维的 BLOB 是 6,144 字节，SQLite 页面、主键和索引有额外空间。读写显式指定 LE 字节序，跨机器不依赖 CPU 默认字节序。
+
+Schema 21 新增 `split` 状态和 `memory_splits`、`memory_split_children` 两张谱系表。`memory_splits` 锁定父项被拆分前后的版本与操作者信息，子表锁定每个子项的初始版本。独立表表达一对多谱系，`merged_into_id` 继续表达合并目标，谱系记录也不跟随子项当前版本变化。所有有效记忆查询按 `status='active'` 读取，因此 split 父项不会进入完整加载、文字候选或向量候选。拆分事务中的向量状态触发器与正文写入同事务运行。
+
+Schema 22 保留现有向量与版本。迁移后的 `unclassified` 记忆继续参与主题和语义检索。现有的人物排序与印象关联依据当前版本的明确主体，涵盖 `person` 与 `relationship`，普通人物关联只表达相关人物。分类或主体的后续编辑产生新版本，沿用单条向量任务重登记和旧版本结果拒绝机制。迁移不登记全库向量任务。
 
 `getEmbeddingProfile` 把协议、Provider 类型、有效向量 URL、模型 ID 和显式维度规范化后散列。`MemoryIndex` 再绑定文本规范版本，对该代锁定实际维度。密钥、超时、批量上限影响访问和调度，可以在保留兼容索引的情况下调整。切换空间或手动重建递增代数。旧代即刻停止查询，旧物理行在分批重建时被当前行替换。正文、关联及版本存于 Memory 主表。相关性搜索阶段重验有效来源，人工纠正、合并、遗忘及来源撤销均会使旧索引立即失效。
 

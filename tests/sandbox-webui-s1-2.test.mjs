@@ -1448,7 +1448,7 @@ test("8. Official release archive & S1.1 -> S1.2 upgrade compatibility (manager 
 
   const manifest = JSON.parse(readFileSync(join(outDir, "stardust-release.json"), "utf8"));
   assert.equal(manifest.manager, 1, "stardustManagerContract must stay 1 for 1-click S1.1 -> S1.2 WebUI update");
-  assert.equal(manifest.dataFormat, 2);
+  assert.equal(manifest.dataFormat, 3, "Schema 22 requires a compatible release for rollback");
 
   const generatedInstaller = readFileSync(join(outDir, "install.sh"), "utf8");
   assert.match(generatedInstaller, /SANDBOX_MANAGEMENT_PROTOCOL=1/);

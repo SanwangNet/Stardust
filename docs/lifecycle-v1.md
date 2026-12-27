@@ -271,9 +271,9 @@ for (const item of pendingResults ?? []) {
 
 ---
 
-## 9. 数据库持久化（Schema 20）
+## 9. 数据库持久化（Schema 20–22）
 
-应用启动时从 Schema 19（及更早支持版本）无损迁移至 **Schema 20**，新增三张表且不修改任何既有会话、消息、Context、Memory 或人物数据：
+应用启动时将旧库迁移至 Schema 22。Schema 20 新增以下三张生命周期表，Schema 21 增加 Memory 拆分谱系，Schema 22 增加 Memory 分类与主体的版本快照。迁移保留既有会话、消息、Context、Memory、人物及其历史版本：
 
 - `lifecycle_tasks`：保存稳定任务 ID、所属星核与实例指纹、定义 ID、唯一业务键 `(starcore_id, definition_id, task_key)`、触发规则、任务状态、计划/下次执行时间、连续失败计数、退避重试时间与乐观锁版本号 `version`。
 - `lifecycle_runs`：保存每次触发（`scheduled` / `manual` / `recovery`）形成的独立执行记录、耗时、已加载 Skill、已执行 Tool 摘要、外部副作用标记、输出正文与星核结果消费状态（`not_ready` / `pending` / `acknowledged` / `delivery_failed`）。

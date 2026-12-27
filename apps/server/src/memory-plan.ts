@@ -1,5 +1,10 @@
 import { parseRawContextPlanOutput } from "./context-plan.js";
 
+export type MemoryKind = "global" | "person" | "relationship" | "unclassified";
+export type MemoryClassification = { kind: MemoryKind; subjectIds: string[] };
+
+type MemoryWrite = MemoryClassification & { sources: string[]; personIds: string[]; content: string };
+
 export type MemoryBatchSource = {
   id: string;
   sequence: number;
@@ -13,6 +18,10 @@ export type MemoryExistingItem = {
   personRefs: readonly string[];
   userCorrected: boolean;
   userCorrectedSequence: number | null;
+  status?: "active" | "forgotten" | "merged" | "split" | "invalid";
+  evidence?: readonly MemoryBatchSource[];
+  kind?: MemoryKind;
+  subjectRefs?: readonly string[];
 };
 
 export type MemoryPlanValidationInput = {
@@ -22,14 +31,15 @@ export type MemoryPlanValidationInput = {
 };
 
 export type ValidatedMemoryOperation =
-  | { type: "create"; sources: string[]; personIds: string[]; content: string }
-  | { type: "update"; target: string; version: number; sources: string[]; personIds: string[]; content: string }
+  | ({ type: "create" } & MemoryWrite)
+  | ({ type: "update"; target: string; version: number } & MemoryWrite)
+  | ({ type: "merge"; targets: { id: string; version: number }[] } & MemoryWrite)
   | {
-      type: "merge";
-      targets: { id: string; version: number }[];
+      type: "split";
+      target: string;
+      version: number;
+      entries: MemoryWrite[];
       sources: string[];
-      personIds: string[];
-      content: string;
     }
   | { type: "forget"; target: string; version: number }
   | { type: "omit"; sources: string[] };
@@ -51,6 +61,7 @@ export type MemoryValidationDiagnostic = {
     | "USER_CORRECTION_PROTECTED"
     | "USER_FORGET_PROTECTED"
     | "DUPLICATE_MEMORY_CONTENT"
+    | "SPLIT_EVIDENCE_INCOMPLETE"
     | "FORBIDDEN_PERSON_SCORE";
   message: string;
   operationIndex?: number;
@@ -90,6 +101,11 @@ function parseJsonOrFail(raw: unknown, maxBytes = 32_000): unknown {
 
 const forbiddenRatingPattern =
   /(?:好感度|信任分|信任度|靠谱度|亲密度|人格|性格|人物等级)(?:评分|得分|分值|指数)?\s*[:：=]?\s*\d+(?:\s*\/\s*100|\s*分)?|\bMBTI\s*(?:为|是|类型|[:：=])\s*(?:INTJ|INTP|ENTJ|ENTP|INFJ|INFP|ENFJ|ENFP|ISTJ|ISFJ|ESTJ|ESFJ|ISTP|ISFP|ESTP|ESFP)\b|(?:\b(?:MBTI|INTJ|INTP|ENTJ|ENTP|INFJ|INFP|ENFJ|ENFP|ISTJ|ISFJ|ESTJ|ESFJ|ISTP|ISFP|ESTP|ESFP)\b\s*(?:型人格|人格类型))/i;
+
+const MAX_SPLIT_CHILDREN = 8;
+const MAX_SPLIT_SOURCES_PER_CHILD = 256;
+const MAX_SPLIT_SOURCE_REFERENCES = 1000;
+const MAX_SPLIT_TOTAL_CONTENT_BYTES = 16_000;
 
 function normalizeContentAndExtractRefs(
   rawContent: unknown,
@@ -224,6 +240,7 @@ function parsePeopleList(
   opType: string,
   allowedPersonRefs: ReadonlySet<string>,
   personIdByRef: ReadonlyMap<string, string>,
+  field: "people" | "subjects" = "people",
 ): string[] {
   if (rawPeople === undefined) return [];
   if (!Array.isArray(rawPeople)) {
@@ -231,8 +248,8 @@ function parsePeopleList(
       code: "INVALID_OPERATION_FIELDS",
       operationIndex: opIndex,
       operationType: opType,
-      field: "people",
-      message: `第 ${opIndex + 1} 项操作（${opType}）的 people 必须是人物引用数组`,
+      field,
+      message: `第 ${opIndex + 1} 项操作（${opType}）的 ${field} 必须是人物引用数组`,
     });
   }
   const resolved = new Set<string>();
@@ -242,8 +259,8 @@ function parsePeopleList(
         code: "INVALID_PERSON_REFERENCE",
         operationIndex: opIndex,
         operationType: opType,
-        field: "people",
-        message: `第 ${opIndex + 1} 项操作（${opType}）的 people 含空值或非字符串`,
+        field,
+        message: `第 ${opIndex + 1} 项操作（${opType}）的 ${field} 含空值或非字符串`,
       });
     }
     if (!allowedPersonRefs.has(ref) || !personIdByRef.has(ref)) {
@@ -251,7 +268,7 @@ function parsePeopleList(
         code: "INVALID_PERSON_REFERENCE",
         operationIndex: opIndex,
         operationType: opType,
-        field: "people",
+        field,
         message: `第 ${opIndex + 1} 项操作（${opType}）关联了未出现在对应证据中的人物标识：${ref.slice(0, 64)}`,
       });
     }
@@ -273,9 +290,50 @@ function checkAllowedKeys(obj: Record<string, unknown>, allowed: readonly string
   }
 }
 
+function classifyWrite(
+  write: Record<string, unknown>,
+  index: number,
+  type: string,
+  evidenceRefs: ReadonlySet<string>,
+  people: ReadonlyMap<string, string>,
+  prior: readonly MemoryExistingItem[] = [],
+): MemoryClassification {
+  const fallback = prior[0];
+  const kind = write.kind === undefined ? fallback?.kind ?? "unclassified" : write.kind;
+  if (kind !== "global" && kind !== "person" && kind !== "relationship" && kind !== "unclassified") {
+    fail({ code: "INVALID_OPERATION_FIELDS", operationIndex: index, operationType: type, field: "kind", message: "无效的记忆分类" });
+  }
+  const inherited = fallback?.subjectRefs ?? [];
+  if (write.kind === undefined && write.subjects !== undefined) {
+    fail({ code: "INVALID_OPERATION_FIELDS", operationIndex: index, operationType: type, field: "kind", message: "声明 subjects 时必须明确分类" });
+  }
+  if (write.kind === undefined && prior.some(item =>
+    (item.kind ?? "unclassified") !== kind ||
+    (item.subjectRefs?.length ?? 0) !== inherited.length ||
+    inherited.some(ref => !item.subjectRefs?.includes(ref)))) {
+    fail({ code: "INVALID_OPERATION_FIELDS", operationIndex: index, operationType: type, field: "kind", message: "不同分类或主体的合并须明确结果分类" });
+  }
+  const raw = write.kind === undefined ? inherited : write.subjects === undefined ? [] : write.subjects;
+  const subjectIds = parsePeopleList(raw, index, type, evidenceRefs, people, "subjects");
+  if (!Array.isArray(raw) || raw.length !== subjectIds.length ||
+      (kind === "person" ? subjectIds.length !== 1
+        : kind === "relationship" ? subjectIds.length < 2 : subjectIds.length !== 0)) {
+    fail({ code: "INVALID_OPERATION_FIELDS", operationIndex: index, operationType: type, field: "subjects", message: "主体数量与分类不符，或包含重复主体" });
+  }
+  return { kind, subjectIds };
+}
+
+function evidencePersonRefs(sources: readonly string[], evidence: ReadonlyMap<string, MemoryBatchSource>) {
+  return sources.flatMap(id => {
+    const ref = evidence.get(id)?.personRef;
+    return ref ? [ref] : [];
+  });
+}
+
 export function validateMemorySynthesisPlan(
   input: MemoryPlanValidationInput,
   rawResponse: unknown,
+  options: { allowSplit?: boolean } = {},
 ): ValidatedMemoryOperation[] {
   const parsed = parseJsonOrFail(rawResponse, 48_000);
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
@@ -303,17 +361,110 @@ export function validateMemorySynthesisPlan(
     }
     const op = rawOp as Record<string, unknown>;
     const type = op.type;
-    if (typeof type !== "string" || !["create", "update", "merge", "forget", "omit"].includes(type)) {
+    if (typeof type !== "string" || !["create", "update", "merge", "split", "forget", "omit"].includes(type) || (type === "split" && options.allowSplit !== true)) {
       fail({
         code: "INVALID_OPERATION_TYPE",
         operationIndex: i,
         operationType: typeof type === "string" ? type : undefined,
-        message: `第 ${i + 1} 项操作的 type 无效，仅允许 create、update、merge、forget、omit`,
+        message: `第 ${i + 1} 项操作的 type 无效，仅允许 create、update、merge、forget、omit${options.allowSplit ? "、split" : ""}`,
       });
     }
 
+    if (type === "split") {
+      checkAllowedKeys(op, ["type", "target", "version", "entries"], i, type);
+      if (typeof op.target !== "string" || !op.target.trim() || !Number.isSafeInteger(op.version) || Number(op.version) < 1) {
+        fail({ code: "INVALID_OPERATION_FIELDS", operationIndex: i, operationType: type, field: "target", message: "split 必须提供有效的 target 与正整数 version" });
+      }
+      const existing = entryMap.get(op.target);
+      if (!existing || existing.status !== "active") {
+        fail({ code: "UNKNOWN_MEMORY_ID", operationIndex: i, operationType: type, field: "target", message: `拆分目标不存在或不是 active 状态：${op.target}` });
+      }
+      if (existing.version !== Number(op.version)) {
+        fail({ code: "MEMORY_VERSION_MISMATCH", operationIndex: i, operationType: type, field: "version", message: `拆分目标 ${op.target} 版本不匹配` });
+      }
+      if (touchedTargets.has(op.target)) {
+        fail({ code: "DUPLICATE_MEMORY_TARGET", operationIndex: i, operationType: type, field: "target", message: `目标 ${op.target} 在同一计划中被重复修改` });
+      }
+      touchedTargets.add(op.target);
+      if (existing.userCorrected) {
+        fail({ code: "USER_CORRECTION_PROTECTED", operationIndex: i, operationType: type, field: "target", message: "人工纠正记忆没有可用的拆分授权机制，拒绝拆分" });
+      }
+      if (!Array.isArray(op.entries) || op.entries.length < 2 || op.entries.length > MAX_SPLIT_CHILDREN) {
+        fail({ code: "INVALID_OPERATION_FIELDS", operationIndex: i, operationType: type, field: "entries", message: `split 必须生成 2 至 ${MAX_SPLIT_CHILDREN} 条子记忆` });
+      }
+      const parentEvidence = existing.evidence ?? [];
+      if (!parentEvidence.length || parentEvidence.length > MAX_SPLIT_SOURCE_REFERENCES) {
+        fail({ code: "INVALID_OPERATION_FIELDS", operationIndex: i, operationType: type, field: "target", message: `拆分目标必须具备 1 至 ${MAX_SPLIT_SOURCE_REFERENCES} 条有效来源证据` });
+      }
+      const evidenceById = new Map(parentEvidence.map(source => [source.id, source]));
+      const parentSourceIds = new Set(evidenceById.keys());
+      const allUsedSources = new Set<string>();
+      let sourceReferenceCount = 0;
+      let totalContentBytes = 0;
+      const contentKeys = new Set<string>();
+      const entries: MemoryWrite[] = [];
+
+      for (let childIndex = 0; childIndex < op.entries.length; childIndex++) {
+        const rawChild = op.entries[childIndex];
+        if (!rawChild || typeof rawChild !== "object" || Array.isArray(rawChild)) {
+          fail({ code: "INVALID_OPERATION_FIELDS", operationIndex: i, operationType: type, field: "entries", message: `split 子项 ${childIndex + 1} 必须是对象` });
+        }
+        const child = rawChild as Record<string, unknown>;
+        checkAllowedKeys(child, ["content", "sources", "people", "kind", "subjects"], i, type);
+        const sources = parseSourcesList(child.sources, i, type, true, evidenceById);
+        if (sources.length > MAX_SPLIT_SOURCES_PER_CHILD) {
+          fail({ code: "INVALID_OPERATION_FIELDS", operationIndex: i, operationType: type, field: "entries", message: `单条子记忆来源不得超过 ${MAX_SPLIT_SOURCES_PER_CHILD} 条` });
+        }
+        sourceReferenceCount += sources.length;
+        if (sourceReferenceCount > MAX_SPLIT_SOURCE_REFERENCES) {
+          fail({ code: "INVALID_OPERATION_FIELDS", operationIndex: i, operationType: type, field: "entries", message: `单次拆分来源引用总数不得超过 ${MAX_SPLIT_SOURCE_REFERENCES}` });
+        }
+        for (const sourceId of sources) allUsedSources.add(sourceId);
+
+        const sourceRefs = new Set(sources.flatMap(sourceId => {
+          const ref = evidenceById.get(sourceId)?.personRef;
+          return ref ? [ref] : [];
+        }));
+        const allowedRefs = new Set([...existing.personRefs, ...(existing.subjectRefs ?? [])].filter(ref => sourceRefs.has(ref)));
+        const classified = existing.kind !== undefined && existing.kind !== "unclassified";
+        const classification = classifyWrite(child, i, type, classified ? allowedRefs : sourceRefs,
+          input.personIdByRef, classified ? [existing] : []);
+        const explicitPersonIds = parsePeopleList(child.people, i, type, allowedRefs, input.personIdByRef);
+        const contentRefs = new Set([...allowedRefs, ...sourceRefs].filter(ref =>
+          allowedRefs.has(ref) || classification.subjectIds.includes(input.personIdByRef.get(ref) ?? "")));
+        const { normalizedContent, inlinePersonIds } = normalizeContentAndExtractRefs(
+          child.content,
+          i,
+          type,
+          contentRefs,
+          input.personIdByRef,
+        );
+        const key = normalizedContent.replace(/\s+/g, " ").toLocaleLowerCase();
+        if (contentKeys.has(key)) {
+          fail({ code: "DUPLICATE_MEMORY_CONTENT", operationIndex: i, operationType: type, field: "entries", message: "split 子记忆正文不得完全重复" });
+        }
+        contentKeys.add(key);
+        totalContentBytes += Buffer.byteLength(normalizedContent, "utf8");
+        if (totalContentBytes > MAX_SPLIT_TOTAL_CONTENT_BYTES) {
+          fail({ code: "INVALID_OPERATION_FIELDS", operationIndex: i, operationType: type, field: "entries", message: `单次拆分子记忆正文总长度不得超过 ${MAX_SPLIT_TOTAL_CONTENT_BYTES} 字节` });
+        }
+        entries.push({
+          ...classification,
+          sources,
+          personIds: [...new Set([...explicitPersonIds, ...inlinePersonIds])].filter(id => !classification.subjectIds.includes(id)),
+          content: normalizedContent,
+        });
+      }
+
+      if ([...parentSourceIds].some(sourceId => !allUsedSources.has(sourceId))) {
+        fail({ code: "SPLIT_EVIDENCE_INCOMPLETE", operationIndex: i, operationType: type, field: "entries", message: "拆分子项必须共同覆盖原记忆当前版本的全部有效来源证据" });
+      }
+      validated.push({ type: "split", target: op.target, version: Number(op.version), entries, sources: [...allUsedSources] });
+      continue;
+    }
+
     if (type === "create") {
-      checkAllowedKeys(op, ["type", "sources", "people", "content"], i, type);
+      checkAllowedKeys(op, ["type", "sources", "people", "content", "kind", "subjects"], i, type);
       const sources = parseSourcesList(op.sources, i, type, true, sourceMap);
       for (const sid of sources) {
         if (omittedSources.has(sid)) {
@@ -340,17 +491,19 @@ export function validateMemorySynthesisPlan(
         allowedRefs,
         input.personIdByRef,
       );
+      const classification = classifyWrite(op, i, type, allowedRefs, input.personIdByRef);
       validated.push({
         type: "create",
+        ...classification,
         sources,
-        personIds: [...new Set([...explicitPersonIds, ...inlinePersonIds])],
+        personIds: [...new Set([...explicitPersonIds, ...inlinePersonIds])].filter(id => !classification.subjectIds.includes(id)),
         content: normalizedContent,
       });
       continue;
     }
 
     if (type === "update") {
-      checkAllowedKeys(op, ["type", "target", "version", "sources", "people", "content"], i, type);
+      checkAllowedKeys(op, ["type", "target", "version", "sources", "people", "content", "kind", "subjects"], i, type);
       if (typeof op.target !== "string" || !op.target.trim()) {
         fail({ code: "INVALID_OPERATION_FIELDS", operationIndex: i, operationType: type, field: "target", message: "缺少有效的 target ID" });
       }
@@ -414,7 +567,7 @@ export function validateMemorySynthesisPlan(
         }
       }
 
-      const allowedRefs = new Set<string>(existing.personRefs);
+      const allowedRefs = new Set<string>([...existing.personRefs, ...(existing.subjectRefs ?? [])]);
       for (const sid of sources) {
         const ref = sourceMap.get(sid)?.personRef;
         if (ref) allowedRefs.add(ref);
@@ -423,26 +576,32 @@ export function validateMemorySynthesisPlan(
         op.people === undefined
           ? existing.personRefs.flatMap(ref => (input.personIdByRef.has(ref) ? [input.personIdByRef.get(ref)!] : []))
           : parsePeopleList(op.people, i, type, allowedRefs, input.personIdByRef);
+      const finalEvidenceRefs = new Set([
+        ...evidencePersonRefs(sources, sourceMap), ...(existing.evidence ?? []).flatMap(source => source.personRef ?? []),
+      ]);
+      const classification = classifyWrite(op, i, type, finalEvidenceRefs, input.personIdByRef, [existing]);
+      const contentRefs = new Set([...allowedRefs, ...[...finalEvidenceRefs].filter(ref => classification.subjectIds.includes(input.personIdByRef.get(ref)!))]);
       const { normalizedContent, inlinePersonIds } = normalizeContentAndExtractRefs(
         op.content,
         i,
         type,
-        allowedRefs,
+        contentRefs,
         input.personIdByRef,
       );
       validated.push({
         type: "update",
+        ...classification,
         target: op.target,
         version: Number(op.version),
         sources,
-        personIds: [...new Set([...explicitPersonIds, ...inlinePersonIds])],
+        personIds: [...new Set([...explicitPersonIds, ...inlinePersonIds])].filter(id => !classification.subjectIds.includes(id)),
         content: normalizedContent,
       });
       continue;
     }
 
     if (type === "merge") {
-      checkAllowedKeys(op, ["type", "targets", "sources", "people", "content"], i, type);
+      checkAllowedKeys(op, ["type", "targets", "sources", "people", "content", "kind", "subjects"], i, type);
       if (!Array.isArray(op.targets) || op.targets.length < 2) {
         fail({
           code: "INVALID_OPERATION_FIELDS",
@@ -501,27 +660,36 @@ export function validateMemorySynthesisPlan(
         }
       }
 
-      const allowedRefs = new Set<string>(targetItems.flatMap(t => t.personRefs));
+      const allowedRefs = new Set<string>(targetItems.flatMap(t => [...t.personRefs, ...(t.subjectRefs ?? [])]));
       for (const sid of sources) {
         const ref = sourceMap.get(sid)?.personRef;
         if (ref) allowedRefs.add(ref);
       }
+      const priorRelated = targetItems.flatMap(t => [...t.personRefs]);
       const explicitPersonIds =
         op.people === undefined
-          ? [...allowedRefs].flatMap(ref => (input.personIdByRef.has(ref) ? [input.personIdByRef.get(ref)!] : []))
+          ? [...new Set([...priorRelated, ...evidencePersonRefs(sources, sourceMap)])]
+            .flatMap(ref => (input.personIdByRef.has(ref) ? [input.personIdByRef.get(ref)!] : []))
           : parsePeopleList(op.people, i, type, allowedRefs, input.personIdByRef);
+      const finalEvidenceRefs = new Set([
+        ...evidencePersonRefs(sources, sourceMap),
+        ...targetItems.flatMap(item => (item.evidence ?? []).flatMap(source => source.personRef ?? [])),
+      ]);
+      const classification = classifyWrite(op, i, type, finalEvidenceRefs, input.personIdByRef, targetItems);
+      const contentRefs = new Set([...allowedRefs, ...[...finalEvidenceRefs].filter(ref => classification.subjectIds.includes(input.personIdByRef.get(ref)!))]);
       const { normalizedContent, inlinePersonIds } = normalizeContentAndExtractRefs(
         op.content,
         i,
         type,
-        allowedRefs,
+        contentRefs,
         input.personIdByRef,
       );
       validated.push({
         type: "merge",
+        ...classification,
         targets,
         sources,
-        personIds: [...new Set([...explicitPersonIds, ...inlinePersonIds])],
+        personIds: [...new Set([...explicitPersonIds, ...inlinePersonIds])].filter(id => !classification.subjectIds.includes(id)),
         content: normalizedContent,
       });
       continue;
