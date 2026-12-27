@@ -21,7 +21,59 @@ import {
 } from "./ui-primitives.js";
 import { classifyModelName, isCompactModel } from "./model-classification.js";
 
-type MemorySettings = {
+type MemoryKind = "global" | "person" | "relationship" | "unclassified";
+const memoryKinds: Record<MemoryKind, string> = {
+  global: "全局记忆", person: "人物记忆", relationship: "关系记忆", unclassified: "未分类",
+};
+const names = (people: { displayName: string }[]) => people.map(p => p.displayName).join("、");
+
+type ConsolidationSettings = {
+  autoConsolidate: boolean;
+  consolidationIntervalHours: number;
+  consolidationBatchSize: number;
+  consolidationInputBudgetBytes: number;
+  consolidationModelId: string;
+};
+
+type ConsolidationCycle = {
+  id: string;
+  status: string;
+  phase: string;
+  triggerKind: string;
+  total: number;
+  scanned: number;
+  modified: number;
+  unchanged: number;
+  skipped: number;
+  failures: number;
+  splits: number;
+  merges: number;
+  updates: number;
+  attemptCount: number;
+  failedAttempts: number;
+  error: string | null;
+  startedAt: string | null;
+  finishedAt: string | null;
+  createdAt: string;
+  retryAt: number | null;
+};
+
+type ConsolidationOverview = {
+  settings: ConsolidationSettings;
+  nextAt: number | null;
+  current: ConsolidationCycle | null;
+  cycles: ConsolidationCycle[];
+};
+
+type ConsolidationDetail = {
+  cycle: ConsolidationCycle;
+  reasons: { reason: string; count: number }[];
+  skipped: { entryId: string; version: number; reason: string }[];
+  attempts: { id: string; stage: string; status: string; modelId: string | null; inputBytes: number | null; error: string | null; startedAt: string }[];
+};
+
+type EntryPage = { items: MemoryEntry[]; total: number; limit: number; offset: number };
+type MemorySettings = ConsolidationSettings & {
   autoReflect: boolean;
   intervalHours: number;
   modelId: string;
@@ -119,6 +171,10 @@ type RetrievalTest = {
     content: string;
     reasons: ("person" | "semantic" | "text" | "full" | "fallback")[];
     similarity: number | null;
+    kind: MemoryKind;
+    subjects: { displayName: string }[];
+    people: { displayName: string }[];
+    rankScore: number | null;
     rank: number;
     result: "selected" | "budget" | "limit" | "duplicate";
   }>;
@@ -142,7 +198,9 @@ type MemoryEntry = {
   version: number;
   content: string;
   rawContent: string;
-  status: "active" | "forgotten" | "merged" | "invalid";
+  status: "active" | "forgotten" | "merged" | "split" | "invalid";
+  kind: MemoryKind;
+  subjects: MemoryPerson[];
   origin: "reflection" | "user_corrected";
   forgottenBy: "model" | "user" | null;
   mergedIntoId: string | null;
@@ -208,6 +266,7 @@ type MemoryOverviewPayload = {
   };
   index: IndexStatus;
   entries: MemoryEntry[];
+  activeKindCounts?: Record<MemoryKind, number>;
   cycles: MemoryCycle[];
 };
 
@@ -216,12 +275,24 @@ type EntryDetailPayload = {
   versions: Array<{
     version: number;
     content: string;
+    kind: MemoryKind;
+    subjects: MemoryPerson[];
     status: string;
     actor: string;
     cycleId: string | null;
     sourceCount: number;
     createdAt: string;
   }>;
+  splitLineage?: {
+    origins: { parentEntryId: string; parentVersion: number; initialVersion: number; actor: string }[];
+    splits: { parentVersion: number; actor: string; children: { entryId: string; initialVersion: number; currentVersion: number; status: string; content: string }[] }[];
+  };
+  mergeLineage?: { origins: { entryId: string; version: number; content: string }[] };
+  management?: {
+    splitAllowed: boolean;
+    splitReason: string | null;
+    people: (MemoryPerson & { sourceIds: string[]; splitSubject?: boolean; splitRelated?: boolean })[];
+  };
   sources: Array<{
     id: string;
     available: boolean;
@@ -342,6 +413,8 @@ function statusLabel(status: string): string {
       return "已遗忘";
     case "merged":
       return "已合并";
+    case "split":
+      return "已拆分";
     case "superseded":
       return "历史版本";
     case "invalid":
@@ -377,7 +450,7 @@ function cycleStatusTone(status: string): StatusTagTone {
 }
 
 function triggerLabel(kind: string): string {
-  if (kind === "manual") return "手动整理";
+  if (kind === "manual") return "手动反思";
   if (kind === "catchup") return "离线补执行";
   return "定期反思";
 }
@@ -784,6 +857,22 @@ export function initializeMemoryUI(): void {
   const overviewBox = document.getElementById("memory-overview-content")!;
   const overviewUpdated = document.getElementById("memory-overview-updated")!;
   const entriesList = document.getElementById("memory-entries-list")!;
+  const kindCounts = document.getElementById("memory-kind-counts")!;
+  const kindFilter = document.getElementById("memory-kind-filter") as HTMLSelectElement;
+  const searchForm = document.getElementById("memory-entry-search") as HTMLFormElement;
+  const searchInput = document.getElementById("memory-search-query") as HTMLInputElement;
+  const paging = document.getElementById("memory-entry-pages")!;
+  const pageLabel = document.getElementById("memory-entry-page")!;
+  const prevPage = document.getElementById("memory-entry-prev") as HTMLButtonElement;
+  const nextPage = document.getElementById("memory-entry-next") as HTMLButtonElement;
+  const consolidationSummary = document.getElementById("memory-consolidation-summary")!;
+  const consolidationHistory = document.getElementById("memory-consolidation-history")!;
+  const consolidateBtn = document.getElementById("memory-consolidate-now") as HTMLButtonElement;
+  const autoConsolidate = document.getElementById("memory-auto-consolidate") as HTMLInputElement;
+  const consolidationHours = document.getElementById("memory-consolidation-hours") as HTMLInputElement;
+  const consolidationSize = document.getElementById("memory-consolidation-size") as HTMLInputElement;
+  const consolidationBudget = document.getElementById("memory-consolidation-budget") as HTMLInputElement;
+  const consolidationModel = document.getElementById("memory-consolidation-model") as HTMLInputElement;
   const filterButtons = Array.from(document.querySelectorAll<HTMLButtonElement>("[data-memory-filter]"));
   const cyclesSummary = document.getElementById("memory-cycles-summary")!;
   const showHistoryBtn = document.getElementById("memory-show-history") as HTMLButtonElement;
@@ -814,11 +903,17 @@ export function initializeMemoryUI(): void {
   const refreshBtn = document.getElementById("memory-refresh") as HTMLButtonElement | null;
 
   let detailGeneration = 0;
-  let activeDetailKind: "entry" | "cycle" | "index" | "reflection" | null = null;
+  let activeDetailKind: "entry" | "cycle" | "index" | "reflection" | "consolidation" | null = null;
   let activeCycleId: string | null = null;
   const cycleExplorerStates = new Map<string, AttemptExplorerState>();
   let currentData: MemoryOverviewPayload | null = null;
   let currentFilter: "active" | "inactive" | "all" = "active";
+  let entryOffset = 0;
+  let entrySearch = "";
+  let entryRequest = 0;
+  let consolidation: ConsolidationOverview | null = null;
+  let consolidationBusy = false;
+  let activeConsolidationId: string | null = null;
   let showCompletedCycles = false;
   let pollTimer: number | undefined;
   let indexTimer: number | undefined;
@@ -852,7 +947,7 @@ export function initializeMemoryUI(): void {
     detailHeadBadge.dataset.tone = tone;
   }
 
-  function applyDetailDialogTier(kind: "entry" | "cycle" | "index" | "reflection"): void {
+  function applyDetailDialogTier(kind: "entry" | "cycle" | "index" | "reflection" | "consolidation"): void {
     detailDialog.classList.remove("sd-dialog-preview", "sd-dialog-md", "sd-dialog-wide", "is-diag-workbench");
     if (kind === "cycle") {
       detailDialog.classList.add("sd-dialog-wide", "is-diag-workbench");
@@ -864,7 +959,7 @@ export function initializeMemoryUI(): void {
   function beginDetail(
     title: string,
     message: string,
-    kind: "entry" | "cycle" | "index" | "reflection",
+    kind: "entry" | "cycle" | "index" | "reflection" | "consolidation",
     generation?: number,
   ) {
     applyDetailDialogTier(kind);
@@ -877,6 +972,7 @@ export function initializeMemoryUI(): void {
           detailGeneration++;
           activeDetailKind = null;
           activeCycleId = null;
+          activeConsolidationId = null;
           setDetailHeaderBadge();
           auxiliaryRebuildBtns.clear();
         },
@@ -909,7 +1005,7 @@ export function initializeMemoryUI(): void {
     });
     const data = (await res.json().catch(() => ({}))) as T & { error?: string; message?: string };
     if (!res.ok) {
-      throw new Error(data.message || data.error || "请求失败，请稍后重试。");
+      throw Object.assign(new Error(data.message || data.error || "请求失败，请稍后重试。"), { code: data.error });
     }
     return data;
   }
@@ -923,6 +1019,7 @@ export function initializeMemoryUI(): void {
     if (reflectNowBtn) reflectNowBtn.disabled = reflectingNow;
     if (settingsSubmitBtn) settingsSubmitBtn.disabled = savingSettings;
     loadModelsBtn.disabled = loadingModels;
+    consolidateBtn.disabled = consolidationBusy || !consolidation || Boolean(consolidation.current);
   }
 
   function syncRetrievalControls(): void {
@@ -1025,6 +1122,11 @@ export function initializeMemoryUI(): void {
       : "尚未配置记忆反思模型，自动与手动反思处于暂停状态。";
     (document.getElementById("memory-auto-reflect") as HTMLInputElement).checked = s.autoReflect;
     syncIntervalControls(s.intervalHours);
+    autoConsolidate.checked = s.autoConsolidate ?? false;
+    consolidationHours.value = String(s.consolidationIntervalHours ?? 168);
+    consolidationSize.value = String(s.consolidationBatchSize ?? 8);
+    consolidationBudget.value = String(s.consolidationInputBudgetBytes ?? 32_000);
+    consolidationModel.value = s.consolidationModelId ?? "";
     modelInput.value = s.modelId;
     (document.getElementById("memory-stream") as HTMLInputElement).checked = s.stream;
     const timeoutInput = document.getElementById("memory-timeout") as HTMLInputElement | null;
@@ -1065,7 +1167,7 @@ export function initializeMemoryUI(): void {
       banner.hidden = false;
       banner.dataset.tone = "warn";
       bannerTitle.textContent = "尚未配置记忆反思模型";
-      bannerDesc.textContent = "可在右上角“记忆设置”中指定反思模型，以启用定期反思或手动整理。";
+      bannerDesc.textContent = "可在右上角“记忆设置”中指定反思模型，以启用定期反思或手动反思。";
       return;
     }
     if (indexErr) {
@@ -1525,7 +1627,7 @@ export function initializeMemoryUI(): void {
       );
       sec.append(box);
     } else {
-      sec.append(el("p", "当前暂无历史反思周期记录。触发“手动整理”或等待定期反思执行后可查看调用明细。", "memory-empty-state"));
+      sec.append(el("p", "当前暂无历史反思周期记录。触发“手动反思”或等待定期反思执行后可查看调用明细。", "memory-empty-state"));
     }
     detailContent.replaceChildren(sec);
   }
@@ -1573,12 +1675,7 @@ export function initializeMemoryUI(): void {
     );
   }
 
-  function renderEntries(data: MemoryOverviewPayload): void {
-    const filtered = data.entries.filter(item => {
-      if (currentFilter === "active") return item.status === "active";
-      if (currentFilter === "inactive") return item.status !== "active";
-      return true;
-    });
+  function renderEntries(filtered: MemoryEntry[]): void {
 
     for (const btn of filterButtons) {
       const mode = btn.dataset.memoryFilter;
@@ -1647,9 +1744,8 @@ export function initializeMemoryUI(): void {
         if (entry.origin === "user_corrected") {
           left.append(createAttrTag("人工纠正"));
         }
-        for (const p of entry.people) {
-          left.append(createAttrTag(p.displayName));
-        }
+        left.append(createAttrTag(memoryKinds[entry.kind ?? "unclassified"]));
+        if (entry.subjects?.length) left.append(createAttrTag("主体 · " + names(entry.subjects)));
 
         const right = el(
           "small",
@@ -1719,27 +1815,213 @@ export function initializeMemoryUI(): void {
     );
   }
 
+  async function refreshEntries(): Promise<void> {
+    const request = ++entryRequest;
+    const offset = entryOffset;
+    const params = new URLSearchParams({
+      status: currentFilter, limit: "25", offset: String(offset), q: entrySearch,
+    });
+    if (kindFilter.value) params.set("kind", kindFilter.value);
+    entriesList.setAttribute("aria-busy", "true");
+    prevPage.disabled = nextPage.disabled = true;
+    try {
+      const page = await api<EntryPage>(`/api/v1/memory/entries?${params}`);
+      if (request !== entryRequest) return;
+      if (offset > 0 && offset >= page.total) {
+        entryOffset = Math.max(0, Math.ceil(page.total / 25) - 1) * 25;
+        return refreshEntries();
+      }
+      renderEntries(page.items);
+      paging.hidden = page.total <= 25;
+      pageLabel.textContent = `第 ${Math.floor(offset / 25) + 1} / ${Math.ceil(page.total / 25)} 页 · ${fmtNum(page.total)} 条`;
+      prevPage.disabled = offset === 0;
+      nextPage.disabled = offset + page.items.length >= page.total;
+    } catch (err) {
+      if (request === entryRequest) {
+        paging.hidden = true;
+        entriesList.replaceChildren(el("p", err instanceof Error ? err.message : "读取记忆列表失败", "memory-empty-state"));
+      }
+    } finally {
+      if (request === entryRequest) entriesList.removeAttribute("aria-busy");
+    }
+  }
+
+  function renderKindCounts(counts: Record<MemoryKind, number> | undefined): void {
+    const icons = { global: "◎", person: "○", relationship: "◇", unclassified: "□" };
+    kindCounts.replaceChildren(...Object.entries(memoryKinds).map(([key, label]) => {
+      const kind = key as MemoryKind;
+      const card = el("div", "", "memory-kind-count");
+      const icon = el("span", icons[kind]);
+      icon.setAttribute("aria-hidden", "true");
+      card.append(icon, el("span", label), el("strong", counts ? fmtNum(counts[kind]) : "—"));
+      return card;
+    }));
+  }
+
+  function consolidationFields(cycle: ConsolidationCycle): KvItem[] {
+    return [
+      { key: "固定范围", value: fmtNum(cycle.total) },
+      { key: "已扫描", value: fmtNum(cycle.scanned) },
+      { key: "拆分 / 合并 / 更新", value: [cycle.splits, cycle.merges, cycle.updates].map(fmtNum).join(" / ") },
+      { key: "无修改 / 跳过", value: [cycle.unchanged, cycle.skipped].map(fmtNum).join(" / ") },
+      { key: "失败的模型尝试", value: fmtNum(cycle.failedAttempts) },
+      { key: "模型尝试", value: fmtNum(cycle.attemptCount) },
+    ];
+  }
+
+  function renderConsolidation(data: ConsolidationOverview): void {
+    consolidation = data;
+    const last = data.cycles.find(c => c.startedAt);
+    consolidationSummary.replaceChildren(...[
+      ["整理状态", data.current ? statusLabel(data.current.status) : "空闲"],
+      ["自动整理", data.settings.autoConsolidate ? "已开启" : "已关闭"],
+      ["执行周期", intervalLabel(data.settings.consolidationIntervalHours)],
+      ["最近执行", fmtTime(last?.startedAt)],
+      ["下次计划", data.nextAt === null ? "未计划" : fmtTime(new Date(data.nextAt).toISOString())],
+    ].flatMap(([label, value]) => [el("dt", label), el("dd", value)]));
+    const cycles = data.cycles.filter(c => c.id !== data.current?.id);
+    if (data.current) cycles.unshift(data.current);
+    consolidationHistory.replaceChildren(...cycles.map(cycle => {
+      const row = el("article", "", "memory-entry-card");
+      const header = el("div", "", "memory-entry-meta");
+      const button = el("button", "查看整理诊断", "context-text-btn");
+      button.type = "button";
+      button.addEventListener("click", () => void openConsolidationDetail(cycle.id));
+      const trigger = cycle.triggerKind === "manual" ? "手动整理" : cycle.triggerKind === "catchup" ? "离线补执行" : "定期整理";
+      header.append(el("strong", `${trigger} · ${fmtTime(cycle.createdAt)}`),
+        createStatusTag(statusLabel(cycle.status), cycleStatusTone(cycle.status)), button);
+      row.append(header, createKvGrid(consolidationFields(cycle)));
+      if (cycle.error) row.append(el("p", cycle.error, "context-note"));
+      return row;
+    }));
+    if (!cycles.length) consolidationHistory.append(el("p", "暂无整理周期。", "memory-empty-state"));
+    syncActionButtons();
+  }
+
+  async function refreshConsolidation(): Promise<void> {
+    try {
+      renderConsolidation(await api<ConsolidationOverview>("/api/v1/memory/consolidation"));
+    } catch (err) {
+      consolidation = null;
+      consolidationSummary.replaceChildren(el("dt", "整理状态"), el("dd", err instanceof Error ? err.message : "读取失败"));
+      syncActionButtons();
+    }
+  }
+
+  async function openConsolidationDetail(id: string, generation?: number): Promise<void> {
+    const target = beginDetail("记忆整理诊断", "正在读取整理周期…", "consolidation", generation);
+    activeConsolidationId = id;
+    const path = `/api/v1/memory/consolidation/cycles/${encodeURIComponent(id)}`;
+    try {
+      const { cycle, reasons, skipped, attempts } = await api<ConsolidationDetail>(path);
+      if (!target.active()) return;
+      if (generation === undefined) target.show("");
+      setDetailHeaderBadge(statusLabel(cycle.status), cycleStatusTone(cycle.status));
+      const panel = el("div", "", "memory-detail-section");
+      panel.append(createKvGrid(consolidationFields(cycle)));
+      if (cycle.error) panel.append(el("p", cycle.error, "context-note"));
+      if (cycle.status === "failed") {
+        panel.append(el("p", "已成功提交的批次仍然生效。恢复将从未完成的进度继续。", "context-note"));
+        const retry = el("button", "恢复整理", "setup-secondary sd-btn-compact");
+        retry.type = "button";
+        retry.disabled = consolidationBusy || Boolean(consolidation?.current);
+        retry.addEventListener("click", async () => {
+          consolidationBusy = true;
+          retry.disabled = true;
+          syncActionButtons();
+          try {
+            await api(path + "/retry", "POST", {});
+            await refresh(true);
+            if (target.active()) await openConsolidationDetail(id, target.generation);
+          } catch (err) {
+            target.show(err instanceof Error ? err.message : "恢复整理失败", "error");
+          } finally {
+            consolidationBusy = false;
+            retry.disabled = Boolean(consolidation?.current);
+            syncActionButtons();
+          }
+        });
+        panel.append(retry);
+      }
+      const reasonLabel = (reason: string) => ({
+        INPUT_BUDGET: "输入预算不足", PROTECTED: "人工保护", EVIDENCE_INVALID: "证据不可用", EVIDENCE_LIMIT: "证据数量超限",
+        VERSION_CHANGED: "版本已变化", INACTIVE: "记忆已失效",
+      } as Record<string, string>)[reason] ?? reason;
+      if (reasons.length) {
+        panel.append(el("h3", "处理原因"), ...reasons.map(r => el("p", `${reasonLabel(r.reason)} · ${fmtNum(r.count)} 条`, "context-note")));
+      }
+      if (skipped.length) {
+        const list = el("details", "", "sd-preview-disclosure");
+        list.append(el("summary", "已跳过的记忆"));
+        for (const item of skipped) {
+          const button = el("button", `${item.entryId.slice(0, 8)} · v${item.version} · ${reasonLabel(item.reason)}`, "context-text-btn");
+          button.type = "button";
+          button.addEventListener("click", () => void openEntryDetail(item.entryId));
+          list.append(button);
+        }
+        panel.append(list);
+      }
+      if (attempts.length) {
+        const list = el("details", "", "sd-preview-disclosure");
+        list.append(el("summary", `最近模型尝试 · ${fmtNum(attempts.length)} 条`));
+        for (const attempt of attempts) {
+          const row = el("p", [fmtShortTime(attempt.startedAt), attempt.stage, statusLabel(attempt.status),
+            attempt.modelId, typeof attempt.inputBytes === "number" ? fmtBytes(attempt.inputBytes) : null,
+            attempt.error].filter(Boolean).join(" · "), "context-note");
+          list.append(row);
+        }
+        panel.append(list);
+      }
+      detailContent.replaceChildren(panel);
+    } catch (err) {
+      if (generation === undefined) target.show(err instanceof Error ? err.message : "读取整理诊断失败", "error");
+    }
+  }
+
+  consolidateBtn.addEventListener("click", async () => {
+    if (consolidationBusy || !consolidation || consolidation.current) return;
+    if (!window.confirm("整理可能修改已有记忆并产生模型调用。调用次数取决于实际扫描范围、输入预算、跳过情况和派生刷新。启动整理？")) return;
+    consolidationBusy = true;
+    syncActionButtons();
+    try {
+      await api("/api/v1/memory/consolidate", "POST", {});
+      setFeedback("已启动记忆整理。");
+      await refresh(true);
+    } catch (err) {
+      setFeedback(err instanceof Error ? err.message : "启动整理失败", true);
+      await refreshConsolidation();
+    } finally {
+      consolidationBusy = false;
+      syncActionButtons();
+    }
+  });
+
   async function refresh(silent = false): Promise<void> {
     if (loading) return;
     loading = true;
     if (refreshBtn && !silent) refreshBtn.disabled = true;
     try {
-      const data = await api<MemoryOverviewPayload>("/api/v1/memory");
+      const data = await api<MemoryOverviewPayload>("/api/v1/memory?includeEntries=false");
       currentData = data;
       renderBanner(data);
       renderRuntimeOverview(data);
       renderIndex(data.index);
       renderReflectionModule(data);
       renderMemoryOverview(data);
-      renderEntries(data);
+      renderKindCounts(data.activeKindCounts);
       renderCycles(data);
+      await Promise.all([refreshEntries(), refreshConsolidation()]);
       if (!silent) setFeedback("");
 
       if (detailDialog.open && activeDetailKind === "cycle" && activeCycleId) {
         void openCycleDetail(activeCycleId, detailGeneration, true);
       }
 
-      const hasRunning = data.cycles.some(c => c.status === "pending" || c.status === "processing");
+      if (detailDialog.open && activeDetailKind === "consolidation" && activeConsolidationId) {
+        void openConsolidationDetail(activeConsolidationId, detailGeneration);
+      }
+
+      const hasRunning = Boolean(consolidation?.current) || data.cycles.some(c => c.status === "pending" || c.status === "processing");
       if (pollTimer) {
         window.clearTimeout(pollTimer);
         pollTimer = undefined;
@@ -1758,7 +2040,230 @@ export function initializeMemoryUI(): void {
     }
   }
 
-  async function openEntryDetail(entryId: string, generation?: number): Promise<void> {
+  function classificationEditor(kind: MemoryKind, people: MemoryPerson[], subjects: MemoryPerson[] = [], related: MemoryPerson[] = []) {
+    const body = el("div", "", "memory-classification-editor");
+    const field = el("label", "分类", "context-field");
+    const select = el("select");
+    for (const [value, label] of Object.entries(memoryKinds)) select.append(new Option(label, value));
+    select.value = kind;
+    field.append(select);
+    const selection = (label: string, selected: MemoryPerson[]) => {
+      const group = el("fieldset", "", "memory-editor-options");
+      group.append(el("legend", label));
+      const checks = people.map(person => {
+        const check = el("input");
+        check.type = "checkbox";
+        check.value = person.personRef;
+        check.checked = selected.some(p => p.personRef === person.personRef);
+        const row = el("label", "", "model-check");
+        row.append(check, document.createTextNode(person.displayName));
+        group.append(row);
+        return { check, row };
+      });
+      if (!people.length) group.append(el("span", "此版本没有可授权的人物。", "context-note"));
+      return { group, checks };
+    };
+    const subject = selection("可信主体", subjects);
+    const relation = selection("普通关联人物", related);
+    const sync = (subjectAllowed: (ref: string) => boolean, relatedAllowed: (ref: string) => boolean) => {
+      subject.group.hidden = select.value === "global" || select.value === "unclassified";
+      for (const { check, row } of subject.checks) {
+        row.hidden = !subjectAllowed(check.value);
+        check.disabled = row.hidden || subject.group.hidden;
+        if (check.disabled) check.checked = false;
+      }
+      for (const { check, row } of relation.checks) {
+        row.hidden = !relatedAllowed(check.value);
+        check.disabled = row.hidden;
+        if (check.disabled) check.checked = false;
+      }
+    };
+    const values = () => ({
+      kind: select.value as MemoryKind,
+      subjects: subject.checks.filter(({ check }) => check.checked && !check.disabled).map(({ check }) => check.value),
+      people: relation.checks.filter(({ check }) => check.checked && !check.disabled).map(({ check }) => check.value),
+    });
+    body.append(field, subject.group, relation.group);
+    return { body, select, sync, values };
+  }
+
+  function validSubjects(kind: MemoryKind, count: number): boolean {
+    if (kind === "person") return count === 1;
+    if (kind === "relationship") return count >= 2;
+    return count === 0;
+  }
+
+  function openSplitEditor(detail: EntryDetailPayload): void {
+    const { entry, sources, management } = detail;
+    if (!management?.splitAllowed) return;
+    const dialog = el("dialog", "", "context-dialog sd-dialog-preview");
+    dialog.setAttribute("aria-label", "拆分记忆");
+    dialog.id = "memory-split-dialog";
+    const head = el("header", "", "context-dialog-head");
+    const close = el("button", "关闭", "setup-secondary");
+    close.type = "button";
+    close.addEventListener("click", () => closeModal(dialog));
+    head.append(el("h2", "拆分记忆"), close);
+    const feedbackNode = el("p", "", "context-dialog-feedback");
+    feedbackNode.setAttribute("role", "status");
+    const body = el("div", "", "context-dialog-body memory-split-body");
+    const form = el("form", "", "memory-split-form");
+    const evidence = sources.filter(source => source.available);
+    const evidenceList = el("details", "", "sd-preview-disclosure");
+    evidenceList.append(el("summary", `父版本有效证据 · ${evidence.length} 条`));
+    evidence.forEach((source, index) => evidenceList.append(el("p",
+      `${index + 1}. ${source.senderName || source.sender || "发言者"} · ${source.content ?? ""}`, "sd-source-body")));
+    body.append(el("p", `父记忆 · v${entry.version}`, "context-note"), el("p", entry.content, "sd-preview-prose"),
+      evidenceList, el("p", "编辑 2–8 条子记忆。它们必须共同覆盖父版本的有效证据，同一条证据可以分配给多个子记忆。拆分后父记忆退出有效集合，历史和谱系继续保留。", "context-note"), form);
+    const editors = el("div", "", "memory-split-editors");
+    const controls = el("div", "", "sd-preview-footer-right");
+    const add = el("button", "添加子记忆", "setup-secondary sd-btn-compact");
+    add.type = "button";
+    const preview = el("button", "预览拆分", "setup-primary sd-btn-compact");
+    preview.type = "submit";
+    controls.append(add, preview);
+    form.append(editors, controls);
+    const previewPanel = el("div", "", "memory-split-editors");
+    previewPanel.hidden = true;
+    body.append(previewPanel);
+    dialog.append(head, feedbackNode, body);
+    document.body.append(dialog);
+    openModal(dialog, { onClose: () => dialog.remove() });
+    const notice = modalNotice(dialog, feedbackNode).capture();
+
+    const children: { node: HTMLElement; title: HTMLElement; remove: HTMLButtonElement; read: () => {
+      content: string; sources: string[]; kind: MemoryKind; subjects: string[]; people: string[];
+    } }[] = [];
+    const syncChildren = () => {
+      add.disabled = children.length >= 8;
+      children.forEach((child, index) => {
+        child.title.textContent = `子记忆 ${index + 1}`;
+        child.remove.disabled = children.length <= 2;
+      });
+    };
+    const addChild = () => {
+      const node = el("section", "", "memory-split-child");
+      const title = el("h3");
+      const label = el("label", "子记忆正文", "context-field");
+      const content = el("textarea");
+      content.required = true;
+      content.rows = 3;
+      content.maxLength = 4000;
+      label.append(content);
+      const classification = classificationEditor("unclassified", management.people);
+      const sourceGroup = el("details", "", "sd-preview-disclosure");
+      sourceGroup.append(el("summary", "分配证据"));
+      const checks = evidence.map((source, index) => {
+        const check = el("input");
+        check.type = "checkbox";
+        check.value = source.id;
+        const row = el("label", "", "model-check memory-evidence-choice");
+        row.append(check, el("span", `${index + 1}. ${source.senderName || source.sender || "发言者"} · ${source.content ?? ""}`));
+        sourceGroup.append(row);
+        return check;
+      });
+      const selectedSources = () => checks.filter(c => c.checked).map(c => c.value);
+      const syncPeople = () => {
+        const ids = new Set(selectedSources());
+        const allowed = (ref: string, role: "splitSubject" | "splitRelated") => management.people.some(
+          person => person.personRef === ref && person[role] !== false && person.sourceIds.some(id => ids.has(id)));
+        classification.sync(ref => allowed(ref, "splitSubject"), ref => allowed(ref, "splitRelated"));
+      };
+      sourceGroup.addEventListener("change", syncPeople);
+      classification.select.addEventListener("change", syncPeople);
+      syncPeople();
+      const remove = el("button", "移除此子记忆", "setup-secondary sd-btn-compact");
+      remove.type = "button";
+      const child = { node, title, remove, read: () => ({
+        content: content.value.trim(), sources: selectedSources(), ...classification.values(),
+      }) };
+      remove.addEventListener("click", () => {
+        if (children.length <= 2) return;
+        children.splice(children.indexOf(child), 1);
+        node.remove();
+        syncChildren();
+      });
+      node.append(title, label, sourceGroup, classification.body, remove);
+      children.push(child);
+      editors.append(node);
+      syncChildren();
+    };
+    addChild();
+    addChild();
+    add.addEventListener("click", addChild);
+    form.addEventListener("submit", event => {
+      event.preventDefault();
+      const values = children.map(child => child.read());
+      const sizes = values.map(value => new TextEncoder().encode(value.content).length);
+      const assigned = new Set(values.flatMap(value => value.sources));
+      if (sizes.some(size => !size || size > 4000) || sizes.reduce((sum, size) => sum + size, 0) > 16_000 ||
+        values.some(value => !value.sources.length || value.sources.length > 256) ||
+        values.reduce((sum, value) => sum + value.sources.length, 0) > 1000) {
+        notice.show("每条子记忆须有正文和证据。正文每条最多 4,000 字节、合计 16,000 字节，证据每条最多 256 项、合计 1,000 项。", "error");
+        return;
+      }
+      if (assigned.size !== evidence.length || values.some(value => !validSubjects(value.kind, value.subjects.length))) {
+        notice.show("请覆盖所有父版证据，并检查分类所需的主体人数。", "error");
+        return;
+      }
+      const planBytes = new TextEncoder().encode(JSON.stringify({
+        operations: [{ type: "split", target: entry.id, version: entry.version, entries: values }],
+      })).length;
+      if (planBytes > 48_000) {
+        notice.show("拆分计划超过 48,000 字节，请减少重复分配的来源或缩短正文。", "error");
+        return;
+      }
+      const unique = new Set(values.map(value => value.content.normalize("NFKC").replace(/\s+/g, " ").toLowerCase()));
+      if (unique.size !== values.length) {
+        notice.show("子记忆正文不能重复。", "error");
+        return;
+      }
+      const back = el("button", "返回编辑", "setup-secondary sd-btn-compact");
+      back.type = "button";
+      back.addEventListener("click", () => {
+        previewPanel.hidden = true;
+        form.hidden = false;
+        preview.focus();
+      });
+      const confirm = el("button", "确认拆分", "setup-primary sd-btn-compact");
+      confirm.type = "button";
+      confirm.addEventListener("click", async () => {
+        confirm.disabled = back.disabled = true;
+        try {
+          await api(`/api/v1/memory/entries/${encodeURIComponent(entry.id)}/split`, "POST", { expectedVersion: entry.version, entries: values });
+          closeModal(dialog);
+          setFeedback("记忆已拆分。");
+          if (detailDialog.open) await openEntryDetail(entry.id);
+          await refresh(true);
+        } catch (err) {
+          const conflict = (err as { code?: string }).code === "MEMORY_VERSION_CONFLICT";
+          notice.show(conflict ? "父记忆已更新，请关闭弹窗并重新读取最新记忆。" : err instanceof Error ? err.message : "拆分失败", "error");
+          if (conflict) {
+            back.disabled = true;
+            return;
+          }
+          confirm.disabled = back.disabled = false;
+        }
+      });
+      const actions = el("div", "", "sd-preview-footer-right");
+      actions.append(back, confirm);
+      const display = (refs: string[]) => names(management.people.filter(person => refs.includes(person.personRef)));
+      previewPanel.replaceChildren(el("h3", "拆分预览"), ...values.map(value => {
+        const item = el("article", "", "memory-split-child");
+        item.append(el("strong", memoryKinds[value.kind]), el("p", value.content, "sd-preview-prose"),
+          el("p", [value.subjects.length ? "主体 · " + display(value.subjects) : "",
+            value.people.length ? "关联 · " + display(value.people) : "",
+            "证据 · " + value.sources.map(id => evidence.findIndex(source => source.id === id) + 1).join("、")].filter(Boolean).join(" · "), "context-note"));
+        return item;
+      }), actions);
+      notice.show("");
+      form.hidden = true;
+      previewPanel.hidden = false;
+      confirm.focus();
+    });
+  }
+
+  async function openEntryDetail(entryId: string, generation?: number, highlightedVersion?: number): Promise<void> {
     const target = beginDetail("记忆详情", "正在读取详情…", "entry", generation);
     try {
       const detail = await api<EntryDetailPayload>(`/api/v1/memory/entries/${encodeURIComponent(entryId)}`);
@@ -1780,10 +2285,12 @@ export function initializeMemoryUI(): void {
       if (entry.origin === "user_corrected") {
         tagRow.append(createAttrTag("人工纠正"));
       }
-      for (const p of entry.people) {
-        tagRow.append(createAttrTag(p.displayName));
-      }
-      if (entry.people.length > 0) {
+      tagRow.append(createAttrTag(memoryKinds[entry.kind ?? "unclassified"]));
+      const subjects = entry.subjects ?? [];
+      const related = entry.people.filter(person => !subjects.some(subject => subject.personRef === person.personRef));
+      if (subjects.length) tagRow.append(createAttrTag("主体 · " + names(subjects)));
+      if (related.length) tagRow.append(createAttrTag("关联 · " + names(related)));
+      if (subjects.length || related.length) {
         const peopleLink = el("a", "人物管理 ↗", "text-link");
         peopleLink.href = "#/model/people";
         peopleLink.style.fontSize = "12px";
@@ -1815,9 +2322,17 @@ export function initializeMemoryUI(): void {
       const saveEditBtn = el("button", "保存纠正", "setup-primary sd-btn-compact");
       saveEditBtn.type = "button";
       editActions.append(cancelEditBtn, saveEditBtn);
+      const classification = detail.management && classificationEditor(entry.kind, detail.management.people, subjects, related);
+      const syncClassification = () => classification?.sync(
+        ref => detail.management?.people.some(person => person.personRef === ref && person.sourceIds.length > 0) === true,
+        () => true,
+      );
+      classification?.select.addEventListener("change", syncClassification);
+      syncClassification();
       editPanel.append(
         el("p", "人工纠正后的记忆受到保护，后续定期反思在没有新增事实证据时不会覆盖您的修正。", "context-note"),
         textarea,
+        classification?.body ?? el("p", "此版本没有可验证的分类和人物纠正选项。", "context-note"),
         editActions,
       );
 
@@ -1880,11 +2395,38 @@ export function initializeMemoryUI(): void {
         const leftVer = el("span", `v${ver.version} · ${actorLabel(ver.actor)} · ${statusLabel(ver.status)}`, "sd-source-speaker");
         const rightVer = el("span", fmtShortTime(ver.createdAt), "sd-preview-aux");
         vHead.append(leftVer, rightVer);
-        vToggle.append(vHead, el("p", ver.content, "sd-version-body"));
+        vToggle.open = ver.version === highlightedVersion;
+        vToggle.append(vHead, el("p", ver.content, "sd-version-body"), el("p",
+          [memoryKinds[ver.kind ?? "unclassified"], ver.subjects?.length ? "主体 · " + names(ver.subjects) : ""].filter(Boolean).join(" · "), "context-note"));
         vRow.append(vToggle);
         historyBody.append(vRow);
       }
       historyDisclosure.append(historySummary, historyBody);
+      historyDisclosure.open = highlightedVersion !== undefined;
+      const lineage = el("details", "", "sd-preview-disclosure");
+      lineage.append(el("summary", "演化历史"));
+      const links = el("div", "", "sd-preview-disclosure-body");
+      const link = (id: string, label: string, version?: number) => {
+        const button = el("button", label, "context-text-btn memory-lineage-link");
+        button.type = "button";
+        button.addEventListener("click", () => void openEntryDetail(id, undefined, version));
+        links.append(button);
+      };
+      for (const split of detail.splitLineage?.splits ?? []) {
+        link(entry.id, `拆分前版本 v${split.parentVersion} · ${split.actor === "user" ? "手动拆分" : actorLabel(split.actor)}`, split.parentVersion);
+        for (const child of split.children) {
+          link(child.entryId, `子记忆 · v${child.initialVersion} → v${child.currentVersion} · ${statusLabel(child.status)} · ${child.content}`, child.initialVersion);
+        }
+      }
+      for (const origin of detail.splitLineage?.origins ?? []) {
+        link(origin.parentEntryId, `父记忆 · 拆分前 v${origin.parentVersion} · ${origin.actor === "user" ? "手动拆分" : actorLabel(origin.actor)}`, origin.parentVersion);
+      }
+      if (entry.mergedIntoId) link(entry.mergedIntoId, "查看合并目标");
+      for (const origin of detail.mergeLineage?.origins ?? []) {
+        link(origin.entryId, `合并来源 · v${origin.version} · ${origin.content}`, origin.version);
+      }
+      lineage.hidden = !links.childElementCount;
+      lineage.append(links);
 
       // Footer action bar
       const footer = el("footer", "", "sd-preview-footer");
@@ -1937,6 +2479,15 @@ export function initializeMemoryUI(): void {
         confirmWrap.append(confirmText, confirmYes, confirmCancel);
         leftActions.append(forgetBtn, confirmWrap);
 
+        if (detail.management?.splitAllowed) {
+          const split = el("button", "拆分记忆", "setup-secondary sd-btn-compact");
+          split.type = "button";
+          split.addEventListener("click", () => openSplitEditor(detail));
+          rightActions.append(split);
+        } else if (detail.management?.splitReason) {
+          leftActions.append(el("span", detail.management.splitReason, "context-note"));
+        }
+
         const openEditBtn = el("button", "人工纠正", "setup-primary sd-btn-compact");
         openEditBtn.type = "button";
         openEditBtn.addEventListener("click", () => {
@@ -1957,12 +2508,18 @@ export function initializeMemoryUI(): void {
             target.show("记忆正文不能为空。", "error");
             return;
           }
+          const metadata = classification ? classification.values() : undefined;
+          if (metadata && !validSubjects(metadata.kind, metadata.subjects.length)) {
+            target.show("请检查分类所需的主体人数。", "error");
+            return;
+          }
           saveEditBtn.disabled = true;
           cancelEditBtn.disabled = true;
           try {
             await api(`/api/v1/memory/entries/${encodeURIComponent(entry.id)}`, "PUT", {
               content: nextText,
               expectedVersion: entry.version,
+              ...metadata,
             });
             await refresh(true);
             if (target.active()) {
@@ -1980,7 +2537,7 @@ export function initializeMemoryUI(): void {
       }
 
       footer.append(leftActions, rightActions);
-      detailContent.replaceChildren(readingBlock, editPanel, sourcesDisclosure, historyDisclosure, footer);
+      detailContent.replaceChildren(readingBlock, editPanel, sourcesDisclosure, historyDisclosure, lineage, footer);
     } catch (err) {
       target.show(err instanceof Error ? err.message : "读取记忆详情失败", "error");
     }
@@ -2306,9 +2863,29 @@ export function initializeMemoryUI(): void {
     btn.addEventListener("click", () => {
       const mode = btn.dataset.memoryFilter as "active" | "inactive" | "all";
       currentFilter = mode;
-      if (currentData) renderEntries(currentData);
+      entryOffset = 0;
+      void refreshEntries();
     });
   }
+
+  kindFilter.addEventListener("change", () => {
+    entryOffset = 0;
+    void refreshEntries();
+  });
+  searchForm.addEventListener("submit", event => {
+    event.preventDefault();
+    entrySearch = searchInput.value.trim();
+    entryOffset = 0;
+    void refreshEntries();
+  });
+  prevPage.addEventListener("click", () => {
+    entryOffset = Math.max(0, entryOffset - 25);
+    void refreshEntries();
+  });
+  nextPage.addEventListener("click", () => {
+    entryOffset += 25;
+    void refreshEntries();
+  });
 
   showHistoryBtn.addEventListener("click", () => {
     showCompletedCycles = !showCompletedCycles;
@@ -2516,8 +3093,14 @@ export function initializeMemoryUI(): void {
           if (item.similarity !== null) {
             right.append(el("span", `相似度 ${item.similarity.toFixed(3)}`, "sd-retrieval-sim"));
           }
+          if (typeof item.rankScore === "number") {
+            right.append(el("span", `融合分数 ${item.rankScore.toFixed(4)}`));
+          }
           right.append(el("span", `v${item.version}`));
 
+          left.append(createAttrTag(memoryKinds[item.kind ?? "unclassified"]));
+          if (item.subjects?.length) left.append(createAttrTag("主体 · " + names(item.subjects)));
+          if (item.people?.length) left.append(createAttrTag("关联 · " + names(item.people)));
           head.append(left, right);
 
           const proseWrap = el("div", "", "memory-entry-body-wrap");
@@ -2669,6 +3252,11 @@ export function initializeMemoryUI(): void {
     }
     const payload = {
       autoReflect: (document.getElementById("memory-auto-reflect") as HTMLInputElement).checked,
+      autoConsolidate: autoConsolidate.checked,
+      consolidationIntervalHours: Number(consolidationHours.value || 168),
+      consolidationBatchSize: Number(consolidationSize.value || 8),
+      consolidationInputBudgetBytes: Number(consolidationBudget.value || 32_000),
+      consolidationModelId: consolidationModel.value.trim(),
       intervalHours: hours,
       modelId: modelInput.value.trim(),
       stream: (document.getElementById("memory-stream") as HTMLInputElement).checked,
@@ -2727,7 +3315,7 @@ export function initializeMemoryUI(): void {
       setFeedback("已触发手动记忆反思。");
       await refresh(true);
     } catch (err) {
-      setFeedback(err instanceof Error ? err.message : "触发手动整理失败", true);
+      setFeedback(err instanceof Error ? err.message : "触发手动反思失败", true);
     } finally {
       reflectingNow = false;
       syncActionButtons();

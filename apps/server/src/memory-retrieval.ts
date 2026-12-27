@@ -6,6 +6,7 @@ import { memoryExactMatchBonus, memoryLexemes, memoryLexicalScore } from "./memo
 import {
   collectPlatformSecrets, EMPTY_MEMORY_XML, hasMemoryTables, memoryXmlSerializer,
   readAgentMemoryEntries, readAgentMemoryImpressions, readMemorySettingsFromDb,
+  resolvePersonSummary,
   redactMemoryStorageText, renderMemoryTextForDisplay, resolveMessagePersonId,
   type AgentMemoryEntry, type MemoryLoadStatus,
 } from "./memory-store.js";
@@ -37,6 +38,8 @@ export type MemoryRetrievalSummary = {
   indexAvailability?: MemoryIndexAvailability | null;
   embeddingDiagnostic?: MemoryEmbeddingDiagnostic | null;
 };
+
+type DiagnosticPerson = { personRef: string; displayName: string };
 
 type Candidate = {
   entry: AgentMemoryEntry;
@@ -196,7 +199,8 @@ function retrieveFromSnapshot(db: DatabaseSync, input: MemoryQueryInput, options
   const entryXml: string[] = [], impressionXml: string[] = [], selectedMemoryIds: string[] = [];
   const diagnostics: Array<{
     id: string; version: number; content: string; reasons: RecallReason[]; similarity: number | null;
-    rank: number; result: "selected" | "budget" | "limit" | "duplicate";
+    kind: AgentMemoryEntry["kind"]; subjects: DiagnosticPerson[]; people: DiagnosticPerson[];
+    rankScore: number | null; rank: number; result: "selected" | "budget" | "limit" | "duplicate";
   }> = [];
   function fits(fragment: string) {
     const size = bytes(fragment), jsonSize = jsonContentBytes(fragment);
@@ -235,12 +239,29 @@ function retrieveFromSnapshot(db: DatabaseSync, input: MemoryQueryInput, options
     };
     return { xml, loaded, selectedMemoryIds, loadStatus, summary, query, candidates: diagnostics };
   }
+  const diagnosticPeople = new Map<string, DiagnosticPerson | null>();
+
+  function describePeople(ids: readonly string[]): DiagnosticPerson[] {
+    return ids.flatMap(id => {
+      if (!diagnosticPeople.has(id)) {
+        const person = resolvePersonSummary(db, id, data.secrets);
+        diagnosticPeople.set(id, person && person.status !== "merged"
+          ? { personRef: person.personRef, displayName: person.displayName }
+          : null);
+      }
+      const person = diagnosticPeople.get(id);
+      return person ? [person] : [];
+    });
+  }
   function note(candidate: Candidate, rank: number, result: (typeof diagnostics)[number]["result"], fallback = false) {
     if (!options.diagnostic) return;
     const { entry, reasons, similarity } = candidate;
     diagnostics.push({
       id: entry.id, version: entry.version, content: renderMemoryTextForDisplay(db, entry.content, data.secrets),
-      reasons: fallback ? [...reasons, "fallback"] : reasons, similarity, rank, result,
+      kind: entry.kind, subjects: describePeople(entry.subjectIds),
+      people: describePeople(entry.personIds.filter(id => !entry.subjectIds.includes(id))),
+      reasons: fallback ? [...reasons, "fallback"] : reasons, similarity,
+      rankScore: reasons.includes("full") ? null : candidate.rankScore, rank, result,
     });
   }
 

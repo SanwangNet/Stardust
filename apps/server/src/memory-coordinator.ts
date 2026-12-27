@@ -56,6 +56,8 @@ import {
   memorySourceStillValid,
   newMemoryId,
   prepareMemoryForAgent,
+  readActiveMemoryKindCounts,
+  readMemoryEntryPage,
   readMemorySettingsFromDb,
   readMemorySubjectIds,
   redactMemoryStorageText,
@@ -66,6 +68,7 @@ import {
   validateMemorySettingsInput,
   writeMemoryClassification,
   type MemoryEntryView,
+  type MemoryCorrection,
   type MemorySettings,
 } from "./memory-store.js";
 
@@ -1351,9 +1354,9 @@ export class MemoryCoordinator {
     nowIso: string,
     secrets: readonly string[],
     markPersonDirty: (personId: string) => void,
+    actor: "reflection" | "system" | "user" = cycleId === null ? "system" : "reflection",
   ): string[] {
     const entryId = split.target;
-    const actor = cycleId === null ? "system" : "reflection";
     const childIds: string[] = [];
     const current = this.db.prepare(
       "SELECT version, status, content, source_count AS sourceCount FROM memory_entries WHERE id=?",
@@ -2975,7 +2978,7 @@ export class MemoryCoordinator {
   }
 
   /** Read-only snapshot for #/model/memory; NEVER triggers any model request! */
-  overview(filter: { status?: "active" | "inactive" | "all"; personId?: string } = {}) {
+  overview(filter: { status?: "active" | "inactive" | "all"; personId?: string; includeEntries?: boolean } = {}) {
     const settings = this.settings();
     const secrets = collectPlatformSecrets(this.db);
     const agentMem = prepareMemoryForAgent(this.db);
@@ -3041,7 +3044,7 @@ export class MemoryCoordinator {
       ovContent = null; // Never serve outdated overview content after memory correction/forgetting
     }
 
-    const entries = listMemoryEntriesForAdmin(this.db, filter);
+    const entries = filter.includeEntries === false ? [] : listMemoryEntriesForAdmin(this.db, filter);
 
     const cycles = this.db
       .prepare(
@@ -3105,6 +3108,7 @@ export class MemoryCoordinator {
         coverage: ovStatus === "active" ? parseSnapshot(ovRow?.snapshot).overviewCoverage ?? null : null,
       },
       entries,
+      activeKindCounts: readActiveMemoryKindCounts(this.db),
       cycles,
     };
   }
@@ -3113,7 +3117,11 @@ export class MemoryCoordinator {
     return getMemoryEntryDetailForAdmin(this.db, entryId);
   }
 
-  correctEntry(entryId: string, input: { content?: unknown; expectedVersion?: unknown }): MemoryEntryView {
+  entryPage(filter: Parameters<typeof readMemoryEntryPage>[1] & { limit: number; offset: number }) {
+    return readMemoryEntryPage(this.db, filter, filter.limit, filter.offset);
+  }
+
+  correctEntry(entryId: string, input: MemoryCorrection): MemoryEntryView {
     return correctMemoryEntryByUser(this.db, entryId, input);
   }
 
@@ -3122,7 +3130,9 @@ export class MemoryCoordinator {
   }
 
   /** Internal entry point for splitting a specific version outside a reflection cycle. */
-  splitEntry(entryId: string, expectedVersion: unknown, rawEntries: unknown): { parentId: string; childIds: string[] } {
+  splitEntry(
+    entryId: string, expectedVersion: unknown, rawEntries: unknown, actor: "system" | "user" = "system",
+  ): { parentId: string; childIds: string[] } {
     if (typeof entryId !== "string" || !entryId.trim() || !Number.isSafeInteger(expectedVersion) || Number(expectedVersion) < 1) {
       throw new Error("INVALID_INPUT");
     }
@@ -3193,7 +3203,7 @@ export class MemoryCoordinator {
     this.db.exec("BEGIN IMMEDIATE");
     try {
       this.validateProtectedWrites([split], built, secrets);
-      childIds.push(...this.writeSplit(split, evidence, null, nowIso, secrets, personId => dirtyPersons.add(personId)));
+      childIds.push(...this.writeSplit(split, evidence, null, nowIso, secrets, personId => dirtyPersons.add(personId), actor));
       const markDirty = this.db.prepare(
         `INSERT INTO memory_person_impressions(person_id, content, status, needs_refresh, updated_at)
          VALUES(?, '', 'stale', 1, ?)

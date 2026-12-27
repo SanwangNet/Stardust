@@ -307,6 +307,35 @@ test("split, identity actions and history keep their original confirmation contr
   assert.deepEqual(lastBody("/merge/audit-a/undo"), { reason: "纠正合并" });
 });
 
+test("person profile separates the four kinds of memory and hides stale impressions", async t => {
+  const memory = (kind, content) => ({ id: kind, kind, content, version: 1, sourceCount: 1 });
+  const record = person("person-a", "甲", {
+    impression: { status: "stale", content: "已失效的旧印象正文" },
+    memories: [memory("person", "个人事实"), memory("relationship", "共同经历")],
+    relatedMemories: [memory("global", "项目规则"), memory("unclassified", "未确认归属的事实")],
+  });
+  const ui = fixture(t, url => {
+    if (url.pathname === "/api/v1/people") return pageOf([record]);
+    if (url.pathname === "/api/v1/memory/entries/relationship") return {
+      entry: { ...record.memories[1], version: 2, status: "split", subjects: [{ displayName: "甲" }, { displayName: "乙" }],
+        people: [{ displayName: "丙" }] },
+      sources: [{ channelId: "web", senderName: "丁", content: "原始证据", available: true }],
+    };
+    return { person: record };
+  });
+
+  await tick();
+  ui.get("list").children[0].click();
+  await tick();
+  const content = ui.get("dialog-content");
+  assert.match(content.textContent, /人物印象.*待更新/);
+  assert.doesNotMatch(content.textContent, /已失效的旧印象正文/);
+  assert.match(content.textContent, /个人记忆.*个人事实.*关系记忆.*共同经历.*相关全局记忆.*项目规则.*归属尚未确认.*未确认归属的事实/);
+  content.querySelectorAll("button").find(button => button.textContent.startsWith("共同经历")).click();
+  await tick();
+  assert.match(content.textContent, /已拆分.*v2.*记忆主体甲、乙普通关联人物丙.*证据来源 1.*丁.*原始证据/);
+});
+
 test("published markup keeps the directory grid separate from the native modal", () => {
   const html = readFileSync(new URL("../apps/web/dist/index.html", import.meta.url), "utf8");
   const css = readFileSync(new URL("../apps/web/dist/style.css", import.meta.url), "utf8");

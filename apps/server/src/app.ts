@@ -1250,7 +1250,7 @@ export function createStardustServer(options: AppOptions = {}): Server {
             memory: store.memory,
             index: store.memoryIndex,
             testRetrieval: input => store.testMemoryRetrieval(input, controller.signal),
-            readBody: () => readSetupBody(request, 32 * 1024),
+            readBody: () => readSetupBody(request, /\/entries\/[0-9a-f-]{36}\/split$/i.test(pathname) ? 48_000 : 32 * 1024),
           });
         } finally { response.off("close", onClose); }
         if (result) sendJson(response, result.status, result.body);

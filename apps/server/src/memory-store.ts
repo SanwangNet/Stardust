@@ -4,7 +4,7 @@ import { installConsolidationTables } from "./memory-consolidation-store.js";
 import { contextAlias, personRef, redactContextText } from "./context-common.js";
 import { ELIGIBLE_CONTEXT_RECORD_SQL } from "./context-lifecycle.js";
 import { contextConversationId, escapeContextXml } from "./context-xml.js";
-import type { MemoryClassification, MemoryKind } from "./memory-plan.js";
+import { MAX_SPLIT_SOURCE_REFERENCES, type MemoryClassification, type MemoryKind } from "./memory-plan.js";
 
 export const MEMORY_SETTINGS_KEY = "memory.v1";
 export const DEFAULT_MEMORY_INTERVAL_HOURS = 72;
@@ -1243,11 +1243,16 @@ export function isPersonImpressionValid(db: DatabaseSync, personId: string): boo
   return true;
 }
 
+type PersonMemoryProfileEntry = {
+  id: string; version: number; content: string; updatedAt: string; sourceCount: number; origin: string; kind: MemoryKind;
+};
+
 export function readPersonMemoryProfile(db: DatabaseSync, personId: string) {
   if (!hasMemoryTables(db)) {
     return {
       impression: { status: "empty" as const, content: null as string | null, updatedAt: null as string | null },
-      memories: [] as Array<{ id: string; version: number; content: string; updatedAt: string; sourceCount: number; origin: string }>,
+      memories: [] as PersonMemoryProfileEntry[],
+      relatedMemories: [] as PersonMemoryProfileEntry[],
     };
   }
   const secrets = collectPlatformSecrets(db);
@@ -1273,23 +1278,37 @@ export function readPersonMemoryProfile(db: DatabaseSync, personId: string) {
       `SELECT e.id, e.version, e.kind, e.content, e.updated_at AS updatedAt, e.source_count AS sourceCount, e.origin
        FROM memory_entries e
        JOIN memory_entry_subjects mep ON mep.entry_id = e.id AND mep.version = e.version
-       WHERE e.status = 'active' AND mep.person_id = ?
+       WHERE ${VALID_MEMORY_ENTRY_SQL} AND mep.person_id = ?
+         AND ((e.kind = 'person' AND (SELECT count(*) FROM memory_entry_subjects s WHERE s.entry_id=e.id AND s.version=e.version) = 1)
+           OR (e.kind = 'relationship' AND (SELECT count(*) FROM memory_entry_subjects s WHERE s.entry_id=e.id AND s.version=e.version) >= 2))
        ORDER BY e.updated_at DESC, e.id ASC
        LIMIT 100`,
     )
     .all(personId);
 
-  const memories = memRows
+  const project = (row: (typeof memRows)[number]): PersonMemoryProfileEntry => ({
+    id: String(row.id),
+    version: Number(row.version),
+    content: renderMemoryTextForDisplay(db, String(row.content), secrets),
+    updatedAt: String(row.updatedAt),
+    sourceCount: Number(row.sourceCount),
+    origin: String(row.origin),
+    kind: row.kind as MemoryKind,
+  });
+  const memories = memRows.filter(row =>
+    entryHasValidEvidence(db, String(row.id), Number(row.version), Number(row.sourceCount)) &&
+    subjectsHaveEvidence(db, String(row.id), Number(row.version), readMemorySubjectIds(db, String(row.id), Number(row.version))),
+  ).map(project);
+  const relatedMemories = (["global", "unclassified"] as const).flatMap(kind => db.prepare(
+    `SELECT e.id, e.version, e.kind, e.content, e.updated_at AS updatedAt, e.source_count AS sourceCount, e.origin
+     FROM memory_entries e
+     JOIN memory_entry_people p ON p.entry_id=e.id AND p.version=e.version
+     JOIN people owner ON owner.id=p.person_id AND owner.merged_into_id IS NULL
+     WHERE ${VALID_MEMORY_ENTRY_SQL} AND p.person_id=? AND e.kind=?
+     ORDER BY e.updated_at DESC,e.id ASC LIMIT 100`,
+  ).all(personId, kind)
     .filter(row => entryHasValidEvidence(db, String(row.id), Number(row.version), Number(row.sourceCount)))
-    .map(row => ({
-      id: String(row.id),
-      version: Number(row.version),
-      content: renderMemoryTextForDisplay(db, String(row.content), secrets),
-      updatedAt: String(row.updatedAt),
-      sourceCount: Number(row.sourceCount),
-      origin: String(row.origin),
-      kind: row.kind as MemoryKind,
-    }));
+    .map(project));
 
   return {
     impression: {
@@ -1302,6 +1321,7 @@ export function readPersonMemoryProfile(db: DatabaseSync, personId: string) {
       updatedAt: typeof impRow.legacyUpdatedAt === "string" ? impRow.legacyUpdatedAt : null,
     } : null,
     memories,
+    relatedMemories,
   };
 }
 
@@ -1323,13 +1343,12 @@ export function memoryXmlSerializer(db: DatabaseSync, secrets: readonly string[]
     return cached;
   };
   const entry = (entry: Pick<AgentMemoryEntry, "content" | "personIds"> & Partial<Pick<AgentMemoryEntry, "kind" | "subjectIds">>) => {
-    for (const pid of entry.personIds) ensurePerson(pid);
-    const inlineIds = new Set([...entry.content.matchAll(/\[\[person:([^\]\[]+)\]\]/g)].map(m => m[1]!));
-    const extraRefs = entry.personIds.filter(pid => !inlineIds.has(pid)).map(pid => ensurePerson(pid).ref);
-    const classified = entry.kind && entry.kind !== "unclassified"
-      ? attr("kind", entry.kind) + attr("subjects", entry.subjectIds?.map(id => ensurePerson(id).ref).join(","))
-      : "";
-    return `<entry${classified}${extraRefs.length ? attr("people", extraRefs.join(",")) : ""}>${renderMemoryTextForXml(
+    const kind = entry.kind ?? "unclassified";
+    const subjects = entry.subjectIds ?? [];
+    const subjectIds = new Set(subjects);
+    const classification = attr("kind", kind) + attr("subjects", subjects.map(id => ensurePerson(id).ref).join(","));
+    const people = entry.personIds.filter(id => !subjectIds.has(id)).map(id => ensurePerson(id).ref);
+    return `<entry${classification}${attr("people", people.join(","))}>${renderMemoryTextForXml(
       db,
       entry.content,
       secrets,
@@ -1425,13 +1444,38 @@ export function prepareMemoryForAgent(db: DatabaseSync) {
   };
 }
 
+type AdminEntryFilter = {
+  status?: "active" | "inactive" | "all";
+  personId?: string;
+  kind?: MemoryKind;
+  q?: string;
+};
+
 export function listMemoryEntriesForAdmin(
   db: DatabaseSync,
-  filter: { status?: "active" | "inactive" | "all"; personId?: string } = {},
+  filter: AdminEntryFilter = {},
 ): MemoryEntryView[] {
-  if (!hasMemoryTables(db)) return [];
+  return readMemoryEntryPage(db, filter, 300, 0).items;
+}
+
+export function readMemoryEntryPage(db: DatabaseSync, filter: AdminEntryFilter, limit: number, offset: number) {
+  if (!hasMemoryTables(db)) return { items: [], total: 0, limit, offset };
   const secrets = collectPlatformSecrets(db);
   const statusMode = filter.status ?? "all";
+  const where = `WHERE (? = 'all' OR (? = 'active' AND (${VALID_MEMORY_ENTRY_SQL}))
+         OR (? = 'inactive' AND NOT (${VALID_MEMORY_ENTRY_SQL})))
+         AND (? IS NULL OR e.kind = ?)
+         AND (? = '' OR instr(lower(e.content), lower(?)) > 0)
+         AND (? IS NULL OR EXISTS (
+           SELECT 1 FROM memory_entry_people mep
+           WHERE mep.entry_id = e.id AND mep.version = e.version AND mep.person_id = ?
+           UNION ALL
+           SELECT 1 FROM memory_entry_subjects mep
+           WHERE mep.entry_id = e.id AND mep.version = e.version AND mep.person_id = ?
+         ))`;
+  const args = [statusMode, statusMode, statusMode, filter.kind ?? null, filter.kind ?? null,
+    filter.q ?? "", filter.q ?? "", filter.personId ?? null, filter.personId ?? null, filter.personId ?? null];
+  const total = Number(db.prepare(`SELECT count(*) AS total FROM memory_entries e ${where}`).get(...args)?.total ?? 0);
   const rows = db
     .prepare(
       `SELECT id, version, kind, content, status, origin,
@@ -1441,21 +1485,14 @@ export function listMemoryEntriesForAdmin(
               source_count AS sourceCount,
               created_at AS createdAt,
               updated_at AS updatedAt
-       FROM memory_entries
-       WHERE (? = 'all' OR (? = 'active' AND status = 'active') OR (? = 'inactive' AND status != 'active'))
-         AND (? IS NULL OR EXISTS (
-           SELECT 1 FROM memory_entry_people mep
-           WHERE mep.entry_id = memory_entries.id AND mep.version = memory_entries.version AND mep.person_id = ?
-           UNION ALL
-           SELECT 1 FROM memory_entry_subjects mep
-           WHERE mep.entry_id = memory_entries.id AND mep.version = memory_entries.version AND mep.person_id = ?
-         ))
+       FROM memory_entries e
+       ${where}
        ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END, updated_at DESC, id ASC
-       LIMIT 300`,
+       LIMIT ? OFFSET ?`,
     )
-    .all(statusMode, statusMode, statusMode, filter.personId ?? null, filter.personId ?? null, filter.personId ?? null);
+    .all(...args, limit, offset);
 
-  return rows.map(row => {
+  const items = rows.map(row => {
     const entryId = String(row.id);
     const version = Number(row.version);
     const sourceCount = Number(row.sourceCount);
@@ -1488,6 +1525,31 @@ export function listMemoryEntriesForAdmin(
       updatedAt: String(row.updatedAt),
     };
   });
+  return { items, total, limit, offset };
+}
+
+export function readActiveMemoryKindCounts(db: DatabaseSync): Record<MemoryKind, number> {
+  const counts = { global: 0, person: 0, relationship: 0, unclassified: 0 };
+  const rows = db.prepare(`SELECT kind, count(*) AS count FROM memory_entries e
+    WHERE ${VALID_MEMORY_ENTRY_SQL} GROUP BY kind`).all();
+  for (const row of rows) counts[row.kind as MemoryKind] = Number(row.count);
+  return counts;
+}
+
+function memoryEntryEvidencePeople(db: DatabaseSync, entryId: string, version: number) {
+  const sources = db.prepare("SELECT message_id FROM memory_sources WHERE entry_id=? AND version=?").all(entryId, version);
+  const read = db.prepare(VALID_MEMORY_SOURCE_SQL);
+  const evidencePeople = new Map<string, string[]>();
+  for (const source of sources) {
+    const id = String(source.message_id);
+    const message = read.get(id);
+    const person = message && resolveMessagePersonId(db, message);
+    if (!person) continue;
+    const ids = evidencePeople.get(person) ?? [];
+    ids.push(id);
+    evidencePeople.set(person, ids);
+  }
+  return evidencePeople;
 }
 
 function readMemorySubjects(db: DatabaseSync, entryId: string, version: number, secrets: readonly string[]) {
@@ -1636,6 +1698,33 @@ export function getMemoryEntryDetailForAdmin(db: DatabaseSync, entryId: string) 
     cycleId: typeof split.cycleId === "string" ? split.cycleId : null,
   }));
 
+  const evidencePeople = memoryEntryEvidencePeople(db, entryId, version);
+  const parentPeople = new Set([...readMemorySubjectIds(db, entryId, version), ...people.map(person => person.personId)]);
+  const splitReason = effectiveStatus !== "active" ? "只有来源有效的当前记忆可以拆分。"
+    : row.origin === "user_corrected" ? "该记忆已有人工纠正保护，无法拆分。"
+    : sourceCount > MAX_SPLIT_SOURCE_REFERENCES ? "原版本证据数量超出单次拆分限制。"
+    : null;
+  const management = {
+    splitAllowed: splitReason === null,
+    splitReason,
+    people: [...new Set([...evidencePeople.keys(), ...people.map(person => person.personId)])].flatMap(personId => {
+      const summary = resolvePersonSummary(db, personId, secrets);
+      const sourceIds = evidencePeople.get(personId) ?? [];
+      return summary ? [{
+        ...summary, sourceIds,
+        splitSubject: sourceIds.length > 0 && (row.kind === "unclassified" || parentPeople.has(personId)),
+        splitRelated: sourceIds.length > 0 && parentPeople.has(personId),
+      }] : [];
+    }),
+  };
+  const mergeOrigins = db.prepare(
+    `SELECT e.id AS entryId, v.version, v.content
+     FROM memory_entries e JOIN memory_versions v ON v.entry_id=e.id AND v.version=e.version-1
+     WHERE e.merged_into_id=? ORDER BY e.updated_at DESC, e.id`,
+  ).all(entryId).map(origin => ({
+    entryId: String(origin.entryId), version: Number(origin.version),
+    content: renderMemoryTextForDisplay(db, String(origin.content), secrets),
+  }));
   return {
     entry: {
       id: entryId,
@@ -1657,13 +1746,23 @@ export function getMemoryEntryDetailForAdmin(db: DatabaseSync, entryId: string) 
     versions,
     sources,
     splitLineage: { origins: splitOrigins, splits: splitParents },
+    mergeLineage: { origins: mergeOrigins },
+    management,
   };
 }
+
+export type MemoryCorrection = {
+  content?: unknown;
+  expectedVersion?: unknown;
+  kind?: unknown;
+  subjects?: unknown;
+  people?: unknown;
+};
 
 export function correctMemoryEntryByUser(
   db: DatabaseSync,
   entryId: string,
-  input: { content?: unknown; expectedVersion?: unknown },
+  input: MemoryCorrection,
 ): MemoryEntryView {
   if (typeof input.content !== "string" || !input.content.trim() || Buffer.byteLength(input.content, "utf8") > 6000) {
     throw new Error("INVALID_INPUT");
@@ -1672,6 +1771,8 @@ export function correctMemoryEntryByUser(
   if (input.expectedVersion !== undefined && (!Number.isSafeInteger(input.expectedVersion) || Number(input.expectedVersion) < 1)) {
     throw new Error("INVALID_INPUT");
   }
+  const editClassification = input.kind !== undefined || input.subjects !== undefined;
+  if ((editClassification || input.people !== undefined) && input.expectedVersion === undefined) throw new Error("INVALID_INPUT");
 
   db.exec("BEGIN IMMEDIATE");
   try {
@@ -1690,6 +1791,33 @@ export function correctMemoryEntryByUser(
     if (!entryHasValidEvidence(db, entryId, currentVersion, sourceCount)) {
       throw new Error("MEMORY_EVIDENCE_INVALID");
     }
+
+    const oldSubjects = readMemorySubjectIds(db, entryId, currentVersion);
+    const oldPeople = db.prepare("SELECT person_id AS personId FROM memory_entry_people WHERE entry_id=? AND version=?")
+      .all(entryId, currentVersion).map(person => String(person.personId));
+    const evidencePeople = new Map([...memoryEntryEvidencePeople(db, entryId, currentVersion).keys()]
+      .map(id => [memoryPersonRef(id), id]));
+    const relatedPeople = new Map([...oldPeople.map(id => [memoryPersonRef(id), id] as const), ...evidencePeople]);
+    const resolveRefs = (refs: unknown, allowed: ReadonlyMap<string, string>) => {
+      if (!Array.isArray(refs) || refs.length > allowed.size || new Set(refs).size !== refs.length) throw new Error("INVALID_INPUT");
+      return refs.map(ref => {
+        const id = typeof ref === "string" ? allowed.get(ref) : undefined;
+        if (!id) throw new Error("INVALID_INPUT");
+        return id;
+      });
+    };
+    let classification: MemoryClassification | undefined;
+    if (editClassification) {
+      const kind = input.kind;
+      if (kind !== "global" && kind !== "person" && kind !== "relationship" && kind !== "unclassified") throw new Error("INVALID_INPUT");
+      const subjectIds = resolveRefs(input.subjects === undefined ? [] : input.subjects, evidencePeople);
+      if (kind === "person" ? subjectIds.length !== 1 : kind === "relationship" ? subjectIds.length < 2 : subjectIds.length !== 0) {
+        throw new Error("INVALID_INPUT");
+      }
+      classification = { kind, subjectIds };
+    }
+    const subjectIds = classification?.subjectIds ?? oldSubjects;
+    const nextPeople = (input.people === undefined ? oldPeople : resolveRefs(input.people, relatedPeople)).filter(id => !subjectIds.includes(id));
 
     const maxSeqRow = db.prepare("SELECT coalesce(max(sequence), 0) AS maxSeq FROM messages").get();
     const maxSeq = Number(maxSeqRow?.maxSeq ?? 0);
@@ -1712,21 +1840,19 @@ export function correctMemoryEntryByUser(
        SELECT entry_id, ?, message_id FROM memory_sources WHERE entry_id = ? AND version = ?`,
     ).run(nextVersion, entryId, currentVersion);
 
-    db.prepare(
-      `INSERT INTO memory_entry_people(entry_id, version, person_id)
-       SELECT entry_id, ?, person_id FROM memory_entry_people WHERE entry_id = ? AND version = ?`,
-    ).run(nextVersion, entryId, currentVersion);
-
-    copyMemoryClassification(db, entryId, currentVersion, nextVersion);
-    const linkedPersons = [...readMemorySubjectIds(db, entryId, nextVersion), ...db
-      .prepare("SELECT person_id AS personId FROM memory_entry_people WHERE entry_id=? AND version=?")
-      .all(entryId, nextVersion)
-      .map(r => String(r.personId))];
+    const insertPerson = db.prepare("INSERT INTO memory_entry_people(entry_id, version, person_id) VALUES(?,?,?)");
+    for (const id of nextPeople) insertPerson.run(entryId, nextVersion, id);
+    if (classification) writeMemoryClassification(db, entryId, nextVersion, classification);
+    else copyMemoryClassification(db, entryId, currentVersion, nextVersion);
+    const linkedPersons = new Set([...oldSubjects, ...oldPeople, ...subjectIds, ...nextPeople]);
 
     for (const pid of linkedPersons) {
       db.prepare(
-        "UPDATE memory_person_impressions SET status = CASE WHEN status='active' THEN 'stale' ELSE status END, needs_refresh = 1, updated_at = ? WHERE person_id = ?",
-      ).run(now, pid);
+        `INSERT INTO memory_person_impressions(person_id, content, status, needs_refresh, updated_at)
+         VALUES(?, '', 'stale', 1, ?)
+         ON CONFLICT(person_id) DO UPDATE SET status=CASE WHEN status='active' THEN 'stale' ELSE status END,
+         needs_refresh=1, updated_at=excluded.updated_at`,
+      ).run(pid, now);
     }
 
     db.prepare("UPDATE memory_overview SET status = CASE WHEN status='active' THEN 'stale' ELSE status END, updated_at = ? WHERE id = 1").run(now);

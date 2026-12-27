@@ -343,7 +343,23 @@ function createMemoryFixture(t, respond) {
   const fetchFn = async (input, options = {}) => {
     const url = new URL(String(input), "http://localhost");
     calls.push({ url, options });
-    const result = await respond(url, options);
+    let result;
+    if (url.pathname === "/api/v1/memory/entries") {
+      const data = await respond(new URL("/api/v1/memory", url), options);
+      const status = url.searchParams.get("status");
+      const kind = url.searchParams.get("kind");
+      const query = url.searchParams.get("q") || "";
+      const offset = Number(url.searchParams.get("offset"));
+      const limit = Number(url.searchParams.get("limit"));
+      const filtered = (data.entries ?? []).filter(entry =>
+        (status === "all" || (status === "active") === (entry.status === "active")) &&
+        (!kind || (entry.kind ?? "unclassified") === kind) && entry.content.includes(query));
+      result = { items: filtered.slice(offset, offset + limit), total: filtered.length, offset, limit };
+    } else if (url.pathname === "/api/v1/memory/consolidation") {
+      result = { settings: { autoConsolidate: false, consolidationIntervalHours: 168 }, nextAt: null, current: null, cycles: [] };
+    } else {
+      result = await respond(url, options);
+    }
     if (result instanceof Response) return result;
     const { status = 200, body = result } =
       result && typeof result === "object" && "status" in result && "body" in result ? result : { status: 200, body: result };
@@ -1334,7 +1350,7 @@ test("memory page hierarchy separates 4 core metrics, parallel index & reflectio
   assert.ok(textNode.classList.contains("is-clamped"));
   assert.match(textNode.textContent, /末尾关键事实保留标记/, "full content is preserved in DOM without truncation");
   assert.equal(expandBtn.textContent, "展开全文");
-  assert.match(longCard.querySelector(".memory-entry-tags").textContent, /有效.*人工纠正.*尘柒喵/);
+  assert.match(longCard.querySelector(".memory-entry-tags").textContent, /有效.*人工纠正.*未分类/);
   assert.match(longCard.querySelector(".memory-entry-time").textContent, /v6 · 18 条来源/);
 
   // Clicking inline expand toggles clamp without bubbling to open detail modal
@@ -1346,14 +1362,17 @@ test("memory page hierarchy separates 4 core metrics, parallel index & reflectio
   // Filter buttons switch between active (1), inactive (2), and all (3)
   const filterBtns = ui.docRoot.querySelectorAll("[data-memory-filter]");
   filterBtns.find(b => b.dataset.memoryFilter === "inactive").click();
+  await flush();
   assert.equal(entriesList.children.length, 2);
   assert.match(entriesList.textContent, /已遗忘/);
   assert.match(entriesList.textContent, /证据失效/);
 
   filterBtns.find(b => b.dataset.memoryFilter === "all").click();
+  await flush();
   assert.equal(entriesList.children.length, 3);
 
   filterBtns.find(b => b.dataset.memoryFilter === "active").click();
+  await flush();
   entriesList.children[0].click();
   await flush();
   assert.equal(ui.ids.get("memory-detail-dialog").open, true);

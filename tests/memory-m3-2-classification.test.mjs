@@ -131,9 +131,12 @@ test("M3.2 commits evidence and subjects separately and revalidates without rema
   assert.deepEqual(personal.personIds, [reporter.personId]);
   assert.deepEqual(personal.subjectIds, [subject.personId]);
   assert.deepEqual(legacy.subjectIds, []);
-  assert.deepEqual(readPersonMemoryProfile(store.db, reporter.personId).memories.map(entry => entry.id), [relationship.id]);
-  assert.deepEqual(new Set(readPersonMemoryProfile(store.db, subject.personId).memories.map(entry => entry.id)),
-    new Set([personal.id, relationship.id]));
+  const reporterProfile = readPersonMemoryProfile(store.db, reporter.personId);
+  const subjectProfile = readPersonMemoryProfile(store.db, subject.personId);
+  assert.deepEqual(reporterProfile.memories.map(entry => entry.id), [relationship.id]);
+  assert.deepEqual(reporterProfile.relatedMemories.map(entry => [entry.id, entry.kind]), [[global.id, "global"]]);
+  assert.deepEqual(new Set(subjectProfile.memories.map(entry => entry.id)), new Set([personal.id, relationship.id]));
+  assert.deepEqual(subjectProfile.relatedMemories, []);
   assert.equal(impressionInputs.length, 2);
   assert.ok(impressionInputs.every(xml => !xml.includes(global.content) && !xml.includes(legacy.content)));
   assert.equal(impressionInputs.filter(xml => xml.includes(personal.content)).length, 1);
@@ -324,6 +327,8 @@ test("M3.2 migrates an on-disk Schema 21 database without rewriting history or v
     [[2, "Station materials and closing rules.", "unclassified"], [1, "Station materials and closing rules.", "unclassified"]]);
   assert.equal(service.memory.entryDetail(childIds[0]).splitLineage.origins[0].parentEntryId, "parent");
   assert.deepEqual(readPersonMemoryProfile(service.db, person.personId).memories, []);
+  assert.deepEqual(readPersonMemoryProfile(service.db, person.personId).relatedMemories.map(entry => [entry.id, entry.kind]),
+    [["legacy", "unclassified"]]);
   assert.deepEqual(readPersonMemoryProfile(service.db, person.personId).legacyImpression,
     { content: "Old impression", updatedAt: timestamp });
   assert.deepEqual({ ...service.db.prepare("SELECT content,status,needs_refresh FROM memory_person_impressions").get() },

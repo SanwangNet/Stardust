@@ -7,12 +7,19 @@ type PersonImpressionView = {
 };
 type PersonMemoryItem = {
   id: string;
+  kind: "person" | "relationship" | "global" | "unclassified";
   version: number;
   content: string;
   updatedAt: string;
   sourceCount: number;
   origin: string;
 };
+const memorySections = [
+  ["person", "个人记忆"],
+  ["relationship", "关系记忆"],
+  ["global", "相关全局记忆"],
+  ["unclassified", "归属尚未确认"],
+] as const;
 type Row = Record<string, string | number | null | undefined | PersonImpressionView | PersonMemoryItem[]>;
 type Page<T = Row> = { items: T[]; hasMore: boolean; offset: number; limit: number };
 type Kind = "people" | "spaces";
@@ -338,18 +345,23 @@ export function initializePeopleUI(): void {
       const staleRow = node("div", "", "memory-entry-tags");
       staleRow.append(
         createStatusTag("待更新", "warn"),
-        node("span", "相关记忆已发生变更，旧印象已停用，将在下次记忆反思后更新。", "people-muted"),
+        node("span", "相关记忆已发生变更，等待后台任务刷新印象。", "people-muted"),
       );
       content.append(staleRow);
     } else {
       content.append(node("p", "尚未形成印象。", "people-muted"));
     }
 
-    const memories = Array.isArray(row.memories) ? (row.memories as PersonMemoryItem[]) : [];
-    content.append(node("h3", "相关记忆"));
-    if (!memories.length) {
-      content.append(node("p", "暂无相关记忆。", "people-muted"));
-    } else {
+    const subjectMemories = Array.isArray(row.memories) ? row.memories : [];
+    const relatedMemories = Array.isArray(row.relatedMemories) ? row.relatedMemories : [];
+    for (const [kind, label] of memorySections) {
+      const memories = (kind === "person" || kind === "relationship" ? subjectMemories : relatedMemories)
+        .filter(memory => memory.kind === kind);
+      content.append(node("h3", label));
+      if (!memories.length) {
+        content.append(node("p", "暂无记忆。", "people-muted"));
+        continue;
+      }
       const memList = node("div", "", "people-memory-list");
       for (const mem of memories) {
         const cardBtn = button("", () =>
@@ -385,7 +397,9 @@ export function initializePeopleUI(): void {
       });
       if (!res.ok) throw new Error(res.status === 404 ? "NOT_FOUND" : "FAILED");
       const detail = (await res.json()) as {
-        entry: { id: string; version: number; content: string; updatedAt: string; origin: string };
+        entry: { id: string; version: number; content: string; updatedAt: string; origin: string;
+          kind: PersonMemoryItem["kind"]; status: string; subjects?: Array<{ displayName: string }>;
+          people?: Array<{ displayName: string }> };
         sources: Array<{
           channelId: string | null;
           conversationTitle: string | null;
@@ -400,8 +414,10 @@ export function initializePeopleUI(): void {
       if (!view.active()) return;
       const metaRow = node("div", "", "sd-preview-meta-row");
       const tags = node("div", "", "sd-preview-tags");
+      const statusNames: Record<string, string> = { active: "有效", split: "已拆分", merged: "已合并", forgotten: "已遗忘", invalid: "已失效" };
       tags.append(
-        createStatusTag("有效", "ok"),
+        createStatusTag(statusNames[detail.entry.status] ?? "状态未知", detail.entry.status === "active" ? "ok" : "neutral"),
+        createAttrTag(memorySections.find(([kind]) => kind === detail.entry.kind)?.[1] ?? "分类未知"),
         createAttrTag(detail.entry.origin === "user_corrected" ? "用户人工纠正" : "定期记忆反思"),
       );
       metaRow.append(
@@ -453,6 +469,10 @@ export function initializePeopleUI(): void {
       holder.replaceChildren(
         node("p", detail.entry.content, "people-note sd-preview-prose"),
         metaRow,
+        facts([
+          ["记忆主体", detail.entry.subjects?.map(person => person.displayName).join("、") || "—"],
+          ["普通关联人物", detail.entry.people?.map(person => person.displayName).join("、") || "—"],
+        ]),
         disclosure,
       );
     } catch (error) {

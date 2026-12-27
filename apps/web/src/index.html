@@ -36,7 +36,7 @@
                 <button id="global-refresh" class="setup-primary context-header-btn" type="button">刷新</button>
               </div>
               <div id="memory-header-actions" class="context-header-actions" hidden>
-                <button id="memory-reflect-now" class="setup-secondary context-header-btn" type="button">手动整理</button>
+                <button id="memory-reflect-now" class="setup-secondary context-header-btn" type="button">手动反思</button>
                 <button class="setup-secondary context-header-btn" type="button" data-memory-open="memory-settings-dialog">记忆设置</button>
                 <button id="memory-refresh" class="setup-primary context-header-btn" type="button">刷新</button>
               </div>
@@ -352,6 +352,15 @@
                 </section>
               </div>
 
+              <section class="context-section" aria-labelledby="memory-consolidation-title">
+                <div class="context-section-heading">
+                  <h2 id="memory-consolidation-title">记忆整理</h2>
+                  <button id="memory-consolidate-now" class="setup-secondary sd-btn-compact" type="button" disabled>启动整理</button>
+                </div>
+                <dl id="memory-consolidation-summary" class="sd-kv-list"></dl>
+                <div id="memory-consolidation-history" class="context-jobs"></div>
+              </section>
+
               <section class="context-section memory-overview-section" aria-labelledby="memory-overview-heading">
                 <div class="context-section-heading">
                   <div class="context-section-copy">
@@ -362,6 +371,7 @@
                     <small id="memory-overview-updated" class="memory-updated-note"></small>
                   </div>
                 </div>
+                <div id="memory-kind-counts" class="memory-kind-counts"></div>
                 <div id="memory-overview-content" class="memory-overview-box"></div>
               </section>
 
@@ -369,15 +379,31 @@
                 <div class="context-section-heading">
                   <div class="context-section-copy">
                     <h2 id="memory-entries-heading">完整记忆</h2>
-                    <p>点击任意记忆可查看人物关联、证据来源、修订历史，或执行人工纠正与逻辑遗忘。</p>
+                    <p>查看可信主体、证据和演化历史，或管理有效记忆。</p>
                   </div>
                   <div class="memory-filter-bar" role="group" aria-label="记忆状态筛选">
                     <button type="button" class="memory-filter-btn" data-memory-filter="active" aria-pressed="true">有效记忆</button>
-                    <button type="button" class="memory-filter-btn" data-memory-filter="inactive" aria-pressed="false">已遗忘与失效</button>
+                    <button type="button" class="memory-filter-btn" data-memory-filter="inactive" aria-pressed="false">非有效记忆</button>
                     <button type="button" class="memory-filter-btn" data-memory-filter="all" aria-pressed="false">全部</button>
                   </div>
                 </div>
+                <form id="memory-entry-search" class="memory-filter-bar">
+                  <label for="memory-kind-filter">分类</label>
+                  <select id="memory-kind-filter">
+                    <option value="">全部</option><option value="global">全局</option>
+                    <option value="person">人物</option><option value="relationship">关系</option>
+                    <option value="unclassified">未分类</option>
+                  </select>
+                  <label for="memory-search-query">正文</label>
+                  <input id="memory-search-query" type="search" maxlength="200">
+                  <button type="submit" class="setup-secondary sd-btn-compact">搜索</button>
+                </form>
                 <div id="memory-entries-list" class="memory-entries-list"></div>
+                <div id="memory-entry-pages" class="memory-filter-bar" hidden>
+                  <button id="memory-entry-prev" type="button" class="setup-secondary sd-btn-compact">上一页</button>
+                  <span id="memory-entry-page" role="status"></span>
+                  <button id="memory-entry-next" type="button" class="setup-secondary sd-btn-compact">下一页</button>
+                </div>
               </section>
 
               <section class="context-section context-tasks-section" aria-labelledby="memory-cycles-heading">
@@ -404,6 +430,16 @@
                 <p class="context-dialog-feedback" role="status"></p>
                 <div class="context-dialog-body">
                   <form id="memory-settings-form" class="context-settings-form">
+                    <div class="context-form-section">
+                      <h3>记忆整理</h3>
+                      <label class="model-check context-check-row"><input id="memory-auto-consolidate" type="checkbox">自动整理</label>
+                      <div class="context-field-grid is-two">
+                        <div class="context-field"><label for="memory-consolidation-hours">周期（小时）</label><input id="memory-consolidation-hours" type="number" min="1" max="720" required></div>
+                        <div class="context-field"><label for="memory-consolidation-size">主要目标数</label><input id="memory-consolidation-size" type="number" min="1" max="32" required></div>
+                        <div class="context-field"><label for="memory-consolidation-budget">输入预算（B）</label><input id="memory-consolidation-budget" type="number" min="4096" max="200000" required></div>
+                        <div class="context-field"><label for="memory-consolidation-model">整理模型</label><input id="memory-consolidation-model" list="memory-model-list" maxlength="256" placeholder="沿用反思模型"></div>
+                      </div>
+                    </div>
                     <div class="context-form-section">
                       <h3>基本配置</h3>
                       <label class="model-check context-check-row">

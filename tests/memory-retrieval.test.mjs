@@ -66,6 +66,8 @@ test("small library skips Embedding; large hybrid retrieval combines synonyms an
   assert.deepEqual(small.selectedMemoryIds, [semantic]);
   assert.equal(small.selection.memory.strategy, "full");
   assert.equal(f.embeddingCalls.length, 0);
+  assert.match(small.messages[2].content, /<entry kind="unclassified">/);
+  assert.match(small.messages[0].content, /归属尚未确认/);
 
   const irrelevant = f.add("海边散步记录。" + "海浪和阳光。".repeat(60));
   await f.store.memoryIndex.runOnce();
@@ -124,7 +126,7 @@ test("request budget includes serialized XML and keeps a clear global error for 
   const current = "缓存策略";
   const base = assembleLibraryContext([], [], current, 48_000, "合成系统提示词", undefined, undefined, undefined, webEnv);
   const baseBytes = Buffer.byteLength(JSON.stringify(base.messages));
-  const deltaB = Buffer.byteLength("<entry>缓存策略应按事务生效。</entry>");
+  const deltaB = Buffer.byteLength(JSON.stringify('<entry kind="unclassified">缓存策略应按事务生效。</entry>')) - 2;
   const assembly = assembleAgentMemory(f.store.db, base, { current }, baseBytes + deltaB);
   assert.deepEqual(assembly.selectedMemoryIds, [b]);
   assert.ok(!assembly.selectedMemoryIds.includes(a));
@@ -163,6 +165,29 @@ test("QQ reuses retrieval and distinguishes trusted same-name people by stable P
   assert.doesNotMatch(snapshot.messages[2].content, new RegExp(memoryPersonRef(b)));
   assert.equal(snapshot.selection.memory.fallbackReason, "empty_query");
   assert.equal(f.embeddingCalls.length, 0);
+
+  const diagnostics = await f.store.testMemoryRetrieval({ query: "普通人物关联", personId: a, forceRetrieval: true, useEmbedding: false });
+  const candidate = diagnostics.candidates.find(item => item.id === related);
+  assert.equal(candidate.kind, "unclassified");
+  assert.deepEqual(candidate.subjects, []);
+  assert.deepEqual(candidate.people.map(item => item.personRef), [memoryPersonRef(a)]);
+  assert.ok(candidate.reasons.includes("text"));
+  assert.ok(!candidate.reasons.includes("person"));
+  assert.ok(candidate.rankScore > 0);
+  assert.match(diagnostics.xml, /<entry kind="unclassified" people="[^"]+">/);
+  assert.ok(!diagnostics.xml.includes(a));
+
+  f.store.db.prepare("UPDATE memory_entries SET kind='relationship' WHERE id=?").run(first);
+  f.store.db.prepare("UPDATE memory_versions SET kind='relationship' WHERE entry_id=?").run(first);
+  f.store.db.prepare("INSERT INTO memory_entry_subjects VALUES (?, 1, ?)").run(first, b);
+  f.store.db.prepare("INSERT INTO memory_sources VALUES (?, 1, ?)").run(first, evidence("fixture-sender-b"));
+  f.store.db.prepare("UPDATE memory_entries SET source_count=2 WHERE id=?").run(first);
+  const relationship = await f.store.testMemoryRetrieval({ query: "🙂", personId: b, forceRetrieval: true, useEmbedding: false });
+  const shared = relationship.candidates.find(item => item.id === first);
+  assert.equal(shared.kind, "relationship");
+  assert.deepEqual(new Set(shared.subjects.map(item => item.personRef)), new Set([memoryPersonRef(a), memoryPersonRef(b)]));
+  assert.ok(shared.reasons.includes("person"));
+  assert.match(relationship.xml, /<entry kind="relationship" subjects="[^"]+,[^"]+">/);
 });
 
 test("a forgotten version cannot enter XML after an in-flight query, and diagnostics are protected read-only operations", async t => {

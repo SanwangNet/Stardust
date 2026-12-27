@@ -86,6 +86,9 @@ export const CONSOLIDATION_CYCLE_SELECT = `SELECT c.id, c.trigger AS triggerKind
   c.started_at AS startedAt, c.finished_at AS finishedAt, c.retry_at AS retryAt,
   (SELECT count(*) FROM memory_consolidation_items i WHERE i.cycle_id=c.id AND i.outcome='modified') AS modified,
   (SELECT count(*) FROM memory_consolidation_items i WHERE i.cycle_id=c.id AND i.outcome='unchanged') AS unchanged,
-  (SELECT count(*) FROM memory_consolidation_items i WHERE i.cycle_id=c.id AND i.outcome='skipped') AS skipped
+  (SELECT count(*) FROM memory_consolidation_items i WHERE i.cycle_id=c.id AND i.outcome='skipped') AS skipped,
+  (SELECT count(*) FROM memory_consolidation_items i WHERE i.cycle_id=c.id AND i.outcome!='pending') AS scanned,
+  (SELECT count(*) FROM memory_consolidation_attempts a WHERE a.cycle_id=c.id) AS attemptCount,
+  (SELECT count(*) FROM memory_consolidation_attempts a WHERE a.cycle_id=c.id AND a.status='failed') AS failedAttempts
   FROM memory_consolidation_cycles c`;
 
