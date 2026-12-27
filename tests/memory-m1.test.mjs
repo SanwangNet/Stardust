@@ -112,6 +112,7 @@ test("Items 1, 2, 3, 4, 5: Default 72h schedule, interval/toggle settings, manua
             {
               type: "create",
               sources: [ids[0]],
+              kind: "global", subjects: [],
               content: `沉淀认知（批次首条 ${ids[0].slice(0, 8)}）：星尘确立长期反思机制。`,
             },
           ],
@@ -299,6 +300,7 @@ test("Items 6, 7, 8, 9, 21: Evicted raw history reading, scope synthesis pause i
             {
               type: "create",
               sources: [ids[0]],
+              kind: "global", subjects: [],
               content: "首批发掘出已退出活跃窗口的关键历史认知。",
             },
           ],
@@ -471,6 +473,7 @@ test("Items 10, 11, 12, 13, 25: Same-fact update, past-vs-current state evolutio
         {
           type: "create",
           sources: [ids[0]],
+          kind: "global", subjects: [],
           people: [azheRef],
           content: `[[person:${azheRef}]]正在学习 Kotlin 并计划开发音乐播放器。`,
         },

@@ -135,7 +135,7 @@ test("M2 preserves a pending oversized history source until its complete XML fit
 });
 
 test("M2 protects off-list corrections and forgotten lineages within the write transaction", async t => {
-  let publish = (source, _xml) => output([{ type: "create", sources: [source], content: "历史陈述是赤道北站使用玛瑙协议。" }]);
+  let publish = (source, _xml) => output([{ type: "create", kind: "global", subjects: [], sources: [source], content: "历史陈述是赤道北站使用玛瑙协议。" }]);
   const store = fixture(t, async (_id, _prompt, xml) => {
     if (xml.startsWith("<memory-overview-reflection>")) return '{"overview":"已保护的记忆概览。"}';
     const source = xml.match(/<message id="([^"]+)"/)[1];
@@ -157,7 +157,7 @@ test("M2 protects off-list corrections and forgotten lineages within the write t
   assert.equal(result.attempts[0].validationError.code, "USER_CORRECTION_PROTECTED");
   assert.equal(store.memory.overview().runtime.lastProcessedSequence, old.sequence);
 
-  publish = source => output([{ type: "create", sources: [source], content: "忘记独立的旧测试事实。" }]);
+  publish = source => output([{ type: "create", kind: "global", subjects: [], sources: [source], content: "忘记独立的旧测试事实。" }]);
   store.memory.retryCycle(cycleId);
   result = await cycleUntil(store, cycleId, "failed");
   assert.equal(result.attempts[0].validationError.code, "USER_FORGET_PROTECTED");
@@ -178,9 +178,9 @@ test("M2 refuses stale source text and retries without advancing past its frozen
     if (calls.length === 1) {
       store.db.prepare("UPDATE messages SET content='更新后的证据原文' WHERE id=?").run(source.id);
       record(store, "任务创建后的消息必须留下一次处理");
-      return output([{ type: "create", sources: [source.id], content: "不允许保存过时的证据" }]);
+      return output([{ type: "create", kind: "global", subjects: [], sources: [source.id], content: "不允许保存过时的证据" }]);
     }
-    return output([{ type: "create", sources: [source.id], content: "更新后的证据支持新的长期观察" }]);
+    return output([{ type: "create", kind: "global", subjects: [], sources: [source.id], content: "更新后的证据支持新的长期观察" }]);
   });
   const source = record(store, "原始的证据正文");
   store.startMemory();

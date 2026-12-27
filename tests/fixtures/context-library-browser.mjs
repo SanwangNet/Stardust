@@ -62,7 +62,7 @@ const model = {
         ops.push({
           type: "create",
           sources: [baiMsg[1]],
-          ...(pRef ? { people: [pRef] } : {}),
+          ...(pRef ? { kind: "person", subjects: [pRef] } : { kind: "global", subjects: [] }),
           content: pRef
             ? `[[person:${pRef}]]主导星尘研发群的上下文域划分与联调排期，偏好清晰的边界协议。`
             : "研发群确立按群聊独立划分上下文域的长期演进路线。",
@@ -74,7 +74,7 @@ const model = {
         ops.push({
           type: "create",
           sources: [qingMsg[1]],
-          ...(pRef ? { people: [pRef] } : {}),
+          ...(pRef ? { kind: "person", subjects: [pRef] } : { kind: "global", subjects: [] }),
           content: pRef
             ? `[[person:${pRef}]]负责日常运维值班与稳定性巡检，习惯按晚间窗口同步状态。`
             : "运维值班群保持例行稳定性巡检。",

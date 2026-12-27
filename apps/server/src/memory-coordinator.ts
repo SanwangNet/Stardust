@@ -19,6 +19,7 @@ import {
 } from "./model-diagnostics.js";
 import { compressionFailureDiagnostic } from "./model.js";
 import {
+  MAX_SPLIT_SOURCE_REFERENCES,
   MemoryPlanValidationError,
   memoryOverviewPrompt,
   memoryReflectionPrompt,
@@ -910,12 +911,13 @@ export class MemoryCoordinator {
     const sourceRows = this.db.prepare(
       "SELECT s.message_id AS messageId FROM memory_sources s WHERE s.entry_id=? AND s.version=? ORDER BY s.message_id",
     );
+    const readSource = this.db.prepare(HISTORY_COLUMNS + " WHERE m.id=? AND " + ELIGIBLE_CONTEXT_RECORD_SQL);
     let candidateBudget = Math.min(remaining, cfg.reflectionCandidateBudgetBytes);
     if (candidateBudget > 0) {
       const ranked = this.orderedRows(
         "SELECT e.id, e.version, e.kind, e.content, e.origin, e.user_corrected_sequence AS userCorrectedSequence, " +
         "e.source_count AS sourceCount, e.updated_at AS updatedAt, EXISTS (" +
-        "SELECT 1 FROM memory_entry_people ep WHERE ep.entry_id=e.id AND ep.version=e.version " +
+        "SELECT 1 FROM memory_entry_subjects ep WHERE ep.entry_id=e.id AND ep.version=e.version " +
         "AND ep.person_id IN (SELECT value FROM json_each(?))) AS samePerson, EXISTS (" +
         "SELECT 1 FROM memory_sources ms JOIN messages m ON m.id=ms.message_id " +
         "WHERE ms.entry_id=e.id AND ms.version=e.version AND m.conversation_id IN (SELECT value FROM json_each(?))) AS sameConversation " +
@@ -947,30 +949,70 @@ export class MemoryCoordinator {
         const personRefs = personIds.map(memoryPersonRef);
         const subjectIds = readMemorySubjectIds(this.db, id, version);
         const subjectRefs = subjectIds.map(memoryPersonRef);
-        const evidence = sourceRows.all(id, version).flatMap(source => {
-          const sourceId = String(source.messageId);
-          const sourceRow = this.db.prepare(HISTORY_COLUMNS + " WHERE m.id=?").get(sourceId);
-          if (!sourceRow || !memorySourceStillValid(this.db, sourceId)) return [];
-          const personId = resolveMessagePersonId(this.db, sourceRow);
-          return [{
-            id: sourceId,
-            sequence: Number(sourceRow.sequence),
-            personRef: personId ? memoryPersonRef(personId) : null,
-            personId,
-          }];
-        });
-        const evidencePersonIds = evidence.flatMap(source => source.personId ? [source.personId] : []);
-        const newPeople = [...new Set([...personIds, ...subjectIds, ...evidencePersonIds])]
-          .filter(pid => !known.has(pid)).map(pid => [pid, personXml(pid)] as const);
         const userCorrected = row.origin === "user_corrected";
         const content = String(row.content);
-        const fragment = '<memory-entry' + attr("id", id) + attr("version", String(version)) +
-          attr("updated", String(row.updatedAt)) + attr("people", personRefs.join(",")) +
-          (row.kind !== "unclassified" ? attr("kind", String(row.kind)) + attr("subjects", subjectRefs.join(",")) : "") +
-          attr("user-corrected", userCorrected ? "true" : null) + ">" +
-          renderMemoryTextForXml(this.db, content, secrets) + "</memory-entry>";
-        const size = bytes(fragment) + newPeople.reduce((total, [, description]) => total + bytes(description), 0);
-        if (size > candidateBudget) continue;
+        const descriptionFor = (ids: Iterable<string>) => [...new Set(ids)]
+          .filter(pid => !known.has(pid)).map(pid => [pid, personXml(pid)] as const);
+        const linked = [...personIds, ...subjectIds];
+        const candidatePrefix = '<memory-entry' + attr("id", id) + attr("version", String(version)) +
+          attr("updated", String(row.updatedAt)) + attr("kind", String(row.kind)) +
+          attr("people", personRefs.join(",")) + attr("subjects", subjectRefs.join(",")) +
+          attr("relevance", score > 0 ? "related" : "recent") + attr("user-corrected", userCorrected ? "true" : null);
+        const renderedContent = renderMemoryTextForXml(this.db, content, secrets);
+        const baseFragment = candidatePrefix + ' split-eligible="false">' + renderedContent + "</memory-entry>";
+        const basePeople = descriptionFor(linked);
+        const measure = (fragment: string, descriptions: typeof basePeople) =>
+          bytes(fragment) + descriptions.reduce((sum, [, value]) => sum + bytes(value), 0);
+        if (measure(baseFragment, basePeople) > candidateBudget) continue;
+
+        const evidence: MemoryBatchSource[] = [];
+        const evidenceXml: string[] = [];
+        const evidenceText: string[] = [];
+        const evidencePeople = new Map<string, string>();
+        let evidenceRemaining = candidateBudget - measure(baseFragment, basePeople) -
+          bytes("<evidence></evidence>");
+        const canDisplayEvidence = batchRows.length > 0 && score > 0 &&
+          Number(row.sourceCount) <= MAX_SPLIT_SOURCE_REFERENCES;
+        for (const source of sourceRows.iterate(id, version)) {
+          const sourceId = String(source.messageId);
+          const sourceRow = readSource.get(sourceId);
+          if (!sourceRow) continue;
+          const personId = resolveMessagePersonId(this.db, sourceRow);
+          const personRef = personId ? memoryPersonRef(personId) : null;
+          evidence.push({
+            id: sourceId,
+            sequence: Number(sourceRow.sequence),
+            personRef,
+            personId,
+          });
+          if (!canDisplayEvidence || evidenceRemaining < 0) continue;
+          const rawText = String(sourceRow.content);
+          if (bytes(rawText) > evidenceRemaining) {
+            evidenceRemaining = -1;
+            continue;
+          }
+          const conversationId = String(sourceRow.conversationId);
+          const sender = typeof sourceRow.senderKey === "string" ? contextAlias(conversationId, sourceRow.senderKey) : null;
+          const description = personId && !known.has(personId) && !linked.includes(personId) && !evidencePeople.has(personId)
+            ? personXml(personId) : "";
+          const fragment = '<source' + attr("id", sourceId) + attr("role", String(sourceRow.role)) +
+            attr("person", personRef) + attr("sender", sender) + attr("channel", String(sourceRow.channelId)) +
+            attr("conversation", contextConversationId(conversationId)) + attr("time", String(sourceRow.createdAt)) + ">" +
+            escapeContextXml(redactContextText(rawText, secrets)) + "</source>";
+          evidenceRemaining -= bytes(fragment + description);
+          if (evidenceRemaining < 0) continue;
+          if (description && personId) evidencePeople.set(personId, description);
+          evidenceXml.push(fragment);
+          evidenceText.push(rawText);
+        }
+        const evidenceComplete = evidenceXml.length > 0 && evidenceXml.length === Number(row.sourceCount);
+        const splitEligible = evidenceComplete && !userCorrected;
+        const fragment = evidenceComplete
+          ? candidatePrefix + attr("split-eligible", String(splitEligible)) + ">" + renderedContent +
+            "<evidence>" + evidenceXml.join("") + "</evidence></memory-entry>"
+          : baseFragment;
+        const newPeople = evidenceComplete ? [...basePeople, ...evidencePeople] : basePeople;
+        const size = measure(fragment, newPeople);
         existing.push(fragment);
         if (score === 0) recentFallback++;
         for (const [pid, description] of newPeople) {
@@ -979,11 +1021,13 @@ export class MemoryCoordinator {
           people.push(description);
         }
         existingItems.push({
-          id, version, personRefs, userCorrected, status: "active", evidence,
+          id, version, personRefs, userCorrected, status: "active", evidence, splitEligible,
+          displayedEvidence: evidenceComplete ? evidence : [],
           kind: row.kind as MemoryKind, subjectRefs,
           userCorrectedSequence: typeof row.userCorrectedSequence === "number" ? row.userCorrectedSequence : null,
         });
         privateTexts.push(content);
+        if (evidenceComplete) privateTexts.push(...evidenceText);
         candidateBudget -= size;
         remaining -= size;
       }
@@ -1252,6 +1296,99 @@ export class MemoryCoordinator {
     }
   }
 
+  private writeSplit(
+    split: Extract<ValidatedMemoryOperation, { type: "split" }>,
+    publishedEvidence: readonly MemoryBatchSource[],
+    cycleId: string | null,
+    nowIso: string,
+    secrets: readonly string[],
+    markPersonDirty: (personId: string) => void,
+  ): string[] {
+    const entryId = split.target;
+    const actor = cycleId === null ? "system" : "reflection";
+    const childIds: string[] = [];
+    const current = this.db.prepare(
+      "SELECT version, status, content, source_count AS sourceCount FROM memory_entries WHERE id=?",
+    ).get(entryId);
+    if (!current || current.status !== "active" || Number(current.version) !== split.version) {
+      throw new Error("MEMORY_VERSION_CONFLICT");
+    }
+    if (!entryHasValidEvidence(this.db, entryId, split.version, Number(current.sourceCount))) {
+      throw new Error("MEMORY_EVIDENCE_INVALID");
+    }
+    const currentSourceIds = this.db.prepare(
+      "SELECT message_id AS messageId FROM memory_sources WHERE entry_id=? AND version=? ORDER BY message_id",
+    ).all(entryId, split.version).map(row => String(row.messageId));
+    if (JSON.stringify([...currentSourceIds].sort()) !== JSON.stringify(publishedEvidence.map(source => source.id).sort())) {
+      throw new Error("MEMORY_SOURCE_CHANGED");
+    }
+
+    const splitId = randomUUID();
+    const nextParentVersion = split.version + 1;
+    const parentContent = String(current.content);
+    const parentSourceCount = Number(current.sourceCount);
+    const insertEntry = this.db.prepare(
+      "INSERT INTO memory_entries(id, version, content, status, origin, source_count, created_at, updated_at) VALUES(?, 1, ?, 'active', 'reflection', ?, ?, ?)",
+    );
+    const insertVersion = this.db.prepare(
+      "INSERT INTO memory_versions(entry_id, version, content, status, actor, cycle_id, source_count, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+    );
+    const insertSource = this.db.prepare("INSERT INTO memory_sources(entry_id, version, message_id) VALUES(?, ?, ?)");
+    const insertPerson = this.db.prepare("INSERT INTO memory_entry_people(entry_id, version, person_id) VALUES(?, ?, ?)");
+    const parentPersons = this.db.prepare(
+      "SELECT person_id AS personId FROM memory_entry_people WHERE entry_id=? AND version=?",
+    ).all(entryId, split.version).map(row => String(row.personId));
+    const parentPeople = new Set([...parentPersons, ...readMemorySubjectIds(this.db, entryId, split.version)]);
+
+    const publishedPeople = new Map(publishedEvidence.map(source => [source.id, source.personId]));
+    const readSource = this.db.prepare(HISTORY_COLUMNS + " WHERE m.id=?");
+    for (const sourceId of currentSourceIds) {
+      const source = readSource.get(sourceId);
+      if (!source || resolveMessagePersonId(this.db, source) !== publishedPeople.get(sourceId)) {
+        throw new Error("MEMORY_SOURCE_CHANGED");
+      }
+    }
+    for (const child of split.entries) {
+      const childId = newMemoryId();
+      const safeContent = redactMemoryStorageText(child.content, secrets);
+      insertEntry.run(childId, safeContent, child.sources.length, nowIso, nowIso);
+      insertVersion.run(childId, 1, safeContent, "active", actor, cycleId, child.sources.length, nowIso);
+      for (const sourceId of child.sources) insertSource.run(childId, 1, sourceId);
+      writeMemoryClassification(this.db, childId, 1, child);
+      for (const personId of child.personIds) {
+        if (!parentPeople.has(personId)) throw new Error("INVALID_PERSON_REFERENCE");
+        insertPerson.run(childId, 1, personId);
+      }
+      childIds.push(childId);
+    }
+
+    insertVersion.run(entryId, nextParentVersion, parentContent, "split", actor, cycleId, parentSourceCount, nowIso);
+    copyMemoryClassification(this.db, entryId, split.version, nextParentVersion);
+    this.db.prepare(
+      "INSERT INTO memory_sources(entry_id, version, message_id) SELECT entry_id, ?, message_id FROM memory_sources WHERE entry_id=? AND version=?",
+    ).run(nextParentVersion, entryId, split.version);
+    this.db.prepare(
+      "INSERT INTO memory_entry_people(entry_id, version, person_id) SELECT entry_id, ?, person_id FROM memory_entry_people WHERE entry_id=? AND version=?",
+    ).run(nextParentVersion, entryId, split.version);
+    this.db.prepare(
+      "INSERT INTO memory_splits(id, parent_entry_id, parent_version, parent_split_version, split_at, actor, cycle_id) VALUES(?, ?, ?, ?, ?, ?, ?)",
+    ).run(splitId, entryId, split.version, nextParentVersion, nowIso, actor, cycleId);
+    const insertChildLineage = this.db.prepare(
+      "INSERT INTO memory_split_children(split_id, child_entry_id, child_version) VALUES(?, ?, 1)",
+    );
+    for (const childId of childIds) insertChildLineage.run(splitId, childId);
+    const parentChanged = this.db.prepare(
+      "UPDATE memory_entries SET version=?, status='split', updated_at=? WHERE id=? AND version=? AND status='active'",
+    ).run(nextParentVersion, nowIso, entryId, split.version);
+    if (!parentChanged.changes) throw new Error("MEMORY_VERSION_CONFLICT");
+
+    for (const personId of parentPeople) markPersonDirty(personId);
+    for (const child of split.entries) {
+      for (const personId of [...child.personIds, ...child.subjectIds]) markPersonDirty(personId);
+    }
+    return childIds;
+  }
+
   private commitSynthesisBatch(
     cycleId: string,
     operations: ReturnType<typeof validateMemorySynthesisPlan>,
@@ -1294,6 +1431,14 @@ export class MemoryCoordinator {
           for (const sid of op.sources) {
             if (!memorySourceStillValid(this.db, sid)) throw new Error("MEMORY_SOURCE_CHANGED");
           }
+          continue;
+        }
+
+        if (op.type === "split") {
+          const parent = built.existingItems.find(item => item.id === op.target);
+          if (!parent?.splitEligible || !parent.evidence) throw new Error("MEMORY_EVIDENCE_INVALID");
+          this.writeSplit(op, parent.evidence, cycleId, nowIso, secrets, markPersonDirty);
+          mutatedMemories = true;
           continue;
         }
 
@@ -1738,6 +1883,7 @@ export class MemoryCoordinator {
             const validated = validateMemorySynthesisPlan(
               { sources: built.sources, entries: built.existingItems, personIdByRef: built.personIdByRef },
               response,
+              { reflection: true },
             );
             this.commitSynthesisBatch(cycleId, validated, built, attemptId, true);
             nextDelay = 0;
@@ -1762,6 +1908,7 @@ export class MemoryCoordinator {
         const validated = validateMemorySynthesisPlan(
           { sources: built.sources, entries: built.existingItems, personIdByRef: built.personIdByRef },
           response,
+          { allowSplit: true, reflection: true },
         );
         this.commitSynthesisBatch(cycleId, validated, built, attemptId);
         nextDelay = 0;
@@ -2549,7 +2696,7 @@ export class MemoryCoordinator {
     forgetMemoryEntryByUser(this.db, entryId, input);
   }
 
-  /** Internal M3.1 entry point. No HTTP route or periodic-reflection prompt invokes it. */
+  /** Internal entry point for splitting a specific version outside a reflection cycle. */
   splitEntry(entryId: string, expectedVersion: unknown, rawEntries: unknown): { parentId: string; childIds: string[] } {
     if (typeof entryId !== "string" || !entryId.trim() || !Number.isSafeInteger(expectedVersion) || Number(expectedVersion) < 1) {
       throw new Error("INVALID_INPUT");
@@ -2616,81 +2763,12 @@ export class MemoryCoordinator {
     } as ReturnType<MemoryCoordinator["buildSynthesisInput"]>;
     const nowIso = new Date(this.now()).toISOString();
     const childIds: string[] = [];
+    const dirtyPersons = new Set<string>();
 
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      const current = this.db.prepare(
-        "SELECT version, status, content, source_count AS sourceCount FROM memory_entries WHERE id=?",
-      ).get(entryId);
-      if (!current || current.status !== "active" || Number(current.version) !== Number(expectedVersion)) {
-        throw new Error("MEMORY_VERSION_CONFLICT");
-      }
-      if (!entryHasValidEvidence(this.db, entryId, Number(expectedVersion), Number(current.sourceCount))) {
-        throw new Error("MEMORY_EVIDENCE_INVALID");
-      }
-      const currentSourceIds = this.db.prepare(
-        "SELECT message_id AS messageId FROM memory_sources WHERE entry_id=? AND version=? ORDER BY message_id",
-      ).all(entryId, Number(expectedVersion)).map(row => String(row.messageId));
-      if (JSON.stringify([...currentSourceIds].sort()) !== JSON.stringify(evidence.map(source => source.id).sort())) {
-        throw new Error("MEMORY_SOURCE_CHANGED");
-      }
       this.validateProtectedWrites([split], built, secrets);
-
-      const splitId = randomUUID();
-      const nextParentVersion = Number(expectedVersion) + 1;
-      const parentContent = String(current.content);
-      const parentSourceCount = Number(current.sourceCount);
-      const insertEntry = this.db.prepare(
-        "INSERT INTO memory_entries(id, version, content, status, origin, source_count, created_at, updated_at) VALUES(?, 1, ?, 'active', 'reflection', ?, ?, ?)",
-      );
-      const insertVersion = this.db.prepare(
-        "INSERT INTO memory_versions(entry_id, version, content, status, actor, cycle_id, source_count, created_at) VALUES(?, ?, ?, ?, ?, NULL, ?, ?)",
-      );
-      const insertSource = this.db.prepare("INSERT INTO memory_sources(entry_id, version, message_id) VALUES(?, ?, ?)");
-      const insertPerson = this.db.prepare("INSERT INTO memory_entry_people(entry_id, version, person_id) VALUES(?, ?, ?)");
-      const parentPersons = this.db.prepare(
-        "SELECT person_id AS personId FROM memory_entry_people WHERE entry_id=? AND version=?",
-      ).all(entryId, Number(expectedVersion)).map(row => String(row.personId));
-      const parentPeople = new Set([...parentPersons, ...readMemorySubjectIds(this.db, entryId, Number(expectedVersion))]);
-
-      for (const child of split.entries) {
-        for (const sourceId of child.sources) {
-          if (!memorySourceStillValid(this.db, sourceId)) throw new Error("MEMORY_SOURCE_CHANGED");
-        }
-        const childId = newMemoryId();
-        const safeContent = redactMemoryStorageText(child.content, secrets);
-        insertEntry.run(childId, safeContent, child.sources.length, nowIso, nowIso);
-        insertVersion.run(childId, 1, safeContent, "active", "system", child.sources.length, nowIso);
-        for (const sourceId of child.sources) insertSource.run(childId, 1, sourceId);
-        writeMemoryClassification(this.db, childId, 1, child);
-        for (const personId of child.personIds) {
-          if (!parentPeople.has(personId)) throw new Error("INVALID_PERSON_REFERENCE");
-          insertPerson.run(childId, 1, personId);
-        }
-        childIds.push(childId);
-      }
-
-      insertVersion.run(entryId, nextParentVersion, parentContent, "split", "system", parentSourceCount, nowIso);
-      copyMemoryClassification(this.db, entryId, Number(expectedVersion), nextParentVersion);
-      this.db.prepare(
-        "INSERT INTO memory_sources(entry_id, version, message_id) SELECT entry_id, ?, message_id FROM memory_sources WHERE entry_id=? AND version=?",
-      ).run(nextParentVersion, entryId, Number(expectedVersion));
-      this.db.prepare(
-        "INSERT INTO memory_entry_people(entry_id, version, person_id) SELECT entry_id, ?, person_id FROM memory_entry_people WHERE entry_id=? AND version=?",
-      ).run(nextParentVersion, entryId, Number(expectedVersion));
-      this.db.prepare(
-        "INSERT INTO memory_splits(id, parent_entry_id, parent_version, parent_split_version, split_at, actor, cycle_id) VALUES(?, ?, ?, ?, ?, 'system', NULL)",
-      ).run(splitId, entryId, Number(expectedVersion), nextParentVersion, nowIso);
-      const insertChildLineage = this.db.prepare(
-        "INSERT INTO memory_split_children(split_id, child_entry_id, child_version) VALUES(?, ?, 1)",
-      );
-      for (const childId of childIds) insertChildLineage.run(splitId, childId);
-      const parentChanged = this.db.prepare(
-        "UPDATE memory_entries SET version=?, status='split', updated_at=? WHERE id=? AND version=? AND status='active'",
-      ).run(nextParentVersion, nowIso, entryId, Number(expectedVersion));
-      if (!parentChanged.changes) throw new Error("MEMORY_VERSION_CONFLICT");
-
-      const dirtyPersons = new Set([...parentPeople, ...split.entries.flatMap(child => [...child.personIds, ...child.subjectIds])]);
+      childIds.push(...this.writeSplit(split, evidence, null, nowIso, secrets, personId => dirtyPersons.add(personId)));
       const markDirty = this.db.prepare(
         `INSERT INTO memory_person_impressions(person_id, content, status, needs_refresh, updated_at)
          VALUES(?, '', 'stale', 1, ?)

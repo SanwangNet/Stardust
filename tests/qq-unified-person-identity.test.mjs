@@ -155,6 +155,7 @@ async function setupHarness(t, opts = {}) {
           const first = msgMatches[0];
           const operations = [0, 1, 2, 3].map(idx => ({
             type: "create",
+            kind: "unclassified", subjects: [],
             sources: [first[1]],
             people: [first[2]],
             content: `[[person:${first[2]}]]推进星尘跨渠道统一身份联调事项第${idx + 1}阶段，确保群聊与私聊长期认知链路保持严格一致与可追溯。`,
@@ -171,6 +172,7 @@ async function setupHarness(t, opts = {}) {
             operations: [
               {
                 type: "create",
+                kind: "unclassified", subjects: [],
                 sources: allSources,
                 people: allPeople,
                 content: `${allPeople.map(p => `[[person:${p}]]`).join("、")}共同确认了跨会话联调记录。`,
@@ -182,6 +184,7 @@ async function setupHarness(t, opts = {}) {
         return JSON.stringify({
           operations: msgMatches.map((m, idx) => ({
             type: "create",
+            kind: "unclassified", subjects: [],
             sources: [m[1]],
             people: [m[2]],
             content: `[[person:${m[2]}]]记录事项#${idx + 1}：${m[3].trim().slice(0, 24)}`,

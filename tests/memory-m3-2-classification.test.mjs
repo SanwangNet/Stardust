@@ -114,7 +114,7 @@ test("M3.2 commits evidence and subjects separately and revalidates without rema
   const report = qq(store, "reporter", "Alex repairs the cooling pipe.");
   const confirmation = qq(store, "subject", "I repaired the cooling pipe.");
   const unbound = web(store, "My name is Alex and I collect model trains.");
-  const creation = (content, sources, extra) => ({ type: "create", content, sources, ...extra });
+  const creation = (content, sources, extra) => ({ type: "create", kind: "unclassified", subjects: [], content, sources, ...extra });
   await reflect([creation("Collects model trains.", [unbound], { kind: "person", subjects: [b] })], "failed");
   assert.equal(readAgentMemoryEntries(store.db).length, 0);
   await reflect([
@@ -162,8 +162,8 @@ test("M3.2 mixed split, explicit reclassification and merge preserve versions an
   const source = qq(store, "owner", "I maintain the cooling pipe. The station uses a closed loop.");
   const other = qq(store, "outside", "I maintain the imaging equipment.");
   await reflect([
-    { type: "create", content: "Cooling pipe maintenance and station circulation.", sources: [source] },
-    { type: "create", content: "Imaging equipment maintenance.", sources: [other] },
+    { type: "create", kind: "unclassified", subjects: [], content: "Cooling pipe maintenance and station circulation.", sources: [source] },
+    { type: "create", kind: "unclassified", subjects: [], content: "Imaging equipment maintenance.", sources: [other] },
   ]);
   const parent = readAgentMemoryEntries(store.db).find(entry => entry.content.startsWith("Cooling pipe"));
   assert.deepEqual(parent.personIds, []);
@@ -206,7 +206,7 @@ test("M3.2 classification-only update rejects a late vector from the preceding v
   const person = observe(store, "operator");
   const source = qq(store, "operator", "I am responsible for nightly station logs.");
   const content = "Responsible for the nightly station logs.";
-  await reflect([{ type: "create", content, sources: [source] }]);
+  await reflect([{ type: "create", kind: "unclassified", subjects: [], content, sources: [source] }]);
   const [entry] = readAgentMemoryEntries(store.db);
   const started = Promise.withResolvers();
   const finish = Promise.withResolvers();

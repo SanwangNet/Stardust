@@ -166,7 +166,7 @@ test("Chinese single-character and multi-term lexical retrieval recalls exact fa
   store.memory.configure({
     modelId: "mock-reflect",
     autoReflect: false,
-    reflectionCandidateBudgetBytes: 180,
+    reflectionCandidateBudgetBytes: 225,
   });
   store.memory.start();
   const { cycleId } = store.memory.reflectNow();
@@ -631,7 +631,7 @@ test("Memory reflection diagnostics cover synthesize, impression, and overview a
             {
               type: "create",
               sources: msgIds,
-              ...(personRefs[0] ? { kind: "person", subjects: [personRefs[0]] } : {}),
+              ...(personRefs[0] ? { kind: "person", subjects: [personRefs[0]] } : { kind: "unclassified", subjects: [] }),
               content: fact,
             },
           ],
