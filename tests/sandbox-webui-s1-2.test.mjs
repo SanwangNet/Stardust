@@ -2882,6 +2882,7 @@ test("13. start-limit-hit controlled reset-failed recovery & bounded sanitized s
       [
         "import subprocess, sys",
         "args = sys.argv[1:]",
+        `open(${JSON.stringify(queriedArgsFile)}, "a", encoding="utf-8").write("runuser " + " ".join(args) + "\\n")`,
         "if args[:1] == ['-u']: args = args[3:]",
         "if args[:1] == ['--']: args = args[1:]",
         "if args[:1] == ['env']: args = args[1:]",
@@ -2920,6 +2921,33 @@ test("13. start-limit-hit controlled reset-failed recovery & bounded sanitized s
 
     const diagPyPath = join(workDir, "run_diag.py");
     writeFileSync(diagPyPath, pyDiagMatch[1], "utf8");
+    const pythonWrapperPath = join(workDir, "python-wrapper.py");
+    const accountLookupLog = join(workDir, "account-lookups.log");
+    writeFileSync(
+      pythonWrapperPath,
+      [
+        "import os, runpy, sys, types",
+        "args = sys.argv[1:]",
+        "if args[:1] == ['--missing']: missing_account = True; args = args[1:]",
+        "else: missing_account = False",
+        "if args[:1] == ['-I']: args = args[1:]",
+        "script_path, *script_args = args",
+        "pwd = types.ModuleType('pwd')",
+        "grp = types.ModuleType('grp')",
+        `lookup_log = ${JSON.stringify(accountLookupLog)}`,
+        "def getpwnam(name):",
+        "    with open(lookup_log, 'a', encoding='utf-8') as stream: stream.write('getpwnam ' + name + '\\n')",
+        "    if missing_account or name != 'stardust-sandbox': raise KeyError(name)",
+        "    return types.SimpleNamespace(pw_uid=997, pw_gid=997, pw_name=name)",
+        "def getpwuid(uid): return types.SimpleNamespace(pw_uid=uid, pw_gid=997, pw_name='stardust-sandbox')",
+        "def getgrgid(gid): return types.SimpleNamespace(gr_gid=gid, gr_name='stardust-sandbox-ipc')",
+        "pwd.getpwnam, pwd.getpwuid, grp.getgrgid = getpwnam, getpwuid, getgrgid",
+        "sys.modules['pwd'], sys.modules['grp'] = pwd, grp",
+        "sys.argv = [script_path, *script_args]",
+        "runpy.run_path(script_path, run_name='__main__')",
+      ].join("\n"),
+      "utf8",
+    );
 
     const envWithMockBins = {
       ...process.env,
@@ -2928,7 +2956,7 @@ test("13. start-limit-hit controlled reset-failed recovery & bounded sanitized s
 
     const diagRes = spawnSync(
       pyBin,
-      ["-I", diagPyPath, tokFile, join(workDir, "sockdir"), join(workDir, "sockdir", "worker.sock")],
+      ["-I", pythonWrapperPath, "-I", diagPyPath, tokFile, join(workDir, "sockdir"), join(workDir, "sockdir", "worker.sock")],
       { env: envWithMockBins, encoding: "utf8", timeout: 10_000 },
     );
     assert.equal(diagRes.status, 0, diagRes.stderr);
@@ -2944,6 +2972,25 @@ test("13. start-limit-hit controlled reset-failed recovery & bounded sanitized s
     assert.match(renderedDiagText, /Start request repeated too quickly/);
     assert.match(renderedBriefText, /Result=start-limit-hit ExecMainCode=1 ExecMainStatus=0/);
     assert.match(renderedBriefText, /Result=service-start-limit-hit/);
+    assert.equal((readFileSync(accountLookupLog, "utf8").match(/getpwnam stardust-sandbox/g) ?? []).length, 3);
+
+    const runuserCalls = readFileSync(queriedArgsFile, "utf8").split(/\r?\n/).filter(line => line.startsWith("runuser "));
+    assert.ok(runuserCalls.length >= 3, "User-unit and journal diagnostics must use the dedicated account");
+    for (const call of runuserCalls) {
+      assert.match(call, /^runuser -u stardust-sandbox -- env XDG_RUNTIME_DIR=\/run\/user\/997 DBUS_SESSION_BUS_ADDRESS=unix:path=\/run\/user\/997\/bus /);
+      assert.match(call.toLowerCase(), /(?:systemctl(?:\.cmd)? --user show|journalctl(?:\.cmd)? --user-unit)/);
+    }
+
+    const missingAccountRun = spawnSync(
+      pyBin,
+      ["-I", pythonWrapperPath, "--missing", "-I", diagPyPath, tokFile, join(workDir, "sockdir"), join(workDir, "sockdir", "worker.sock")],
+      { env: envWithMockBins, encoding: "utf8", timeout: 10_000 },
+    );
+    assert.equal(missingAccountRun.status, 0, missingAccountRun.stderr);
+    assert.match(missingAccountRun.stdout, /Worker service 状态 \(stardust-sandbox-worker\.service\): ActiveState=query-error\(.*stardust-sandbox/);
+    assert.equal((readFileSync(accountLookupLog, "utf8").match(/getpwnam stardust-sandbox/g) ?? []).length, 6);
+    const missingAccountUserCalls = readFileSync(queriedArgsFile, "utf8").split(/\r?\n/).filter(line => line.startsWith("runuser "));
+    assert.equal(missingAccountUserCalls.length, runuserCalls.length, "Missing sandbox account must not invoke user systemd or journal commands");
 
     // Verify ZERO secrets survived
     assert.equal(renderedDiagText.includes(rawIpcSecret), false, "IPC token must be redacted from journal output");
@@ -2952,7 +2999,7 @@ test("13. start-limit-hit controlled reset-failed recovery & bounded sanitized s
     assert.equal(renderedDiagText.includes("SecretPass"), false, "URL password must be redacted");
 
     // Verify ONLY hardcoded Sandbox units were queried
-    const queriedLog = readFileSync(queriedArgsFile, "utf8").trim().split(/\r?\n/);
+    const queriedLog = readFileSync(queriedArgsFile, "utf8").trim().split(/\r?\n/).filter(line => /^(?:systemctl |journalctl )/.test(line));
     for (const qLine of queriedLog) {
       assert.match(
         qLine,
@@ -3003,4 +3050,3 @@ test("13. start-limit-hit controlled reset-failed recovery & bounded sanitized s
   assert.match(jobLogText, /ExecMainStatus=0/);
   assert.equal(jobLogText.includes(rawIpcSecret), false);
 });
-

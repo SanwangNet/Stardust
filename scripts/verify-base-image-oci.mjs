@@ -34,7 +34,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 /**
  * @typedef {import("../apps/server/src/sandbox-runtime.js").SandboxVerificationReport} SandboxVerificationReport
@@ -164,20 +164,23 @@ function systemdQuote(value) {
   return "\"" + value.replaceAll("\\", "\\\\").replaceAll("\"", "\\\"") + "\"";
 }
 
-/** @param {string} workerUnitScriptPath */
-function verifyPackagedWorkerThroughUserUnit(workerUnitScriptPath) {
+/** @param {string} workerUnitScriptPath @param {string} selfCheckReportPath */
+function verifyPackagedWorkerThroughUserUnit(workerUnitScriptPath, selfCheckReportPath) {
   const uid = process.getuid?.();
   assert.ok(typeof uid === "number" && uid > 0, "Worker unit acceptance requires a non-root Linux user");
   const nodeExecutable = process.execPath;
   assert.ok(nodeExecutable, "Node.js executable path is unavailable");
   const unitName = "stardust-sandbox-worker";
-  const workerScriptPath = resolve(repoRoot, "apps", "server", "dist", "sandbox-worker.js");
+  const workerScriptPath = resolve(dirname(workerUnitScriptPath), "..", "..", "sandbox-worker.js");
+  const packagedDistDir = dirname(workerScriptPath);
   assert.equal(existsSync(workerScriptPath), true, "Missing built Worker entrypoint: " + workerScriptPath);
+  assert.ok(dedicatedMountEnv, "Production user-unit acceptance requires the dedicated runtime volume used by the real A–H report");
 
   const ipcDir = join(runtimeRoot, "worker-unit-ipc");
   const socketPath = join(ipcDir, "worker.sock");
   const tokenFilePath = join(ipcDir, "ipc.token");
   const unitDirectory = "/etc/systemd/user";
+  const coreDataRoot = join(simCoreRoot, "worker-unit-core", "data");
   const serviceUnitPath = join(unitDirectory, unitName + ".service");
   const socketUnitPath = join(unitDirectory, unitName + ".socket");
   mkdirSync(ipcDir, { recursive: true, mode: 0o700 });
@@ -207,7 +210,7 @@ function verifyPackagedWorkerThroughUserUnit(workerUnitScriptPath) {
     "",
     "[Service]",
     "Type=simple",
-    "WorkingDirectory=" + systemdQuote(repoRoot),
+    "WorkingDirectory=" + systemdQuote(packagedDistDir),
     "UMask=0007",
     "Environment=" + systemdQuote("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"),
     "Environment=" + systemdQuote("HOME=" + join(runtimeRoot, "home")),
@@ -278,7 +281,7 @@ function verifyPackagedWorkerThroughUserUnit(workerUnitScriptPath) {
 
     console.log("[Stardust OCI Verify] 生产等价验收：通过已部署的用户级 systemd Worker unit 执行完整生命周期…");
     const acceptance = spawnSync(nodeExecutable, ["--experimental-sqlite", workerUnitScriptPath], {
-      cwd: repoRoot,
+      cwd: packagedDistDir,
       env: {
         ...process.env,
         XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR || "/run/user/" + uid,
@@ -290,6 +293,9 @@ function verifyPackagedWorkerThroughUserUnit(workerUnitScriptPath) {
         STARDUST_SANDBOX_TOKEN_FILE: tokenFilePath,
         STARDUST_SANDBOX_RUNTIME_ROOT: runtimeRoot,
         STARDUST_SANDBOX_RUNROOT: runRoot,
+        STARDUST_SANDBOX_TEST_CORE_DATA_ROOT: coreDataRoot,
+        STARDUST_SANDBOX_SELFCHECK_REPORT_PATH: selfCheckReportPath,
+        STARDUST_SANDBOX_TEST_STORAGE_MODE: "existing_mount",
       },
       encoding: "utf8",
       timeout: 8 * 60_000,
@@ -1169,7 +1175,7 @@ try {
     }
   }
   if (workerUnitCheckPath) {
-    verifyPackagedWorkerThroughUserUnit(workerUnitCheckPath);
+    verifyPackagedWorkerThroughUserUnit(workerUnitCheckPath, reportPath);
     if (process.env.GITHUB_STEP_SUMMARY) {
       appendFileSync(
         process.env.GITHUB_STEP_SUMMARY,

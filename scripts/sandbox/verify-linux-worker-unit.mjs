@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, readFile, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -15,7 +15,13 @@ const unitName = "stardust-sandbox-worker.service";
 const socketPath = process.env.STARDUST_SANDBOX_SOCKET?.trim();
 const tokenFilePath = process.env.STARDUST_SANDBOX_TOKEN_FILE?.trim();
 const runtimeRoot = process.env.STARDUST_SANDBOX_RUNTIME_ROOT?.trim();
+const coreDataRoot = process.env.STARDUST_SANDBOX_TEST_CORE_DATA_ROOT?.trim();
+const selfCheckReportPath = process.env.STARDUST_SANDBOX_SELFCHECK_REPORT_PATH?.trim();
+const storageMode = process.env.STARDUST_SANDBOX_TEST_STORAGE_MODE?.trim();
 assert.ok(socketPath && tokenFilePath && runtimeRoot, "Run with the deployed Worker environment values.");
+assert.ok(coreDataRoot && selfCheckReportPath, "Run with an isolated Core data directory and a completed A–H report.");
+assert.ok(["existing_mount", "loopback_image"].includes(storageMode), "Worker acceptance requires dedicated runtime-volume protection.");
+assert.ok(!coreDataRoot.startsWith(runtimeRoot + "/"), "Test Core data must be outside the Worker runtime root.");
 
 function userSystemctl(...args) {
   const result = spawnSync("systemctl", ["--user", ...args], { encoding: "utf8", timeout: 60_000 });
@@ -33,11 +39,69 @@ assert.match(fragmentPath, /^\/etc\/systemd\/user\/stardust-sandbox-worker\.serv
 assert.match(getProperty(unitProps, "Delegate").toLowerCase(), /^(?:yes|.+(?:cpu|memory|pids).+)$/);
 
 const client = new WorkerSandboxRuntimeClient({
-  durableRuntimeRoot: runtimeRoot,
+  durableRuntimeRoot: coreDataRoot,
   socketPath,
   tokenFilePath,
 });
 const signal = AbortSignal.timeout(180_000);
+const initialCapabilities = await client.probe({ mode: "lightweight", signal });
+assert.equal(initialCapabilities.workerBridge.connected, true);
+assert.equal(initialCapabilities.podmanInstalled, true);
+assert.equal(initialCapabilities.baseImagePresent, true);
+assert.notEqual(initialCapabilities.diskProtection.effectiveProtectionLevel, "none");
+
+const rawReportStat = await lstat(selfCheckReportPath);
+assert.equal(rawReportStat.isFile(), true, "A–H report must be a regular file");
+assert.equal(rawReportStat.isSymbolicLink(), false, "A–H report must not be a symlink");
+assert.equal(rawReportStat.nlink, 1, "A–H report must not have additional hard links");
+assert.equal(rawReportStat.uid, process.getuid(), "A–H report must belong to the current Core test account");
+assert.equal(rawReportStat.mode & 0o777, 0o600, "A–H report must retain private Core permissions");
+const rawReport = JSON.parse(await readFile(selfCheckReportPath, "utf8"));
+assert.equal(rawReport.overallPassed, true, "Worker unit acceptance requires a successful real A–H self-check report");
+assert.equal(rawReport.baseImage, initialCapabilities.baseImageName, "A–H report must attest the currently installed base image");
+assert.deepEqual(
+  rawReport.scenarios?.map(scenario => scenario.id),
+  ["A", "B", "C", "D", "E", "F", "G", "H"],
+  "Worker unit acceptance requires the complete ordered A–H scenario set",
+);
+assert.ok(rawReport.scenarios.every(scenario => scenario.passed === true));
+const installationId = await client.ensureInstallationId();
+await mkdir(coreDataRoot, { recursive: true, mode: 0o700 });
+const reportPath = client.verificationReportFilePath;
+const report = {
+  ...rawReport,
+  baseImage: initialCapabilities.baseImageName,
+  baseImageId: initialCapabilities.baseImageId ?? rawReport.baseImageId ?? null,
+  podmanVersion: initialCapabilities.podmanVersion ?? rawReport.podmanVersion,
+  capabilities: {
+    ...rawReport.capabilities,
+    ...initialCapabilities,
+    diskProtection: {
+      ...rawReport.capabilities?.diskProtection,
+      ...initialCapabilities.diskProtection,
+    },
+  },
+  environmentIdentity: {
+    installationId,
+    baseImageId: initialCapabilities.baseImageId ?? rawReport.baseImageId ?? null,
+    podmanVersion: initialCapabilities.podmanVersion ?? rawReport.podmanVersion ?? null,
+    runtimeUid: process.getuid(),
+    subuidRange: null,
+    subgidRange: null,
+    storageDriver: initialCapabilities.storageDriver ?? null,
+    cgroupVersion: initialCapabilities.cgroupVersion ?? "v2",
+    storageMode,
+    graphRootDev: initialCapabilities.diskProtection.graphRootDev ?? null,
+  },
+};
+await writeFile(reportPath, `${JSON.stringify(report, null, 2)}\n`, { mode: 0o600 });
+await chmod(reportPath, 0o600);
+const reportStat = await lstat(reportPath);
+assert.equal(reportStat.isFile(), true);
+assert.equal(reportStat.isSymbolicLink(), false);
+assert.equal(reportStat.mode & 0o777, 0o600);
+assert.equal(await lstat(`${runtimeRoot}/worker-state/sandbox-verification-report.json`).then(() => true, () => false), false);
+
 const capabilities = await client.probe({ mode: "lightweight", signal });
 assert.equal(capabilities.status, "available");
 assert.equal(capabilities.probeMode, "verified");
