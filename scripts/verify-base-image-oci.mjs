@@ -35,6 +35,10 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import {
+  auditCorePackageAccess, makeCrossAccountFixture, removeCrossAccountFixture,
+  runAsCiCore, stageCrossAccountFixture, verifyWithCleanup,
+} from "./sandbox/ci-cross-account-fixture.mjs";
 import { renderCiWorkerUnits, workerServiceName, workerSocketName } from "./sandbox/render-ci-worker-units.mjs";
 
 /**
@@ -194,20 +198,43 @@ function commandDiagnostic(result) {
     stdout: result.stdout?.trimEnd(), stderr: result.stderr?.trimEnd() };
 }
 
-/** @param {string} workerUnitScriptPath */
-function preparePackagedWorkerUnits(workerUnitScriptPath) {
+/** @param {string} workerUnitScriptPath @param {string} fixtureRoot */
+function preparePackagedWorkerUnits(workerUnitScriptPath, fixtureRoot) {
   const uid = process.getuid?.();
   assert.ok(typeof uid === "number" && uid > 0, "Worker unit acceptance requires a non-root Linux user");
+  const gid = process.getgid?.() ?? 0;
   const workerScriptPath = resolve(dirname(workerUnitScriptPath), "..", "..", "sandbox-worker.js");
   assert.ok(existsSync(workerScriptPath), "Missing built Worker entrypoint: " + workerScriptPath);
   const nodeExecutable = process.execPath;
   const packagedDistDir = dirname(workerScriptPath);
-  const ipcDir = join(runtimeRoot, "worker-unit-ipc");
+  const packageSource = resolve(packagedDistDir, "..", "..", "..");
+  const clientPath = "apps/server/dist/sandbox-worker-client.js";
+  const originalAccess = auditCorePackageAccess(
+    [join(packageSource, clientPath), join(packageSource, "package.json"), nodeExecutable],
+    [join(packageSource, "node_modules")],
+  );
+  workerUnitDiagnostic("cross-account-original-access", originalAccess);
+  const coreUid = originalAccess.uid;
+  assert.ok(Number.isInteger(coreUid) && coreUid > 0 && coreUid !== uid,
+    "IPC client must be a distinct unprivileged account");
+  const { packageRoot, dataRoot } = stageCrossAccountFixture(fixtureRoot, packageSource, uid, gid);
+  const coreVerifier = join(packageRoot, "apps/server/dist/sandbox/scripts/verify-linux-worker-unit.mjs");
+  workerUnitDiagnostic("cross-account-fixture-access", auditCorePackageAccess(
+    [join(packageRoot, clientPath), join(packageRoot, "package.json"), coreVerifier],
+    [join(packageRoot, "node_modules"), dataRoot],
+  ));
+  const imported = JSON.parse(runAsCiCore([
+    nodeExecutable, "--experimental-sqlite", coreVerifier, "--cross-account-client", dataRoot,
+  ]));
+  assert.deepEqual(imported, { uid: coreUid, imported: true });
+  workerUnitDiagnostic("cross-account-import-preflight", { ...imported, verifier: coreVerifier });
+
+  const ipcDir = join(fixtureRoot, "ipc");
   const socketPath = join(ipcDir, "worker.sock");
   const tokenFilePath = join(ipcDir, "ipc.token");
   const { serviceUnit, socketUnit } = renderCiWorkerUnits({
-    nodeExecutable, workerScriptPath, workingDirectory: resolve(packagedDistDir, "..", "..", ".."),
-    socketPath, tokenFilePath, runtimeRoot, runRoot, simCoreRoot, uid, gid: process.getgid?.() ?? 0,
+    nodeExecutable, workerScriptPath, workingDirectory: packageSource,
+    socketPath, tokenFilePath, runtimeRoot, runRoot, simCoreRoot, uid, gid,
     ipcGroup: "stardust-ci-ipc", imageTag,
   });
   const verificationDir = mkdtempSync(join(runtimeRoot, "worker-units-"));
@@ -228,7 +255,8 @@ function preparePackagedWorkerUnits(workerUnitScriptPath) {
   } finally {
     rmSync(verificationDir, { recursive: true, force: true });
   }
-  return { uid, nodeExecutable, packagedDistDir, ipcDir, socketPath, tokenFilePath, serviceUnit, socketUnit };
+  return { uid, nodeExecutable, packagedDistDir, ipcDir, socketPath, tokenFilePath,
+    serviceUnit, socketUnit, coreUid, coreVerifier, dataRoot };
 }
 
 /** @param {string} unitName */
@@ -291,11 +319,6 @@ function verifyPackagedWorkerThroughSystemUnit(workerUnitScriptPath, selfCheckRe
     ["chgrp", "stardust-ci-ipc", ipcDir, tokenFilePath],
     ["chmod", "2750", ipcDir],
     ["chmod", "0640", tokenFilePath],
-    ["setfacl", "-m", "u:stardust-ci-core:--x", runtimeRoot],
-    ["setfacl", "-m", "u:stardust-ci-core:--x", runtimeParentDir],
-    ["setfacl", "-m", "u:stardust-ci-core:--x", dirname(runtimeParentDir)],
-    ["setfacl", "-m", "u:stardust-ci-core:--x", simCoreRoot],
-    ["install", "-d", "-o", "stardust-ci-core", "-g", "stardust-ci-core", "-m", "0700", join(simCoreRoot, "cross-account")],
   ]) {
     const result = spawnSync("sudo", ["-n", command ?? "", ...args], { encoding: "utf8", timeout: 10_000 });
     assert.equal(result.status, 0, "Could not configure cross-account IPC: " + result.stderr);
@@ -354,7 +377,9 @@ function verifyPackagedWorkerThroughSystemUnit(workerUnitScriptPath, selfCheckRe
         STARDUST_CI_WORKER_PROBE_ORDER: process.env.STARDUST_CI_WORKER_PROBE_ORDER || "host-first",
         STARDUST_CI_PACKAGED_SYSTEM_WORKER: "1",
         STARDUST_CI_CORE_UNIT: coreUnit,
-        STARDUST_CI_CROSS_ACCOUNT_ROOT: join(simCoreRoot, "cross-account"),
+        STARDUST_CI_CROSS_ACCOUNT_ROOT: units.dataRoot,
+        STARDUST_CI_CROSS_ACCOUNT_VERIFIER: units.coreVerifier,
+        STARDUST_CI_CROSS_ACCOUNT_UID: String(units.coreUid),
       },
       encoding: "utf8",
       timeout: (probeOnly ? 3 : 8) * 60_000,
@@ -616,8 +641,12 @@ function inspectAndAssertDiskProtection(params) {
 }
 
 let imageBuildStarted = false;
+/** @type {string | null} */
+let crossAccountFixture = null;
 function verifyOci() {
-  const workerUnits = workerUnitCheckPath ? preparePackagedWorkerUnits(workerUnitCheckPath) : null;
+  crossAccountFixture = workerUnitCheckPath ? makeCrossAccountFixture() : null;
+  const workerUnits = workerUnitCheckPath && crossAccountFixture
+    ? preparePackagedWorkerUnits(workerUnitCheckPath, crossAccountFixture) : null;
   if (workerUnitCheckPath) {
     const uid = process.getuid?.();
     assert.ok(typeof uid === "number" && uid > 0, "Worker preflight requires a non-root Linux user");
@@ -1296,20 +1325,24 @@ function verifyOci() {
   }
 }
 
-try {
-  verifyOci();
-} finally {
-  if (imageBuildStarted) {
+/** @param {string} path */
+const removeTempDir = path => rmSync(path, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+verifyWithCleanup(verifyOci, [
+  () => {
+    if (!imageBuildStarted) return;
     runPodman(["container", "unpause", "--", preProdFrozenContainer], { allowFailure: true });
     for (const cName of [containerName, preExternalContainer, preProdRunningContainer, preProdFrozenContainer]) {
       runPodman(["rm", "-f", "--", cName], { allowFailure: true });
     }
     runPodman(["rmi", "-f", "--", imageTag], { allowFailure: true });
-  }
-  if (existsSync(graphRoot)) {
-    runPodman(["unshare", "rm", "-rf", "--", runtimeRoot, runRoot], { allowFailure: true, timeoutMs: 15_000 });
-  }
-  rmSync(runtimeRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-  rmSync(runRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-  rmSync(simCoreRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-}
+  },
+  () => {
+    if (existsSync(graphRoot)) {
+      runPodman(["unshare", "rm", "-rf", "--", runtimeRoot, runRoot], { allowFailure: true, timeoutMs: 15_000 });
+    }
+  },
+  () => { if (crossAccountFixture) removeCrossAccountFixture(crossAccountFixture); },
+  () => removeTempDir(runtimeRoot),
+  () => removeTempDir(runRoot),
+  () => removeTempDir(simCoreRoot),
+], errors => console.error("[Stardust OCI Verify] Temporary fixture cleanup failed:", ...errors));

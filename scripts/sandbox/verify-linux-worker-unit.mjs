@@ -6,7 +6,7 @@ import { randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { release as osRelease } from "node:os";
 import { isAbsolute, posix } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
 
 export async function verifyWorkerUnitFragment(fragmentPath, installedPath) {
   assert.ok(isAbsolute(fragmentPath), "Worker FragmentPath must be absolute");
@@ -22,6 +22,7 @@ const isMain = import.meta.main ?? (process.argv[1] && pathToFileURL(process.arg
 
 const workerUnit = "stardust-sandbox-worker.service";
 const workerSocket = "stardust-sandbox-worker.socket";
+const clientModule = new URL("../../sandbox-worker-client.js", import.meta.url);
 const cgroupMount = "/sys/fs/cgroup";
 const requiredControllers = ["cpu", "memory", "pids"];
 const properties = [
@@ -70,8 +71,8 @@ export function assertWorkerCgroup(processCgroup, unit, pid) {
     "Worker process must be in the service cgroup or its delegated subtree");
 }
 
-function systemCommand(binary, args) {
-  const result = spawnSync(binary, args, { encoding: "utf8", timeout: 30_000 });
+function systemCommand(binary, args, cwd) {
+  const result = spawnSync(binary, args, { cwd, encoding: "utf8", timeout: 30_000 });
   assert.ifError(result.error);
   assert.equal(result.status, 0, `${binary} ${args.join(" ")} failed: ${result.stderr.trim().slice(0, 800)}`);
   return result.stdout.trimEnd();
@@ -271,7 +272,8 @@ if (isMain) {
   if (process.platform !== "linux") {
     throw new Error("Run the deployed system-unit acceptance on Linux.");
   }
-  if (process.argv[2] === "--preflight") await verifyWorkerEnvironment();
+  if (process.argv[2] === "--cross-account-client") await runCrossAccountClient(process.argv.slice(3));
+  else if (process.argv[2] === "--preflight") await verifyWorkerEnvironment();
   else await verifyWorkerUnitLifecycle(process.argv[2] === "--probe-only");
 }
 
@@ -291,9 +293,31 @@ async function verifyWorkerUnitLifecycle(probeOnly) {
   }
 }
 
+async function runCrossAccountClient([dataRoot, socketPath, tokenFilePath]) {
+  const uid = process.getuid();
+  assert.ok(uid > 0 && isAbsolute(dataRoot), "Cross-account check requires an unprivileged Core with isolated data");
+  const dataDirectory = await lstat(dataRoot);
+  assert.ok(dataDirectory.isDirectory());
+  assert.equal(dataDirectory.uid, uid, "Core data must belong to the Core account");
+  assert.equal(dataDirectory.mode & 0o777, 0o700, "Core data must remain private");
+  await access(dataRoot, constants.R_OK | constants.W_OK | constants.X_OK);
+  const { WorkerSandboxRuntimeClient } = await import(clientModule.href);
+  assert.equal(typeof WorkerSandboxRuntimeClient, "function");
+  if (!socketPath) {
+    await assert.rejects(access(clientModule, constants.W_OK), { code: "EACCES" },
+      "The Core account must have read-only access to the staged module");
+    console.log(JSON.stringify({ uid, imported: true }));
+    return;
+  }
+  const caps = await new WorkerSandboxRuntimeClient({
+    durableRuntimeRoot: dataRoot, socketPath, tokenFilePath,
+  }).probe();
+  console.log(JSON.stringify({ uid, connected: caps.workerBridge.connected,
+    activation: caps.workerBridge.socketActivation, workerPid: caps.workerBridge.workerPid }));
+}
+
 async function verifyWorkerLifecycle(workerUid, setStage, probeOnly) {
-  const clientModulePath = fileURLToPath(new URL("../../sandbox-worker-client.js", import.meta.url));
-  const { WorkerSandboxRuntimeClient } = await import(pathToFileURL(clientModulePath).href);
+  const { WorkerSandboxRuntimeClient } = await import(clientModule.href);
   const { sanitizeDiagnosticLine: sanitize } = await import(new URL("../../podman-runtime.js", import.meta.url).href);
   const unitName = workerUnit;
   const socketPath = process.env.STARDUST_SANDBOX_SOCKET?.trim();
@@ -386,17 +410,14 @@ async function verifyWorkerLifecycle(workerUid, setStage, probeOnly) {
   if (order === "worker-first") directOK = await directPodmanProbe(directEnv, graphRoot, runRoot, sanitize, false);
   assertPodmanProbe(initialCapabilities, probeOnly);
   if (probeOnly && process.env.STARDUST_CI_CROSS_ACCOUNT_ROOT) {
+    const { STARDUST_CI_CROSS_ACCOUNT_VERIFIER: coreVerifier, STARDUST_CI_CROSS_ACCOUNT_UID: coreUid } = process.env;
+    assert.ok(isAbsolute(coreVerifier ?? ""), "Cross-account probe requires the preflighted verifier");
     const output = systemCommand("sudo", ["-n", "-u", "stardust-ci-core", "--", process.execPath,
-      "--input-type=module", "-e", [
-        'import { pathToFileURL } from "node:url";',
-        'const [module, root, socketPath, tokenFilePath] = process.argv.slice(1);',
-        'const { WorkerSandboxRuntimeClient } = await import(pathToFileURL(module).href);',
-        'const caps = await new WorkerSandboxRuntimeClient({ durableRuntimeRoot: root, socketPath, tokenFilePath }).probe();',
-        'console.log(JSON.stringify({ uid: process.getuid(), connected: caps.workerBridge.connected,',
-        '  activation: caps.workerBridge.socketActivation, workerPid: caps.workerBridge.workerPid }));',
-      ].join("\n"), clientModulePath, process.env.STARDUST_CI_CROSS_ACCOUNT_ROOT, socketPath, tokenFilePath]);
+      "--experimental-sqlite", coreVerifier, "--cross-account-client",
+      process.env.STARDUST_CI_CROSS_ACCOUNT_ROOT, socketPath, tokenFilePath], "/");
     const core = JSON.parse(output.split("\n").at(-1));
     assert.ok(core.uid > 0 && core.uid !== workerUid, "IPC client must be a distinct unprivileged account");
+    assert.equal(core.uid, Number(coreUid), "IPC client UID must match the preflighted Core account");
     assert.equal(core.connected, true, "Core account failed Worker IPC authentication");
     assert.equal(core.activation, true);
     assert.equal(core.workerPid, workerPid);
