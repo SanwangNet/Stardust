@@ -4,12 +4,29 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import {
+  assertPodmanProbe,
   assertUnitDelegation,
   assertWorkerCgroup,
   parseSystemdProperties,
   unifiedCgroup,
   verifyWorkerUnitFragment,
 } from "../scripts/sandbox/verify-linux-worker-unit.mjs";
+
+test("pre-build Worker probe allows a confirmed missing image only after successful rootless info", () => {
+  const caps = {
+    podmanInstalled: true, rootless: true, podmanVersion: "5.4.2",
+    graphRoot: "/store/graphroot", runRoot: "/run/store",
+    diskProtection: { effectiveProtectionLevel: "dedicated_runtime_volume" },
+    baseImagePresent: false, failureReasons: [{ code: "BASE_IMAGE_MISSING" }],
+  };
+  assert.doesNotThrow(() => assertPodmanProbe(caps, true));
+  assert.throws(() => assertPodmanProbe(caps, false), /reported failures/);
+  assert.throws(() => assertPodmanProbe({ ...caps, rootless: false }, true), /Rootless Podman/);
+  assert.throws(() => assertPodmanProbe({ ...caps, baseImagePresent: null,
+    failureReasons: [{ code: "PODMAN_INFO_FAILED", exitCode: 125 }] }, true), /reported failures/);
+  assert.throws(() => assertPodmanProbe({ ...caps, baseImagePresent: null,
+    failureReasons: [] }, true), /presence must be known/);
+});
 
 test("systemd delegation requires an affirmative bool and the requested controllers when reported", () => {
   const unit = parseSystemdProperties(

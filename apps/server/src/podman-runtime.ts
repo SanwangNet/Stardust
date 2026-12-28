@@ -384,9 +384,11 @@ function isInsideOrSamePath(parentPath: string, candidatePath: string): boolean 
   return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
 }
 
-function sanitizeDiagnosticLine(raw: string, maxChars = 320): string {
+export function sanitizeDiagnosticLine(raw: string, maxChars = 320): string {
   const cleaned = raw
     .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, " ")
+    .replace(/\b(?:Bearer|Basic|QQBot)\s+[^\s,;"']+/gi, "[REDACTED]")
+    .replace(/(\b[a-z][a-z\d+.-]*:\/\/)[^\s/@]+@/gi, "$1[REDACTED]@")
     .replace(
       /\b([A-Za-z0-9_]*(?:TOKEN|API_KEY|APIKEY|SECRET|PASSWORD|PASSWD|CREDENTIAL|PRIVATE_KEY|AUTH)[A-Za-z0-9_]*)\s*([=:])\s*([^\s,;"'`]+|"[^"]*"|'[^']*')/gi,
       "$1$2[REDACTED]",
@@ -396,7 +398,6 @@ function sanitizeDiagnosticLine(raw: string, maxChars = 320): string {
       '$1"[REDACTED]"',
     )
     .replace(/\b(?:sk|token|secret|api[-_]?key)[-_][A-Za-z0-9_-]{4,}\b/gi, "[REDACTED]")
-    .replace(/\b(?:Bearer|Basic|QQBot)\s+[^\s,;"']+/gi, "[REDACTED]")
     .replace(/(?<!sha256:)(?<!releases\/)\b[a-fA-F0-9]{64}\b/g, "[REDACTED_HEX]")
     .replace(/\s+/g, " ")
     .trim();
@@ -1657,11 +1658,11 @@ export class PodmanRuntime implements SandboxRuntime {
         ...(options.signal ? { signal: options.signal } : {}),
       });
 
-      if (infoRes.exitCode !== 0) {
-        const diag = sanitizeDiagnosticLine(infoRes.stderr.toString("utf8") || infoRes.stdout.toString("utf8"));
+      if (infoRes.exitCode !== 0 || infoRes.timedOut || infoRes.cancelled || infoRes.spawnErrorCode) {
         failureReasons.push({
           code: "PODMAN_INFO_FAILED",
-          message: `执行 podman info 失败：${diag || `退出码 ${infoRes.exitCode}`}`,
+          message: `执行 podman info 失败：${formatPodmanFailureDiagnostic("info", infoRes)}`,
+          exitCode: infoRes.exitCode,
         });
       } else {
         try {
@@ -1816,8 +1817,15 @@ export class PodmanRuntime implements SandboxRuntime {
             timeoutMs: 8_000,
             ...(options.signal ? { signal: options.signal } : {}),
           });
-          caps.baseImagePresent = imgRes.exitCode === 0;
-          if (!caps.baseImagePresent) {
+          if (imgRes.timedOut || imgRes.cancelled || imgRes.spawnErrorCode ||
+              (imgRes.exitCode !== 0 && imgRes.exitCode !== 1)) {
+            failureReasons.push({
+              code: "PODMAN_IMAGE_EXISTS_FAILED",
+              message: formatPodmanFailureDiagnostic("image exists", imgRes),
+              exitCode: imgRes.exitCode,
+            });
+          } else if (imgRes.exitCode === 1) {
+            caps.baseImagePresent = false;
             caps.baseImageId = null;
             caps.baseImageSizeBytes = null;
             warnings.push({
@@ -1825,6 +1833,7 @@ export class PodmanRuntime implements SandboxRuntime {
               message: `尚未在当前 Podman 存储中构建官方沙盒基础镜像（${this.baseImage}）。请由管理员通过 WebUI 或 scripts/sandbox/build-base-image.sh 构建。`,
             });
           } else {
+            caps.baseImagePresent = true;
             const inspectImgRes = await this.execPodman(["image", "inspect", "--", this.baseImage], {
               timeoutMs: 8_000,
               ...(options.signal ? { signal: options.signal } : {}),

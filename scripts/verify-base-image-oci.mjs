@@ -57,8 +57,12 @@ if (typeof process.getuid === "function" && process.getuid() === 0) {
 
 // CI supplies the copy extracted from the production archive. With no
 // argument, this remains the standalone S1 A–H entry point.
-const [schedulerCheckArg, workerUnitCheckArg, ...extraArgs] = process.argv.slice(2);
-assert.equal(extraArgs.length, 0, "Usage: verify-base-image-oci.mjs [packaged-verify-linux-scheduler.mjs] [packaged-verify-linux-worker-unit.mjs]");
+const [firstArg, secondArg, ...extraArgs] = process.argv.slice(2);
+const workerProbeOnly = firstArg === "--worker-probe-only";
+assert.ok(extraArgs.length === 0 && (!workerProbeOnly || secondArg),
+  "Usage: verify-base-image-oci.mjs [scheduler-check.mjs] [worker-unit-check.mjs] | --worker-probe-only worker-unit-check.mjs");
+const schedulerCheckArg = workerProbeOnly ? undefined : firstArg;
+const workerUnitCheckArg = secondArg;
 const schedulerCheckPath = schedulerCheckArg ? realpathSync(schedulerCheckArg) : null;
 const workerUnitCheckPath = workerUnitCheckArg ? realpathSync(workerUnitCheckArg) : null;
 
@@ -230,7 +234,7 @@ function preparePackagedWorkerUnits(workerUnitScriptPath) {
 function inspectUserUnit(unitName) {
   const properties = [
     "LoadState", "ActiveState", "SubState", "Result", "Listen", "ConditionResult", "Conditions",
-    "FragmentPath", "DropInPaths", "NeedDaemonReload", "Delegate", "DelegateControllers", "ControlGroup", "MainPID",
+    "FragmentPath", "DropInPaths", "NeedDaemonReload", "Delegate", "DelegateControllers", "ControlGroup", "MainPID", "PrivateTmp",
   ];
   const result = runUserSystemctl(["show", "--all", "--property=" + properties.join(","), unitName], { allowFailure: true });
   const values = Object.fromEntries((result.stdout ?? "").split("\n").filter(line => line.includes("=")).map(line => {
@@ -242,7 +246,7 @@ function inspectUserUnit(unitName) {
 
 /**
  * @param {string} workerUnitScriptPath
- * @param {string} selfCheckReportPath
+ * @param {string | null} selfCheckReportPath Null runs the pre-build probe.
  * @param {ReturnType<typeof preparePackagedWorkerUnits>} units
  */
 function verifyPackagedWorkerThroughUserUnit(workerUnitScriptPath, selfCheckReportPath, units) {
@@ -301,8 +305,11 @@ function verifyPackagedWorkerThroughUserUnit(workerUnitScriptPath, selfCheckRepo
     assert.equal(socket.properties.SubState, "listening", "Worker socket must be listening before the first RPC");
     assert.equal(socket.properties.Listen, socketPath + " (Stream)", "Worker socket must listen at the configured Unix path");
 
-    console.log("[Stardust OCI Verify] 生产等价验收：通过已部署的用户级 systemd Worker unit 执行完整生命周期…");
-    const acceptance = spawnSync(nodeExecutable, ["--experimental-sqlite", workerUnitScriptPath], {
+    const probeOnly = selfCheckReportPath === null;
+    console.log("[Stardust OCI Verify] Packaged Worker: " + (probeOnly ? "pre-build Podman probe" : "full lifecycle acceptance"));
+    const acceptance = spawnSync(nodeExecutable, [
+      "--experimental-sqlite", workerUnitScriptPath, ...(probeOnly ? ["--probe-only"] : []),
+    ], {
       cwd: packagedDistDir,
       env: {
         ...process.env,
@@ -316,24 +323,35 @@ function verifyPackagedWorkerThroughUserUnit(workerUnitScriptPath, selfCheckRepo
         STARDUST_SANDBOX_RUNTIME_ROOT: runtimeRoot,
         STARDUST_SANDBOX_RUNROOT: runRoot,
         STARDUST_SANDBOX_TEST_CORE_DATA_ROOT: coreDataRoot,
-        STARDUST_SANDBOX_SELFCHECK_REPORT_PATH: selfCheckReportPath,
+        STARDUST_SANDBOX_SELFCHECK_REPORT_PATH: selfCheckReportPath ?? "",
         STARDUST_SANDBOX_TEST_STORAGE_MODE: "existing_mount",
         STARDUST_SANDBOX_TEST_SOCKET_ACTIVATION: "1",
+        STARDUST_CI_WORKER_PROBE_ORDER: process.env.STARDUST_CI_WORKER_PROBE_ORDER || "host-first",
       },
       encoding: "utf8",
-      timeout: 8 * 60_000,
+      timeout: (probeOnly ? 3 : 8) * 60_000,
       maxBuffer: 16 * 1024 * 1024,
     });
     if (acceptance.stdout) process.stdout.write(acceptance.stdout);
     if (acceptance.stderr) process.stderr.write(acceptance.stderr);
+    const stages = (acceptance.stdout ?? "").split("\n").flatMap(line => {
+      const prefix = "[Stardust Worker unit] ";
+      if (!line.startsWith(prefix)) return [];
+      try { return [JSON.parse(line.slice(prefix.length))]; } catch { return []; }
+    });
+    workerUnitDiagnostic("worker-check", { probeOnly, exitCode: acceptance.status, signal: acceptance.signal, stages });
     assert.ifError(acceptance.error);
-    assert.equal(acceptance.status, 0, "Packaged Worker user-unit lifecycle acceptance failed");
-    assert.match(acceptance.stdout, /Production user-unit Worker acceptance passed/);
+    assert.equal(acceptance.status, 0, probeOnly ? "Packaged Worker user-unit Podman probe failed" : "Packaged Worker user-unit lifecycle acceptance failed");
+    assert.match(acceptance.stdout, probeOnly
+      ? /Production user-unit Worker Podman probe passed/ : /Production user-unit Worker acceptance passed/);
   } catch (error) {
     acceptanceFailure = error instanceof Error ? error : new Error(String(error));
-    const journal = spawnSync("sudo", ["-n", "journalctl", "--boot", "--no-pager", "--output=short-precise",
-      "--since", activationStarted, "--lines=100", "--user-unit", workerServiceName, "--user-unit", workerSocketName],
-    { encoding: "utf8", timeout: 15_000, maxBuffer: 512 * 1024 });
+    // --user-unit would match the caller's UID (root under sudo), not the runner's.
+    const journal = spawnSync("sudo", [
+      "-n", "journalctl", "--boot", "--no-pager", "--output=short-precise", "--since", activationStarted, "--lines=100",
+      "_UID=" + uid, "_SYSTEMD_USER_UNIT=" + workerServiceName, "_SYSTEMD_USER_UNIT=" + workerSocketName,
+      "+", "_UID=" + uid, "USER_UNIT=" + workerServiceName, "USER_UNIT=" + workerSocketName,
+    ], { encoding: "utf8", timeout: 15_000, maxBuffer: 512 * 1024 });
     workerUnitDiagnostic("lifecycle-failed", {
       error: acceptanceFailure.message, socket: inspectUserUnit(workerSocketName),
       service: inspectUserUnit(workerServiceName), journal: commandDiagnostic(journal),
@@ -571,7 +589,8 @@ function inspectAndAssertDiskProtection(params) {
   }
 }
 
-try {
+let imageBuildStarted = false;
+function verifyOci() {
   const workerUnits = workerUnitCheckPath ? preparePackagedWorkerUnits(workerUnitCheckPath) : null;
   if (workerUnitCheckPath) {
     const uid = process.getuid?.();
@@ -597,6 +616,14 @@ try {
     corePath: simCoreRoot,
     requireProtected: Boolean(dedicatedMountEnv || schedulerCheckPath),
   });
+  if (workerUnitCheckPath && workerUnits) {
+    const workerStateDir = join(runtimeRoot, "worker-state");
+    assert.equal(existsSync(workerStateDir), false, "Pre-build probe requires a fresh Worker state directory");
+    verifyPackagedWorkerThroughUserUnit(workerUnitCheckPath, null, workerUnits);
+    if (workerProbeOnly) return;
+    // Preserve the A–H check's fresh Worker state fixture while keeping Podman's stores.
+    rmSync(workerStateDir, { recursive: true, force: true });
+  }
 
   // 1. Confirm real Rootless Podman (not rootful, not mocked)
   console.log(`[Stardust OCI Verify] 1/6 校验非特权 Rootless Podman 环境 (UID=${process.getuid?.()})…`);
@@ -611,6 +638,7 @@ try {
 
   // 2. Build real Containerfile via official build-base-image.sh
   console.log(`[Stardust OCI Verify] 2/6 构建真实 OCI 基础镜像 (${imageTag})…`);
+  imageBuildStarted = true;
   const buildStart = Date.now();
   const buildRes = spawnSync("bash", [buildScriptPath, "--tag", imageTag], {
     env: podmanEnv,
@@ -1240,13 +1268,21 @@ try {
       );
     }
   }
+}
+
+try {
+  verifyOci();
 } finally {
-  runPodman(["container", "unpause", "--", preProdFrozenContainer], { allowFailure: true });
-  for (const cName of [containerName, preExternalContainer, preProdRunningContainer, preProdFrozenContainer]) {
-    runPodman(["rm", "-f", "--", cName], { allowFailure: true });
+  if (imageBuildStarted) {
+    runPodman(["container", "unpause", "--", preProdFrozenContainer], { allowFailure: true });
+    for (const cName of [containerName, preExternalContainer, preProdRunningContainer, preProdFrozenContainer]) {
+      runPodman(["rm", "-f", "--", cName], { allowFailure: true });
+    }
+    runPodman(["rmi", "-f", "--", imageTag], { allowFailure: true });
   }
-  runPodman(["rmi", "-f", "--", imageTag], { allowFailure: true });
-  runPodman(["unshare", "rm", "-rf", "--", runtimeRoot, runRoot], { allowFailure: true });
+  if (existsSync(graphRoot)) {
+    runPodman(["unshare", "rm", "-rf", "--", runtimeRoot, runRoot], { allowFailure: true, timeoutMs: 15_000 });
+  }
   rmSync(runtimeRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   rmSync(runRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   rmSync(simCoreRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });

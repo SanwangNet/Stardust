@@ -70,19 +70,7 @@ jobs:
           node --check "$unpacked/apps/server/dist/verify-linux-scheduler.mjs"
       - name: Run live Sandbox A-H and packaged S2.2 checks (Rootless Podman)
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends podman uidmap passt slirp4netns fuse-overlayfs acl dbus-user-session e2fsprogs
-          if ! grep -Eq "^$(id -un):" /etc/subuid; then
-            sudo usermod --add-subuids 200000-265535 "$(id -un)"
-          fi
-          if ! grep -Eq "^$(id -un):" /etc/subgid; then
-            sudo usermod --add-subgids 200000-265535 "$(id -un)"
-          fi
-          sudo mkdir -p "/etc/systemd/system/user@$(id -u).service.d"
-          printf '[Service]\nDelegate=cpu cpuset io memory pids\n' | sudo tee "/etc/systemd/system/user@$(id -u).service.d/stardust-ci-delegate.conf" >/dev/null
-          sudo systemctl daemon-reload
-          sudo loginctl enable-linger "$(id -un)"
-          sudo systemctl restart "user@$(id -u).service"
+          bash scripts/sandbox/setup-linux-worker-ci.sh
           loop_img="$RUNNER_TEMP/stardust-ci-sbx.ext4"
           # The packaged Worker uses PrivateTmp=yes and must see the runtime mount.
           loop_mnt="$RUNNER_TEMP/sd-sbx-mnt"

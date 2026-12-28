@@ -263,6 +263,7 @@ export interface SandboxExecuteResult {
 export interface RuntimeDiagnosticItem {
   code: string;
   message: string;
+  exitCode?: number | null;
 }
 
 export type RuntimeExecutionMode = "worker_bridge" | "direct" | "unconfigured";

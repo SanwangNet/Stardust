@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
 import { constants } from "node:fs";
-import { access, chmod, lstat, mkdir, readFile, realpath, writeFile } from "node:fs/promises";
+import { access, chmod, lstat, mkdir, readFile, readlink, realpath, stat, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { release as osRelease } from "node:os";
@@ -27,7 +27,7 @@ const requiredControllers = ["cpu", "memory", "pids"];
 const properties = [
   "LoadState", "ActiveState", "SubState", "Result", "FragmentPath", "DropInPaths",
   "NeedDaemonReload", "Delegate", "DelegateControllers", "ControlGroup", "MainPID",
-  "ExecMainCode", "ExecMainStatus", "ConditionResult", "Listen",
+  "ExecMainCode", "ExecMainStatus", "ConditionResult", "Listen", "PrivateTmp",
 ].join(",");
 
 export function parseSystemdProperties(output) {
@@ -164,19 +164,106 @@ async function verifyInstalledWorker(unit) {
   assert.equal(installed.mode & 0o022, 0, "Installed Worker unit must not be group- or world-writable");
 }
 
+export function assertPodmanProbe(caps, probeOnly) {
+  assert.equal(caps.podmanInstalled, true, "Worker must find trusted Podman");
+  const failures = caps.failureReasons.filter(reason =>
+    !(probeOnly && caps.baseImagePresent === false && reason.code === "BASE_IMAGE_MISSING"));
+  assert.deepEqual(failures.map(reason => reason.code), [], "Worker Podman probe reported failures");
+  assert.equal(caps.rootless, true, "Worker podman info must report Rootless Podman");
+  assert.ok(caps.podmanVersion && caps.graphRoot && caps.runRoot, "Worker podman info must identify the version and stores");
+  assert.notEqual(caps.diskProtection.effectiveProtectionLevel, "none");
+  if (!probeOnly) assert.equal(caps.baseImagePresent, true, "Worker must see the built base image");
+  else assert.equal(typeof caps.baseImagePresent, "boolean", "Worker image presence must be known");
+}
+
+async function procDiagnostic(read) {
+  try { return await read(); }
+  catch (error) { return { error: error.code ?? "UNAVAILABLE" }; }
+}
+
+const podmanPathKeys = ["HOME", "XDG_RUNTIME_DIR", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "TMPDIR"];
+
+async function processView(pid, paths) {
+  const proc = "/proc/" + pid;
+  const [mountNamespace, userNamespace, cgroup, mounts] = await Promise.all([
+    procDiagnostic(() => readlink(proc + "/ns/mnt")),
+    procDiagnostic(() => readlink(proc + "/ns/user")),
+    procDiagnostic(async () => unifiedCgroup(await readFile(proc + "/cgroup", "utf8"))),
+    Promise.all(Object.entries(paths).map(async ([key, path]) => [key, await procDiagnostic(async () => {
+      const info = await stat(proc + "/root" + path);
+      return { device: info.dev, inode: info.ino, mode: (info.mode & 0o777).toString(8), socket: info.isSocket() };
+    })])),
+  ]);
+  const controllers = typeof cgroup === "string" && cgroup
+    ? await procDiagnostic(() => readCgroup(cgroup)) : null;
+  return { mountNamespace, userNamespace, cgroup, controllers, mounts: Object.fromEntries(mounts) };
+}
+
+function podmanEnvironmentSummary(env, sanitize) {
+  const values = Object.fromEntries(podmanPathKeys.map(key => [key, sanitize(env[key] ?? "", 200) || null]));
+  const address = env.DBUS_SESSION_BUS_ADDRESS;
+  return { ...values, userBus: address === "unix:path=" + env.XDG_RUNTIME_DIR + "/bus"
+    ? "runtime-directory" : address ? "other" : "unset" };
+}
+
+async function pauseState(xdg, runRoot) {
+  const files = [xdg + "/libpod/tmp/pause.pid", xdg + "/containers/pause.pid",
+    xdg + "/containers/libpod/tmp/pause.pid", runRoot + "/libpod/tmp/pause.pid", runRoot + "/pause.pid"];
+  return Promise.all(files.map(async file => ({
+    file,
+    ...await procDiagnostic(async () => {
+      const value = (await readFile(file, "utf8")).trim();
+      if (!/^[1-9]\d{0,9}$/.test(value)) return { invalidPid: true };
+      const pid = Number(value);
+      return { pid, ...await processView(pid, {}) };
+    }),
+  })));
+}
+
+async function directPodmanProbe(env, graphRoot, runRoot, sanitize, warmStore) {
+  const bin = ["/usr/bin/podman", "/usr/local/bin/podman"].find(path =>
+    spawnSync("test", ["-x", path], { timeout: 1000 }).status === 0);
+  assert.ok(bin, "Direct control requires a trusted Podman binary");
+  const globalArgs = ["--events-backend=file", "--syslog=false", "--root", graphRoot, "--runroot", runRoot];
+  const run = (...args) => spawnSync(bin, [...globalArgs, ...args],
+    { env, encoding: "utf8", timeout: 12_000, maxBuffer: 512 * 1024 });
+  const command = run("info", "--format", "json");
+  let info;
+  if (command.status === 0) {
+    try { info = JSON.parse(command.stdout); } catch { /* Report invalid JSON without logging it. */ }
+  }
+  const result = {
+    exitCode: command.status, signal: command.signal, spawnError: command.error?.code,
+    stderr: sanitize(command.stderr ?? "", 500),
+    rootless: info?.host?.security?.rootless ?? null, cgroupManager: info?.host?.cgroupManager ?? null,
+    driver: info?.store?.graphDriverName ?? null, graphRoot: info?.store?.graphRoot ?? null,
+    runRoot: info?.store?.runRoot ?? null, podmanVersion: info?.version?.Version ?? null,
+  };
+  diagnostic("direct-podman-info", { result, pause: await pauseState(env.XDG_RUNTIME_DIR, runRoot) });
+  const ok = result.exitCode === 0 && result.rootless === true && result.graphRoot === graphRoot && result.runRoot === runRoot;
+  if (!warmStore || !ok) return ok;
+  // Exercise rootless namespace initialization without pulling or building an image.
+  const warmup = run("unshare", "/usr/bin/true");
+  diagnostic("direct-podman-unshare", {
+    exitCode: warmup.status, signal: warmup.signal, spawnError: warmup.error?.code,
+    stderr: sanitize(warmup.stderr ?? "", 500), pause: await pauseState(env.XDG_RUNTIME_DIR, runRoot),
+  });
+  return warmup.status === 0;
+}
+
 if (isMain) {
   if (process.platform !== "linux" || process.getuid?.() === 0) {
     throw new Error("Run as the unprivileged account that owns the deployed Worker unit on Linux.");
   }
   if (process.argv[2] === "--preflight") await verifyWorkerEnvironment();
-  else await verifyWorkerUnitLifecycle();
+  else await verifyWorkerUnitLifecycle(process.argv[2] === "--probe-only");
 }
 
-async function verifyWorkerUnitLifecycle() {
+async function verifyWorkerUnitLifecycle(probeOnly) {
   const manager = await verifyWorkerEnvironment();
   let stage = "before-activation";
   try {
-    await verifyWorkerLifecycle(manager, value => { stage = value; });
+    await verifyWorkerLifecycle(manager, value => { stage = value; }, probeOnly);
   } catch (error) {
     diagnostic(stage + "-failed", {
       error: error.message,
@@ -188,9 +275,10 @@ async function verifyWorkerUnitLifecycle() {
   }
 }
 
-async function verifyWorkerLifecycle(manager, setStage) {
+async function verifyWorkerLifecycle(manager, setStage, probeOnly) {
   const clientModulePath = fileURLToPath(new URL("../../sandbox-worker-client.js", import.meta.url));
   const { WorkerSandboxRuntimeClient } = await import(pathToFileURL(clientModulePath).href);
+  const { sanitizeDiagnosticLine: sanitize } = await import(new URL("../../podman-runtime.js", import.meta.url).href);
   const unitName = workerUnit;
   const socketPath = process.env.STARDUST_SANDBOX_SOCKET?.trim();
   const tokenFilePath = process.env.STARDUST_SANDBOX_TOKEN_FILE?.trim();
@@ -199,7 +287,7 @@ async function verifyWorkerLifecycle(manager, setStage) {
   const selfCheckReportPath = process.env.STARDUST_SANDBOX_SELFCHECK_REPORT_PATH?.trim();
   const storageMode = process.env.STARDUST_SANDBOX_TEST_STORAGE_MODE?.trim();
   assert.ok(socketPath && tokenFilePath && runtimeRoot, "Run with the deployed Worker environment values.");
-  assert.ok(coreDataRoot && selfCheckReportPath, "Run with an isolated Core data directory and a completed A–H report.");
+  assert.ok(coreDataRoot && (probeOnly || selfCheckReportPath), "Run with an isolated Core directory and, for lifecycle acceptance, a completed A–H report.");
   assert.ok(["existing_mount", "loopback_image"].includes(storageMode), "Worker acceptance requires dedicated runtime-volume protection.");
   assert.ok(!coreDataRoot.startsWith(runtimeRoot + "/"), "Test Core data must be outside the Worker runtime root.");
 
@@ -221,18 +309,43 @@ async function verifyWorkerLifecycle(manager, setStage) {
   });
   const signal = AbortSignal.timeout(180_000);
   setStage("activation");
+  const order = probeOnly ? process.env.STARDUST_CI_WORKER_PROBE_ORDER : undefined;
+  const xdg = "/run/user/" + process.getuid();
+  const runRoot = process.env.STARDUST_SANDBOX_RUNROOT || runtimeRoot + "/runroot";
+  const graphRoot = runtimeRoot + "/graphroot";
+  const paths = { tmp: "/tmp", varTmp: "/var/tmp", runtimeRoot, runRoot, xdg, bus: xdg + "/bus" };
+  const directEnv = {
+    PATH: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", LANG: "C.UTF-8", LC_ALL: "C.UTF-8",
+    HOME: runtimeRoot + "/home", TMPDIR: runtimeRoot + "/tmp", XDG_DATA_HOME: runtimeRoot + "/xdg-data",
+    XDG_CONFIG_HOME: runtimeRoot + "/xdg-config", XDG_RUNTIME_DIR: xdg, DBUS_SESSION_BUS_ADDRESS: "unix:path=" + xdg + "/bus",
+  };
+  let directOK = true;
+  if (order) {
+    assert.ok(order === "host-first" || order === "worker-first", "Invalid direct/Worker probe order");
+    diagnostic("direct-podman-environment", { order, environment: podmanEnvironmentSummary(directEnv, sanitize),
+      graphRoot, runRoot, process: await processView("self", paths), pause: await pauseState(xdg, runRoot) });
+    if (order === "host-first") directOK = await directPodmanProbe(directEnv, graphRoot, runRoot, sanitize, true);
+  }
   const initialCapabilities = await client.probe({ mode: "lightweight", signal });
   diagnostic("activation-probe", {
     status: initialCapabilities.status,
     connected: initialCapabilities.workerBridge.connected,
     workerPid: initialCapabilities.workerBridge.workerPid,
     socketActivation: initialCapabilities.workerBridge.socketActivation,
-    failureCodes: initialCapabilities.failureReasons.map(reason => reason.code),
+    podmanBinary: initialCapabilities.podmanBinary,
+    podmanVersion: initialCapabilities.podmanVersion,
+    rootless: initialCapabilities.rootless,
+    graphRoot: initialCapabilities.graphRoot,
+    runRoot: initialCapabilities.runRoot,
+    storageDriver: initialCapabilities.storageDriver,
+    cgroupVersion: initialCapabilities.cgroupVersion,
+    baseImagePresent: initialCapabilities.baseImagePresent,
+    failureReasons: initialCapabilities.failureReasons.slice(0, 12).map(reason => ({
+      code: sanitize(reason.code, 80), message: sanitize(reason.message, 800),
+      ...(Number.isInteger(reason.exitCode) || reason.exitCode === null ? { exitCode: reason.exitCode } : {}),
+    })),
   });
   assert.equal(initialCapabilities.workerBridge.connected, true);
-  assert.equal(initialCapabilities.podmanInstalled, true);
-  assert.equal(initialCapabilities.baseImagePresent, true);
-  assert.notEqual(initialCapabilities.diskProtection.effectiveProtectionLevel, "none");
   if (expectSocket) assert.equal(initialCapabilities.workerBridge.socketActivation, true);
   const workerPid = initialCapabilities.workerBridge.workerPid;
   assert.ok(Number.isInteger(workerPid) && workerPid > 1);
@@ -240,6 +353,24 @@ async function verifyWorkerLifecycle(manager, setStage) {
   diagnostic("activation-properties", { beforeDelegate: before.Delegate ?? null, runningDelegate: running.Delegate ?? null,
     socket: collectDiagnostic(() => snapshot(userSystemctl, workerSocket)) });
   await verifyRunningWorker("after-activation", running, manager, workerPid);
+  const workerEnvironment = await procDiagnostic(async () => {
+    const entries = (await readFile("/proc/" + workerPid + "/environ", "utf8")).split("\0");
+    const allowed = [...podmanPathKeys, "DBUS_SESSION_BUS_ADDRESS"];
+    const env = Object.fromEntries(entries.filter(entry => allowed.some(key => entry.startsWith(key + "=")))
+      .map(entry => [entry.slice(0, entry.indexOf("=")), entry.slice(entry.indexOf("=") + 1)]));
+    return podmanEnvironmentSummary(env, sanitize);
+  });
+  diagnostic("worker-podman-environment", { environment: workerEnvironment, graphRoot, runRoot,
+    process: await processView(workerPid, paths), pause: await pauseState(xdg, runRoot) });
+  if (order === "worker-first") directOK = await directPodmanProbe(directEnv, graphRoot, runRoot, sanitize, false);
+  assertPodmanProbe(initialCapabilities, probeOnly);
+  if (probeOnly) {
+    assert.equal(initialCapabilities.graphRoot, graphRoot, "Worker must use the isolated graphroot");
+    assert.equal(initialCapabilities.runRoot, runRoot, "Worker must use the isolated runroot");
+    assert.ok(directOK, "Direct Rootless Podman control failed");
+    console.log("Production user-unit Worker Podman probe passed");
+    return;
+  }
 
   setStage("verification-report");
   const rawReportStat = await lstat(selfCheckReportPath);

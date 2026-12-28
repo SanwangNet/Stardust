@@ -1,0 +1,52 @@
+name: Linux Worker Podman diagnostics
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        order: [host-first, worker-first]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - name: Set up Rootless Podman and the delegated user manager
+        run: bash scripts/sandbox/setup-linux-worker-ci.sh
+      - name: Compare direct Podman with the socket-activated Worker
+        env:
+          STARDUST_CI_WORKER_PROBE_ORDER: ${{ matrix.order }}
+        run: |
+          fixture="$(mktemp -d "$RUNNER_TEMP/worker-probe.XXXXXX")"
+          loop_img="$fixture/store.ext4"
+          loop_mnt="$fixture/mount"
+          mkdir -- "$loop_mnt"
+          trap 'if mountpoint -q -- "$loop_mnt"; then sudo umount -- "$loop_mnt"; fi' EXIT
+          # Same ext4 mount policy as release acceptance, with room for podman info only.
+          dd if=/dev/zero of="$loop_img" bs=1M count=256 status=none
+          mkfs.ext4 -q -F -m 0 -E nodiscard,lazy_itable_init=0,lazy_journal_init=0 "$loop_img"
+          sudo mount -o loop,nosuid,nodev,acl,nodiscard "$loop_img" "$loop_mnt"
+          sudo chown "$(id -u):$(id -g)" "$loop_mnt"
+          chmod 0700 "$loop_mnt"
+          STARDUST_CI_DEDICATED_RUNTIME_MOUNT="$loop_mnt" \
+          XDG_RUNTIME_DIR="/run/user/$(id -u)" \
+          DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u)/bus" \
+          node --experimental-sqlite scripts/verify-base-image-oci.mjs --worker-probe-only \
+            apps/server/dist/sandbox/scripts/verify-linux-worker-unit.mjs
+      - name: Archive Worker diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: worker-podman-${{ matrix.order }}
+          path: ${{ runner.temp }}/stardust-worker-unit-diagnostics.jsonl
+          if-no-files-found: warn

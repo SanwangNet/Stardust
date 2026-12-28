@@ -246,6 +246,10 @@ if (sub[0] === "--version" || sub[0] === "version") {
 
 if (sub[0] === "info") {
   save();
+  if (ctl.failInfo) {
+    console.error("Error: cannot join rootless namespace\\nAuthorization: Bearer example-sensitive-value");
+    process.exit(125);
+  }
   console.log(JSON.stringify({
     host: {
       arch: "amd64",
@@ -278,7 +282,7 @@ if (sub[0] === "build") {
 
 if (sub[0] === "image" && sub[1] === "exists") {
   save();
-  process.exit(0);
+  process.exit(ctl.imageExistsExit ?? 0);
 }
 
 if (sub[0] === "image" && sub[1] === "inspect") {
@@ -1038,6 +1042,30 @@ test("2. Cross-platform Worker RPC, Runtime API, package boundary, and fake-podm
   assert.equal(caps.workerBridge.coreSha, TEST_RELEASE_SHA);
   assert.equal(caps.workerBridge.versionMatched, true);
   assert.equal(caps.workerBridge.socketActivation, false);
+
+  // Worker RPC must distinguish unknown image presence from a confirmed missing image.
+  writeFileSync(podmanControlPath, JSON.stringify({ failInfo: true }));
+  const failedInfo = await client.probe({ mode: "lightweight" });
+  assert.equal(failedInfo.workerBridge.connected, true);
+  assert.equal(failedInfo.baseImagePresent, null);
+  assert.equal(failedInfo.status, "unavailable");
+  const infoFailure = failedInfo.failureReasons.find(r => r.code === "PODMAN_INFO_FAILED");
+  assert.equal(infoFailure?.exitCode, 125);
+  assert.match(infoFailure?.message ?? "", /cannot join rootless namespace/);
+  assert.match(infoFailure?.message ?? "", /exitCode=125/);
+  assert.doesNotMatch(infoFailure?.message ?? "", /example-sensitive-value/);
+
+  writeFileSync(podmanControlPath, JSON.stringify({ imageExistsExit: 125 }));
+  const failedImageLookup = await client.probe({ mode: "lightweight" });
+  assert.equal(failedImageLookup.baseImagePresent, null);
+  assert.equal(failedImageLookup.failureReasons.find(r => r.code === "PODMAN_IMAGE_EXISTS_FAILED")?.exitCode, 125);
+
+  writeFileSync(podmanControlPath, JSON.stringify({ imageExistsExit: 1 }));
+  const missingImage = await client.probe({ mode: "lightweight" });
+  assert.equal(missingImage.baseImagePresent, false);
+  assert.ok(missingImage.failureReasons.some(r => r.code === "BASE_IMAGE_MISSING"));
+  writeFileSync(podmanControlPath, "{}");
+  assert.equal((await client.probe({ mode: "lightweight" })).baseImagePresent, true);
 
   assert.deepEqual(await client.list(), []);
 
