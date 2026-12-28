@@ -41,18 +41,23 @@ test("real QQ ingress observes private and group senders in isolated scopes, ski
   const c2c = await until(() => f.identity("qq_c2c_user", "same-mock-id"));
   assert.equal(f.store.people.getPerson(c2c.personId).status, "provisional"); assert.equal(c2c.displayName, null); assert.equal(c2c.observationSource, "message_sender");
   await f.bot.emit(privateEvent); assert.equal(f.model.calls.length, 1);
-  const group = message("group", "group-new", "same-mock-id", "mock-group-a", { timestamp: groupTime, senderName: "新昵称", raw: { group_name: "不可采信群名", author: { member_role: "admin" } }, mentions: [{ member_openid: "mentioned-secret", nickname: "同名" }] });
+  const group = message("group", "group-new", "legacy-id", "mock-group-a", {
+    timestamp: groupTime, senderName: "旧 SDK 昵称", author: { id: "same-mock-id", name: "新昵称", isBot: false },
+    raw: { group_name: "不可采信群名", author: { member_openid: "same-mock-id", member_nick: "群内昵称", member_role: "admin", union_openid: "union-secret" } },
+    mentions: [{ member_openid: "mentioned-secret", nickname: "同名" }],
+  });
   await f.bot.emit(group);
   const space = await until(() => f.store.people.listSpaces().find(item => item.externalId === "mock-group-a"));
   const membership = await until(() => f.store.people.listSpaceMembers(space.id)[0]);
   const member = f.store.people.getIdentity(membership.identityId);
   assert.equal(space.displayName, null); assert.equal(member.scopeKind, "space"); assert.equal(member.scopeSpaceId, space.id);
   assert.equal(member.identityType, "qq_group_member"); assert.notEqual(member.personId, c2c.personId);
-  assert.equal(membership.displayName, "新昵称"); assert.equal(membership.role, null); assert.equal(membership.observationSource, "message_sender");
+  assert.equal(member.displayName, "新昵称");
+  assert.equal(membership.displayName, "群内昵称"); assert.equal(membership.role, "admin"); assert.equal(membership.observationSource, "message_sender");
   assert.equal(f.store.people.listPersons().length, 2); assert.equal(f.store.people.listSpaceMembers(space.id).length, 1);
   await f.bot.emit(message("group", "group-old", "same-mock-id", "mock-group-a", { timestamp: older, senderName: "旧昵称" }));
   await until(() => f.store.people.listSpaceMembers(space.id)[0].firstSeenAt === older);
-  const updated = f.store.people.listSpaceMembers(space.id)[0]; assert.equal(updated.displayName, "新昵称"); assert.equal(updated.lastSeenAt, groupTime);
+  const updated = f.store.people.listSpaceMembers(space.id)[0]; assert.equal(updated.displayName, "群内昵称"); assert.equal(updated.lastSeenAt, groupTime);
   await f.bot.emit(message("group", "other-group", "same-mock-id", "mock-group-b", { senderName: "新昵称" }));
   const otherSpace = await until(() => f.store.people.listSpaces().find(item => item.externalId === "mock-group-b"));
   const otherMembership = await until(() => f.store.people.listSpaceMembers(otherSpace.id)[0]);

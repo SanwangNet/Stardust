@@ -22,6 +22,8 @@ import { qqKeys } from "./history-provenance.js";
 import { ContextCapacityError, formatContextBudgetExceededMessage, type ContextModelObserver } from "./context-observability.js";
 import { LibraryCapacityError } from "./context-library-assembler.js";
 import { PeopleObserver } from "./people-observer.js";
+import { directoryText, type DirectoryIdentity } from "./people-directory.js";
+import type { Identity, Space } from "./people.js";
 import { PeopleManagementReader, type ManagementQuery, type ManagementMutation } from "./people-management.js";
 import { QQToolRuns, type QQToolPolicy, type QQToolStarter } from "./qq-tool-runs.js";
 import { AgentOrchestrator } from "./agent-orchestrator.js";
@@ -447,7 +449,35 @@ export function createStardustServer(options: AppOptions = {}): Server {
         : [],
   });
   if (typeof (extensions as { setStorageHost?: unknown }).setStorageHost === "function") {
-    extensions.setStorageHost((starcoreId, getSignal) => storage.createStarcoreHost(starcoreId, getSignal));
+    extensions.setStorageHost((starcoreId, getSignal) => storage.createStarcoreHost(starcoreId, getSignal, extensions.hasPrivateStorage(starcoreId)));
+  }
+  extensions.setPrivateStorageCleanup?.(id => storage.deleteStarcorePrivateData(id));
+  extensions.setDirectoryUpgrade?.(async (provider, account, runtime, signal) =>
+    (await openConversations()).upgradeDirectory(provider, account, runtime, signal));
+  extensions.setDirectoryPortrait?.(async (providerId, accountId, target, signal, image) => {
+    const { people } = await openConversations();
+    if (signal.aborted) return;
+    const space = target.spaceExternalId && target.spaceType
+      ? people.findSpace(providerId, accountId, target.spaceType, target.spaceExternalId) : null;
+    if (Boolean(target.spaceExternalId) !== Boolean(target.spaceType) || (target.spaceExternalId && !space)) return;
+    const identity = people.findIdentity({ providerId, accountId, identityType: target.identityType,
+      externalId: target.externalId, scope: space ? { kind: "space", spaceId: space.id } : { kind: "account" } });
+    if (!identity || (image && (image.id !== identity.id || !people.portraits.publish(identity.id, image.body, signal)))) return;
+    return identity.id;
+  });
+  const platformName = (providerId: string) => extensions.directoryDescriptor?.(providerId)?.name ?? (providerId === "web" ? "Web" : providerId);
+  function scopedIdentity(identity: Identity, space: Space | null): DirectoryIdentity {
+    if (identity.scopeKind === "space" && (!space || space.providerId !== identity.providerId || space.accountId !== identity.accountId)) throw new Error("NOT_FOUND");
+    const result = { identityType: identity.identityType, externalId: identity.externalId };
+    return space ? { ...result, spaceExternalId: space.externalId, spaceType: space.spaceType } : result;
+  }
+  async function cachedSpace(space: Space, page?: { limit: number; offset: number }) {
+    const descriptor = extensions.directoryDescriptor?.(space.providerId, space.accountId);
+    if (!descriptor?.cache || !descriptor.declaration.spaceTypes?.includes(space.spaceType)) return {};
+    try {
+      return await descriptor.cache(file => storage.readStarcorePrivateFile(descriptor.id, file, 32 * 1024 * 1024),
+        space.accountId, space, page);
+    } catch { return {}; }
   }
   const workerConfigured =
     Boolean(process.env.STARDUST_SANDBOX_SOCKET?.trim()) ||
@@ -1017,6 +1047,80 @@ export function createStardustServer(options: AppOptions = {}): Server {
       }
       return;
     }
+    const portrait = /^\/api\/v1\/identities\/([0-9a-f-]{36})\/avatar(?:\/(refresh))?$/i.exec(pathname);
+    const groupManagement = /^\/api\/v1\/spaces\/([0-9a-f-]{36})\/(name|refresh|platform-members)(?:\/([a-z0-9_-]{1,128})\/refresh)?$/i.exec(pathname);
+    if (portrait || groupManagement) {
+      response.setHeader("Cache-Control", "no-store");
+      const reading = request.method === "GET";
+      if (!setup.getInitializationState().initialized || !trusted(!reading) || !controlAuthorized()) {
+        sendJson(response, 403, { error: "UNAVAILABLE" }); return;
+      }
+      try {
+        const { people } = await openConversations();
+        if (portrait && reading && !portrait[2]) {
+          const avatar = people.portraits.avatar(portrait[1]!);
+          if (!avatar) { sendJson(response, 404, { error: "NOT_FOUND" }); return; }
+          response.writeHead(200, { "Content-Type": avatar.mime, "Content-Length": avatar.body.length,
+            "X-Content-Type-Options": "nosniff", "Cross-Origin-Resource-Policy": "same-origin" });
+          response.end(avatar.body); return;
+        }
+        if (portrait?.[2] && request.method === "POST") {
+          const identity = people.getIdentity(portrait[1]!);
+          if (!identity) throw new Error("NOT_FOUND");
+          const descriptor = extensions.directoryDescriptor(identity.providerId, identity.accountId);
+          if (!descriptor?.declaration.avatar) throw new Error("NOT_FOUND");
+          const target = scopedIdentity(identity, identity.scopeSpaceId ? people.getSpace(identity.scopeSpaceId) : null);
+          const queued = await extensions.invokeDirectory(identity.providerId, identity.accountId, provider => provider.refreshAvatar?.(target) ?? false);
+          sendJson(response, 200, { queued }); return;
+        }
+        if (groupManagement) {
+          const [, spaceId, operation, memberId] = groupManagement;
+          if (operation === "name" && !memberId && request.method === "PATCH") {
+            if (!/^application\/json(?:\s*;|\s*$)/i.test(request.headers["content-type"] ?? "")) throw new Error("INVALID_INPUT");
+            const body = await readSetupBody(request, 2048) as { name?: unknown } | null;
+            if (!body || Object.keys(body).length !== 1 || !Object.hasOwn(body, "name")) throw new Error("INVALID_INPUT");
+            const name = directoryText(body.name, 256);
+            if (body.name !== null && !name) throw new Error("INVALID_INPUT");
+            people.portraits.setSpaceName(spaceId!, name ?? null);
+            sendJson(response, 200, { ok: true }); return;
+          }
+          const space = people.getSpace(spaceId!);
+          if (!space) throw new Error("NOT_FOUND");
+          const descriptor = extensions.directoryDescriptor(space.providerId, space.accountId);
+          if (!descriptor?.declaration.spaceTypes?.includes(space.spaceType)) throw new Error("NOT_FOUND");
+          if (request.method === "POST" && ((operation === "refresh" && !memberId) || (operation === "platform-members" && memberId))) {
+            if (memberId && !descriptor.declaration.refreshMember) throw new Error("NOT_FOUND");
+            const result = await extensions.invokeDirectory(space.providerId, space.accountId, provider => {
+              if (!provider.refreshSpace) throw new Error("NOT_FOUND");
+              return provider.refreshSpace({ externalId: space.externalId, spaceType: space.spaceType }, memberId);
+            });
+            sendJson(response, 200, { state: result.state }); return;
+          }
+          if (reading && operation === "platform-members" && !memberId) {
+            const params = new URL(request.url ?? "/", "http://localhost").searchParams;
+            const limit = Number(params.get("limit") ?? "20"), offset = Number(params.get("offset") ?? "0");
+            if (!Number.isInteger(limit) || limit < 1 || limit > 50 || !Number.isInteger(offset) || offset < 0 || offset > 10_000) throw new Error("INVALID_INPUT");
+            if (!descriptor.declaration.members) throw new Error("NOT_FOUND");
+            const page = { limit: limit + 1, offset };
+            const cached = await cachedSpace(space, page);
+            const members = cached.members ?? (descriptor.runtime ? await extensions.invokeDirectory(space.providerId, space.accountId,
+              provider => provider.members?.({ externalId: space.externalId, spaceType: space.spaceType }, page.limit, page.offset) ?? []) : []);
+            const items = members.slice(0, limit + 1).map(member => {
+              const { externalId, identityType } = member;
+              const linked = people.findIdentity({ providerId: space.providerId, accountId: space.accountId, identityType,
+                externalId, scope: { kind: "space", spaceId: space.id } });
+              return { id: member.id, name: member.name, card: member.card, role: member.role, isBot: member.isBot, personId: linked?.personId ?? null };
+            });
+            sendJson(response, 200, { items: items.slice(0,limit), hasMore: items.length > limit, offset, limit }); return;
+          }
+        }
+        sendJson(response, 405, { error: "METHOD_NOT_ALLOWED" });
+      } catch (error) {
+        const code = error instanceof Error ? error.message : "";
+        sendJson(response, code === "NOT_FOUND" ? 404 : code === "INVALID_INPUT" ? 400 : 503, { error: ["NOT_FOUND", "INVALID_INPUT"].includes(code) ? code : "PEOPLE_UNAVAILABLE" });
+      }
+      return;
+    }
     const identityManagement = /^\/api\/v1\/identities\/([0-9a-f-]{36})(?:\/(reassign|detach))?$/i.exec(pathname);
     const editPerson = /^\/api\/v1\/people\/([0-9a-f-]{36})$/i.exec(pathname);
     const undoAudit = /^\/api\/v1\/people\/audit\/([0-9a-f-]{36})\/undo$/i.exec(pathname);
@@ -1078,18 +1182,87 @@ export function createStardustServer(options: AppOptions = {}): Server {
       try {
         const store = await openConversations(), [, resource, resourceId, relation] = match;
         const read = (action: ManagementQuery, value: string) => peopleReader.query(store.databasePath, store.people, action, [value, limit + 1, offset, state as "active" | "merged"]);
-        if (!resourceId) {
-          const items = await read(resource === "people" ? "people" : "spaces", search) as unknown[];
-          sendJson(response, 200, { items: items.slice(0,limit), hasMore: items.length > limit, offset, limit }); return;
+        if (!resourceId && resource === "spaces") {
+          type SpaceRow = Record<string, unknown> & { id: string; lastSeenAt: string };
+          const project = async (row: SpaceRow) => {
+            const space = store.people.getSpace(String(row.id));
+            const { details } = space ? await cachedSpace(space) : {};
+            const platformSpaceName = details?.groupInfo.payload.name;
+            return { row: { ...row, platformName: platformName(String(row.providerId)),
+              displayName: row.localName ?? platformSpaceName ?? row.displayName,
+              platformMemberCount: details?.groupInfo.payload.memberCount }, platformSpaceName };
+          };
+          const items = [];
+          if (!search) {
+            const rows = await read("spaces", "") as SpaceRow[];
+            for (const row of rows) items.push((await project(row)).row);
+          } else {
+            // Platform data stays in the provider's private cache. Match across
+            // stable batches before applying the requested offset and limit.
+            const batchSize = 64;
+            const needle = search.toLowerCase();
+            let cursor: SpaceRow | undefined, matched = 0;
+            while (!response.destroyed && items.length <= limit) {
+              const rows = await peopleReader.query(store.databasePath, store.people, "spaces",
+                ["", batchSize, 0, undefined, cursor && { id: cursor.id, lastSeenAt: cursor.lastSeenAt }]) as SpaceRow[];
+              for (const row of rows) {
+                if (response.destroyed) return;
+                const projected = await project(row);
+                if (![row.id, row.providerId, row.localName, row.observedName, projected.platformSpaceName]
+                  .some(name => typeof name === "string" && name.toLowerCase().includes(needle))) continue;
+                if (matched++ >= offset) items.push(projected.row);
+                if (items.length > limit) break;
+              }
+              if (rows.length < batchSize) break;
+              cursor = rows[rows.length - 1];
+            }
+          }
+          sendJson(response, 200, { items: items.slice(0, limit), hasMore: items.length > limit, offset, limit }); return;
         }
-        if (!relation) { const value = await read(resource === "people" ? "person" : "space", resourceId); sendJson(response, 200, resource === "people" ? { person: value } : { space: value }); return; }
+        if (!resourceId) {
+          const items = await read("people", search) as Record<string, unknown>[];
+          const rows = items.slice(0, limit).map(row => ({
+            ...row, platformNames: String(row.providers ?? "").split(",").filter(Boolean).map(platformName).join("、"),
+          }));
+          sendJson(response, 200, { items: rows, hasMore: items.length > limit, offset, limit }); return;
+        }
+        const withPlatform = (value: Record<string, unknown>) => typeof value.providerId === "string"
+          ? { ...value, platformName: platformName(value.providerId) } : value;
+        if (!relation) {
+          const value = await read(resource === "people" ? "person" : "space", resourceId) as Record<string, unknown>;
+          if (resource === "people") {
+            const identities = store.people.getPersonIdentities(resourceId);
+            const refresh = identities.find(identity => extensions.directoryDescriptor?.(identity.providerId, identity.accountId)?.runtime?.instance?.directory?.refreshAvatar);
+            sendJson(response, 200, { person: { ...value, avatarRefreshId: refresh?.id,
+              platformNames: [...new Set(identities.map(identity => platformName(identity.providerId)))].join("、") } });
+          } else {
+            const space = store.people.getSpace(resourceId)!;
+            const { details } = await cachedSpace(space);
+            const descriptor = extensions.directoryDescriptor?.(space.providerId, space.accountId);
+            const supported = descriptor?.declaration.spaceTypes?.includes(space.spaceType);
+            sendJson(response, 200, { space: { ...withPlatform(value), ...details,
+              displayName: value.localName ?? details?.groupInfo.payload.name ?? value.displayName,
+              platformMemberCount: details?.groupInfo.payload.memberCount,
+              refreshAvailable: Boolean(supported && descriptor?.runtime?.instance?.directory?.refreshSpace),
+              memberRefreshAvailable: Boolean(supported && descriptor?.runtime && descriptor.declaration.refreshMember),
+              platformMembersAvailable: Boolean(supported && descriptor?.runtime?.instance?.directory?.members) } });
+          }
+          return;
+        }
         const action = resource === "people" && relation === "identities" ? "identities"
           : resource === "people" && relation === "spaces" ? "personSpaces"
           : resource === "people" && relation === "audit" ? "audit"
           : resource === "spaces" && relation === "members" ? "members" : null;
         if (!action) { sendJson(response, 404, { error: "NOT_FOUND" }); return; }
-        const items = await read(action, resourceId) as unknown[];
-        sendJson(response, 200, { items: items.slice(0,limit), hasMore: items.length > limit, offset, limit });
+        const items = await read(action, resourceId) as Record<string, unknown>[];
+        const rows = items.slice(0, limit).map(value => {
+          const row = withPlatform(value);
+          if (action !== "identities") return row;
+          const identity = store.people.getIdentity(String(value.id));
+          const descriptor = identity && extensions.directoryDescriptor?.(identity.providerId, identity.accountId);
+          return { ...row, avatarRefreshId: descriptor?.runtime?.instance?.directory?.refreshAvatar ? identity?.id : undefined };
+        });
+        sendJson(response, 200, { items: rows, hasMore: items.length > limit, offset, limit });
       } catch (error) {
         const notFound = error instanceof Error && ["NOT_FOUND", "INVALID_INPUT"].includes(error.message);
         sendJson(response, notFound ? 404 : 503, { error: notFound ? "NOT_FOUND" : "PEOPLE_UNAVAILABLE" });
@@ -1792,7 +1965,10 @@ export function createStardustServer(options: AppOptions = {}): Server {
           case "config": await extensions.saveConfig(id, fields); break;
           case "enable": if (Object.keys(fields).length) throw new ExtensionError("INVALID_INPUT"); await extensions.enable(id); break;
           case "disable": if (Object.keys(fields).length) throw new ExtensionError("INVALID_INPUT"); await extensions.disable(id); break;
-          case "uninstall": if (Object.keys(fields).length !== 1 || typeof fields.deleteConfig !== "boolean") throw new ExtensionError("INVALID_INPUT"); await extensions.uninstall(id, fields.deleteConfig); break;
+          case "uninstall":
+            if (Object.keys(fields).some(key => key !== "deleteConfig" && key !== "deletePrivateData") || typeof fields.deleteConfig !== "boolean" ||
+                (fields.deletePrivateData !== undefined && typeof fields.deletePrivateData !== "boolean")) throw new ExtensionError("INVALID_INPUT");
+            await extensions.uninstall(id, fields.deleteConfig, fields.deletePrivateData === true); break;
           case "tool": if (Object.keys(fields).length !== 2 || typeof fields.name !== "string" || typeof fields.enabled !== "boolean") throw new ExtensionError("INVALID_INPUT"); await extensions.setToolEnabled(id, fields.name, fields.enabled); break;
           case "skill": if (Object.keys(fields).length !== 2 || typeof fields.id !== "string" || typeof fields.enabled !== "boolean") throw new ExtensionError("INVALID_INPUT"); await extensions.setSkillEnabled(id, fields.id, fields.enabled); break;
           case "prompt": if (Object.keys(fields).length !== 2 || typeof fields.id !== "string" || typeof fields.enabled !== "boolean") throw new ExtensionError("INVALID_INPUT"); await extensions.setPromptEnabled(id, fields.id, fields.enabled); break;

@@ -16,6 +16,9 @@ import type { HistoryToolModel, ModelActivity } from "./history-agent.js";
 import { logger } from "./logger.js";
 import { AgentCore, migrateAgentCore, WEB_CHANNEL_ID, WEB_SCOPE_ID, WEB_STARCORE_ID } from "./agent-core.js";
 import { migratePeople, migratePeopleManagement, migratePeopleMerge, PeopleRepository } from "./people.js";
+import { installPeopleDirectory } from "./people-portraits.js";
+import { finishLegacyDirectory, readLegacyDirectory } from "./people-directory-upgrade.js";
+import type { DirectoryProvider } from "./people-directory.js";
 import type { ExecutableFlow } from "./executable-flow.js";
 import { admitContextRecords } from "./context-lifecycle.js";
 import { CONTEXT_LIBRARY_SCHEMA, migrateContextLibrary } from "./context-library-migration.js";
@@ -49,6 +52,14 @@ export type WebSubmitOptions = { signal?: AbortSignal; flowDefinition?: Executab
 
 /** Single-server conversation store. Request IDs are unique within a conversation. */
 export class ConversationService {
+  async upgradeDirectory(provider: string, account: string, runtime: DirectoryProvider, signal: AbortSignal): Promise<void> {
+    signal.throwIfAborted();
+    const data = readLegacyDirectory(this.db, provider, account);
+    if (!data.portraits.length && !data.spaces.length) return;
+    await runtime.importLegacy!(data);
+    signal.throwIfAborted();
+    finishLegacyDirectory(this.db, provider, account);
+  }
   private readonly db: DatabaseSync;
   private contextDb?: DatabaseSync;
   private readonly running = new Set<string>();
@@ -96,6 +107,7 @@ export class ConversationService {
     if (version < 11) migrateMemoryIdentity(this.db);
     {
       migrateContextLibrary(this.db);
+      installPeopleDirectory(this.db);
       if (path !== ":memory:") {
         this.contextDb = new DatabaseSync(path);
         this.contextDb.exec("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=250");

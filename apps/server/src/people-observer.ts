@@ -4,7 +4,7 @@ import type { LogService } from "./logger.js";
 
 type Pending = { observation: ChannelObservation; signal: AbortSignal };
 
-/** Bounded, best-effort in-memory dispatch; SQLite work never runs in the QQ event loop. */
+/** Bounded, best-effort in-memory dispatch; SQLite work never runs in the channel event loop. */
 export class PeopleObserver {
   private readonly pending: Pending[] = [];
   private worker?: Worker;

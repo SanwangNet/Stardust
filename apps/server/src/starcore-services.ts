@@ -93,6 +93,8 @@ export type ServiceBrokerProviders = {
     getSignal: () => AbortSignal | undefined,
   ) => LifecycleHost | undefined;
   channelBackend?: {
+    directoryIdentity?: (starcoreId: string, generationId: string, identity: import("./people-directory.js").DirectoryIdentity, signal: AbortSignal) => Promise<string | undefined>;
+    publishDirectoryPortrait?: (starcoreId: string, generationId: string, identity: import("./people-directory.js").DirectoryIdentity, body: Uint8Array, observedIdentityId: string, signal: AbortSignal) => Promise<boolean>;
     dispatchInbound: (
       starcoreId: string,
       generationId: string,
@@ -290,6 +292,7 @@ const VALID_SERVICE_PERMISSIONS: Record<StarcoreServiceKind, ReadonlySet<string>
   channel: new Set<ChannelServicePermission>([
     "inbound_dispatch",
     "people_observation",
+    "directory_portrait",
     "passive_observation",
     "context_scope",
     "input_flow",
@@ -403,6 +406,12 @@ export function createStarcoreServiceBroker(
   };
 
   const rawStorageFacet: StarcoreStorageHost = {
+    findPrivateRoot: async () => await resolveStorage().findPrivateRoot?.(),
+    openPrivateRoot: async () => {
+      const open = resolveStorage().openPrivateRoot;
+      if (!open) throw new ExtensionError("STORAGE_SERVICE_UNAVAILABLE", 503);
+      return await open();
+    },
     list: async (path, options) => resolveStorage().list(path, options),
     stat: async path => resolveStorage().stat(path),
     readStream: async (path, options) => resolveStorage().readStream(path, options),
@@ -466,6 +475,16 @@ export function createStarcoreServiceBroker(
   const lifecycleFacet: LifecycleHost = Object.freeze(rawLifecycleFacet);
 
   const rawChannelFacet: StarcoreChannelService = {
+    resolveDirectoryIdentity: async identity => {
+      const signal = assertPermission("channel", "directory_portrait");
+      return await providers.channelBackend?.directoryIdentity?.(authority.starcoreId, authority.generationId, identity, signal);
+    },
+    publishDirectoryPortrait: async (identity, body, observedIdentityId) => {
+      const signal = assertPermission("channel", "directory_portrait");
+      return await providers.channelBackend?.publishDirectoryPortrait?.(
+        authority.starcoreId, authority.generationId, identity, body, observedIdentityId, signal,
+      ) ?? false;
+    },
     dispatchInbound: async (message, signal, deliver) => {
       const bound = assertPermission("channel", "inbound_dispatch");
       if (!providers.channelBackend) {

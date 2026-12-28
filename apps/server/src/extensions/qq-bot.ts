@@ -9,6 +9,8 @@ import type {
   StarcoreDefinition,
 } from "../starcore.js";
 import { qqInputDeclaration } from "../starcore-flow.js";
+import { readQQAuthor } from "./qq-profile.js";
+import { QQDirectory, readQQDirectory } from "./qq-directory.js";
 import {
   isPublicHttpsImageUrl,
   performQQCapabilityTest,
@@ -126,12 +128,16 @@ export function createQQBotExtension(
         skills: [],
         prompts: [],
       },
+      directory: { providerId: "qq", accountField: "appId", avatar: true, spaceTypes: ["group"], members: true, refreshMember: true },
+      privateStorage: true,
       services: [
+        { service: "storage", permissions: ["storage_access"], optional: true },
         {
           service: "channel",
           permissions: [
             "inbound_dispatch",
             "people_observation",
+            "directory_portrait",
             "passive_observation",
             "context_scope",
             "input_flow",
@@ -190,6 +196,7 @@ export function createQQBotExtension(
     },
     bindings: {
       tools: [toolBinding],
+      directoryCache: readQQDirectory,
       managementActions: {
         "capability-targets": {
           mutating: false,
@@ -235,6 +242,17 @@ export function createQQBotExtension(
         const sends = new Set<Promise<ChannelDeliveryResult>>();
         const platformSends = new Set<Promise<unknown>>();
         let nextAccepted = 0;
+        const directorySignal = AbortSignal.any([controller.signal, runtimeCtx.signal]);
+        const directory = new QQDirectory(config.appId ?? "", directorySignal, runtimeCtx.services.storage,
+          channelService.publishDirectoryPortrait, async (accountId, path, query) => {
+            directorySignal.throwIfAborted();
+            const activeBot = bot;
+            if (!activeBot?.api || !connected || accountId !== config.appId) throw new ExtensionError("EXTENSION_NOT_CONNECTED", 409);
+            const result = await activeBot.api.get(path, query);
+            directorySignal.throwIfAborted();
+            if (activeBot !== bot || !connected) throw new ExtensionError("EXTENSION_NOT_CONNECTED", 409);
+            return result;
+          }, undefined, channelService.resolveDirectoryIdentity);
 
         runtimeCtx.setCapabilityAvailability("channel", {
           available: false,
@@ -301,6 +319,8 @@ export function createQQBotExtension(
               : {}),
           };
           const eventId = randomUUID();
+          const author = readQQAuthor(message);
+          const senderId = author.id ?? "";
           const scope =
             message.kind === "group" ? "group" : message.kind === "c2c" ? "private" : "other";
           function makeDiagnostic() {
@@ -376,7 +396,7 @@ export function createQQBotExtension(
               filtered("extension_stopped");
               return false;
             }
-            if (message.senderIsBot === true) {
+            if (author.profile.isBot === true) {
               filtered("bot_sender");
               return false;
             }
@@ -414,7 +434,7 @@ export function createQQBotExtension(
               filtered("invalid_message_id");
               return false;
             }
-            if (typeof message.senderId !== "string" || !message.senderId) {
+            if (!senderId) {
               filtered("missing_sender");
               return false;
             }
@@ -613,7 +633,7 @@ export function createQQBotExtension(
                 filtered("expired_or_stopped");
                 return;
               }
-              let name: string | undefined;
+              const name = author.name;
               try {
                 const at = new Date(
                   Number.isFinite(messageTime) ? Math.min(messageTime, now) : now,
@@ -623,16 +643,6 @@ export function createQQBotExtension(
                   source: "message_sender",
                   sourceEventId: eventId,
                 };
-                const candidate =
-                  message.kind === "group" && typeof message.senderName === "string"
-                    ? message.senderName.trim()
-                    : "";
-                name =
-                  candidate &&
-                  Buffer.byteLength(candidate, "utf8") <= 512 &&
-                  !/[\u0000-\u001f\u007f]/.test(candidate)
-                    ? candidate
-                    : undefined;
                 const validId = (value: unknown, limit: number): value is string =>
                   typeof value === "string" &&
                   !!value &&
@@ -641,7 +651,7 @@ export function createQQBotExtension(
                   !/[\u0000-\u001f\u007f]/.test(value);
                 if (
                   validId(config.appId, 512) &&
-                  validId(message.senderId, 1024) &&
+                  validId(senderId, 1024) &&
                   message.kind === "c2c"
                 ) {
                   channelService.observeParticipant(
@@ -652,15 +662,17 @@ export function createQQBotExtension(
                         accountId: config.appId,
                         identityType: "qq_c2c_user",
                         scope: { kind: "account" },
-                        externalId: message.senderId,
+                        externalId: senderId,
+                        displayName: name,
                         ...meta,
                       },
                     },
                     controller.signal,
                   );
+                  directory.observe({ identityType: "qq_c2c_user", externalId: senderId }, at, author.profile);
                 } else if (
                   validId(config.appId, 512) &&
-                  validId(message.senderId, 1024) &&
+                  validId(senderId, 1024) &&
                   message.kind === "group" &&
                   validId(message.groupOpenid, 1024)
                 ) {
@@ -678,15 +690,17 @@ export function createQQBotExtension(
                         identity: {
                           identityType: "qq_group_member",
                           scopeKind: "space",
-                          externalId: message.senderId,
+                          externalId: senderId,
                           ...(name ? { displayName: name } : {}),
                           ...meta,
                         },
-                        membership: { ...(name ? { displayName: name } : {}), ...meta },
+                        membership: { displayName: author.card ?? name, role: author.role, ...meta },
                       },
                     },
                     controller.signal,
                   );
+                  directory.observe({ identityType: "qq_group_member", externalId: senderId,
+                    spaceExternalId: message.groupOpenid, spaceType: "group" }, at, author.profile);
                 }
               } catch {
                 runtimeCtx.log("WARN", "人物观察提交失败。", { code: "OBSERVATION_FAILED" });
@@ -714,7 +728,7 @@ export function createQQBotExtension(
                       channelId: "qq-bot",
                       eventId,
                       messageId: message.messageId,
-                      senderId: message.senderId,
+                      senderId,
                       ...(name ? { senderName: name } : {}),
                       conversationId: replyTarget.targetId,
                       conversationType: "group",
@@ -739,7 +753,7 @@ export function createQQBotExtension(
                     channelId: "qq-bot",
                     eventId,
                     messageId: message.messageId,
-                    senderId: message.senderId,
+                    senderId,
                     ...(name ? { senderName: name } : {}),
                     conversationId: replyTarget.targetId,
                     conversationType: message.kind === "c2c" ? "private" : "group",
@@ -1164,8 +1178,10 @@ export function createQQBotExtension(
         }
 
         return {
+          directory,
           start() {
             activeGeneration = generationApi;
+            if (config.appId) void directory.resume();
             void (async () => {
               try {
                 bot = await factory(config.appId!, config.appSecret!);

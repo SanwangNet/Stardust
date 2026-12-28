@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import { PeoplePortraits } from "./people-portraits.js";
 import { readPersonMemoryProfile, resolvePersonNameInfo, revalidateMemoryOnPeopleChange, type PersonNameInfo } from "./memory-store.js";
 
 /** Provider namespaces must distinguish independent platform applications/accounts. */
@@ -156,7 +157,8 @@ function noteText(value: unknown, max: number, required = false): string | null 
 
 /** No model access or automatic identity linking; callers are trusted server adapters. */
 export class PeopleRepository {
-  constructor(private readonly db: DatabaseSync, private readonly beforeCommit?: () => void) {}
+  readonly portraits: PeoplePortraits;
+  constructor(private readonly db: DatabaseSync, private readonly beforeCommit?: () => void) { this.portraits = new PeoplePortraits(db); }
   private transaction<T>(run: () => T): T {
     this.db.exec("BEGIN IMMEDIATE");
     try { const result = run(); this.beforeCommit?.(); this.db.exec("COMMIT"); return result; }
@@ -321,7 +323,7 @@ export class PeopleRepository {
 
   /** Read-only management projections deliberately exclude platform identifiers and raw events. */
   managementPeople(search: string, limit: number, offset: number, state: "active" | "merged" = "active") {
-    return this.db.prepare(`SELECT p.id,p.merged_into_id AS mergedIntoId,coalesce(p.manual_name,(SELECT i.display_name FROM identities i WHERE i.person_id=p.id AND i.display_name IS NOT NULL ORDER BY i.display_name_observed_at DESC,i.id LIMIT 1),CASE WHEN p.display_name_source!='manual' THEN p.display_name END) AS displayName,p.status,p.created_at AS createdAt,p.updated_at AS updatedAt,
+    const rows = this.db.prepare(`SELECT p.id,p.merged_into_id AS mergedIntoId,coalesce(p.manual_name,(SELECT i.display_name FROM identities i WHERE i.person_id=p.id AND i.display_name IS NOT NULL ORDER BY i.display_name_observed_at DESC,i.id LIMIT 1),CASE WHEN p.display_name_source!='manual' THEN p.display_name END) AS displayName,p.status,p.created_at AS createdAt,p.updated_at AS updatedAt,
       (SELECT count(*) FROM identities i WHERE i.person_id=p.id) AS identityCount,
       (SELECT count(DISTINCT m.space_id) FROM identities i JOIN memberships m ON m.identity_id=i.id WHERE i.person_id=p.id) AS spaceCount,
       (SELECT min(observed) FROM (SELECT i.first_seen_at AS observed FROM identities i WHERE i.person_id=p.id UNION ALL SELECT m.first_seen_at FROM identities i JOIN memberships m ON m.identity_id=i.id WHERE i.person_id=p.id)) AS firstSeenAt,
@@ -330,6 +332,7 @@ export class PeopleRepository {
       FROM people p WHERE (CASE WHEN ?='merged' THEN p.merged_into_id IS NOT NULL ELSE p.merged_into_id IS NULL END) AND (?='' OR instr(lower(p.id),lower(?))>0 OR instr(lower(coalesce(p.manual_name,p.display_name,'')),lower(?))>0
         OR EXISTS(SELECT 1 FROM identities i WHERE i.person_id=p.id AND instr(lower(coalesce(i.display_name,'')),lower(?))>0))
       ORDER BY lastSeenAt DESC,p.id ASC LIMIT ? OFFSET ?`).all(state,search,search,search,search,limit,offset);
+    return this.portraits.installed() ? rows.map(row => ({ ...row, ...this.portraits.personPortrait(String(row.id)) })) : rows;
   }
   managementPerson(personId: string) {
     const person = this.getPerson(personId);
@@ -337,33 +340,49 @@ export class PeopleRepository {
     const latest = this.db.prepare("SELECT display_name AS name FROM identities WHERE person_id=? AND display_name IS NOT NULL ORDER BY display_name_observed_at DESC,id LIMIT 1").get(personId)?.name;
     const observedName = typeof latest === "string" ? latest : person.displayNameSource === "manual" ? null : person.displayName;
     const memoryProfile = readPersonMemoryProfile(this.db, personId);
-    return { ...person, observedName, displayName: person.manualName ?? observedName, ...memoryProfile };
+    const activity = this.db.prepare("SELECT max(last_seen_at) AS lastSeenAt,group_concat(DISTINCT provider_id) AS providers FROM identities WHERE person_id=?").get(personId);
+    return { ...person, ...activity, observedName, displayName: person.manualName ?? observedName, ...memoryProfile,
+      ...(this.portraits.installed() ? this.portraits.personPortrait(personId) : {}) };
   }
   managementPersonIdentities(personId: string, limit: number, offset: number) {
     if (!this.getPerson(personId)) throw new Error("NOT_FOUND");
+    const avatars = this.portraits.installed();
+    const avatarFields = avatars ? `, (SELECT identity_id FROM people_portraits q WHERE q.identity_id=identities.id) AS avatarId,
+      (SELECT digest FROM people_portraits q WHERE q.identity_id=identities.id) AS avatarVersion` : "";
     return this.db.prepare(`SELECT id,provider_id AS providerId,identity_type AS identityType,scope_kind AS scopeKind,scope_space_id AS scopeSpaceId,
       display_name AS displayName,display_name_source AS displayNameSource,first_seen_at AS firstSeenAt,last_seen_at AS lastSeenAt,observation_source AS observationSource,link_method AS linkMethod,link_version AS linkVersion,
-      (SELECT count(*) FROM memberships m WHERE m.identity_id=identities.id) AS spaceCount
+      (SELECT count(*) FROM memberships m WHERE m.identity_id=identities.id) AS spaceCount${avatarFields}
       FROM identities WHERE person_id=? ORDER BY last_seen_at DESC,id ASC LIMIT ? OFFSET ?`).all(personId,limit,offset);
   }
   managementPersonSpaces(personId: string, limit: number, offset: number) {
     if (!this.getPerson(personId)) throw new Error("NOT_FOUND");
-    return this.db.prepare(`SELECT m.id,m.space_id AS spaceId,s.display_name AS spaceName,s.provider_id AS providerId,s.space_type AS spaceType,
+    const name = this.portraits.installed() ? "coalesce((SELECT name FROM people_space_names n WHERE n.space_id=s.id),s.display_name)" : "s.display_name";
+    return this.db.prepare(`SELECT m.id,m.space_id AS spaceId,${name} AS spaceName,s.provider_id AS providerId,s.space_type AS spaceType,
       m.display_name AS displayName,m.role,m.first_seen_at AS firstSeenAt,m.last_seen_at AS lastSeenAt,i.identity_type AS identityType
       FROM identities i JOIN memberships m ON m.identity_id=i.id JOIN spaces s ON s.id=m.space_id WHERE i.person_id=?
       ORDER BY m.last_seen_at DESC,m.id ASC LIMIT ? OFFSET ?`).all(personId,limit,offset);
   }
-  managementSpaces(search: string, limit: number, offset: number) {
-    return this.db.prepare(`SELECT s.id,s.provider_id AS providerId,s.space_type AS spaceType,s.display_name AS displayName,s.first_seen_at AS firstSeenAt,s.last_seen_at AS lastSeenAt,
-      (SELECT count(*) FROM memberships m WHERE m.space_id=s.id) AS memberCount FROM spaces s
-      WHERE ?='' OR instr(lower(s.id),lower(?))>0 OR instr(lower(coalesce(s.display_name,'')),lower(?))>0 OR instr(lower(s.provider_id),lower(?))>0
-      ORDER BY s.last_seen_at DESC,s.id ASC LIMIT ? OFFSET ?`).all(search,search,search,search,limit,offset);
+  managementSpaces(search: string, limit: number, offset: number, cursor?: { lastSeenAt: string; id: string }) {
+    const directory = this.portraits.installed();
+    const localName = directory ? "n.name" : "NULL";
+    const joins = directory ? "LEFT JOIN people_space_names n ON n.space_id=s.id" : "";
+    return this.db.prepare(`SELECT s.id,s.provider_id AS providerId,s.space_type AS spaceType,
+      s.display_name AS observedName,${localName} AS localName,coalesce(${localName},s.display_name) AS displayName,
+      s.first_seen_at AS firstSeenAt,s.last_seen_at AS lastSeenAt,
+      (SELECT count(DISTINCT i.person_id) FROM memberships m JOIN identities i ON i.id=m.identity_id WHERE m.space_id=s.id) AS memberCount
+      FROM spaces s ${joins}
+      WHERE (:search='' OR instr(lower(s.id),lower(:search))>0 OR instr(lower(s.provider_id),lower(:search))>0
+        OR instr(lower(s.display_name),lower(:search))>0 OR instr(lower(${localName}),lower(:search))>0)
+        AND (:after IS NULL OR s.last_seen_at<:after OR (s.last_seen_at=:after AND s.id>:id))
+      ORDER BY s.last_seen_at DESC,s.id ASC LIMIT :limit OFFSET :offset`)
+      .all({ search, after: cursor?.lastSeenAt ?? null, id: cursor?.id ?? null, limit, offset });
   }
   managementSpace(spaceId: string) {
     const space = this.getSpace(spaceId);
     if (!space) throw new Error("NOT_FOUND");
-    const memberCount = this.db.prepare("SELECT count(*) AS count FROM memberships WHERE space_id=?").get(spaceId)?.count;
-    return { id: space.id, providerId: space.providerId, spaceType: space.spaceType, displayName: space.displayName, displayNameSource: space.displayNameSource, firstSeenAt: space.firstSeenAt, lastSeenAt: space.lastSeenAt, observationSource: space.observationSource, memberCount };
+    const memberCount = this.db.prepare("SELECT count(DISTINCT i.person_id) AS count FROM memberships m JOIN identities i ON i.id=m.identity_id WHERE m.space_id=?").get(spaceId)?.count;
+    const localName = this.portraits.installed() ? this.portraits.spaceName(spaceId) : null;
+    return { id: space.id, providerId: space.providerId, spaceType: space.spaceType, displayName: localName ?? space.displayName, displayNameSource: space.displayNameSource, firstSeenAt: space.firstSeenAt, lastSeenAt: space.lastSeenAt, observationSource: space.observationSource, memberCount, localName };
   }
   managementSpaceMembers(spaceId: string, limit: number, offset: number) {
     if (!this.getSpace(spaceId)) throw new Error("NOT_FOUND");

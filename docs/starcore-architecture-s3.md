@@ -315,6 +315,16 @@ S3.0 允许破坏性重构代码接口，但保证**零用户持久数据破坏*
 
 ### 10.2 QQ 星核（`qq-bot`）与 `pending_migration` 机制
 
+人物与空间目录是管理端能力。星核以 `manifest.directory` 声明提供者、
+账号配置字段及支持的操作，由活跃实例处理刷新。Core 依据已观察身份或空间
+确定提供者、账号和作用域，目录能力不进入 Agent Tool 注册表。展示头像的发布
+通过声明 `channel.directory_portrait` 的 Broker Facet 校验世代和身份。
+离线页面可以通过目录实现的只读缓存投影展示既有资料，无需启动星核。
+
+QQ 的 SDK、头像源、群接口、分页、限流及原始缓存归 QQ 星核。星核私有根使用
+Storage 的目录标识、读写删授权、配额和原子发布。Core 保留人物、已观察空间
+及成员关系、手工别名和一份展示头像。完整平台名单只用于已授权管理页。
+
 - **QQ 星核已完成 S3.0 原生迁移**（`apps/server/src/extensions/qq-bot.ts`、`qq-send-message.ts`、`qq-capability.ts`）：
   - 通过 `manifest.services` 声明 `channel` 服务五项权限，使用 `runtimeCtx.services.channel` 完成入站派发、人物观察、被动上下文采集、群组独立作用域注册与 `qq-bot:input` 流程图调用。
   - 将活跃世代目标表封装在 `createQQBotExtension` 闭包桥接器内，与 `createQQSendMessageToolBinding`（含 `buildInvocationHint`）安全协作，并通过 `bindings.managementActions` 提供 `capability-targets` 与 `capability-test`，彻底移除旧 `ChannelInstance` 与 `ToolHost` 上的 QQ 专用方法。

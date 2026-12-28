@@ -289,6 +289,13 @@ export const resourceSyncStarcore: ExtensionPackage = {
 
 ---
 
+### 星核私有缓存目录
+
+声明 `privateStorage` 及 `storage_access` 的星核可申请专用根目录。Storage
+仅为自己创建的目录登记授权。其他星核和沙盒不能访问该私有根。已启用的
+配额和上传限制继续生效。备份恢复改变目录标识时，授权挂起，管理员可在
+Storage 授权界面重新确认。停用保留缓存，卸载时可明确请求清理。
+
 ## 十一、已知限制与后续扩展方向
 
 ### 已知限制（V1）

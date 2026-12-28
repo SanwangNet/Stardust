@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { constants as fsConstants, type Stats } from "node:fs";
+import { constants as fsConstants, renameSync, type Stats } from "node:fs";
 import {
   lstat,
   mkdir,
@@ -328,6 +328,8 @@ export interface StarcoreStorageWriteOptions {
 }
 
 export interface StarcoreStorageHost {
+  openPrivateRoot?(): Promise<string>;
+  findPrivateRoot?(): Promise<string | undefined>;
   list(path: string, options?: { offset?: number; limit?: number; signal?: AbortSignal }): Promise<StorageListResult>;
   stat(path: string): Promise<StorageEntryInfo>;
   readStream(path: string, options?: { signal?: AbortSignal }): Promise<NodeJS.ReadableStream>;
@@ -525,6 +527,7 @@ export class StorageService {
   private readonly statfsFn: StatFsReader;
   private readonly hasCustomStatfs: boolean;
   private readonly renameFn: RenameFunction;
+  private readonly customRename: boolean;
   private readonly aclController: SandboxStorageAccessController;
   private readonly grantChangeListeners = new Set<SandboxGrantChangeListener>();
   private readonly logs: LogService;
@@ -579,6 +582,7 @@ export class StorageService {
     this.uploadStagingRoot = join(this.dataRoot, "upload-staging");
     this.hasCustomStatfs = Boolean(options.statfsFn);
     this.statfsFn = options.statfsFn ?? ((target, opts) => statfs(target, { bigint: opts?.bigint ?? true }));
+    this.customRename = !!options.renameFn;
     this.renameFn = options.renameFn ?? ((oldPath, newPath) => rename(oldPath, newPath));
     this.aclController =
       options.sandboxAcl instanceof SandboxStorageAccessController
@@ -648,7 +652,7 @@ export class StorageService {
       if (!runnable) continue;
       for (const [dirName, grant] of Object.entries(grants)) {
         const reg = this.config.directoryRegistry[dirName];
-        if (reg && reg.id === grant.directoryId) {
+        if (reg && reg.id === grant.directoryId && !dirName.toLowerCase().startsWith("starcore-private-")) {
           activeDirs.add(dirName);
         }
       }
@@ -1151,6 +1155,7 @@ export class StorageService {
   }
 
   private async syncRootDirectoryIdentities(realRoot: string): Promise<void> {
+    const known = Object.entries(this.config.directoryRegistry);
     let entries: string[];
     try {
       entries = await readdir(realRoot);
@@ -1185,7 +1190,8 @@ export class StorageService {
     // - Missing directories revoke grants with explicit warning log.
     // - Directories whose dev/ino/birthtimeMs changed (e.g., backup restore or external recreate) get a new directoryId
     //   while keeping previous grant records in suspended (pending reconfirmation) state: zero silent inheritance, zero silent loss.
-    for (const [dirName, rec] of Object.entries(this.config.directoryRegistry)) {
+    for (const [dirName, rec] of known) {
+      if (this.config.directoryRegistry[dirName] !== rec) continue;
       if (isProtectedDefaultDir(dirName)) continue;
       const st = validDiskDirs.get(dirName);
       if (!st) {
@@ -2191,7 +2197,7 @@ export class StorageService {
     }
   }
 
-  async createDirectory(rawPath: string, actor = "user"): Promise<StorageEntryInfo> {
+  async createDirectory(rawPath: string, actor = "user", privateOwner?: string): Promise<StorageEntryInfo> {
     const parsed = parseStorageRelativePath(rawPath, { allowRoot: false });
     return await this.runWriteExclusive(async () => {
       const realRoot = await this.initialize();
@@ -2267,6 +2273,13 @@ export class StorageService {
             ino: postStat.ino,
             birthtimeMs: postStat.birthtimeMs,
           };
+          if (privateOwner && isLeaf) {
+            this.config.starcoreGrants[privateOwner] ??= {};
+            this.config.starcoreGrants[privateOwner]![seg] = {
+              directoryId: this.config.directoryRegistry[seg]!.id,
+              read: true, write: true, delete: true, updatedAt: new Date().toISOString(),
+            };
+          }
           await this.savePersistedConfig();
         }
 
@@ -2613,8 +2626,15 @@ export class StorageService {
           }
         }
 
+        const assertCommitAllowed = () => {
+          if (options.signal?.aborted) {
+            throw new StorageError("UPLOAD_INTERRUPTED", 400, "文件上传在提交前已取消。");
+          }
+        };
         try {
-          await this.renameFn(tempPath, targetPath);
+          assertCommitAllowed();
+          if (options.actor?.startsWith("starcore:") && !this.customRename) renameSync(tempPath, targetPath);
+          else await this.renameFn(tempPath, targetPath);
           published = true;
         } catch (error) {
           const errCode =
@@ -2679,7 +2699,9 @@ export class StorageService {
               throw new StorageError("DISK_SPACE_INSUFFICIENT", 507, "跨卷写入后目标磁盘空间低于最小预留阈值，已回滚。");
             }
 
-            await this.renameFn(localStagePath, targetPath);
+            assertCommitAllowed();
+            if (options.actor?.startsWith("starcore:") && !this.customRename) renameSync(localStagePath, targetPath);
+            else await this.renameFn(localStagePath, targetPath);
             published = true;
             localStagePath = null;
             await unlink(tempPath).catch(() => {});
@@ -3658,6 +3680,9 @@ export class StorageService {
       const nextSandboxMap: Record<string, SandboxDirGrant> = {};
       for (const rawDir of body.sandboxDirectories) {
         const dirName = validateStorageEntryName(rawDir);
+        if (dirName.toLowerCase().startsWith("starcore-private-")) {
+          throw new StorageError("STORAGE_PERMISSION_DENIED", 403, "星核私有目录不能挂载至沙盒。");
+        }
         const reg = this.config.directoryRegistry[dirName];
         if (!reg) {
           throw new StorageError("DIRECTORY_NOT_FOUND", 404, `沙盒授权目录不存在：${dirName}`);
@@ -3715,6 +3740,9 @@ export class StorageService {
 
     const parsed = parseStorageRelativePath(rawPath, { allowRoot: false });
     const rootDir = parsed.segments[0]!;
+    if (rootDir.toLowerCase().startsWith("starcore-private-") && rootDir !== this.privateDirectoryName(starcoreId)) {
+      throw new StorageError("STORAGE_PERMISSION_DENIED", 403, "不能访问其他星核的私有目录。");
+    }
     if (options.requireInsideRootDir && parsed.segments.length < 2) {
       throw new StorageError(
         "STORAGE_PERMISSION_DENIED",
@@ -3805,8 +3833,13 @@ export class StorageService {
   createStarcoreHost(
     starcoreId: string,
     lease?: AbortSignal | (() => AbortSignal | undefined),
+    privateStorage = false,
   ): StarcoreStorageHost {
     return {
+      ...(privateStorage ? {
+        openPrivateRoot: () => this.openStarcorePrivateRoot(starcoreId, lease),
+        findPrivateRoot: () => this.findStarcorePrivateRoot(starcoreId, lease),
+      } : {}),
       list: async (path, options = {}) => {
         assertNoForbiddenIdentityKeys(options);
         const normalized = await this.verifyStarcoreAccess(starcoreId, lease, path, "list");
@@ -3824,6 +3857,7 @@ export class StorageService {
       },
       writeStream: async (path, stream, options = {}) => {
         assertNoForbiddenIdentityKeys(options);
+        const generationSignal = typeof lease === "function" ? lease() : lease;
         const normalized = await this.verifyStarcoreAccess(starcoreId, lease, path, "write", {
           requireInsideRootDir: true,
         });
@@ -3842,10 +3876,13 @@ export class StorageService {
         const segments = normalized.split("/");
         const fileName = segments.pop()!;
         const parentDir = segments.join("/");
+        const signal = generationSignal && options.signal
+          ? AbortSignal.any([generationSignal, options.signal])
+          : generationSignal ?? options.signal;
         return await this.uploadStream(parentDir, fileName, stream, {
           ...(options.declaredLength !== undefined ? { declaredLength: options.declaredLength } : {}),
           ...(options.overwrite !== undefined ? { overwrite: options.overwrite } : {}),
-          ...(options.signal ? { signal: options.signal } : {}),
+          ...(signal ? { signal } : {}),
           actor: `starcore:${starcoreId}`,
         });
       },
@@ -3895,5 +3932,76 @@ export class StorageService {
         });
       },
     };
+  }
+
+  private privateDirectoryName(starcoreId: string): string {
+    return "starcore-private-" + createHash("sha256").update(starcoreId).digest("hex").slice(0, 32);
+  }
+
+  private async findStarcorePrivateRoot(starcoreId: string, lease?: AbortSignal | (() => AbortSignal | undefined)): Promise<string | undefined> {
+    const name = this.privateDirectoryName(starcoreId);
+    const candidate = await lstat(join(this.resourceRoot, name)).catch(() => undefined);
+    if (!candidate || classifyFsStats(candidate).kind !== "directory") return;
+    const root = await this.initialize();
+    if (!(await this.verifiedPrivateDirectory(root, starcoreId))) return;
+    return await this.verifyStarcoreAccess(starcoreId, lease, name, "read");
+  }
+
+  private async openStarcorePrivateRoot(starcoreId: string, lease?: AbortSignal | (() => AbortSignal | undefined)): Promise<string> {
+    const name = this.privateDirectoryName(starcoreId);
+    const signal = typeof lease === "function" ? lease() : lease;
+    if (!signal || signal.aborted || !this.isStarcoreActiveFn(starcoreId)) {
+      throw new StorageError("STORAGE_PERMISSION_DENIED", 403, "星核运行租约已失效。");
+    }
+    await this.initialize();
+    if (!this.config.directoryRegistry[name]) {
+      // Grant only a root created by this operation. Never adopt a same-name directory.
+      await this.createDirectory(name, `starcore:${starcoreId}`, starcoreId);
+    }
+    return await this.verifyStarcoreAccess(starcoreId, signal, name, "read");
+  }
+
+  async readStarcorePrivateFile(starcoreId: string, name: string, maxBytes: number): Promise<Uint8Array | undefined> {
+    validateStorageEntryName(name);
+    const root = this.privateDirectoryName(starcoreId);
+    const realRoot = await this.initialize();
+    const directory = await this.verifiedPrivateDirectory(realRoot, starcoreId);
+    if (!directory) return;
+    const path = `${root}/${name}`;
+    try {
+      const { stream } = await this.openDownloadStream(path, {});
+      const chunks: Buffer[] = [];
+      let count = 0;
+      for await (const chunk of stream) {
+        const bytes = Buffer.from(chunk);
+        count += bytes.length;
+        if (count > maxBytes) throw new StorageError("FILE_TOO_LARGE", 413, "缓存文件超过读取限制。");
+        chunks.push(bytes);
+      }
+      return Buffer.concat(chunks, count);
+    } catch (error) {
+      if (!(error instanceof StorageError) || error.code !== "FILE_NOT_FOUND") throw error;
+    }
+  }
+
+  private async verifiedPrivateDirectory(realRoot: string, starcoreId: string): Promise<string | undefined> {
+    const name = this.privateDirectoryName(starcoreId);
+    const entry = this.config.directoryRegistry[name];
+    const grant = this.config.starcoreGrants[starcoreId]?.[name];
+    if (!entry || !grant?.read || grant.directoryId !== entry.id) return;
+    const directory = join(realRoot, name);
+    const stat = await lstat(directory).catch(() => undefined);
+    if (!stat || classifyFsStats(stat).kind !== "directory" || hasDirectoryIdentityChanged(entry, stat)) return;
+    return directory;
+  }
+
+  async deleteStarcorePrivateData(starcoreId: string): Promise<void> {
+    const realRoot = await this.initialize();
+    const name = this.privateDirectoryName(starcoreId);
+    if (!this.config.directoryRegistry[name]) return;
+    if (!(await this.verifiedPrivateDirectory(realRoot, starcoreId)) || !this.config.starcoreGrants[starcoreId]?.[name]?.delete) {
+      throw new StorageError("STORAGE_PERMISSION_DENIED", 403, "请确认星核私有目录授权后重试清理。");
+    }
+    await this.deleteItem(name, { recursive: true, actor: "user" });
   }
 }

@@ -1134,20 +1134,36 @@
               </dialog>
             </div>
           </section>
-          <section class="nav-page content-section people-page" data-page="/model/people" aria-label="人物与群组" hidden>
-            <div class="people-content">
-              <div class="people-tabs" role="group" aria-label="数据类型"><button type="button" id="people-tab-person" aria-pressed="true">人物</button><button type="button" id="people-tab-space" aria-pressed="false">群组</button></div>
+          <section class="nav-page content-section people-page" id="people-page" data-page="/model/people" aria-label="人物" hidden>
+            <div id="people-workspace" class="people-workspace" data-directory="people">
+              <div class="people-content">
               <form id="people-search" class="people-search">
                 <input id="people-query" type="search" maxlength="100" aria-label="搜索人物或群组" placeholder="搜索人物名称或平台身份">
                 <label id="people-state-label">状态 <select id="people-state"><option value="active">活动人物</option><option value="merged">已合并人物</option></select></label>
-                <button class="setup-primary" type="submit">搜索</button>
                 <button class="setup-secondary" id="people-refresh" type="button">刷新</button>
               </form>
               <p id="people-status" class="people-status" role="status" aria-live="polite">正在准备人物数据。</p>
               <div id="people-list" class="people-grid" aria-label="搜索结果"></div>
               <div id="people-pagination" class="people-pagination"></div>
+              </div>
+              <section id="people-dialog" class="people-detail" aria-labelledby="people-dialog-title" hidden>
+                <header class="people-dialog-header">
+                  <span id="people-dialog-avatar" class="people-avatar" aria-hidden="true"></span>
+                  <div class="people-dialog-heading">
+                    <h2 id="people-dialog-title" tabindex="-1">详情</h2>
+                    <p id="people-dialog-summary" class="people-muted"></p>
+                  </div>
+                  <div id="people-dialog-actions" class="people-dialog-actions"></div>
+                  <button id="people-dialog-close" class="setup-secondary" type="button">返回列表</button>
+                </header>
+                <p id="people-dialog-status" class="people-dialog-status" role="status" aria-live="polite"></p>
+                <div id="people-dialog-nav" class="people-tabs" role="tablist" aria-label="详情分区" hidden></div>
+                <div id="people-dialog-discard" class="people-discard" role="group" aria-label="处理未保存的修改" hidden></div>
+                <div id="people-dialog-content" class="people-dialog-content"></div>
+              </section>
             </div>
           </section>
+          <section id="people-groups-page" class="nav-page content-section people-page" data-page="/model/groups" aria-label="群组" hidden></section>
           <section class="nav-page content-section model-chat" data-page="/model/chat" tabindex="-1" aria-label="模型对话" hidden>
             <div id="conversation-ui" class="conversation-ui">
               <div class="conversation-list-panel"><div class="conversation-list-heading"><strong>会话</strong><button type="button" id="conversation-new" class="setup-secondary">新建</button></div><div id="conversation-list" class="conversation-list" aria-label="会话列表"></div><p id="conversation-list-status" role="status"></p></div>
@@ -1261,23 +1277,6 @@
         </main>
       </div>
     </div>
-    <dialog id="people-dialog" class="people-dialog" aria-labelledby="people-dialog-title">
-      <div class="people-dialog-layout">
-        <header class="people-dialog-header">
-          <span id="people-dialog-avatar" class="people-avatar" aria-hidden="true"></span>
-          <div class="people-dialog-heading">
-            <h2 id="people-dialog-title" tabindex="-1">详情</h2>
-            <p id="people-dialog-summary" class="people-muted"></p>
-          </div>
-          <div id="people-dialog-actions" class="people-dialog-actions"></div>
-          <button id="people-dialog-close" class="setup-secondary" type="button">关闭</button>
-        </header>
-        <p id="people-dialog-status" class="people-dialog-status" role="status" aria-live="polite"></p>
-        <div id="people-dialog-nav" class="people-tabs" role="tablist" aria-label="详情分区" hidden></div>
-        <div id="people-dialog-discard" class="people-discard" role="group" aria-label="处理未保存的修改" hidden></div>
-        <div id="people-dialog-content" class="people-dialog-content"></div>
-      </div>
-    </dialog>
     <dialog id="setup-dialog" class="setup-dialog" aria-labelledby="setup-heading">
       <form id="setup-form" novalidate>
         <div class="setup-topline">

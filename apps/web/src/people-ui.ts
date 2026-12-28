@@ -1,4 +1,4 @@
-import { closeModal, modalNotice, openModal } from "./modal-ui.js";
+import { inlineNotice } from "./modal-ui.js";
 import { createAttrTag, createStatusTag, type StatusTagTone } from "./ui-primitives.js";
 type PersonImpressionView = {
   status: "active" | "stale" | "empty";
@@ -20,10 +20,11 @@ const memorySections = [
   ["global", "相关全局记忆"],
   ["unclassified", "归属尚未确认"],
 ] as const;
-type Row = Record<string, string | number | null | undefined | PersonImpressionView | PersonMemoryItem[]>;
+type GroupRecord = { state: string; syncedAt: string | null; payload: Record<string, string | number | boolean | string[] | undefined> };
+type Row = Record<string, string | number | boolean | null | undefined | PersonImpressionView | PersonMemoryItem[] | GroupRecord>;
 type Page<T = Row> = { items: T[]; hasMore: boolean; offset: number; limit: number };
 type Kind = "people" | "spaces";
-type Tab = "profile" | "identities" | "groups" | "history" | "overview" | "members";
+type Tab = "profile" | "identities" | "groups" | "history" | "overview" | "members" | "platformMembers";
 type Detail = { kind: Kind; id: string; tab: Tab; row?: Row; summary?: Row };
 type View = { signal: AbortSignal; active(): boolean };
 type BatchPreview = {
@@ -40,20 +41,18 @@ const PAGE_SIZE = 20;
 const short = (id: unknown) => typeof id === "string" ? id.slice(0, 8) : "—";
 const date = (value: unknown) => typeof value === "string" && Number.isFinite(Date.parse(value)) ? new Date(value).toLocaleDateString("zh-CN") : "暂无记录";
 const time = (value: unknown) => typeof value === "string" && Number.isFinite(Date.parse(value)) ? new Date(value).toLocaleString("zh-CN") : "暂无记录";
-const provider = (value: unknown) => String(value || "").split(",").filter(Boolean).map(name => name === "qq" ? "QQ" : name === "web" ? "Web" : "其他平台").join("、") || "暂无平台记录";
-const identity = (value: unknown) => value === "qq_c2c_user" ? "QQ 私聊身份" : value === "qq_group_member" ? "QQ 群成员身份" : "平台身份";
+const provider = (value: unknown) => String(value || "").split(",").filter(Boolean).join("、") || "暂无平台记录";
 const title = (row: Row, space = false) => String(row.displayName || (space ? "未命名群组" : "未知姓名"));
-const spacePlatform = (row: Row) => row.providerId === "qq" ? "QQ 群聊" : `${provider(row.providerId)} · 交流空间`;
+const identity = (row: Row) => row.platformName ? String(row.platformName) + " 身份" : "平台身份";
+const spacePlatform = (row: Row) => `${String(row.platformName || row.providerId || "平台")} · ${row.spaceType === "group" ? "群聊" : "交流空间"}`;
 const personStatus = (row: Row) => row.mergedIntoId ? "已合并" : row.status === "confirmed" ? "已确认" : "待确认";
-const personTone = (row: Row): StatusTagTone => row.mergedIntoId ? "neutral" : row.status === "confirmed" ? "ok" : "warn";
-const counts = (row: Row) => `${row.identityCount} 个平台身份 · ${row.spaceCount ? `${row.spaceCount} 个已观察群组` : "尚无群组记录"}`;
 const sources: Record<string, string> = { message_sender: "平台消息发送者", manual: "人工维护", manual_confirmation: "人工确认", platform_verified: "平台验证" };
 const auditLabels: Record<string, string> = {
   name_set: "更新人物名称", name_clear: "清除人工名称", note_set: "更新人物备注",
   identity_reassign: "关联平台身份", identity_detach: "解除身份关联", identity_undo: "撤销身份变更",
   person_merge: "合并人物", person_split: "拆分身份", person_merge_undo: "恢复合并",
 };
-const tabLabels: Record<Tab, string> = { profile: "资料", identities: "身份", groups: "群组", history: "历史", overview: "概要", members: "已观察成员" };
+const tabLabels: Record<Tab, string> = { profile: "资料", identities: "身份", groups: "群组", history: "历史", overview: "资料", members: "已观察人物", platformMembers: "平台成员名单" };
 
 function node<K extends keyof HTMLElementTagNameMap>(tag: K, text = "", className = ""): HTMLElementTagNameMap[K] {
   const element = document.createElement(tag);
@@ -110,23 +109,24 @@ function errorText(error: unknown): string {
 
 export function initializePeopleUI(): void {
   const el = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
-  const page = document.querySelector<HTMLElement>(".people-page")!;
+  const peoplePage = el("people-page"), groupsPage = el("people-groups-page"), workspace = el("people-workspace");
+  const page = () => kind === "people" ? peoplePage : groupsPage;
   const query = el<HTMLInputElement>("people-query"), state = el<HTMLSelectElement>("people-state");
   const list = el("people-list"), pages = el("people-pagination"), status = el("people-status");
-  const personTab = el<HTMLButtonElement>("people-tab-person"), spaceTab = el<HTMLButtonElement>("people-tab-space");
-  const dialog = el<HTMLDialogElement>("people-dialog"), heading = el("people-dialog-title");
+  const dialog = el("people-dialog"), heading = el("people-dialog-title");
   const summary = el("people-dialog-summary"), portrait = el("people-dialog-avatar");
   const nav = el("people-dialog-nav"), actions = el("people-dialog-actions"), content = el("people-dialog-content");
-  const feedback = modalNotice(dialog, el("people-dialog-status")), discard = el("people-dialog-discard"), close = el<HTMLButtonElement>("people-dialog-close");
+  const feedback = inlineNotice(el("people-dialog-status")), discard = el("people-dialog-discard"), close = el<HTMLButtonElement>("people-dialog-close");
 
   let kind: Kind = "people", search = "", offset = 0, listRequest: AbortController | undefined;
   let controlToken = "";
   let current: Detail | undefined, viewRequest: AbortController | undefined, opener: HTMLButtonElement | undefined;
-  let dirty = false, submitting = false, needsRefresh = false;
+  let dirty = false, submitting = false, searchTimer: ReturnType<typeof setTimeout> | undefined;
   const history: Detail[] = [];
+  const avatars = new Map<string, Promise<string>>();
 
   async function request<T>(path: string, method = "GET", body?: unknown, signal?: AbortSignal): Promise<T> {
-    const timeout = AbortSignal.timeout(10_000);
+    const timeout = AbortSignal.timeout(path.endsWith("/refresh") && path.startsWith("/api/v1/spaces/") ? 60_000 : 10_000);
     const fetchSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
     if (!controlToken) {
       const session = await fetch("/api/v1/control-session", { cache: "no-store", signal: fetchSignal });
@@ -149,26 +149,59 @@ export function initializePeopleUI(): void {
     throw new Error("FAILED");
   }
 
+  function paintAvatar(holder: HTMLElement, row: Row, isSpace: boolean): void {
+    holder.textContent = avatar(row, isSpace);
+    if (isSpace || typeof row.avatarId !== "string" || !row.avatarVersion) return;
+    const image = node("img");
+    image.alt = "";
+    holder.append(image);
+    const key = `${row.avatarId}:${row.avatarVersion}`;
+    let cached = avatars.get(key);
+    if (!cached) {
+      cached = (async () => {
+        const response = await fetch(`/api/v1/identities/${encodeURIComponent(String(row.avatarId))}/avatar`, {
+          headers: { "X-Stardust-Control-Token": controlToken }, cache: "no-store", signal: AbortSignal.timeout(8000),
+        });
+        if (!response.ok) throw new Error("AVATAR_UNAVAILABLE");
+        const blob = await response.blob();
+        return new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.addEventListener("load", () => resolve(String(reader.result)));
+          reader.addEventListener("error", reject);
+          reader.readAsDataURL(blob);
+        });
+      })();
+      avatars.set(key, cached);
+      if (avatars.size > 48) avatars.delete(avatars.keys().next().value!);
+    }
+    image.addEventListener("error", () => image.remove());
+    void cached.then(data => { if (image.isConnected) image.src = data; }).catch(() => { avatars.delete(key); image.remove(); });
+  }
+
   function card(row: Row, type: Kind): HTMLButtonElement {
     const isSpace = type === "spaces";
     const result = button("", () => {
-      opener = result;
-      openDetail({ kind: type, id: String(row.id), tab: isSpace ? "overview" : "profile", summary: row });
+      navigate(() => {
+        opener = result;
+        history.length = 0;
+        openDetail({ kind: type, id: String(row.id), tab: isSpace ? "overview" : "profile", summary: row });
+      });
     });
     result.className = "people-card";
     result.dataset.recordId = String(row.id);
     const top = node("span", "", "people-card-top");
-    const icon = node("span", avatar(row, isSpace), "people-avatar");
+    const icon = node("span", "", "people-avatar");
     icon.setAttribute("aria-hidden", "true");
+    paintAvatar(icon, row, isSpace);
     const labels = node("span", "", "people-card-labels");
-    labels.append(node("strong", title(row, isSpace)), node("small", isSpace ? spacePlatform(row) : provider(row.providers)));
+    const platform = isSpace ? spacePlatform(row) : provider(row.platformNames ?? row.providers);
+    const identities = !isSpace && Number(row.identityCount) > 1 ? ` · ${row.identityCount} 个身份` : "";
+    labels.append(node("strong", title(row, isSpace)), node("small", platform + identities));
     result.title = title(row, isSpace);
     top.append(icon, labels);
-    if (!isSpace) top.append(createStatusTag(personStatus(row), personTone(row), "people-badge"));
-    result.append(top, node("span", isSpace ? `已观察成员 · ${row.memberCount} 人` : counts(row), "people-card-counts"));
-    const foot = node("span", "", "people-card-foot");
-    foot.append(node("small", `最近观察 · ${date(row.lastSeenAt)}`), node("small", short(row.id)));
-    result.append(foot);
+    result.append(top);
+    if (current?.id === row.id) result.setAttribute("aria-current", "true");
+    if (isSpace) result.append(node("span", `已观察 ${row.memberCount} 人${typeof row.platformMemberCount === "number" ? ` · 群总人数 ${row.platformMemberCount}` : ""}`, "people-card-counts"));
     return result;
   }
   async function refresh(): Promise<void> {
@@ -195,16 +228,18 @@ export function initializePeopleUI(): void {
   }
   function switchTo(value: Kind): void {
     if (kind === value) return;
+    clearTimeout(searchTimer);
+    listRequest?.abort();
+    dismiss(false);
     kind = value;
     offset = 0;
     query.value = search = "";
-    personTab.setAttribute("aria-pressed", String(value === "people"));
-    spaceTab.setAttribute("aria-pressed", String(value === "spaces"));
+    workspace.dataset.directory = value;
+    page().append(workspace);
     el("people-state-label").hidden = value === "spaces";
     query.placeholder = value === "people" ? "搜索人物名称或平台身份" : "搜索群组名称或平台";
     list.replaceChildren();
     pages.hidden = true;
-    void refresh();
   }
 
   function hideDiscard(): void { discard.hidden = true; discard.replaceChildren(); }
@@ -226,12 +261,17 @@ export function initializePeopleUI(): void {
     feedback.reset();
     content.replaceChildren();
     content.scrollTop = 0;
-    return { signal: controller.signal, active: () => dialog.open && !controller.signal.aborted };
+    return { signal: controller.signal, active: () => !dialog.hidden && !controller.signal.aborted };
   }
   function openDetail(next: Detail, push = false): void {
     if (push && current) history.push(current);
     current = next;
-    openModal(dialog, { onClose: resetDialog });
+    dialog.hidden = false;
+    workspace.dataset.detail = "open";
+    list.querySelectorAll<HTMLButtonElement>("button").forEach(entry => {
+      if (entry.dataset.recordId === next.id) entry.setAttribute("aria-current", "true");
+      else entry.removeAttribute("aria-current");
+    });
     const view = beginView();
     nav.hidden = true;
     content.removeAttribute("role");
@@ -240,7 +280,7 @@ export function initializePeopleUI(): void {
     const isSpace = next.kind === "spaces";
     heading.textContent = next.summary ? title(next.summary, isSpace) : isSpace ? "群组详情" : "人物详情";
     heading.title = heading.textContent;
-    portrait.textContent = avatar(next.summary ?? {}, isSpace);
+    paintAvatar(portrait, next.summary ?? {}, isSpace);
     summary.textContent = "正在读取详情…";
     heading.focus();
     void loadDetail(next, view);
@@ -265,12 +305,14 @@ export function initializePeopleUI(): void {
     item.tab = tab;
     heading.textContent = title(row, isSpace);
     heading.title = heading.textContent;
-    portrait.textContent = avatar(row, isSpace);
-    summary.textContent = isSpace ? `${spacePlatform(row)} · 已观察成员 ${row.memberCount} 人`
-      : row.mergedIntoId ? "已合并" : item.summary ? counts(item.summary) : personStatus(row);
+    paintAvatar(portrait, row, isSpace);
+    summary.textContent = isSpace ? `${spacePlatform(row)} · 已观察 ${row.memberCount} 人`
+      : row.mergedIntoId ? "已合并" : provider(row.platformNames ?? row.providers ?? item.summary?.platformNames ?? item.summary?.providers);
     if (message) feedback.show(message, "ok");
     nav.hidden = false;
-    const tabs: Tab[] = isSpace ? ["overview", "members"] : ["profile", "identities", "groups", "history"];
+    const cachedMembers = row.groupMembers as GroupRecord | undefined;
+    const tabs: Tab[] = isSpace ? ["overview", "members", ...((cachedMembers?.syncedAt || row.platformMembersAvailable) ? ["platformMembers" as const] : [])]
+      : ["profile", "identities", "groups", "history"];
     nav.replaceChildren(...tabs.map((value, index) => {
       const select = button(tabLabels[value], () => navigate(() => showTab(value, true)));
       select.id = `people-tab-${value}`;
@@ -299,22 +341,33 @@ export function initializePeopleUI(): void {
       ["批量拆分身份", () => operation("批量拆分身份", (holder, scope) => batchPanel("split", item, holder, scope))],
     );
     actions.append(menu("更多操作", options));
-    if (!isSpace && !item.summary && !row.mergedIntoId) void loadSummary(item, view);
-    if (tab === "profile" || tab === "overview") renderProfile(item, row);
+    if (tab === "profile" || tab === "overview") renderProfile(item, row, view);
     else renderRelations(item, tab, view);
   }
-  async function loadSummary(item: Detail, view: View): Promise<void> {
-    try {
-      const data = await request<Page>(`/api/v1/people?limit=1&q=${encodeURIComponent(item.id)}`, "GET", undefined, view.signal);
-      if (!view.active()) return;
-      const row = data.items.find(row => row.id === item.id);
-      if (row) { item.summary = row; summary.textContent = counts(row); }
-    } catch { /* The detail remains usable without list counts. */ }
-  }
-  function renderProfile(item: Detail, row: Row): void {
+  function renderProfile(item: Detail, row: Row, view: View): void {
     if (item.kind === "spaces") {
-      content.append(facts([["平台", spacePlatform(row)], ["已观察成员", `${row.memberCount} 人`], ["首次观察", time(row.firstSeenAt)], ["最近观察", time(row.lastSeenAt)]]),
-        button("查看已观察成员", () => showTab("members", true)));
+      const info = row.groupInfo as GroupRecord | undefined, bot = row.groupBot as GroupRecord | undefined;
+      const group = info?.payload ?? {}, robot = bot?.payload ?? {};
+      const fields: [string, string][] = [["平台", spacePlatform(row)], ["最近观察", time(row.lastSeenAt)]];
+      if (typeof row.platformMemberCount === "number") fields.push(["群总人数", String(row.platformMemberCount)]);
+      if (group.updatedAt || info?.syncedAt) fields.push(["群资料更新时间", time(group.updatedAt ?? info?.syncedAt)]);
+      if (group.category) fields.push(["群分类", String(group.category)]);
+      if (Array.isArray(group.tags) && group.tags.length) fields.push(["标签", group.tags.join("、")]);
+      if (typeof robot.inGroup === "boolean") fields.push(["机器人状态", robot.inGroup ? "在群内" : "不在群内"]);
+      if (robot.role) fields.push(["机器人角色", String(robot.role)]);
+      if (robot.joinedAt) fields.push(["机器人入群时间", time(robot.joinedAt)]);
+      if (robot.receiveScope) fields.push(["消息接收范围", String(robot.receiveScope)]);
+      content.append(facts(fields));
+      if (group.description) content.append(node("p", String(group.description), "people-note"));
+      const actions = node("div", "", "people-operation-actions");
+      actions.append(button("设置本地名称", () => operation("本地显示名称", holder => editSpaceName(item, row, holder))));
+      if (row.refreshAvailable === true) {
+        const refreshGroup = button("刷新平台资料", () => {
+          void runProfileAction(refreshGroup, item, view, `/api/v1/spaces/${item.id}/refresh`, "POST");
+        });
+        actions.append(refreshGroup);
+      }
+      content.append(actions);
       return;
     }
     if (row.mergedIntoId) {
@@ -323,12 +376,20 @@ export function initializePeopleUI(): void {
         button("查看合并目标", () => openDetail({ kind: "people", id: String(row.mergedIntoId), tab: "profile" }, true)),
         button("查看合并历史", () => showTab("history", true)));
       content.append(banner);
-    } else content.append(button("编辑资料", () => operation("编辑资料", holder => editProfile(item, row, holder))));
+    } else {
+      const commands = node("div", "", "people-operation-actions");
+      commands.append(button("编辑资料", () => operation("编辑资料", holder => editProfile(item, row, holder))));
+      if (typeof row.avatarRefreshId === "string") {
+        const refreshAvatar = button("刷新头像", () => { void runProfileAction(refreshAvatar, item, view, `/api/v1/identities/${row.avatarRefreshId}/avatar/refresh`, "POST"); });
+        commands.append(refreshAvatar);
+      }
+      content.append(commands);
+    }
     content.append(facts([
       ["状态", personStatus(row)], ["人工名称", String(row.manualName || "未设置")],
       ["观察名称", String(row.observedName || "暂无记录")],
       ["名称来源", row.manualName ? "人工维护" : row.observedName ? "平台观察" : "暂无记录"],
-      ["创建时间", time(row.createdAt)], ["更新时间", time(row.updatedAt)],
+      ["最近观察", time(row.lastSeenAt ?? item.summary?.lastSeenAt)],
     ]));
     content.append(node("h3", "备注"), node("p", String(row.note || "暂无备注。"), row.note ? "people-note" : "people-muted"));
 
@@ -388,6 +449,47 @@ export function initializePeopleUI(): void {
     }
   }
 
+  async function runProfileAction(trigger: HTMLButtonElement, item: Detail, view: View, path: string, method: string, body?: unknown): Promise<void> {
+    trigger.disabled = true;
+    feedback.show("正在同步…");
+    try {
+      const result = await request<{ queued?: boolean; state?: string }>(path, method, body, view.signal);
+      if (!view.active()) return;
+      if (result.queued !== undefined) {
+        feedback.show(result.queued ? "已安排头像刷新。" : "近期已尝试刷新，请稍后再试。");
+        if (result.queued) {
+          const previous = item.row?.avatarVersion;
+          for (let attempt = 0; attempt < 3; attempt++) {
+            await new Promise(resolve => setTimeout(resolve, 2500));
+            if (!view.active()) return;
+            const { person } = await request<{ person: Row }>(`/api/v1/people/${item.id}`, "GET", undefined, view.signal);
+            if (!view.active()) return;
+            if (person.avatarVersion !== previous) { item.row = person; showTab(item.tab, false, "头像已更新。"); void refresh(); return; }
+          }
+        }
+        return;
+      }
+      const { space } = await request<{ space: Row }>(`/api/v1/spaces/${item.id}`, "GET", undefined, view.signal);
+      if (!view.active()) return;
+      item.row = space;
+      const message = result.state === "available" ? "已同步平台资料。"
+        : result.state === "cooldown" ? "近期已尝试同步，请稍后再试。"
+        : result.state ? "暂时无法获取平台资料，已保留已有记录。" : "本地名称已保存。";
+      showTab(item.tab, false, message);
+      void refresh();
+    } catch (error) {
+      if (view.active()) feedback.show(errorText(error), "error");
+    } finally { if (view.active()) trigger.disabled = false; }
+  }
+
+  function editSpaceName(item: Detail, row: Row, holder: HTMLElement): void {
+    const view = { signal: viewRequest!.signal, active: () => current === item && !view.signal.aborted };
+    const input = field("本地显示名称", String(row.localName ?? ""), false, 256);
+    input.addEventListener("input", () => { dirty = input.value !== String(row.localName ?? ""); });
+    const submit = button("保存名称", () => { void runProfileAction(submit, item, view, `/api/v1/spaces/${item.id}/name`, "PATCH", { name: input.value.trim() || null }); }, true);
+    holder.append(labelled("本地显示名称", input), submit);
+  }
+
   async function renderPersonMemoryDetail(entryId: string, holder: HTMLElement, view: View): Promise<void> {
     holder.textContent = "正在读取记忆与来源…";
     try {
@@ -438,7 +540,7 @@ export function initializePeopleUI(): void {
             const src = detail.sources[i]!;
             const block = node("div", "", "sd-source-row");
             const head = node("div", "", "sd-source-head");
-            const channelText = src.channelId === "qq-bot" ? "QQ" : src.channelId === "web" ? "Web" : src.channelId || "来源";
+            const channelText = src.channelId || "来源";
             const speaker = src.senderName || src.sender || (src.role === "assistant" ? "Stardust" : "用户");
             const headLeft = node("span", "", "memory-entry-tags");
             headLeft.append(
@@ -511,7 +613,7 @@ export function initializePeopleUI(): void {
     const path = `/api/v1/${item.kind}/${encodeURIComponent(item.id)}`;
     const holder = node("div");
     content.append(holder);
-    if (tab === "identities") relationList<Row>(holder, `${path}/identities`, view, "暂无平台身份。", entry => identityCard(item, entry));
+    if (tab === "identities") relationList<Row>(holder, `${path}/identities`, view, "暂无平台身份。", entry => identityCard(item, entry, view));
     if (tab === "groups") relationList<Row>(holder, `${path}/spaces`, view, "尚无群组记录。", entry => relatedCard(
       String(entry.spaceName || "未命名群组"),
       [spacePlatform(entry), entry.displayName && `群内昵称 ${entry.displayName}`, entry.role].filter(Boolean).join(" · "), entry.lastSeenAt,
@@ -519,15 +621,30 @@ export function initializePeopleUI(): void {
     ));
     if (tab === "history") relationList<Audit>(holder, `${path}/audit`, view, "暂无变更记录。", entry => auditCard(entry));
     if (tab === "members") {
-      holder.before(node("p", "仅显示曾观察到的成员。", "people-muted"));
       relationList<Row>(holder, `${path}/members`, view, "尚无已观察成员。", entry => relatedCard(
         String(entry.displayName || entry.personName || "未知姓名"),
-        [entry.displayName && entry.personName !== entry.displayName && entry.personName, identity(entry.identityType), entry.role].filter(Boolean).join(" · "), entry.lastSeenAt,
+        [entry.displayName && entry.personName !== entry.displayName && entry.personName, identity(entry), entry.role].filter(Boolean).join(" · "), entry.lastSeenAt,
         () => openDetail({ kind: "people", id: String(entry.personId), tab: "profile" }, true),
       ));
     }
+    if (tab === "platformMembers") {
+      const snapshot = item.row?.groupMembers as GroupRecord | undefined;
+      if (snapshot?.syncedAt) holder.before(node("p", `名单同步于 ${time(snapshot.syncedAt)}`, "people-muted"));
+      relationList<Row>(holder, `${path}/platform-members`, view, "平台名单为空。", entry => {
+        const label = String(entry.card || entry.name || "未提供昵称");
+        const record = node("div", "", "people-identity");
+        record.append(node("strong", label));
+        if (entry.role) record.append(node("span", String(entry.role), "people-muted"));
+        if (entry.personId) record.append(button("查看人物", () => openDetail({ kind: "people", id: String(entry.personId), tab: "profile" }, true)));
+        const refreshMember = button("刷新成员资料", () => {
+          void runProfileAction(refreshMember, item, view, `${path}/platform-members/${encodeURIComponent(String(entry.id))}/refresh`, "POST");
+        });
+        if (item.row?.memberRefreshAvailable === true) record.append(refreshMember);
+        return record;
+      });
+    }
   }
-  function identityCard(item: Detail, entry: Row): HTMLElement {
+  function identityCard(item: Detail, entry: Row, view: View): HTMLElement {
     const card = node("article", "", "people-identity");
     const header = node("header", "", "people-identity-header");
     const labels = node("div");
@@ -537,7 +654,7 @@ export function initializePeopleUI(): void {
       ? "ok"
       : "neutral";
     subRow.append(
-      node("span", identity(entry.identityType), "people-muted"),
+      node("span", identity(entry), "people-muted"),
       createStatusTag(linkLabel, linkTone),
     );
     labels.append(node("h3", String(entry.displayName || "未知昵称")), subRow);
@@ -545,6 +662,11 @@ export function initializePeopleUI(): void {
       ["关联到其他人物", () => operation("关联身份", (holder, view) => linkIdentity(item, entry, holder, view, false))],
       ["查看关联历史", () => showTab("history", true)],
     ];
+    if (entry.avatarRefreshId) options.push(["刷新该身份头像", () => {
+      void request<{ queued: boolean }>(`/api/v1/identities/${entry.avatarRefreshId}/avatar/refresh`, "POST", undefined, view.signal)
+        .then(result => { if (view.active()) feedback.show(result.queued ? "已安排头像刷新。" : "近期已尝试刷新，请稍后再试。"); })
+        .catch(error => { if (view.active()) feedback.show(errorText(error), "error"); });
+    }]);
     if (entry.linkMethod === "manual_confirmation") options.splice(1, 0,
       ["解除人工关联", () => operation("解除关联", (holder, view) => linkIdentity(item, entry, holder, view, true))]);
     header.append(labels, menu("身份操作", options));
@@ -619,7 +741,9 @@ export function initializePeopleUI(): void {
     close.disabled = true;
     actions.inert = nav.inert = content.inert = true;
     hideDiscard();
-    const target = feedback.capture();
+    const requestView = viewRequest;
+    const active = () => viewRequest === requestView && !requestView?.signal.aborted && !dialog.hidden;
+    const target = { active, show: feedback.show };
     target.show("正在提交…");
     heading.focus({ preventScroll: true });
     const item = current!;
@@ -627,14 +751,14 @@ export function initializePeopleUI(): void {
     try {
       const result = await request<{ result?: Row }>(path, method, values);
       saved = true;
-      needsRefresh = true;
       dirty = false;
-      if (!target.active() || page.hidden) return;
+      if (!target.active() || page().hidden) return;
       item.summary = undefined;
       const updated = method === "PATCH" ? result.result : (await request<{ person: Row }>(`/api/v1/people/${item.id}`)).person;
       if (!target.active()) return;
       if (updated) item.row = updated;
       showTab(item.tab, false, success);
+      void refresh();
     } catch (error) {
       const code = error instanceof Error ? error.message : "";
       const uncertain = !["AUTH", "NOT_FOUND", "CONFLICT", "INVALID_INPUT", "BATCH_LIMIT"].includes(code);
@@ -647,8 +771,8 @@ export function initializePeopleUI(): void {
       }
     } finally {
       submitting = close.disabled = actions.inert = nav.inert = content.inert = false;
-      if (page.hidden) dismiss();
-      else if (target.active()) {
+      if (page().hidden) dismiss(false);
+      else if (!dialog.hidden && current === item) {
         if (trigger.isConnected && !trigger.disabled) trigger.focus({ preventScroll: true });
         else if (saved && !nav.hidden) el(`people-tab-${item.tab}`).focus({ preventScroll: true });
         else if (!content.contains(document.activeElement)) (actions.querySelector("button") ?? heading).focus({ preventScroll: true });
@@ -704,7 +828,7 @@ export function initializePeopleUI(): void {
         results.replaceChildren(...candidates.map(row => {
           const candidate = button("", () => select(row));
           candidate.className = "people-candidate";
-          candidate.append(node("strong", title(row)), node("small", `${provider(row.providers)} · ${row.identityCount} 个身份 · ${short(row.id)}`));
+          candidate.append(node("strong", title(row)), node("small", `${provider(row.platformNames ?? row.providers)} · ${row.identityCount} 个身份 · ${short(row.id)}`));
           return candidate;
         }));
         if (!candidates.length) results.append(node("p", "此页没有可选人物。", "people-muted"));
@@ -727,7 +851,7 @@ export function initializePeopleUI(): void {
       if (!view.active()) return;
       if (info.personId !== item.id || (detach && info.linkMethod !== "manual_confirmation")) throw new Error("CONFLICT");
       holder.replaceChildren(facts([
-        ["平台身份", `${identity(info.identityType)} · ${info.displayName || "未知昵称"}`],
+        ["平台身份", `${identity(info)} · ${info.displayName || "未知昵称"}`],
         ["当前人物", `${info.personName || "未知姓名"} · ${short(info.personId)}`], ["已观察群组", `${info.spaceCount} 个`],
       ]));
       if (detach) {
@@ -772,7 +896,7 @@ export function initializePeopleUI(): void {
           const choice = node("label", "", "people-batch-choice"), check = node("input");
           check.type = "checkbox";
           check.addEventListener("change", () => { if (check.checked) selected.add(String(entry.id)); else selected.delete(String(entry.id)); invalidate(); });
-          choice.append(check, node("span", `${entry.displayName || "未知昵称"} · ${identity(entry.identityType)} · ${short(entry.id)}`));
+          choice.append(check, node("span", `${entry.displayName || "未知昵称"} · ${identity(entry)} · ${short(entry.id)}`));
           choices.append(choice);
         }
       } catch (error) { if (view.active()) readFailure(choices, error); return; }
@@ -841,7 +965,7 @@ export function initializePeopleUI(): void {
           ...(result.final ? [["合并后人工名称", result.final.manualName || "未设置"], ["合并后备注", result.final.note || "无"]] as [string, string][] : []),
         ]));
         const moved = node("ul", "", "people-batch-identities");
-        moved.append(...result.identities.map(entry => node("li", `${entry.displayName || "未知昵称"} · ${identity(entry.identityType)} · ${short(entry.id)}`)));
+        moved.append(...result.identities.map(entry => node("li", `${entry.displayName || "未知昵称"} · ${identity(entry)} · ${short(entry.id)}`)));
         review.append(moved, node("p", merging ? "来源人物会标记为已合并，原资料和成员观察保留。" : "仅移动所选身份，来源人物和成员观察保留。", "people-note"));
         reasonAction(review, `${label}原因`, `确认${label}`, `/api/v1/people/${mode}`, { ...values, fingerprint: result.fingerprint }, `${label}已完成。`);
         feedback.show("请核对预览，填写原因后确认。");
@@ -849,34 +973,41 @@ export function initializePeopleUI(): void {
     }
   }
 
-  function dismiss(): void { closeModal(dialog); }
-  function resetDialog(): void {
+  function dismiss(restoreFocus = true): void {
     viewRequest?.abort();
+    dialog.hidden = true;
+    delete workspace.dataset.detail;
     current = undefined;
     history.length = 0;
     content.replaceChildren();
     hideDiscard();
     dirty = false;
-    if (!page.hidden) {
+    if (restoreFocus && !page().hidden) {
       const sameCard = opener?.isConnected ? opener : Array.from(list.querySelectorAll<HTMLButtonElement>("button"))
         .find(item => item.dataset.recordId === opener?.dataset.recordId);
       (sameCard ?? query).focus({ preventScroll: true });
-      if (needsRefresh) void refresh();
     }
+    list.querySelectorAll<HTMLButtonElement>("button").forEach(entry => entry.removeAttribute("aria-current"));
     opener = undefined;
-    needsRefresh = false;
   }
-  close.addEventListener("click", () => navigate(dismiss));
-  dialog.addEventListener("cancel", event => { event.preventDefault(); navigate(dismiss); });
-  personTab.addEventListener("click", () => switchTo("people"));
-  spaceTab.addEventListener("click", () => switchTo("spaces"));
+  close.addEventListener("click", () => navigate(() => dismiss()));
+  dialog.addEventListener("keydown", event => {
+    if (event.key === "Escape") { event.preventDefault(); navigate(() => dismiss()); }
+  });
   state.addEventListener("change", () => { offset = 0; void refresh(); });
-  el("people-search").addEventListener("submit", event => { event.preventDefault(); search = query.value.trim(); offset = 0; void refresh(); });
+  function searchNow(): void { clearTimeout(searchTimer); search = query.value.trim(); offset = 0; void refresh(); }
+  query.addEventListener("input", () => { clearTimeout(searchTimer); listRequest?.abort(); searchTimer = setTimeout(searchNow, 220); });
+  el("people-search").addEventListener("submit", event => { event.preventDefault(); searchNow(); });
   el("people-refresh").addEventListener("click", () => { void refresh(); });
   function syncPage(): void {
-    if (location.hash === "#/model/people") { void refresh(); return; }
+    if (location.hash === "#/model/people" || location.hash === "#/model/groups") {
+      switchTo(location.hash === "#/model/people" ? "people" : "spaces");
+      void refresh();
+      return;
+    }
+    clearTimeout(searchTimer);
     listRequest?.abort();
-    if (dialog.open && !submitting) dismiss();
+    if (!dialog.hidden && !submitting) dismiss(false);
   }
   window.addEventListener("hashchange", syncPage);
   window.addEventListener("stardust-conversations-ready", syncPage);

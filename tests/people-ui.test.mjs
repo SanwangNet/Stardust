@@ -21,7 +21,10 @@ function fixture(t, respond) {
     getAttribute(name) { return this.attributes.get(name); }
     removeAttribute(name) { this.attributes.delete(name); }
     append(...children) {
-      for (const child of children) child.parent = this;
+      for (const child of children) {
+        if (child.parent) child.parent.children.splice(child.parent.children.indexOf(child), 1);
+        child.parent = this;
+      }
       this.children.push(...children);
     }
     before(item) {
@@ -45,8 +48,13 @@ function fixture(t, respond) {
     close() { this.open = false; this.dispatchEvent(new Event("close")); }
   }
   class Textarea extends Element { constructor() { super("textarea"); } }
-  const body = new Element("body"), page = new Element("section"), dialog = new Element("dialog");
-  body.append(page, dialog);
+  const body = new Element("body"), page = new Element("section"), groupsPage = new Element("section"), dialog = new Element("section");
+  const workspace = new Element("div");
+  page.id = "people-page"; groupsPage.id = "people-groups-page"; workspace.id = "people-workspace";
+  body.append(page, groupsPage);
+  page.append(workspace);
+  workspace.append(dialog);
+  dialog.hidden = true;
   dialog.id = "people-dialog";
   function mount(parent, tag, suffix) {
     const element = new Element(tag);
@@ -55,7 +63,7 @@ function fixture(t, respond) {
     return element;
   }
   for (const [tag, id] of [["input","query"],["select","state"],["label","state-label"],["p","status"],["div","list"],["div","pagination"],
-    ["button","tab-person"],["button","tab-space"],["button","refresh"],["form","search"]]) mount(page, tag, id);
+    ["button","refresh"],["form","search"]]) mount(workspace, tag, id);
   for (const [tag, id] of [["h2","title"],["p","summary"],["span","avatar"],["div","nav"],["div","actions"],["div","content"],["p","status"],["div","discard"],["button","close"]]) mount(dialog, tag, `dialog-${id}`);
   const document = {
     createElement: tag => tag === "textarea" ? new Textarea() : new Element(tag),
@@ -93,12 +101,12 @@ function fixture(t, respond) {
     return found;
   };
   initializePeopleUI();
-  return { get, dialog, calls, document, find };
+  return { get, dialog, calls, document, find, route(hash) { location.hash = hash; window.dispatchEvent(new Event("hashchange")); } };
 }
 
 const pageOf = (items, offset = 0, hasMore = false) => ({ items, offset, hasMore, limit: 20 });
-const person = (id, displayName, extra = {}) => ({ id, displayName, manualName: displayName, identityCount: 1, spaceCount: 0, status: "provisional", version: 4, providers: "qq", ...extra });
-const group = { id: "group-safe-id", displayName: null, providerId: "qq", memberCount: 1, externalId: "raw-group-openid" };
+const person = (id, displayName, extra = {}) => ({ id, displayName, manualName: displayName, identityCount: 1, spaceCount: 0, status: "provisional", version: 4, providers: "orbit", platformNames: "Orbit", ...extra });
+const group = { id: "group-safe-id", displayName: null, providerId: "orbit", platformName: "Orbit", spaceType: "group", memberCount: 1, externalId: "raw-group-openid" };
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
 test("cards keep search, filter and pagination when reopening a dialog", async t => {
@@ -121,7 +129,8 @@ test("cards keep search, filter and pagination when reopening a dialog", async t
   await tick();
   const card = ui.get("list").children[0];
   assert.equal(card.className, "people-card");
-  assert.match(card.textContent, /未知姓名.*已合并/);
+  assert.match(card.textContent, /未知姓名.*Orbit/);
+  assert.doesNotMatch(card.textContent, /已合并|最近观察/);
   assert.doesNotMatch(card.textContent, /raw-qq-openid|person-safe-id/);
   assert.match(ui.get("pagination").textContent, /^上一页第 21–21 条$/);
   const url = ui.calls.at(-1).url;
@@ -129,7 +138,7 @@ test("cards keep search, filter and pagination when reopening a dialog", async t
   assert.equal(url.searchParams.get("q"), "同名");
   card.click();
   await tick();
-  assert.equal(ui.dialog.open, true);
+  assert.equal(ui.dialog.hidden, false);
   assert.equal(ui.document.activeElement, ui.get("dialog-title"));
   const key = new Event("keydown", { cancelable: true });
   Object.defineProperty(key, "key", { value: "ArrowRight" });
@@ -139,8 +148,8 @@ test("cards keep search, filter and pagination when reopening a dialog", async t
   await tick();
   assert.match(ui.get("dialog-content").textContent, /尚无群组记录/);
   assert.equal(ui.get("dialog-content").querySelectorAll("button").length, 0);
-  ui.dialog.dispatchEvent(new Event("cancel", { cancelable: true }));
-  assert.equal(ui.dialog.open, false);
+  ui.get("dialog-close").click();
+  assert.equal(ui.dialog.hidden, true);
   assert.equal(ui.document.activeElement, card);
   assert.equal(ui.get("query").value, "同名");
   assert.equal(ui.get("state").value, "merged");
@@ -161,19 +170,20 @@ test("group cards open observed members and late detail responses cannot replace
     return { person: second };
   });
   await tick();
-  ui.get("tab-space").click();
+  ui.route("#/model/groups");
   await tick();
   const card = ui.get("list").children[0];
-  assert.match(card.textContent, /未命名群组.*QQ 群聊.*已观察成员/);
+  assert.match(card.textContent, /未命名群组.*Orbit · 群聊.*已观察 1 人/);
+  assert.doesNotMatch(card.textContent, /群总人数/);
   assert.doesNotMatch(card.textContent, /raw-group-openid/);
   assert.equal(ui.get("pagination").hidden, true);
   card.click();
   await tick();
-  ui.find("已观察成员").click();
+  ui.find("已观察人物").click();
   await tick();
   ui.get("dialog-content").querySelector("button").click();
   ui.get("dialog-close").click();
-  ui.get("tab-person").click();
+  ui.route("#/model/people");
   await tick();
   ui.get("list").children[1].click();
   await tick();
@@ -198,14 +208,14 @@ test("dirty edits require explicit discard and failed writes retain input and ve
   const input = ui.get("dialog-content").querySelector("input");
   input.value = "新名称";
   input.dispatchEvent(new Event("input"));
-  ui.dialog.dispatchEvent(new Event("cancel", { cancelable: true }));
-  assert.equal(ui.dialog.open, true);
+  ui.get("dialog-close").click();
+  assert.equal(ui.dialog.hidden, false);
   assert.equal(ui.document.activeElement.textContent, "继续编辑");
   ui.find("继续编辑").click();
   ui.find("保存").click();
   assert.equal(ui.get("dialog-close").disabled, true);
-  ui.dialog.dispatchEvent(new Event("cancel", { cancelable: true }));
-  assert.equal(ui.dialog.open, true);
+  ui.get("dialog-close").click();
+  assert.equal(ui.dialog.hidden, false);
   assert.deepEqual(JSON.parse(ui.calls.at(-1).options.body), { manualName: "新名称", note: null, version: 4 });
   respondToWrite(Response.json({ error: "CONFLICT" }, { status: 409 }));
   await tick();
@@ -213,7 +223,7 @@ test("dirty edits require explicit discard and failed writes retain input and ve
   assert.equal(input.value, "新名称");
   ui.get("dialog-close").click();
   ui.find("放弃修改").click();
-  assert.equal(ui.dialog.open, false);
+  assert.equal(ui.dialog.hidden, true);
 });
 
 test("merge confirmation submits only the preview for the current selection", async t => {
@@ -289,7 +299,7 @@ test("split, identity actions and history keep their original confirmation contr
 
   ui.find("身份").click();
   await tick();
-  assert.match(ui.get("dialog-content").textContent, /群昵称.*QQ 群成员身份/);
+  assert.match(ui.get("dialog-content").textContent, /群昵称.*平台身份/);
   ui.find("关联到其他人物").click();
   await tick();
   ui.dialog.querySelectorAll("button").find(button => button.className === "people-candidate").click();
@@ -336,12 +346,13 @@ test("person profile separates the four kinds of memory and hides stale impressi
   assert.match(content.textContent, /已拆分.*v2.*记忆主体甲、乙普通关联人物丙.*证据来源 1.*丁.*原始证据/);
 });
 
-test("published markup keeps the directory grid separate from the native modal", () => {
+test("published markup uses separate routes and puts the detail beside the directory", () => {
   const html = readFileSync(new URL("../apps/web/dist/index.html", import.meta.url), "utf8");
   const css = readFileSync(new URL("../apps/web/dist/style.css", import.meta.url), "utf8");
   assert.match(html, /id="people-list" class="people-grid"/);
-  assert.match(html, /<dialog id="people-dialog"[^>]+aria-labelledby="people-dialog-title"/);
-  assert.ok(html.indexOf('id="people-dialog"') > html.indexOf("</main>"));
+  assert.match(html, /<section id="people-dialog"[^>]+aria-labelledby="people-dialog-title"/);
+  assert.match(html, /data-page="\/model\/groups"/);
+  assert.ok(html.indexOf('id="people-dialog"') < html.indexOf("</main>"));
   assert.doesNotMatch(html, /people-auth|people-token/);
   assert.match(css, /\.people-page:not\(\[hidden\]\)\) > \.page-heading \{ position: static; \}/);
 });

@@ -251,6 +251,7 @@ export type LifecycleServicePermission = "task_management";
 export type ChannelServicePermission =
   | "inbound_dispatch"
   | "people_observation"
+  | "directory_portrait"
   | "passive_observation"
   | "context_scope"
   | "input_flow";
@@ -280,11 +281,15 @@ export interface StarcoreManifest {
   capabilities?: StarcoreCapabilityDeclarations;
   services?: readonly StarcoreServiceRequirement[];
   storage?: readonly StoragePermissionDeclaration[];
+  privateStorage?: boolean;
   context?: ChannelContextDefinition;
   managementPages?: readonly ManagementPage[];
+  directory?: import("./people-directory.js").DirectoryDeclaration;
 }
 
 export interface StarcoreChannelService {
+  publishDirectoryPortrait: import("./people-directory.js").PublishDirectoryPortrait;
+  resolveDirectoryIdentity: import("./people-directory.js").ResolveDirectoryIdentity;
   dispatchInbound(
     message: ChannelMessage,
     signal: AbortSignal,
@@ -518,6 +523,7 @@ export interface StarcoreRuntimeContext {
 export interface StarcoreInstance {
   start(): Promise<void> | void;
   stop(): Promise<void> | void;
+  directory?: import("./people-directory.js").DirectoryProvider;
 }
 
 export interface ToolInvocationContext {
@@ -588,6 +594,7 @@ export interface StarcoreManagementActionBinding {
 }
 
 export interface StarcoreBindings {
+  directoryCache?: import("./people-directory.js").DirectoryCacheReader;
   createInstance?: (context: StarcoreRuntimeContext) => StarcoreInstance;
   tools?: readonly ToolCapabilityBinding[];
   skills?: readonly SkillBinding[];

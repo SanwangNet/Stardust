@@ -4,14 +4,14 @@ import type { PeopleRepository } from "./people.js";
 
 export type ManagementQuery = "people" | "person" | "identities" | "personSpaces" | "spaces" | "space" | "members" | "identity" | "audit";
 export type ManagementMutation = "edit" | "reassign" | "detach" | "undo" | "mergePreview" | "merge" | "splitPreview" | "split" | "undoMerge";
-export type ManagementArgs = [string, number, number, ("active" | "merged")?];
-export function queryPeople(repo: PeopleRepository, query: ManagementQuery, [value, limit, offset, state]: ManagementArgs): unknown {
+export type ManagementArgs = [string, number, number, ("active" | "merged")?, { lastSeenAt: string; id: string }?];
+export function queryPeople(repo: PeopleRepository, query: ManagementQuery, [value, limit, offset, state, cursor]: ManagementArgs): unknown {
   switch (query) {
     case "people": return repo.managementPeople(value, limit, offset, state);
     case "person": return repo.managementPerson(value);
     case "identities": return repo.managementPersonIdentities(value, limit, offset);
     case "personSpaces": return repo.managementPersonSpaces(value, limit, offset);
-    case "spaces": return repo.managementSpaces(value, limit, offset);
+    case "spaces": return repo.managementSpaces(value, limit, offset, cursor);
     case "space": return repo.managementSpace(value);
     case "members": return repo.managementSpaceMembers(value, limit, offset);
     case "identity": return repo.managementIdentity(value);

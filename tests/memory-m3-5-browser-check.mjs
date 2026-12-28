@@ -14,6 +14,7 @@ import { ExtensionManager } from "../apps/server/dist/extension-manager.js";
 import { LogService } from "../apps/server/dist/logger.js";
 import { createSecretStore } from "../apps/server/dist/model-secret.js";
 import { ModelService } from "../apps/server/dist/model.js";
+import { directoryStarcore } from "./fixtures/directory-starcore.mjs";
 import { SetupService } from "../apps/server/dist/setup.js";
 
 const root = mkdtempSync(join(tmpdir(), "stardust-m35-browser-"));
@@ -34,7 +35,7 @@ model.reflectMemory = async (_model, _prompt, input, signal) => {
   if (failScan) return "invalid test plan";
   return JSON.stringify({operations: []});
 };
-const extensions = new ExtensionManager(root, model, [], logs);
+const extensions = new ExtensionManager(root, model, [directoryStarcore()], logs);
 const conversations = new ConversationService(model, ":memory:");
 const server = createStardustServer({ setupService: setup, extensionManager: extensions, modelService: model, logService: logs, conversationService: conversations });
 let chrome, socket;
@@ -68,8 +69,18 @@ async function until(check, label) {
 try {
   await setup.completeInitialization({});
   conversations.memory.configure({ autoReflect: false, semanticEnabled: false, modelId: "mock-m35", stream: false });
-  const { personId } = conversations.people.observeIdentity({ providerId: "qq", accountId: "fixture-bot", identityType: "qq_c2c_user",
-    scope: { kind: "account" }, externalId: "fixture-user", displayName: "小白", observedAt: new Date().toISOString(), source: "test" });
+  const when = { observedAt: new Date().toISOString(), source: "test" };
+  const avatarBytes = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAABV0lEQVR4nO3awRGCQAyF4dTi1SZswxqsxi5syDaswQMXHWA3JC95cd2ZnOH/xFFYVk7ny0+P0AsKAa63u34KAQ51wyVCTIcwhJ7uZEiRdDNDSqUbGFKzXm+QsvVKg1Su1xikeH3X0ALQuzWGXQDkrK/nY5k4wzYA1b0euAEPaNT7DSpAaD3cgAQo652GDiCnHmgYC+D5amYCPg0YgKEedRGE9fGjLsIEOAzOM34BnMeiABbDBFgNkDOCATn3QrGA6LvRDEDo80ASYC0JOn44IHomgD0TwJ75KzTSHxn5Zu5/H2jM6X4GAACpNxu8qxLAeoMBsKxSEaA3wOsPGbxLi0H1eoN3dZoLACyvVwe0DaH1XYPqDc0IgIaBCMC8J2YBMG/qE+o3DbC9EhQAcrdKPgC/X6hUvWXHVhogas9cAiBj12KFdBcAzmDu3GWlwwA2CeqkAgRQ5g2rUf26C0RpUwAAAABJRU5ErkJggg==", "base64");
+  const { personId, id: portrait } = conversations.people.observeIdentity({ providerId: "qq", accountId: "fixture-bot", identityType: "qq_c2c_user",
+    scope: { kind: "account" }, externalId: "fixture-user", displayName: "小白", ...when });
+  conversations.people.portraits.publish(portrait, avatarBytes, new AbortController().signal);
+  conversations.people.observeIdentity({ providerId: "orbit", accountId: "fixture-bot", identityType: "orbit_user",
+    scope: { kind: "account" }, externalId: "fixture-2", displayName: "林知遥", ...when });
+  const { space } = conversations.people.observeSpaceMember({
+    space: { providerId: "orbit", accountId: "fixture-bot", externalId: "fixture-group", spaceType: "group", ...when },
+    identity: { scopeKind: "space", identityType: "room_member", externalId: "observed-member", displayName: "周以宁", ...when },
+    membership: { displayName: "以宁", ...when },
+  });
   const parent = seed("小白喜欢写程序。Stardust 使用 SQLite。", personId);
   seed("小白长期关注数据工程。", personId, "person");
   for (let n = 1; n <= 26; n++) seed(`测试项目进度 ${n}`, personId, "global");
@@ -194,12 +205,51 @@ try {
 
   await navigate("/model/people");
   await until(() => contains("#people-list", "小白"), "人物目录未加载");
-  await click("#people-list button");
+  await evaluate('Array.from(document.querySelectorAll("#people-list button")).find(b => b.textContent.includes("小白")).click()');
   await until(() => contains("#people-dialog-content", "个人记忆"), "人物详情未分组");
   assert.equal(await contains("#people-dialog-content", "相关全局记忆"), true);
   await withinViewport("#people-dialog");
   await screenshot("person-mobile-dark");
   await click("#people-dialog-close");
+  assert.equal(await evaluate('getComputedStyle(document.querySelector(".people-content")).display !== "none"'), true);
+  await change("#people-query", "");
+  await evaluate(`(() => {
+    const query = document.querySelector("#people-query");
+    query.value = "林知遥";
+    query.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  await until(async () => await contains("#people-list", "林知遥") && !await contains("#people-list", "小白"), "人物防抖搜索未更新");
+  await evaluate(`(() => { const form = document.querySelector("#people-search"); form.querySelector("input").value = ""; form.requestSubmit(); })()`);
+  await until(() => contains("#people-list", "小白"), "人物搜索无法重置");
+  await send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 1000, deviceScaleFactor: 1, mobile: false });
+  await evaluate('document.documentElement.dataset.theme = "light"');
+  await button("#people-list button", await evaluate(`Array.from(document.querySelectorAll("#people-list button")).find(b => b.textContent.includes("小白")).textContent`));
+  await until(() => evaluate('document.querySelector("#people-dialog-avatar img")?.complete && document.querySelector("#people-dialog-avatar img").naturalWidth > 0'), "未读取缓存头像");
+  const layout = await evaluate(`(() => {
+    const directory = document.querySelector(".people-content").getBoundingClientRect();
+    const item = document.querySelector("#people-dialog").getBoundingClientRect();
+    return directory.width > 0 && directory.right < item.left;
+  })()`);
+  assert.equal(layout, true);
+  await screenshot("person-desktop-light");
+  await navigate("/model/groups");
+  await until(() => contains("#people-list", "群总人数 28"), "群卡片未显示平台总人数");
+  await change("#people-query", "无匹配的群名");
+  await evaluate('document.querySelector("#people-search").requestSubmit()');
+  await until(() => evaluate('!document.querySelector("#people-list button")'), "群组搜索未筛除无关结果");
+  await change("#people-query", "城市观测小组");
+  await evaluate('document.querySelector("#people-search").requestSubmit()');
+  await until(() => contains("#people-list", "城市观测小组"), "群组搜索未命中平台缓存名称");
+  await screenshot("groups-desktop-light");
+  await click("#people-list button");
+  await until(() => contains("#people-dialog-content", "机器人角色"), "群资料未显示机器人角色");
+  await button("#people-dialog-nav button", "平台成员名单");
+  await until(() => contains("#people-dialog-content", "许季"), "平台成员缓存未显示");
+  assert.equal(await evaluate('Array.from(document.querySelectorAll("#people-dialog-content .people-identity button")).filter(b => b.textContent === "查看人物").length'), 1);
+  await send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+  await evaluate('document.documentElement.dataset.theme = "dark"');
+  await withinViewport("#people-dialog");
+  await screenshot("group-members-mobile-dark");
 
   await navigate("/model/memory");
   await click('[data-memory-open="memory-settings-dialog"]');
@@ -242,7 +292,7 @@ try {
   await until(() => contains("#memory-retrieval-result", "最终 Memory XML"), "检索诊断未显示 XML");
   assert.equal(await contains("#memory-retrieval-result", "全局记忆"), true);
   await screenshot("retrieval-mobile-dark");
-  console.log("M3.5 Chrome 验收通过，覆盖桌面浅色、390px 深色、服务端筛选分页、拆分与谱系、人物详情、整理设置与恢复及检索。");
+  console.log("Chrome 验收通过，覆盖桌面浅色、390px 深色、人物搜索与头像、群成员名单及 Memory M3.5 回归。");
 } finally {
   socket?.close();
   chrome?.kill();

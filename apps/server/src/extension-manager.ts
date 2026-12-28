@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type { DirectoryIdentity, DirectoryProvider } from "./people-directory.js";
 import fs from "node:fs";
 import { isAbsolute, join, relative } from "node:path";
 import { WEB_STARCORE_ID } from "./agent-core.js";
@@ -132,6 +133,7 @@ type RuntimeGeneration = {
   readonly configByKey: Readonly<Record<string, string>>;
   services: StarcoreAuthorizedServices;
   instance?: StarcoreInstance;
+  directoryUpgrade?: Promise<void>;
   state: Exclude<StarcoreRuntimeState, "stopped" | "pending_migration">;
   error?: string;
   active: boolean;
@@ -203,6 +205,9 @@ export class ExtensionManager {
     signal?: AbortSignal,
   ) => Promise<ContextScopeHandle>;
   private channelObserver?: (observation: ChannelObservation, signal: AbortSignal) => void;
+  private directoryPortrait?: (providerId: string, accountId: string, identity: DirectoryIdentity, signal: AbortSignal, image?: { body: Uint8Array; id: string }) => Promise<string | undefined>;
+  private deletePrivateStorage?: (starcoreId: string) => Promise<void>;
+  private directoryUpgrade?: (providerId: string, accountId: string, provider: DirectoryProvider, signal: AbortSignal) => Promise<void>;
   private lifecycleHostBinder?: (
     starcoreId: string,
     instanceFingerprint: string,
@@ -545,6 +550,65 @@ export class ExtensionManager {
     ) => StarcoreStorageHost,
   ): void {
     this.storageHostBinder = binder;
+  }
+
+  setDirectoryPortrait(handler: NonNullable<ExtensionManager["directoryPortrait"]>): void {
+    this.directoryPortrait = handler;
+  }
+
+  setPrivateStorageCleanup(handler: (starcoreId: string) => Promise<void>): void {
+    this.deletePrivateStorage = handler;
+  }
+
+  setDirectoryUpgrade(handler: NonNullable<ExtensionManager["directoryUpgrade"]>): void {
+    this.directoryUpgrade = handler;
+  }
+
+  hasPrivateStorage(starcoreId: string): boolean {
+    return this.packages.get(starcoreId)?.manifest.privateStorage === true;
+  }
+
+  directoryDescriptor(providerId: string, accountId?: string) {
+    const pkg = [...this.packages.values()].find(candidate => candidate.manifest.directory?.providerId === providerId);
+    if (!pkg?.manifest.directory) return;
+    const declaration = pkg.manifest.directory;
+    const runtime = this.runtimes.get(pkg.manifest.id);
+    const active = runtime && this.isRuntimeLoaded(runtime) && !runtime.controller.signal.aborted &&
+      runtime.configByKey[declaration.accountField] === accountId && accountId &&
+      (!pkg.manifest.capabilities?.channel || this.channelAvailable(pkg.manifest.id));
+    return { id: pkg.manifest.id, name: pkg.manifest.name, declaration, cache: pkg.bindings?.directoryCache, runtime: active ? runtime : undefined };
+  }
+
+  async invokeDirectory<T>(providerId: string, accountId: string, invoke: (provider: DirectoryProvider) => T | Promise<T>): Promise<T> {
+    const runtime = this.directoryDescriptor(providerId, accountId)?.runtime;
+    if (!runtime?.instance?.directory) throw new ExtensionError("EXTENSION_NOT_CONNECTED", 409);
+    const signal = runtime.controller.signal;
+    signal.throwIfAborted();
+    await this.upgradeDirectory(runtime, providerId, accountId);
+    signal.throwIfAborted();
+    const result = await invoke(runtime.instance.directory);
+    signal.throwIfAborted();
+    return result;
+  }
+
+  private async resolveDirectoryIdentity(starcoreId: string, generationId: string, identity: DirectoryIdentity,
+    signal: AbortSignal, image?: { body: Uint8Array; id: string }): Promise<string | undefined> {
+    const declaration = this.packages.get(starcoreId)?.manifest.directory;
+    const runtime = this.runtimes.get(starcoreId);
+    if (!declaration?.avatar || !runtime || runtime.generationId !== generationId ||
+        !this.isRuntimeLoaded(runtime) || signal.aborted) return;
+    const accountId = runtime.configByKey[declaration.accountField];
+    if (!accountId || (identity.spaceType && !declaration.spaceTypes?.includes(identity.spaceType))) return;
+    return await this.directoryPortrait?.(declaration.providerId, accountId, identity, signal, image);
+  }
+
+  private async upgradeDirectory(runtime: RuntimeGeneration, providerId: string, accountId: string): Promise<void> {
+    const provider = runtime.instance?.directory;
+    if (!provider?.importLegacy || !this.directoryUpgrade) return;
+    const signal = runtime.controller.signal;
+    const operation = runtime.directoryUpgrade ??= this.directoryUpgrade(providerId, accountId, provider, signal)
+      .catch(error => { runtime.directoryUpgrade = undefined; throw error; });
+    await operation;
   }
 
   setSandboxExposureProvider(
@@ -3145,7 +3209,7 @@ export class ExtensionManager {
     });
   }
 
-  uninstall(id: string, deleteConfig: boolean): Promise<void> {
+  uninstall(id: string, deleteConfig: boolean, deletePrivateData = false): Promise<void> {
     return this.operation(id, "卸载", async () => {
       const pkg = this.getPackage(id);
       if (this.isBuiltin(pkg.manifest)) {
@@ -3154,6 +3218,11 @@ export class ExtensionManager {
       const state = this.readInstalled();
       if (!isInstalledRecord(state[id])) {
         throw new ExtensionError("NOT_INSTALLED", 404);
+      }
+      if (deletePrivateData) {
+        await this.stop(id);
+        if (!this.deletePrivateStorage) throw new ExtensionError("STORAGE_SERVICE_UNAVAILABLE", 503);
+        await this.deletePrivateStorage(id);
       }
       if (deleteConfig) {
         try {
@@ -3282,6 +3351,11 @@ export class ExtensionManager {
         getSignal: () => AbortSignal | undefined,
       ) => this.lifecycleHostBinder?.(starcoreId, instanceFingerprint, getSignal),
       channelBackend: {
+        directoryIdentity: async (starcoreId: string, generationId: string, identity: DirectoryIdentity, signal: AbortSignal) =>
+          this.resolveDirectoryIdentity(starcoreId, generationId, identity, signal),
+        publishDirectoryPortrait: async (starcoreId: string, generationId: string, identity: DirectoryIdentity,
+          body: Uint8Array, observedIdentityId: string, signal: AbortSignal) =>
+          !!await this.resolveDirectoryIdentity(starcoreId, generationId, identity, signal, { body, id: observedIdentityId }),
         dispatchInbound: async (
           starcoreId: string,
           generationId: string,
@@ -3669,6 +3743,13 @@ export class ExtensionManager {
     try {
       const instance = pkg.bindings.createInstance(context);
       runtime.instance = instance;
+      const directory = pkg.manifest.directory;
+      const account = directory && runtime.configByKey[directory.accountField];
+      if (directory && account) {
+        void this.upgradeDirectory(runtime, directory.providerId, account).catch(() => {
+          if (!runtime.controller.signal.aborted) this.logs.write("WARN", "people", "平台资料缓存导入未完成，可在刷新时重试。", { code: "DIRECTORY_UPGRADE_PENDING" });
+        });
+      }
       const startPromise = Promise.resolve()
         .then(() => instance.start())
         .then(() => {
