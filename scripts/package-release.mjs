@@ -1,7 +1,7 @@
 import { copyFile, mkdir, readFile, writeFile, realpath } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { digest, packageName, shaPattern, version } from './lifecycle/files.mjs';
+import { digest, managerVersion, packageName, shaPattern, version } from './lifecycle/files.mjs';
 
 const [stagingArg,outputArg]=process.argv.slice(2);
 if(!stagingArg||!outputArg)throw Error('USAGE: node scripts/package-release.mjs STAGING OUTPUT');
@@ -9,7 +9,11 @@ const staging=await realpath(stagingArg),output=resolve(outputArg);
 const pkg=JSON.parse(await readFile(join(staging,'package.json'),'utf8'));
 const sha=process.env.GITHUB_SHA, sequence=Number(process.env.GITHUB_RUN_NUMBER);
 if(!shaPattern.test(sha))throw Error('INVALID_COMMIT');
-const meta=version({format:1,sha,sequence,version:pkg.version,dataFormat:pkg.stardustDataFormat??1,manager:pkg.stardustManagerContract??1,platform:'linux-x64',node:24});
+const minManagerVersion=pkg.stardustMinManagerVersion??1;
+const manager=minManagerVersion>1?2:1;
+if(pkg.stardustManagerContract!==undefined&&pkg.stardustManagerContract!==manager)throw Error('INVALID_MANAGER_CONTRACT');
+const meta=version({format:1,sha,sequence,version:pkg.version,dataFormat:pkg.stardustDataFormat??1,manager,
+  managerVersion,minManagerVersion,platform:'linux-x64',node:24});
 await mkdir(output,{recursive:true});
 await mkdir(join(staging,'lifecycle'),{recursive:true});
 for(const name of ['manage.mjs','files.mjs','running-port.mjs','archive.py'])await copyFile(new URL('./lifecycle/'+name,import.meta.url),join(staging,'lifecycle',name));

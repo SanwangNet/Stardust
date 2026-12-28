@@ -4,10 +4,10 @@ import { once } from 'node:events';
 import { execFileSync } from 'node:child_process';
 import { chmod, chown, copyFile, lstat, mkdir, mkdtemp, readFile, readlink, realpath, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { dirname, join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { canRollback, exchangeManager, lifecycle, localRelease, parseSystemdProperties, prepareManager, retainedVersions, validateRequest } from '../scripts/lifecycle/manage.mjs';
-import { releases } from '../scripts/lifecycle/files.mjs';
+import { digest, managerVersion, releases, version } from '../scripts/lifecycle/files.mjs';
 import { createManagement } from '../apps/server/dist/management.js';
 import { createStardustServer } from '../apps/server/dist/app.js';
 
@@ -15,6 +15,17 @@ const id='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', a='a'.repeat(40), b='b'.repeat(
 const release=(sha,sequence,dataFormat=1)=>({format:1,sha,sequence,version:'0.1.0',dataFormat,platform:'linux-x64',node:24,manager:1});
 const archiveHelper=fileURLToPath(new URL('../scripts/lifecycle/archive.py',import.meta.url));
 const python=process.env.STARDUST_TEST_PYTHON ?? (process.platform==='linux'?'/usr/bin/python3':null);
+const previousRelease='0945dae02b06a7d1caaec287f9b144b5c27fbce4';
+const managerNames=['manage.mjs','files.mjs','running-port.mjs','archive.py'];
+
+test('manager metadata is backward-compatible and validates bundled and minimum versions together',()=>{
+  assert.deepEqual(version(release(a,1)),release(a,1));
+  const meta={...release(b,2),managerVersion,minManagerVersion:1};
+  assert.deepEqual(version(meta),meta);
+  for(const fields of [{minManagerVersion:undefined},{managerVersion:null},{minManagerVersion:0},{minManagerVersion:managerVersion+1}]){
+    assert.throws(()=>version({...meta,...fields}),/INVALID_RELEASE/);
+  }
+});
 test('systemd properties retain equals signs in environment values',()=>{
   assert.deepEqual(parseSystemdProperties('User=stardust\r\nEnvironment=STARDUST_STORAGE_ROOT=/opt/stardust/shared OTHER=a=b\r\nEnvironmentFiles=\r\n'),{
     User:'stardust',Environment:'STARDUST_STORAGE_ROOT=/opt/stardust/shared OTHER=a=b',EnvironmentFiles:''
@@ -168,6 +179,36 @@ test('package extraction accepts only the four lifecycle manager files', {skip:!
   assert.throws(()=>execFileSync(python,['-I',archiveHelper,'extract',archive,output,'package'],{stdio:'pipe'}));
 });
 
+test('manager-only extraction validates the entire archive and writes only the whitelist and metadata', {skip:!python}, async t=>{
+  const root=await temp(t),archive=join(root,'package.tar.gz'),out=join(root,'out');
+  const create=`
+import io, sys, tarfile
+with tarfile.open(sys.argv[1], "w:gz") as archive:
+    for name in ["lifecycle/manage.mjs", "lifecycle/files.mjs", "lifecycle/running-port.mjs",
+                 "lifecycle/archive.py", "version.json", "package.json", "apps/server/dist/main.js",
+                 "apps/web/dist/index.html", "node_modules/@iarna/toml/package.json",
+                 "node_modules/@tencent-connect/qqbot-nodejs/package.json"]:
+        entry = tarfile.TarInfo(name)
+        entry.size = 1
+        archive.addfile(entry, io.BytesIO(b"x"))
+    if sys.argv[2] == "unsafe":
+        entry = tarfile.TarInfo("apps/server/dist/symlink")
+        entry.type = tarfile.SYMTYPE
+        entry.linkname = "/etc/shadow"
+        archive.addfile(entry)
+`;
+  await mkdir(out);
+  execFileSync(python,['-I','-c',create,archive,'safe']);
+  execFileSync(python,['-I',archiveHelper,'extract',archive,out,'manager']);
+  assert.deepEqual((await readdir(out)).sort(),['lifecycle','package.json','version.json']);
+  assert.deepEqual((await readdir(join(out,'lifecycle'))).sort(),[...managerNames].sort());
+  const rejected=join(root,'rejected');
+  await mkdir(rejected);
+  execFileSync(python,['-I','-c',create,archive,'unsafe']);
+  assert.throws(()=>execFileSync(python,['-I',archiveHelper,'extract',archive,rejected,'manager'],{stdio:'pipe'}),
+    error=>/UNSAFE_ARCHIVE/.test(error.stderr.toString()));
+});
+
 test('release archive includes its matching lifecycle manager', async t=>{
   const root=await temp(t),stage=join(root,'stage'),output=join(root,'output');
   await mkdir(join(stage,'apps','server'),{recursive:true});await mkdir(join(stage,'node_modules'),{recursive:true});
@@ -181,6 +222,10 @@ test('release archive includes its matching lifecycle manager', async t=>{
     assert.deepEqual(execFileSync('tar',['-xOzf',join(output,'stardust-linux-x64.tar.gz'),'lifecycle/'+name]),await readFile(new URL('../scripts/lifecycle/'+name,import.meta.url)));
   }
   const manifest=JSON.parse(await readFile(join(output,'stardust-release.json'),'utf8'));
+  assert.equal(manifest.manager,1);
+  assert.equal(manifest.managerVersion,managerVersion);
+  assert.equal(manifest.minManagerVersion,1);
+  assert.deepEqual(version(manifest),JSON.parse(execFileSync('tar',['-xOzf',join(output,'stardust-linux-x64.tar.gz'),'version.json'],{encoding:'utf8'})));
   const installer=await readFile(join(output,'install.sh'),'utf8');
   assert.match(installer,new RegExp('STARDUST_INSTALLER_SHA='+sha));
   assert.match(installer,new RegExp('STARDUST_INSTALLER_DIGEST='+manifest.sha256));
@@ -235,7 +280,7 @@ test('real Linux files: failed manager preparation or exchange keeps the active 
   assert.match(await readFile(join(active,'manage.mjs'),'utf8'),/prepareManager/);
 });
 
-test('real Linux files: update backs up shared, switches versions, and restores matching data',{skip:process.platform!=='linux'||process.getuid()!==0},async t=>{
+test('real Linux files: previous published manager installs the bridge, backs up data and keeps the new manager on restore',{skip:process.platform!=='linux'||process.getuid()!==0},async t=>{
   const root=await temp(t);
   for(const path of ['releases','backups','shared','management','management/private','management/inbox'])await mkdir(join(root,path),{mode:0o700});
   const shared=join(root,'shared','.env');
@@ -243,9 +288,11 @@ test('real Linux files: update backs up shared, switches versions, and restores 
   await mkdir(join(root,'releases',a),{mode:0o755});
   await writeFile(join(root,'releases',a,'version.json'),JSON.stringify(release(a,1)));
   const managerCode=join(root,'manager');await mkdir(managerCode);await writeFile(join(managerCode,'old-marker'),'old');
+  for(const name of managerNames)await writeFile(join(managerCode,name),execFileSync('git',['show',previousRelease+':scripts/lifecycle/'+name]));
+  const previous=await import(pathToFileURL(join(managerCode,'manage.mjs')).href);
   await symlink('releases/'+a,join(root,'current'));
   const operations=[],archive=(...args)=>execFileSync(python,['-I',archiveHelper,...args]);
-  let active=true, newest=release(b,2,2);
+  let active=true, newest={...release(b,2,2),managerVersion,minManagerVersion:1};
   const remote={latest:async()=>newest,download:async(target,path)=>{
     const staging=join(root,'payload-'+target.sequence);await mkdir(staging);
     for(const item of ['apps/server/dist/main.js','apps/web/dist/index.html','node_modules/@iarna/toml/package.json','node_modules/@tencent-connect/qqbot-nodejs/package.json']){
@@ -263,15 +310,20 @@ test('real Linux files: update backs up shared, switches versions, and restores 
     if(command==='start'){active=true;operations.push('start');return {stdout:''};}
     return {stdout:[`WorkingDirectory=${root}/current`,`Environment=STARDUST_STORAGE_ROOT=${root}/shared`,'User=stardust','Group=stardust','KillMode=control-group','Delegate=no','ActiveState=inactive','MainPID=0'].join('\n')};
   };
-  const manager=await lifecycle({root,managerCode,config:{uid:0,gid:0,enabled:true,retainVersions:3,retainAutomaticBackups:3},remote,control,
-    extract:(...args)=>{if(args[0]==='backup')assert.equal(active,false);return archive(...args);},verifyHealth:async sha=>{assert.equal(await readlink(join(root,'current')),'releases/'+sha);if(sha===b)assert.equal(await readFile(join(managerCode,'old-marker'),'utf8'),'old');}});
-  assert.equal((await manager.run({id,operation:'update',target:b})).result,'success');
+  const options={root,managerCode,config:{uid:0,gid:0,enabled:true,retainVersions:3,retainAutomaticBackups:3},remote,control,
+    extract:(...args)=>{if(args[0]==='backup')assert.equal(active,false);return archive(...args);},verifyHealth:async sha=>{assert.equal(await readlink(join(root,'current')),'releases/'+sha);if(sha===b)assert.equal(await readFile(join(managerCode,'old-marker'),'utf8'),'old');}};
+  // The old manifest parser strips new fields before passing release metadata to the updater.
+  const legacyFiles=await import(pathToFileURL(join(managerCode,'files.mjs')).href);
+  const old=await previous.lifecycle({...options,remote:{...remote,latest:async()=>legacyFiles.version(newest),
+    download:(_target,path)=>remote.download(newest,path)}});
+  assert.equal((await old.run({id,operation:'update',target:b})).result,'success');
   assert.match(await readFile(join(managerCode,'manage.mjs'),'utf8'),/prepareManager/);
   const retained=(await readdir(root)).filter(name=>name.startsWith('.stardust-lifecycle-'));
   assert.equal(retained.length,1);
   assert.equal(await readFile(join(root,retained[0],'old-marker'),'utf8'),'old');
   assert.equal(await readFile(shared,'utf8'),'original');
   assert.deepEqual(operations,['stop','start']);
+  const manager=await lifecycle(options);
   assert.equal((await manager.run({id,operation:'rollback',target:a})).reason,'INCOMPATIBLE_ROLLBACK');
   const status=JSON.parse(await readFile(join(root,'management','status.json'),'utf8'));
   assert.equal(status.backups[0].kind,'automatic');
@@ -283,6 +335,79 @@ test('real Linux files: update backs up shared, switches versions, and restores 
   assert.equal(await readlink(join(root,'current')),'releases/'+a);
   const after=JSON.parse(await readFile(join(root,'management','status.json'),'utf8'));
   assert.equal(after.backups.some(x=>x.kind==='safety'),true);
+});
+
+test('real Linux files: cross-version update uses a single verified archive and the new manager under the same job', {skip:process.platform!=='linux'||process.getuid()!==0}, async t=>{
+  const root=await temp(t),managerCode=join(root,'manager'),staging=join(root,'payload'),archive=join(root,'package.tar.gz');
+  const statusPath=join(root,'management','status.json');
+  for(const path of ['releases/'+a,'backups','shared','management/private','manager','payload/lifecycle'])await mkdir(join(root,path),{recursive:true,mode:0o700});
+  await writeFile(join(root,'releases',a,'version.json'),JSON.stringify(release(a,1)));
+  await symlink('releases/'+a,join(root,'current'));
+  await writeFile(join(root,'shared','.env'),'preserved');
+  await writeFile(join(managerCode,'previous'),'old');
+  const target={...release(c,4),manager:2,managerVersion:managerVersion+2,minManagerVersion:managerVersion+2};
+  for(const name of managerNames){
+    const source=await readFile(new URL('../scripts/lifecycle/'+name,import.meta.url),'utf8');
+    await writeFile(join(staging,'lifecycle',name),name==='files.mjs'
+      ? source.replace('export const managerVersion='+managerVersion+';', 'export const managerVersion='+target.managerVersion+';') : source);
+  }
+  for(const item of ['apps/server/dist/main.js','apps/web/dist/index.html','node_modules/@iarna/toml/package.json','node_modules/@tencent-connect/qqbot-nodejs/package.json']){
+    await mkdir(dirname(join(staging,item)),{recursive:true});
+    await writeFile(join(staging,item),'fixture');
+  }
+  await writeFile(join(staging,'version.json'),JSON.stringify(target));
+  await writeFile(join(staging,'package.json'),JSON.stringify({version:target.version}));
+  const pack=async()=>{
+    execFileSync('tar',['--format=ustar','-czf',archive,'-C',staging,'apps','node_modules','lifecycle','version.json','package.json']);
+    return {size:(await stat(archive)).size,sha256:await digest(archive)};
+  };
+  const published={...target,...await pack()};
+  let downloads=0, stops=0;
+  const operations=[];
+  const readStatus=async()=>JSON.parse(await readFile(statusPath,'utf8'));
+  const options={root,managerCode,config:{uid:0,gid:0,enabled:true,retainVersions:3,retainAutomaticBackups:3},
+    remote:{latest:async()=>published,download:async(_target,path)=>{downloads++;await copyFile(archive,path);}},
+    control:async action=>{
+      if(action==='stop'){
+        stops++;
+        const status=await readStatus();
+        assert.equal(status.job.id,id);
+        assert.equal(status.managerVersion,target.managerVersion);
+        assert.equal(status.job.phase,'STOP');
+        assert.match(await readFile(join(managerCode,'files.mjs'),'utf8'),new RegExp('managerVersion='+target.managerVersion+';'));
+      }
+      operations.push(action);
+      return {stdout:[`WorkingDirectory=${root}/current`,`Environment=STARDUST_STORAGE_ROOT=${root}/shared`,'User=stardust','Group=stardust','KillMode=control-group','Delegate=no','ActiveState=inactive','MainPID=0'].join('\n')};
+    },verifyHealth:async sha=>assert.equal(await readlink(join(root,'current')),'releases/'+sha)};
+  const manager=await lifecycle(options);
+  published.sha256='0'.repeat(64);
+  assert.equal((await manager.run({id,operation:'update',target:c})).reason,'PACKAGE_CHECKSUM_MISMATCH');
+  assert.equal(await readFile(join(managerCode,'previous'),'utf8'),'old');
+  assert.equal(stops,0);
+  const entry=join(staging,'lifecycle','manage.mjs');
+  const validEntry=await readFile(entry,'utf8');
+  await writeFile(entry,'export const lifecycle = async () => ({});');
+  Object.assign(published,await pack());
+  assert.equal((await manager.run({id,operation:'update',target:c})).reason,'MANAGER_HANDOFF_FAILED');
+  assert.equal(await readFile(join(managerCode,'previous'),'utf8'),'old');
+  assert.equal((await readStatus()).managerVersion,managerVersion);
+  assert.equal(await readlink(join(root,'current')),'releases/'+a);
+  assert.equal(stops,0);
+  await writeFile(entry,validEntry);
+  Object.assign(published,await pack());
+  assert.equal((await manager.run({id,operation:'update',target:c})).result,'success');
+  assert.equal(downloads,3);
+  assert.equal(stops,1);
+  assert.equal(operations.filter(action=>action==='start').length,1);
+  const status=await readStatus();
+  assert.equal(status.job.id,id);
+  assert.equal(status.lastDeployment.targetSha,c);
+  assert.equal(status.managerVersion,target.managerVersion);
+  assert.equal(status.backups.length,1);
+  assert.equal(await readFile(join(root,'shared','.env'),'utf8'),'preserved');
+  const retained=(await readdir(root)).filter(name=>name.startsWith('.stardust-lifecycle-'));
+  const previous=await Promise.all(retained.map(name=>readFile(join(root,name,'previous'),'utf8').catch(()=>null)));
+  assert.ok(previous.includes('old'));
 });
 
 test('real Linux files: update and manual backup fail with ARCHIVE_LIMIT without creating unrestorable backups',{skip:process.platform!=='linux'||process.getuid()!==0},async t=>{

@@ -69,12 +69,19 @@ export async function digest(path){
 const repo='SanwangNet/Stardust';
 const api='https://api.github.com/repos/'+repo;
 export const packageName='stardust-linux-x64.tar.gz';
+// Legacy releases omit both fields. Keep the original manager contract separate.
+export const managerVersion=2;
 export function version(value){
   if(!value || value.format!==1 || typeof value.sha!=='string' || !shaPattern.test(value.sha) || !Number.isSafeInteger(value.sequence)||value.sequence<1||
     typeof value.version!=='string'||!/^[0-9A-Za-z.+-]{1,80}$/.test(value.version)||
     !Number.isSafeInteger(value.dataFormat)||value.dataFormat<1||value.platform!=='linux-x64'||value.node!==24 ||
     !Number.isSafeInteger(value.manager)||value.manager<1)throw Error('INVALID_RELEASE');
-  return {format:1,sha:value.sha,sequence:value.sequence,version:value.version,dataFormat:value.dataFormat,platform:value.platform,node:value.node,manager:value.manager};
+  const {managerVersion:bundled,minManagerVersion}=value;
+  if((bundled===undefined)!==(minManagerVersion===undefined)||
+    (bundled!==undefined&&(!Number.isSafeInteger(bundled)||bundled<1||
+      !Number.isSafeInteger(minManagerVersion)||minManagerVersion<1||minManagerVersion>bundled)))throw Error('INVALID_RELEASE');
+  return {format:1,sha:value.sha,sequence:value.sequence,version:value.version,dataFormat:value.dataFormat,platform:value.platform,node:value.node,manager:value.manager,
+    ...(bundled===undefined?{}:{managerVersion:bundled,minManagerVersion})};
 }
 export function releases(token,fetcher=fetch){
   const transient=new Set(['ECONNRESET','ECONNREFUSED','ETIMEDOUT','EAI_AGAIN','ENETUNREACH','EHOSTUNREACH','UND_ERR_CONNECT_TIMEOUT','UND_ERR_HEADERS_TIMEOUT','UND_ERR_BODY_TIMEOUT','UND_ERR_SOCKET']);

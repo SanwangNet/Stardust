@@ -465,6 +465,7 @@ export function createManagement(
       pending,
       job: formatPublicJob(job),
       lastDeployment: formatPublicJob((value.lastDeployment as Record<string, unknown> | null) ?? null),
+      managerVersion: typeof value.managerVersion === "number" && Number.isSafeInteger(value.managerVersion) && value.managerVersion > 0 ? value.managerVersion : 1,
       lastSandboxJob: formatPublicJob((value.lastSandboxJob as Record<string, unknown> | null) ?? null),
       sandboxProtocol: sbxSupport.protocolVersion,
       sandboxManagementSupported: sbxSupport.supported,

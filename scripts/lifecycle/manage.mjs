@@ -2,11 +2,11 @@ import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { chmod, chown, lstat, mkdir, mkdtemp, open, readdir, readlink, realpath, rename, rm, rmdir, symlink, unlink } from 'node:fs/promises';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { dirname, join, resolve } from 'node:path';
 import { networkInterfaces } from 'node:os';
 import { promisify } from 'node:util';
-import { archiveLimit, atomicJson, atomicText, capture, digest, digestPattern, idPattern, missing, openFile, packageName, readJson, releases, shaPattern, syncDirectory, version } from './files.mjs';
+import { archiveLimit, atomicJson, atomicText, capture, digest, digestPattern, idPattern, managerVersion, missing, openFile, packageName, readJson, releases, shaPattern, syncDirectory, version } from './files.mjs';
 import { runningEndpoints } from './running-port.mjs';
 
 export const SANDBOX_MANAGEMENT_PROTOCOL=1;
@@ -314,7 +314,9 @@ export async function localRelease(path,identity){
   };
 }
 const managerFiles=['manage.mjs','files.mjs','running-port.mjs','archive.py'];
-export async function prepareManager(source,code){
+const acceptsRelease=target=>target.manager===1||(target.manager===2&&target.minManagerVersion>1);
+const requiresNewManager=target=>(target.minManagerVersion??1)>managerVersion;
+export async function prepareManager(source,code,expectedVersion){
   const parent=dirname(code);
   await directory(parent);await directory(code);await directory(source);
   const stage=await mkdtemp(join(parent,'.stardust-lifecycle-'));
@@ -328,7 +330,14 @@ export async function prepareManager(source,code){
       }finally{await input.close();}
     }
     for(const name of managerFiles.filter(name=>name.endsWith('.mjs')))await command(process.execPath,['--check',join(stage,name)],{timeout:30000});
-    await command(process.execPath,['--input-type=module','-e','import {pathToFileURL} from "node:url"; import {join} from "node:path"; await import(pathToFileURL(join(process.argv[1],"manage.mjs")).href)',stage],{timeout:30000});
+    await command(process.execPath,['--input-type=module','-e',`
+      import {pathToFileURL} from "node:url";
+      import {join} from "node:path";
+      const load = name => import(pathToFileURL(join(process.argv[1],name)).href);
+      const manager = await load("manage.mjs");
+      if (process.argv[2] && ((await load("files.mjs")).managerVersion !== Number(process.argv[2]) ||
+          typeof manager.lifecycle !== "function")) throw Error("MANAGER_VERSION_MISMATCH");
+    `,stage,...(expectedVersion===undefined?[]:[String(expectedVersion)])],{timeout:30000});
     await command('/usr/bin/python3',['-I','-c','import runpy,sys; assert callable(runpy.run_path(sys.argv[1])["exchange"])',join(stage,'archive.py')],{timeout:30000});
     await syncDirectory(stage);await syncDirectory(parent);
     return stage;
@@ -348,7 +357,8 @@ export async function lifecycle({root=systemRoot,config,remote=releases(config.t
   let status={format:1,sandboxProtocol:SANDBOX_MANAGEMENT_PROTOCOL,job:null,lastDeployment:null,lastSandboxJob:null,latest:null,versions:[],backups:[]};
   const previous=await readJson(statusPath,512*1024,owner).catch(absent);
   if(previous?.format===1)status={...previous,sandboxProtocol:SANDBOX_MANAGEMENT_PROTOCOL,lastSandboxJob:previous.lastSandboxJob??null};
-  const persist=()=>{status.sandboxProtocol=SANDBOX_MANAGEMENT_PROTOCOL;return atomicJson(statusPath,status,0o640,gid,owner);};
+  let activeManagerVersion=managerVersion;
+  const persist=()=>{status.sandboxProtocol=SANDBOX_MANAGEMENT_PROTOCOL;status.managerVersion=activeManagerVersion;return atomicJson(statusPath,status,0o640,gid,owner);};
   async function installed(sha){
     if(!shaPattern.test(sha))throw Error('INVALID_VERSION');
     const path=join(releasesDir,sha);
@@ -377,7 +387,7 @@ export async function lifecycle({root=systemRoot,config,remote=releases(config.t
     const entries=await readdir(releasesDir);
     const versions=[];
     for(const sha of entries.filter(x=>shaPattern.test(x))){
-      try{const value=await installed(sha);versions.push({...value,rollback:canRollback(active,value)});}catch{/* Unrecognized local directories stay untouched. */}
+      try{const value=await installed(sha);versions.push({...value,rollback:canRollback(active,value)&&acceptsRelease(value)&&(value.minManagerVersion??1)<=activeManagerVersion});}catch{/* Unrecognized local directories stay untouched. */}
     }
     const backups=[];
     for(const name of (await readdir(backupsDir)).filter(x=>x.endsWith('.tar.gz'))){
@@ -569,24 +579,31 @@ export async function lifecycle({root=systemRoot,config,remote=releases(config.t
     await atomicJson(join(backupsDir,id+'.json'),meta,0o640,gid,owner);
     return id;
   }
-  async function prepareRelease(work,target){
-    if(target.manager>1)throw Error('MANAGER_UPGRADE_REQUIRED');
+  async function downloadRelease(work,target){
+    const archive=join(work,'package.tar.gz');
+    await stage('DOWNLOAD');await remote.download(target,archive);
+    return archive;
+  }
+  async function readReleaseMetadata(out,target){
+    const meta=version(await readJson(join(out,'version.json'),4096,owner));
+    const pkg=await readJson(join(out,'package.json'),65536,owner);
+    if(JSON.stringify(meta)!==JSON.stringify(version(target))||pkg.version!==meta.version)throw Error('INVALID_RELEASE');
+    return meta;
+  }
+  async function prepareRelease(work,target,pinnedArchive){
+    if(!acceptsRelease(target)||requiresNewManager(target))throw Error('MANAGER_UPGRADE_REQUIRED');
     const found=await installed(target.sha).catch(absent);
     if(found){
       if(JSON.stringify(version(found))!==JSON.stringify(version(target)))throw Error('VERSION_CONFLICT');
       return found;
     }
-    const archive=join(work,'package.tar.gz'),out=join(work,'release');
-    await stage('DOWNLOAD');await remote.download(target,archive);
+    const archive=pinnedArchive??await downloadRelease(work,target),out=join(work,'release');
     await stage('EXTRACT');await mkdir(out);
     await extract('extract',archive,out,'package');
-    const meta=version(await readJson(join(out,'version.json'),4096,owner));
-    const pkg=await readJson(join(out,'package.json'),65536,owner);
-    if(JSON.stringify(meta)!==JSON.stringify(version(target))||pkg.version!==meta.version)throw Error('INVALID_RELEASE');
+    const meta=await readReleaseMetadata(out,target);
     for(const item of ['apps/server/dist/main.js','apps/web/dist/index.html','node_modules/@iarna/toml/package.json','node_modules/@tencent-connect/qqbot-nodejs/package.json']){
       const file=await openFile(join(out,item),32*1024**2,owner);await file.close();
     }
-    if(found)throw Error('VERSION_CONFLICT');
     await rename(out,join(releasesDir,target.sha));
     await syncDirectory(releasesDir);
     return meta;
@@ -607,7 +624,7 @@ export async function lifecycle({root=systemRoot,config,remote=releases(config.t
       target=await prepareRelease(work,published);
     }
     if(target.dataFormat!==info.dataFormat)throw Error('INCOMPATIBLE_BACKUP');
-    if(target.manager>1)throw Error('MANAGER_UPGRADE_REQUIRED');
+    if(!acceptsRelease(target)||requiresNewManager(target))throw Error('MANAGER_UPGRADE_REQUIRED');
     const out=join(work,'restore');await mkdir(out,{mode:0o700});await extract('extract',archive,out,'backup');
     async function own(path){
       const stat=await lstat(path);
@@ -622,6 +639,24 @@ export async function lifecycle({root=systemRoot,config,remote=releases(config.t
     let changed=false;
     try{const target=await operation(()=>{changed=true;});await stage('START');await start(target.sha);return target;}
     catch(error){if(!changed)await control('start').catch(()=>{});throw error;}
+  }
+  async function deployRelease(work,active,target,pinnedArchive){
+    target=await prepareRelease(work,target,pinnedArchive);
+    if(!active){await switchTo(target.sha);await stage('START');await start(target.sha);}
+    else await withStopped(async changed=>{
+      await stage('BACKUP');await saveBackup(work,active,'automatic');
+      await stage('SWITCH');await switchTo(target.sha,changed);return target;
+    });
+  }
+  // Called only by the previous, still locked manager after an atomic directory exchange.
+  // Keep the original validated target and download in memory, with no new inbox request.
+  async function continueUpdate(request,latest,activeSha,work,archive){
+    if(!['install','update'].includes(request.operation)||status.job?.id!==request.id||status.job.operation!==request.operation||
+      status.job.result!=='running'||status.job.phase!=='MANAGER_CONTINUE'||status.job.targetSha!==latest.sha||
+      (request.operation==='update'&&request.target!==latest.sha))throw Error('INVALID_MANAGER_HANDOFF');
+    const active=await current();
+    if((active?.sha??null)!==activeSha)throw Error('INVALID_MANAGER_HANDOFF');
+    await deployRelease(work,active,latest,archive);
   }
   async function run(request){
     const {id,operation}=request;
@@ -640,9 +675,10 @@ export async function lifecycle({root=systemRoot,config,remote=releases(config.t
       ...(isSandboxOp?{completedPhases:[],failedPhase:null,detail:null}:{}),
     };
     await persist();
-    let work,keepWork=false,managerStage,managerExchangeAttempted=false;
+    let work,keepWork=false,managerStage,managerExchangeAttempted=false,managerSwitched=false,previousSha;
     try{
       const active=await current();
+      previousSha=active?.sha??null;
       if(isSandboxOp){
         await runSandboxJob(request,active);
       }
@@ -671,17 +707,47 @@ export async function lifecycle({root=systemRoot,config,remote=releases(config.t
           }
           else{
             if(active&&(latest.sequence<=active.sequence||latest.dataFormat<(active.dataFormat??1)))throw Error('INCOMPATIBLE_RELEASE');
-            const target=await prepareRelease(work,latest);
-            if(managerCode){
+            if(!acceptsRelease(latest))throw Error('MANAGER_UPGRADE_REQUIRED');
+            const newer=(latest.managerVersion??1)>managerVersion;
+            if(requiresNewManager(latest)&&!managerCode)throw Error('MANAGER_UPGRADE_REQUIRED');
+            if(newer&&managerCode){
+              const archive=await downloadRelease(work,latest);
+              const file=await openFile(archive,archiveLimit,owner);
+              try{
+                if((await file.stat()).size!==latest.size||!digestPattern.test(latest.sha256??'')||
+                  await digest(archive)!==latest.sha256)throw Error('PACKAGE_CHECKSUM_MISMATCH');
+              }finally{await file.close();}
               await stage('MANAGER');
-              try{managerStage=await prepareManager(join(releasesDir,target.sha,'lifecycle'),managerCode);}
+              const out=join(work,'manager');await mkdir(out,{mode:0o700});
+              await extract('extract',archive,out,'manager');
+              await readReleaseMetadata(out,latest);
+              try{managerStage=await prepareManager(join(out,'lifecycle'),managerCode,latest.managerVersion);}
               catch(error){throw Error('MANAGER_PREPARE_FAILED',{cause:error});}
+              await stage('MANAGER_SWITCH');
+              managerExchangeAttempted=true;
+              try{
+                await exchangeManager(managerStage,managerCode);
+                managerSwitched=true;
+                await syncDirectory(dirname(managerCode));
+              }catch(error){throw Error('MANAGER_SWITCH_FAILED',{cause:error});}
+              activeManagerVersion=latest.managerVersion;
+              await stage('MANAGER_CONTINUE');
+              let next;
+              try{
+                // This private, verified copy has a fresh module identity, including files.mjs
+                // and archive.py. The installed path may already be cached by this Node process.
+                const {lifecycle:load}=await import(pathToFileURL(join(out,'lifecycle','manage.mjs')).href);
+                next=await load({root,config,remote,control,verifyHealth,managerCode,sandboxExec,owner});
+                if(typeof next.continueUpdate!=='function')throw Error('INVALID_MANAGER_HANDOFF');
+              }catch(error){throw Error('MANAGER_HANDOFF_FAILED',{cause:error});}
+              try{await next.continueUpdate(request,latest,active?.sha??null,work,archive);}
+              finally{
+                const persisted=await readJson(statusPath,512*1024,owner).catch(()=>null);
+                if(persisted?.job?.id===id)status.job=persisted.job;
+              }
+            }else{
+              await deployRelease(work,active,latest);
             }
-            if(!active){await switchTo(target.sha);await stage('START');await start(target.sha);}
-            else await withStopped(async changed=>{
-              await stage('BACKUP');await saveBackup(work,active,'automatic');
-              await stage('SWITCH');await switchTo(target.sha,changed);return target;
-            });
           }
         } else if(!active)throw Error('NO_CURRENT_VERSION');
         else if(operation==='backup'){
@@ -690,7 +756,7 @@ export async function lifecycle({root=systemRoot,config,remote=releases(config.t
         } else if(operation==='rollback'){
           const target=await installed(request.target);status.job.targetSha=target.sha;
           if(!canRollback(active,target))throw Error('INCOMPATIBLE_ROLLBACK');
-          if(target.manager>1)throw Error('MANAGER_UPGRADE_REQUIRED');
+          if(!acceptsRelease(target)||requiresNewManager(target))throw Error('MANAGER_UPGRADE_REQUIRED');
           if(target.sha===active.sha)status.job.result='unchanged';
           else await withStopped(async changed=>{await stage('BACKUP');await saveBackup(work,active,'automatic');await stage('SWITCH');await switchTo(target.sha,changed);return target;});
         } else if(operation==='restore'){
@@ -719,19 +785,20 @@ export async function lifecycle({root=systemRoot,config,remote=releases(config.t
         for(const entry of automatic.slice(config.retainAutomaticBackups))await deleteBackup(entry.id);
         await inventory(now);
       }
-      if(managerStage){
-        await stage('MANAGER');
-        // Once exchange starts, its result may be ambiguous if the helper exits unexpectedly.
-        // Retain the stage in all cases: after an exchange it contains the previous manager.
-        managerExchangeAttempted=true;
-        try{await exchangeManager(managerStage,managerCode);}
-        catch(error){throw Error('MANAGER_SWITCH_FAILED',{cause:error});}
-        await syncDirectory(dirname(managerCode));
-      }
       if(status.job.result==='running')status.job.result='success';
       status.job.finishedAt=new Date().toISOString();
       keepWork=false;
     }catch(error){
+      if(managerSwitched){
+        try{
+          if(((await current())?.sha??null)===previousSha){
+            await exchangeManager(managerStage,managerCode);
+            activeManagerVersion=managerVersion;
+            await syncDirectory(dirname(managerCode));
+          }
+        }
+        catch(rollbackError){console.error('Manager rollback failed:',rollbackError.message);}
+      }
       console.error(operation,status.job.phase,error.message,String(error.stderr??'').slice(-1000));
       status.job.result='failed';
       status.job.finishedAt=new Date().toISOString();
@@ -772,7 +839,7 @@ export async function lifecycle({root=systemRoot,config,remote=releases(config.t
     if(SANDBOX_OPERATIONS.includes(status.job.operation))status.lastSandboxJob=status.job;
     await inventory(await current().catch(()=>null));
   }
-  return {run,consume,inventory,current,interrupted};
+  return {run,consume,inventory,current,interrupted,continueUpdate};
 }
 
 const isManageMainModule=typeof import.meta.main==='boolean'

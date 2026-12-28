@@ -1,17 +1,20 @@
 type Job = { id: string; operation: string; phase: string; result: string; reason: string | null; targetSha: string | null };
-type Release = { sha: string; version: string; message?: string; rollback?: boolean; sequence?: number; manager?: number; dataFormat?: number | null };
+type Release = { sha: string; version: string; message?: string; rollback?: boolean; sequence?: number; manager?: number; managerVersion?: number; minManagerVersion?: number; dataFormat?: number | null };
 type Backup = { id: string; createdAt: string; size: number; kind: string; version: string | null; restorable: boolean };
-type State = { enabled: boolean; pending: boolean; version: string; runningSha: string; current: Release | null; job: Job | null; lastDeployment: Job | null; latest: Release | null; versions: Release[]; backups: Backup[] };
+type State = { enabled: boolean; pending: boolean; version: string; runningSha: string; managerVersion?: number; current: Release | null; job: Job | null; lastDeployment: Job | null; latest: Release | null; versions: Release[]; backups: Backup[] };
 const stages: Record<string,string> = {
   CHECK: "正在检查已发布的软件包…", DOWNLOAD: "正在下载软件包…", EXTRACT: "正在验证并解压软件包…",
   STOP: "正在停止服务…", BACKUP: "正在备份数据…", SWITCH: "正在切换版本…",
   START: "正在启动并核对版本…", RESTORE: "正在恢复数据…", VALIDATE: "正在验证备份…",
-  MANAGER: "正在准备软件更新…",
+  MANAGER: "正在验证并准备新版更新器…",
+  MANAGER_SWITCH: "正在启用新版更新器…",
+  MANAGER_CONTINUE: "新版更新器正在继续本次更新…",
 };
 const reasons: Record<string,string> = {
   MANAGEMENT_BUSY:"已有操作正在进行。", MANAGEMENT_DISABLED:"软件管理未启用。", MANAGEMENT_UNAVAILABLE:"无法读取软件管理状态。",
   RELEASE_CHANGED:"发布版本已改变，请重新检查。", MANAGER_UPGRADE_REQUIRED:"此版本要求管理员更新生命周期管理器。",
-  MANAGER_PREPARE_FAILED:"无法准备软件更新，请检查服务日志。", MANAGER_SWITCH_FAILED:"程序已切换，但软件管理器更新失败，请由部署者检查日志并修复。",
+  MANAGER_PREPARE_FAILED:"新版更新器未通过校验，请检查服务日志。", MANAGER_SWITCH_FAILED:"无法切换更新器，请检查服务日志。",
+  MANAGER_HANDOFF_FAILED:"新版更新器未能接续本次任务，请检查服务日志。",
   INCOMPATIBLE_ROLLBACK:"旧版本与当前数据不兼容，需要恢复对应备份。", INCOMPATIBLE_RELEASE:"软件包与当前版本或数据不兼容。",
   PACKAGE_CHECKSUM_MISMATCH:"软件包校验失败。", BACKUP_CHECKSUM_MISMATCH:"备份校验失败。",
   HEALTH_CHECK_FAILED:"服务启动后未通过版本健康检查。", UPLOAD_TOO_LARGE:"备份超过 2 GiB。",
@@ -77,14 +80,19 @@ export function initManagement(): void {
   function render(): void {
     if (!state) return;
     const busy = blocking(), latest = state.latest;
+    const managerVersion = state.managerVersion ?? 1;
+    const incompatibleManager = !!latest && (latest.manager ?? 1) > 1 &&
+      !(latest.manager === 2 && managerVersion >= 2 && (latest.minManagerVersion ?? 1) > 1);
     check.disabled = !state.enabled || busy;
-    install.disabled = check.disabled || !latest || latest.sha === state.runningSha || (latest.manager ?? 1) > 1 ||
+    install.disabled = check.disabled || !latest || latest.sha === state.runningSha || incompatibleManager ||
       (!!state.current && ((latest.sequence ?? 0) <= (state.current.sequence ?? 0) || (latest.dataFormat ?? 0) < (state.current.dataFormat ?? 1)));
     create.disabled = file.disabled = check.disabled;
     upload.disabled = create.disabled || !file.files?.length;
     element("update-current").textContent = `${state.version} · ${state.runningSha}`;
     element("update-latest").textContent = latest ? `${latest.version} · ${latest.sha}` : "尚未检查";
-    element("update-message").textContent = (latest?.message || "—") + ((latest?.manager ?? 1) > 1 ? " 此版本需要部署者先更新生命周期管理器。" : "");
+    element("update-message").textContent = (latest?.message || "—") + (incompatibleManager
+      ? " 此版本需要先安装兼容的过渡发行版。"
+      : (latest?.managerVersion ?? 1) > managerVersion ? " 更新时将自动升级更新器。" : "");
     const sandboxRunning = state.job?.operation?.startsWith("sandbox-") && state.job.result === "running";
     if (state.job && !state.job.operation?.startsWith("sandbox-") && (!pending || state.job.id !== pending.previous)) results[pageFor(state.job.operation)] = resultText(state, state.job, false);
     if (pending?.operation && (state.pending || !state.job || state.job.id === pending.previous)) results[pageFor(pending.operation)] = state.pending ? "等待服务处理请求…" : "正在确认请求是否已受理…";

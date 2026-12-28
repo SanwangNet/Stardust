@@ -9,6 +9,7 @@ LIMIT = 8 * 1024**3
 COUNT = 250_000
 COMPRESSED_LIMIT = 2 * 1024**3
 PACKAGE = {"apps", "node_modules", "lifecycle", "package.json", "version.json"}
+MANAGER_FILES = {"manage.mjs", "files.mjs", "running-port.mjs", "archive.py"}
 UNSAFE = {".git", ".env", "shared", "backups", "config.toml"}
 SANDBOX_DIST_DIRS = {
     "apps/server/dist/sandbox",
@@ -44,9 +45,14 @@ class BoundedHeader(tarfile.TarInfo):
 
 
 def extract(archive, destination, kind):
-    permitted = PACKAGE if kind == "package" else {"shared", "backup.json"}
+    if kind not in {"package", "manager", "backup"}:
+        raise ValueError("INVALID_OPERATION")
+    package = kind in {"package", "manager"}
+    permitted = PACKAGE if package else {"shared", "backup.json"}
     root = Path(destination)
     seen = set()
+    files = set()
+    parents = set()
     total = 0
     with tarfile.open(archive, "r|gz", ignore_zeros=False, tarinfo=BoundedHeader) as source:
         for item in source:
@@ -56,8 +62,8 @@ def extract(archive, destination, kind):
                            or any(ord(c) < 32 or ord(c) == 127 for c in p) for p in parts)
                     or not (item.isdir() or item.isreg()) or item.sparse is not None):
                 raise ValueError("UNSAFE_ARCHIVE")
-            if kind == "package" and (any(p in UNSAFE for p in parts)
-                    or (parts[0] == "lifecycle" and not (len(parts) == 1 and item.isdir() or len(parts) == 2 and item.isreg() and parts[1] in {"manage.mjs", "files.mjs", "running-port.mjs", "archive.py"}))
+            if package and (any(p in UNSAFE for p in parts)
+                    or (parts[0] == "lifecycle" and not (len(parts) == 1 and item.isdir() or len(parts) == 2 and item.isreg() and parts[1] in MANAGER_FILES))
                     or (parts[0] == "apps" and parts[:3] not in
                         [["apps"], ["apps", "server"], ["apps", "web"],
                          ["apps", "server", "dist"], ["apps", "web", "dist"]])
@@ -69,8 +75,24 @@ def extract(archive, destination, kind):
                     or parts[0] in {"backup.json", "package.json", "version.json"} and (len(parts) != 1 or not item.isreg())):
                 raise ValueError("UNSAFE_ARCHIVE")
             seen.add(item.name)
+            if len(parts) > 128 or len(item.name.encode("utf-8")) > 4096:
+                raise ValueError("ARCHIVE_LIMIT")
+            ancestors = ["/".join(parts[:i]) for i in range(1, len(parts))]
+            if any(parent in files for parent in ancestors) or (item.isreg() and item.name in parents):
+                raise ValueError("UNSAFE_ARCHIVE")
+            parents.update(ancestors)
+            if len(parents) > COUNT:
+                raise ValueError("ARCHIVE_LIMIT")
+            if item.isreg():
+                files.add(item.name)
             total += item.size
             if total > LIMIT or (item.name == "backup.json" and item.size > 32768) or (item.isdir() and item.size):
+                raise ValueError("ARCHIVE_LIMIT")
+            if package and parts[0] == "lifecycle" and item.size > 1024 * 1024:
+                raise ValueError("ARCHIVE_LIMIT")
+            if kind == "manager" and parts[0] not in {"lifecycle", "version.json", "package.json"}:
+                continue
+            if kind == "manager" and parts[0] in {"version.json", "package.json"} and item.size > 65536:
                 raise ValueError("ARCHIVE_LIMIT")
             output = root.joinpath(*parts)
             if item.isdir():
@@ -79,10 +101,16 @@ def extract(archive, destination, kind):
                 output.parent.mkdir(parents=True, exist_ok=True)
                 with output.open("xb") as handle:
                     shutil.copyfileobj(source.extractfile(item), handle, 128 * 1024)
-                output.chmod(0o644 if kind == "package" else 0o600)
+                output.chmod(0o644 if package else 0o600)
     if kind == "backup" and not (root / "shared").is_dir():
         raise ValueError("INVALID_BACKUP")
-    if kind == "package":
+    if kind == "manager" and not ({
+            "version.json", "package.json", "apps/server/dist/main.js", "apps/web/dist/index.html",
+            "node_modules/@iarna/toml/package.json", "node_modules/@tencent-connect/qqbot-nodejs/package.json",
+            *("lifecycle/" + name for name in MANAGER_FILES),
+    } <= files):
+        raise ValueError("UNSAFE_ARCHIVE")
+    if package:
         for folder, dirs, _files in os.walk(root):
             for name in dirs:
                 Path(folder, name).chmod(0o755)

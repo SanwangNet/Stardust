@@ -13,6 +13,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
@@ -30,6 +31,8 @@ jobs:
         run: |
           sudo "$(command -v node)" --experimental-sqlite --test --test-reporter=tap --test-name-pattern="real Linux files|atomic JSON" tests/lifecycle.test.mjs | tee "$RUNNER_TEMP/lifecycle-test.tap"
           grep -Eq '^ok [0-9]+ - real Linux files: failed manager preparation or exchange keeps the active manager$' "$RUNNER_TEMP/lifecycle-test.tap"
+          grep -Eq '^ok [0-9]+ - real Linux files: previous published manager installs the bridge' "$RUNNER_TEMP/lifecycle-test.tap"
+          grep -Eq '^ok [0-9]+ - real Linux files: cross-version update uses a single verified archive' "$RUNNER_TEMP/lifecycle-test.tap"
           grep -qx '# skipped 0' "$RUNNER_TEMP/lifecycle-test.tap"
       - name: Verify Linux storage security tests actually run
         run: |
