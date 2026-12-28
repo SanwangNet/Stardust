@@ -42,7 +42,7 @@ Rootless Podman (独立 graphroot + tmpfs runroot + UserNS + cgroup v2)
 - **有界帧长、超时与并发**：单帧请求上限 `512 KiB`、响应上限 `10 MiB`；Worker 内置全局最大并发请求数（默认 `16`）与最大并发 `execute` 数（默认 `4`），支持流式 `stdout`/`stderr` 分块回传、显式 `cancel` 帧取消及连接断开时自动中止在途执行。
 - **异常退出恢复、生命周期停机收敛与版本兼容**：
   - Core 在 `shared/data/sandbox-installation.json` 中持久化唯一 `installationId`，每次 RPC 调用显式绑定该标识；Worker 进程异常崩溃（`SIGKILL`）并自动拉起后，可根据容器标签重新发现并接管当前 `installationId` 下挂载仍然有效的已有沙盒实例。
-  - **系统级 Worker 与 cgroup 委派**：系统管理器从 `/usr/local/lib/systemd/system/` 加载 Worker 和可选 Socket。进程以 `stardust-sandbox` 运行，保留 `PrivateTmp=yes` 与 `Delegate=cpu memory pids`。Worker 的 Rootless Podman 用 cgroupfs 在自身委派子树内创建容器 cgroup，避开跨 systemd 管理器移动进程的权限限制。专用账户的 `user@UID.service` 继续提供用户 D-Bus。
+  - **系统级 Worker 与 cgroup 委派**：系统管理器从 `/usr/local/lib/systemd/system/` 加载 Worker 和可选 Socket。进程以 `stardust-sandbox` 运行，保留 `PrivateTmp=yes` 与 `Delegate=cpu memory pids`。Worker 启动时先移入服务的 `worker` 叶子组，再在无直接进程的服务根和 `containers` 子组启用三个控制器，无需依赖 `DelegateSubgroup=`。Rootless Podman 使用 cgroupfs 和显式 `--cgroup-parent`，为每个容器建立独立的 `containers/libpod-<ID>`，conmon 留在 Worker 侧。专用账户的 `user@UID.service` 继续提供用户 D-Bus。旧容器缺少该父组时须通过现有挂载重配置流程重建，保留根文件系统快照及持久卷。
   - 每次握手交换 `coreSha` 与 `workerSha`；随 Stardust 软件更新重启后自动切换至新版本 `current/`，若检测到版本不一致则生成 `WORKER_VERSION_MISMATCH` 告警。
 - **`systemd` Socket Activation 评估结论与按需支持**：
   - **系统级按需 Socket Activation**：系统管理器管理 Worker socket 与 service。Socket 以 `0660 stardust-sandbox:stardust-sandbox-ipc` 绑定 `/run/stardust-sandbox/worker.sock`，父目录由 tmpfiles 保持 `2750`。Worker 空闲 300 秒退出后 系统 socket 仍保留并可再次激活 Worker。
@@ -235,7 +235,7 @@ sudo bash /opt/stardust/current/apps/server/dist/sandbox/scripts/install-linux-r
    管理员可在 WebUI 点击 **「修复 Runtime」**。迁移先停止旧的系统级与用户级监听和 Worker，再核验 PID 已退出、运行及冻结容器已停止、Socket 已释放。迁移保留账户、镜像、卷、授权、凭据和原 graphroot/runroot。Core 的系统级 stop-guard 在 Core 启动前拉起选定模式，随 Core 停机先关闭 Socket，再等待 Worker 执行容器清理。Core 保持原有非特权设置与 IPC 组访问。Core 版本回滚仍使用固定 Socket 和 `current` 入口，Worker 服务里的只读 Podman 配置也适用于旧版 Worker。
 2. **解除 `SANDBOX_ADMIN_INTERVENTION_REQUIRED` 隔离锁**：
    当某沙盒在撤销 Storage 授权时因 Worker 离线未能完成停机收敛而被锁定时，先确认 `stardust-sandbox-worker.service` 已恢复运行，随后重新保存一次对应星核的沙盒目录授权（或对目标沙盒执行 `stop` / `reconfigureMounts`），系统在确认旧容器停止后将自动清除 `shared/data/sandbox-quarantine.json` 中的锁定记录。
-3. **实际部署单元验收**：安装或修复成功且 A–H 验证报告已通过后，可执行 `install-linux-runtime.sh repair --run-worker-unit-check`。该检查读取 `/usr/local/lib/systemd/system/stardust-sandbox-worker.service`，核验非特权 PID 位于 `system.slice` 下该服务的委派子树，并通过该部署单元执行创建、命令执行、冻结、唤醒、Worker 重启、再次执行和销毁。
+3. **实际部署单元验收**：安装或修复成功且 A–H 验证报告已通过后，可执行 `install-linux-runtime.sh repair --run-worker-unit-check`。该检查核验服务委派、Worker 和容器的实际 cgroup，读取容器的 `cpu.max`、`memory.max`、`pids.max`，并通过 `cgroup.freeze` 和 `cgroup.events` 确认同一进程冻结和恢复。Worker 重启后再次启动并复核限额，最终销毁容器并检查 cgroup 清理。
 4. **卸载 Sandbox Runtime（不影响 Stardust Core 与用户 Storage 文件）**：
    ```bash
    # 先停止活跃沙盒容器，卸载 Worker 服务、Unix Socket 配置并剥离 Storage 跨账户 ACL（保留持久沙盒数据卷）

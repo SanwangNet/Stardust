@@ -12,6 +12,7 @@ import { ExtensionManager } from "../apps/server/dist/extension-manager.js";
 import { webChatExtension } from "../apps/server/dist/extensions/web-chat.js";
 import { LogService } from "../apps/server/dist/logger.js";
 import { PodmanRuntime } from "../apps/server/dist/podman-runtime.js";
+import { assertContainerCgroupLimits, workerContainerCgroupParent } from "../apps/server/dist/sandbox-worker-cgroup.js";
 import {
   DEFAULT_SANDBOX_BASE_IMAGE,
   normalizeSandboxResourceLimits,
@@ -534,6 +535,40 @@ test("2. Capability probing accurately diagnoses systemd CapabilityBoundingSet r
   assert.equal(vCaps.status, "available");
   assert.equal(vCaps.probeMode, "verified");
   assert.equal(vCaps.diskHardQuotaAvailable, false);
+});
+
+test("system Worker sends a fixed cgroupfs parent and rejects a legacy container before start", async t => {
+  const core = makeTempDir();
+  const runtime = makeTempDir("stardust-sandbox-cgroup-");
+  t.after(() => { safeRm(core); safeRm(runtime); });
+  const harness = createMockLinuxPodmanHarness({ graphRoot: join(runtime, "graphroot") });
+  const options = {
+    durableRuntimeRoot: core, sandboxRuntimeRoot: runtime,
+    runner: harness.runner, hostInspector: harness.hostInspector,
+  };
+  assert.throws(() => new PodmanRuntime({ ...options, cgroupManager: "cgroupfs", cgroupParent: "/outside" }),
+    /Invalid system Worker cgroup parent/);
+  const worker = new PodmanRuntime({ ...options, cgroupManager: "cgroupfs", cgroupParent: workerContainerCgroupParent });
+  const preflight = await worker.probe();
+  writeMockVerificationReport(worker.verificationReportFilePath, preflight, { bootId: "boot-s1-test-uuid" });
+  assert.equal((await worker.probe()).status, "available");
+  const { id } = await worker.create({ id: "sbx-cgroup-parent" });
+  const create = harness.calls.find(call => call.argv.includes("container") && call.argv.includes("create")).argv;
+  assert.deepEqual(create.slice(create.indexOf("--cgroup-manager"), create.indexOf("--cgroup-manager") + 2), ["--cgroup-manager", "cgroupfs"]);
+  assert.deepEqual(create.slice(create.indexOf("--cgroups"), create.indexOf("--cgroups") + 4),
+    ["--cgroups", "no-conmon", "--cgroup-parent", workerContainerCgroupParent]);
+  // This harness does not report the new HostConfig fields, as with an existing unconfigured container.
+  await assert.rejects(worker.start(id), { code: "SANDBOX_CAPABILITY_DEGRADED" });
+  assert.ok(!harness.calls.some(call => call.argv.includes("container") && call.argv.includes("start")));
+});
+
+test("system Worker requires finite, matching kernel controller limits", () => {
+  const resources = { cpus: 0.5, memoryBytes: 160 * 1024 ** 2, pidsLimit: 80 };
+  const files = { cpu: "50000 100000", memory: "167772160", pids: "80" };
+  assert.doesNotThrow(() => assertContainerCgroupLimits(files, resources));
+  for (const invalid of [{ cpu: "max 100000" }, { cpu: "100000 100000" }, { memory: "max" }, { memory: "167776256" }, { pids: "max" }, { pids: "81" }]) {
+    assert.throws(() => assertContainerCgroupLimits({ ...files, ...invalid }, resources), /Unexpected container cgroup limits/);
+  }
 });
 
 test("3. Podman CLI clean-room security, input validation, resource flags, state transitions, freeze verification, ownership isolation & restart discovery", async (t) => {

@@ -5,6 +5,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { LogService } from "./logger.js";
 import { PodmanRuntime, type PodmanRuntimeOptions } from "./podman-runtime.js";
+import { prepareWorkerContainerCgroups, workerContainerCgroupParent } from "./sandbox-worker-cgroup.js";
 import {
   DEFAULT_SANDBOX_WORKER_SOCKET_PATH,
   DEFAULT_SANDBOX_WORKER_TOKEN_PATH,
@@ -938,6 +939,8 @@ if (isMainModule) {
     const socketActivated =
       Number(process.env.LISTEN_PID ?? "0") === process.pid && Number(process.env.LISTEN_FDS ?? "0") >= 1;
 
+    if (cgroupManager === "cgroupfs") await prepareWorkerContainerCgroups();
+
     const worker = new SandboxWorkerServer({
       socketPath,
       authToken,
@@ -947,7 +950,7 @@ if (isMainModule) {
       idleExitMs,
       useSystemdSocketActivation: socketActivated,
       podmanOptions: {
-        ...(cgroupManager ? { cgroupManager } : {}),
+        ...(cgroupManager ? { cgroupManager, cgroupParent: workerContainerCgroupParent } : {}),
         ...(baseImage ? { baseImage } : {}),
         ...(runRoot ? { sandboxRunRoot: runRoot } : {}),
       },

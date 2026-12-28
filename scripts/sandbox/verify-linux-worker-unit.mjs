@@ -173,6 +173,15 @@ async function verifyRunningWorker(stage, unit, workerUid, pid) {
   assertUnitDelegation(unit, workerUnit);
   requireControllers(cgroup.controllers, "Worker service cgroup");
   assert.ok(cgroup.writable, "Worker service cgroup must be writable by the Worker account");
+  assert.equal(processCgroup, unit.ControlGroup + "/worker", "Worker must occupy its own leaf");
+  assert.equal((await readFile(cgroupMount + unit.ControlGroup + "/cgroup.procs", "utf8")).trim(), "",
+    "Delegation root must have no direct processes");
+  requireControllers(cgroup.subtreeControl, "Enabled service controllers");
+  const containers = await readCgroup(unit.ControlGroup + "/containers");
+  requireControllers(containers.subtreeControl, "Enabled container parent controllers");
+  assert.equal((await readFile(cgroupMount + containers.path + "/cgroup.procs", "utf8")).trim(), "",
+    "Container parent must have no direct processes");
+  diagnostic(stage + "-container-parent", containers);
 }
 
 async function verifyInstalledWorker(unit, name = workerUnit) {
@@ -576,21 +585,46 @@ async function verifyWorkerLifecycle(workerUid, setStage, probeOnly) {
 
   await verifyRunningWorker("verified-worker", snapshot(systemSystemctl, unitName), workerUid, capabilities.workerBridge.workerPid);
 
+  const { inspectWorkerContainerCgroup } = await import(new URL("../../sandbox-worker-cgroup.js", import.meta.url).href);
   const sandboxId = `sbx-unit-${randomUUID().replaceAll("-", "").slice(0, 20)}`;
+  const resources = { cpus: 0.5, memoryBytes: 160 * 1024 ** 2, pidsLimit: 80 };
+  async function verifyContainerCgroup(stage, expectedFrozen, original) {
+    const state = await client.inspect(sandboxId, { signal });
+    assert.equal(state.state, expectedFrozen === "1" ? "frozen" : "running");
+    if (original) {
+      assert.equal(state.pid, original.pid, "Freeze and resume must preserve the container init PID");
+      assert.equal(state.containerId, original.containerId);
+    }
+    const deadline = Date.now() + 5_000;
+    let kernel;
+    do {
+      kernel = await inspectWorkerContainerCgroup(state.pid, state.containerId, resources);
+      if (kernel.freeze === expectedFrozen && kernel.frozen === expectedFrozen) break;
+      await new Promise(resolve => setTimeout(resolve, 100));
+    } while (Date.now() < deadline && !signal.aborted);
+    diagnostic(stage, { pid: state.pid, ...kernel });
+    assert.equal(kernel.freeze, expectedFrozen, "cgroup.freeze must match the requested state");
+    assert.equal(kernel.frozen, expectedFrozen, "cgroup.events must confirm the freezer transition");
+    if (original) assert.equal(kernel.path, original.path);
+    return { pid: state.pid, containerId: state.containerId, path: kernel.path };
+  }
   let created = false;
   let lifecycleFailure;
   try {
     setStage("create-exec");
     created = true;
-    await client.create({ id: sandboxId, displayName: "systemd delegated Worker acceptance", networkMode: "none", signal });
+    await client.create({ id: sandboxId, displayName: "systemd delegated Worker acceptance", networkMode: "none", resources, signal });
     await client.start(sandboxId, { signal });
+    setStage("container-cgroup-limits");
+    const started = await verifyContainerCgroup("container-cgroup-running", "0");
     const firstExec = await client.execute(sandboxId, { argv: ["/bin/true"], signal });
     assert.equal(firstExec.exitCode, 0);
 
     setStage("freeze-wake");
     await client.freeze(sandboxId, { signal });
-    assert.equal((await client.inspect(sandboxId, { signal })).state, "frozen");
+    await verifyContainerCgroup("container-cgroup-frozen", "1", started);
     await client.resume(sandboxId, { signal });
+    await verifyContainerCgroup("container-cgroup-resumed", "0", started);
     const resumedExec = await client.execute(sandboxId, { argv: ["/bin/true"], signal });
     assert.equal(resumedExec.exitCode, 0);
 
@@ -601,6 +635,8 @@ async function verifyWorkerLifecycle(workerUid, setStage, probeOnly) {
     await verifyRunningWorker("after-restart", unit, workerUid, bridge.workerPid);
     setStage("restart-exec-destroy");
     await client.start(sandboxId, { signal });
+    const restarted = await verifyContainerCgroup("container-cgroup-restarted", "0");
+    assert.equal(restarted.containerId, started.containerId, "Worker restart must preserve the container");
     const restartExec = await client.execute(sandboxId, { argv: ["/bin/true"], signal });
     assert.equal(restartExec.exitCode, 0);
     const coreUnit = process.env.STARDUST_CI_CORE_UNIT;
@@ -629,6 +665,7 @@ async function verifyWorkerLifecycle(workerUid, setStage, probeOnly) {
     const beforeIdle = snapshot(systemSystemctl, workerUnit);
     await client.destroy(sandboxId, { signal });
     created = false;
+    await assert.rejects(lstat(cgroupMount + started.path), { code: "ENOENT" });
     if (coreUnit) {
       setStage("idle-reconnect");
       for (let i = 0; i < 80 && snapshot(systemSystemctl, workerUnit).ActiveState !== "inactive"; i++) {

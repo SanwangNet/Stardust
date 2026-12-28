@@ -18,6 +18,7 @@ import { userInfo } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { applicationRoot, runtimePaths } from "./env.js";
 import { logger, type LogService } from "./logger.js";
+import { inspectWorkerContainerCgroup, workerContainerCgroupParent } from "./sandbox-worker-cgroup.js";
 import {
   createInitialUnknownCapabilities,
   DEFAULT_EXEC_MAX_OUTPUT_BYTES,
@@ -351,6 +352,8 @@ export interface PodmanRuntimeOptions {
   podmanBinary?: string;
   baseImage?: string;
   cgroupManager?: "systemd" | "cgroupfs";
+  /** The system Worker initializes this fixed parent before it accepts requests. */
+  cgroupParent?: typeof workerContainerCgroupParent;
   storageService?: Pick<StorageService, "verifySandboxMountSources" | "resolveSandboxMountPlan"> & {
     registerSandboxGrantChangeListener?: StorageService["registerSandboxGrantChangeListener"];
   };
@@ -1052,6 +1055,7 @@ export class PodmanRuntime implements SandboxRuntime {
   private readonly configuredPodmanBinary: string | null;
   private readonly baseImage: string;
   private readonly explicitCgroupManager: "systemd" | "cgroupfs" | undefined;
+  private readonly cgroupParent: typeof workerContainerCgroupParent | undefined;
   private readonly storageService: PodmanRuntimeOptions["storageService"];
   private readonly workerDelegatedAuthMode: boolean;
   private readonly logs: LogService;
@@ -1096,6 +1100,11 @@ export class PodmanRuntime implements SandboxRuntime {
     }
     this.baseImage = candidateImage;
     this.explicitCgroupManager = options.cgroupManager;
+    if (options.cgroupParent !== undefined &&
+        (options.cgroupManager !== "cgroupfs" || options.cgroupParent !== workerContainerCgroupParent)) {
+      throw new Error("Invalid system Worker cgroup parent");
+    }
+    this.cgroupParent = options.cgroupParent;
     this.storageService = options.storageService;
     this.workerDelegatedAuthMode = Boolean(options.workerDelegatedAuthMode);
     this.logs = options.logs ?? logger;
@@ -2535,6 +2544,8 @@ export class PodmanRuntime implements SandboxRuntime {
       const createArgs: string[] = [
         "container",
         "create",
+        // Keep conmon with the Worker. Podman still creates and limits each container's own cgroup.
+        ...(this.cgroupParent ? ["--cgroups", "no-conmon", "--cgroup-parent", this.cgroupParent] : []),
         "--name",
         cName,
         "--hostname",
@@ -2734,6 +2745,17 @@ export class PodmanRuntime implements SandboxRuntime {
     throw new SandboxRuntimeError("SANDBOX_MOUNT_RECONFIG_REQUIRED", 409, reason);
   }
 
+  private async verifyWorkerContainerCgroup(state: SandboxRuntimeState): Promise<void> {
+    if (!this.cgroupParent) return;
+    try {
+      await inspectWorkerContainerCgroup(state.pid, state.containerId, state.resources);
+    } catch (error) {
+      const reason = error instanceof Error ? sanitizeDiagnosticLine(error.message, 500) : "无法核验容器 cgroup";
+      throw new SandboxRuntimeError("SANDBOX_CAPABILITY_DEGRADED", 503,
+        `沙盒未具备独立的受限 cgroup：${reason}。旧容器可通过重新配置挂载重建容器并保留数据。`);
+    }
+  }
+
   async start(id: string, options: { signal?: AbortSignal; allowDegradedForAdminVerify?: boolean } = {}): Promise<void> {
     const validId = validateSandboxId(id);
     await this.assertNotLockedByFailedRevocation(validId);
@@ -2749,7 +2771,10 @@ export class PodmanRuntime implements SandboxRuntime {
       );
     }
 
-    if (state.state === "running") return;
+    if (state.state === "running") {
+      await this.verifyWorkerContainerCgroup(state);
+      return;
+    }
     if (state.state === "frozen") {
       throw new SandboxRuntimeError(
         "SANDBOX_INVALID_STATE",
@@ -2758,6 +2783,14 @@ export class PodmanRuntime implements SandboxRuntime {
       );
     }
 
+    if (this.cgroupParent) {
+      const raw = await this.inspectOwnedRawContainer(validId, options.signal);
+      const hostConfig = raw.HostConfig as { CgroupParent?: string; CgroupManager?: string } | undefined;
+      if (hostConfig?.CgroupParent !== this.cgroupParent || hostConfig.CgroupManager !== "cgroupfs") {
+        throw new SandboxRuntimeError("SANDBOX_CAPABILITY_DEGRADED", 503,
+          "沙盒缺少当前 Worker 的受限 cgroup 配置。请通过重新配置挂载重建容器并保留数据。");
+      }
+    }
     const cName = this.containerNameFor(validId);
     const res = await this.execPodman(["container", "start", "--", cName], {
       timeoutMs: 20_000,
@@ -2770,6 +2803,19 @@ export class PodmanRuntime implements SandboxRuntime {
     const post = await this.inspect(validId, { signal: options.signal });
     if (post.state !== "running") {
       throw new SandboxRuntimeError("SANDBOX_COMMAND_FAILED", 503, `沙盒启动后未能进入 running 状态（实际状态：${post.state}）。`);
+    }
+    try {
+      await this.verifyWorkerContainerCgroup(post);
+    } catch (error) {
+      try {
+        await this.stop(validId);
+      } catch (stopError) {
+        this.logs.write("ERROR", "sandbox", "cgroup 校验失败后的沙盒停机未能确认：" + sanitizeDiagnosticLine(String(stopError), 500), {
+          code: "SANDBOX_CGROUP_STOP_FAILED",
+          scope: validId,
+        });
+      }
+      throw error;
     }
     this.logs.write("INFO", "sandbox", "沙盒已启动。", { code: "SANDBOX_STARTED", scope: validId });
   }
@@ -2836,6 +2882,7 @@ export class PodmanRuntime implements SandboxRuntime {
       );
     }
 
+    await this.verifyWorkerContainerCgroup(pre);
     const cName = this.containerNameFor(validId);
     const res = await this.execPodman(["container", "unpause", "--", cName], {
       timeoutMs: 12_000,
@@ -3163,6 +3210,7 @@ export class PodmanRuntime implements SandboxRuntime {
       );
     }
 
+    await this.verifyWorkerContainerCgroup(currentState);
     const execId = randomUUID();
     const cName = this.containerNameFor(validId);
 
