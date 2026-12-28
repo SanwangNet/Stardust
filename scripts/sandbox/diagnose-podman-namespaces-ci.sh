@@ -215,4 +215,17 @@ else
   echo "Kernel journal unavailable. AppArmor denial could not be checked." | tee "$output/kernel-apparmor.log"
 fi
 case_log "case=$group exit=$status"
+if [[ $group == C || $group == D ]]; then
+  if [[ $status != 0 && -r $fixture/podman-info.stderr ]] &&
+     grep -Fq 'cannot clone: Operation not permitted' "$fixture/podman-info.stderr" &&
+     grep -Fq 'cannot re-exec process' "$fixture/podman-info.stderr" &&
+     grep -F 'apparmor="DENIED"' "$output/kernel-apparmor.log" |
+       grep -F 'operation="capable"' | grep -F 'profile="unprivileged_userns"' |
+       grep -F 'comm="podman"' | grep -F 'capname="sys_admin"' >/dev/null; then
+    case_log "case=$group verdict=expected-denial original_exit=$status"
+    exit 0
+  fi
+  case_log "case=$group verdict=unexpected-result original_exit=$status"
+  exit 1
+fi
 exit "$status"

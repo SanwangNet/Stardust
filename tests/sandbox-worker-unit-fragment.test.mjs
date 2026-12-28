@@ -45,17 +45,17 @@ test("systemd delegation requires an affirmative bool and the requested controll
   assert.doesNotThrow(() => assertUnitDelegation(oldSystemd, "Worker"));
 });
 
-test("Worker RPC PID and unified cgroup must match the active systemd unit under the user manager", () => {
-  const manager = { ControlGroup: "/user.slice/user-1001.slice/user@1001.service" };
-  const group = manager.ControlGroup + "/app.slice/stardust-sandbox-worker.service";
+test("Worker RPC PID and unified cgroup must match the delegated system service", () => {
+  const group = "/system.slice/stardust-sandbox-worker.service";
   const unit = { ActiveState: "active", MainPID: "123", ControlGroup: group };
-  assert.equal(unifiedCgroup(`9:cpu:/legacy\n0::${group}/supervisor\n`), group + "/supervisor");
-  assert.doesNotThrow(() => assertWorkerCgroup(group + "/supervisor", unit, manager, 123));
-  assert.throws(() => assertWorkerCgroup(group + "-other", unit, manager, 123), /service cgroup/);
-  assert.throws(() => assertWorkerCgroup(unifiedCgroup("9:cpu:/legacy"), unit, manager, 123), /service cgroup/);
-  assert.throws(() => assertWorkerCgroup(group, unit, manager, 124), /MainPID/);
-  assert.throws(() => assertWorkerCgroup(group, { ...unit, ActiveState: "inactive" }, manager, 123), /must be active/);
-  assert.throws(() => assertWorkerCgroup(group, unit, { ControlGroup: "/user.slice/user-1002.slice/user@1002.service" }, 123), /user manager/);
+  assert.equal(unifiedCgroup("9:cpu:/legacy\n0::" + group + "/supervisor\n"), group + "/supervisor");
+  assert.doesNotThrow(() => assertWorkerCgroup(group + "/supervisor", unit, 123));
+  assert.throws(() => assertWorkerCgroup(group + "-other", unit, 123), /service cgroup/);
+  assert.throws(() => assertWorkerCgroup(unifiedCgroup("9:cpu:/legacy"), unit, 123), /service cgroup/);
+  assert.throws(() => assertWorkerCgroup(group, unit, 124), /MainPID/);
+  assert.throws(() => assertWorkerCgroup(group, { ...unit, ActiveState: "inactive" }, 123), /must be active/);
+  const legacy = "/user.slice/user-1001.slice/user@1001.service/app.slice/stardust-sandbox-worker.service";
+  assert.throws(() => assertWorkerCgroup(legacy, { ...unit, ControlGroup: legacy }, 123), /fixed system service/);
 });
 
 test("Worker FragmentPath accepts the installed unit and its XDG directory alias", async t => {

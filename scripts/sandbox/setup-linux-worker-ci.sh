@@ -16,3 +16,8 @@ printf '[Service]\nDelegate=cpu cpuset io memory pids\n' | sudo tee "/etc/system
 sudo systemctl daemon-reload
 sudo loginctl enable-linger "$(id -un)"
 sudo systemctl restart "$manager"
+
+# The packaged smoke test uses a Core account distinct from the Runner/Worker.
+sudo groupadd --system stardust-ci-ipc
+sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin stardust-ci-core
+sudo usermod -aG stardust-ci-ipc stardust-ci-core

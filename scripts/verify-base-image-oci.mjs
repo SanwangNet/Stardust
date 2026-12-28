@@ -160,10 +160,10 @@ function userSystemdEnvironment(uid) {
 }
 
 /** @param {string[]} args @param {{ allowFailure?: boolean }} [options] */
-function runUserSystemctl(args, options = {}) {
+function runSystemctl(args, options = {}) {
   const uid = process.getuid?.();
   assert.ok(typeof uid === "number" && uid > 0, "Worker unit acceptance requires a non-root Linux user");
-  const result = spawnSync("systemctl", ["--user", ...args], {
+  const result = spawnSync("sudo", ["-n", "systemctl", ...args], {
     env: userSystemdEnvironment(uid),
     encoding: "utf8",
     timeout: 60_000,
@@ -173,7 +173,7 @@ function runUserSystemctl(args, options = {}) {
     assert.equal(
       result.status,
       0,
-      "systemctl --user " + args.join(" ") + " failed: " + (result.stderr || "").slice(0, 800),
+      "systemctl " + args.join(" ") + " failed: " + (result.stderr || "").slice(0, 800),
     );
   }
   return result;
@@ -207,7 +207,8 @@ function preparePackagedWorkerUnits(workerUnitScriptPath) {
   const tokenFilePath = join(ipcDir, "ipc.token");
   const { serviceUnit, socketUnit } = renderCiWorkerUnits({
     nodeExecutable, workerScriptPath, workingDirectory: resolve(packagedDistDir, "..", "..", ".."),
-    socketPath, tokenFilePath, runtimeRoot, runRoot, simCoreRoot, uid, imageTag,
+    socketPath, tokenFilePath, runtimeRoot, runRoot, simCoreRoot, uid, gid: process.getgid?.() ?? 0,
+    ipcGroup: "stardust-ci-ipc", imageTag,
   });
   const verificationDir = mkdtempSync(join(runtimeRoot, "worker-units-"));
   try {
@@ -215,7 +216,7 @@ function preparePackagedWorkerUnits(workerUnitScriptPath) {
     const socket = join(verificationDir, workerSocketName);
     writeFileSync(service, serviceUnit);
     writeFileSync(socket, socketUnit);
-    const result = spawnSync("systemd-analyze", ["--user", "--recursive-errors=one", "verify", service, socket], {
+    const result = spawnSync("systemd-analyze", ["--recursive-errors=one", "verify", service, socket], {
       env: userSystemdEnvironment(uid), encoding: "utf8", timeout: 30_000,
     });
     workerUnitDiagnostic("syntax-preflight", { serviceUnit, socketUnit, ...commandDiagnostic(result) });
@@ -231,12 +232,12 @@ function preparePackagedWorkerUnits(workerUnitScriptPath) {
 }
 
 /** @param {string} unitName */
-function inspectUserUnit(unitName) {
+function inspectSystemUnit(unitName) {
   const properties = [
     "LoadState", "ActiveState", "SubState", "Result", "Listen", "ConditionResult", "Conditions",
     "FragmentPath", "DropInPaths", "NeedDaemonReload", "Delegate", "DelegateControllers", "ControlGroup", "MainPID", "PrivateTmp",
   ];
-  const result = runUserSystemctl(["show", "--all", "--property=" + properties.join(","), unitName], { allowFailure: true });
+  const result = runSystemctl(["show", "--all", "--property=" + properties.join(","), unitName], { allowFailure: true });
   const values = Object.fromEntries((result.stdout ?? "").split("\n").filter(line => line.includes("=")).map(line => {
     const separator = line.indexOf("=");
     return [line.slice(0, separator), line.slice(separator + 1)];
@@ -249,29 +250,56 @@ function inspectUserUnit(unitName) {
  * @param {string | null} selfCheckReportPath Null runs the pre-build probe.
  * @param {ReturnType<typeof preparePackagedWorkerUnits>} units
  */
-function verifyPackagedWorkerThroughUserUnit(workerUnitScriptPath, selfCheckReportPath, units) {
+function verifyPackagedWorkerThroughSystemUnit(workerUnitScriptPath, selfCheckReportPath, units) {
   const { uid, nodeExecutable, packagedDistDir, ipcDir, socketPath, tokenFilePath, serviceUnit, socketUnit } = units;
   const coreDataRoot = join(simCoreRoot, "worker-unit-core", "data");
-  const serviceUnitPath = join("/etc/systemd/user", workerServiceName);
-  const socketUnitPath = join("/etc/systemd/user", workerSocketName);
+  const coreUnit = "stardust-ci-core.service";
+  const guardUnit = "stardust-ci-worker-guard.service";
+  const serviceUnitPath = join("/usr/local/lib/systemd/system", workerServiceName);
+  const socketUnitPath = join("/usr/local/lib/systemd/system", workerSocketName);
   mkdirSync(ipcDir, { recursive: true, mode: 0o700 });
   mkdirSync(join(runtimeRoot, "home"), { recursive: true, mode: 0o700 });
   mkdirSync(join(runtimeRoot, "xdg-data"), { recursive: true, mode: 0o700 });
   mkdirSync(join(runtimeRoot, "xdg-config"), { recursive: true, mode: 0o700 });
-  writeFileSync(tokenFilePath, randomBytes(32).toString("hex") + "\n", { mode: 0o600 });
-
-  const existingUnit = spawnSync("sudo", ["test", "!", "-e", serviceUnitPath], {
-    encoding: "utf8",
-    timeout: 10_000,
-  });
-  assert.ifError(existingUnit.error);
-  assert.equal(existingUnit.status, 0, "Refusing to replace an existing user Worker unit");
-  const existingSocketUnit = spawnSync("sudo", ["test", "!", "-e", socketUnitPath], {
-    encoding: "utf8",
-    timeout: 10_000,
-  });
-  assert.ifError(existingSocketUnit.error);
-  assert.equal(existingSocketUnit.status, 0, "Refusing to replace an existing user Worker socket unit");
+  writeFileSync(tokenFilePath, randomBytes(32).toString("hex") + "\n", { mode: 0o640 });
+  const guardPath = join("/usr/local/lib/systemd/system", guardUnit);
+  const corePath = join("/usr/local/lib/systemd/system", coreUnit);
+  const guardContents = [
+    "[Unit]", "PartOf=" + coreUnit, "Before=" + coreUnit, "After=user@" + uid + ".service",
+    "[Service]", "Type=oneshot", "RemainAfterExit=yes",
+    "ExecStart=/usr/bin/systemctl start " + workerSocketName,
+    "ExecStop=/usr/bin/systemctl stop " + workerSocketName,
+    "ExecStop=/usr/bin/systemctl stop " + workerServiceName, "TimeoutStopSec=60s", "",
+  ].join("\n");
+  const coreContents = [
+    "[Unit]", "Wants=" + guardUnit, "[Service]", "User=stardust-ci-core", "Group=stardust-ci-core",
+    "SupplementaryGroups=stardust-ci-ipc", "CapabilityBoundingSet=", "Delegate=no",
+    "ExecStart=/usr/bin/sleep infinity", "",
+  ].join("\n");
+  const entries = [
+    { path: serviceUnitPath, contents: serviceUnit }, { path: socketUnitPath, contents: socketUnit },
+    { path: guardPath, contents: guardContents }, { path: corePath, contents: coreContents },
+  ];
+  for (const { path } of entries) {
+    const absent = spawnSync("sudo", ["-n", "test", "!", "-e", path], { encoding: "utf8", timeout: 10_000 });
+    assert.equal(absent.status, 0, "Refusing to replace an existing unit: " + path);
+  }
+  const directory = spawnSync("sudo", ["-n", "install", "-d", "-o", "root", "-g", "root", "-m", "0755",
+    "/usr/local/lib/systemd/system"], { encoding: "utf8", timeout: 10_000 });
+  assert.equal(directory.status, 0, "Could not prepare local systemd unit directory");
+  for (const [command, ...args] of [
+    ["chgrp", "stardust-ci-ipc", ipcDir, tokenFilePath],
+    ["chmod", "2750", ipcDir],
+    ["chmod", "0640", tokenFilePath],
+    ["setfacl", "-m", "u:stardust-ci-core:--x", runtimeRoot],
+    ["setfacl", "-m", "u:stardust-ci-core:--x", runtimeParentDir],
+    ["setfacl", "-m", "u:stardust-ci-core:--x", dirname(runtimeParentDir)],
+    ["setfacl", "-m", "u:stardust-ci-core:--x", simCoreRoot],
+    ["install", "-d", "-o", "stardust-ci-core", "-g", "stardust-ci-core", "-m", "0700", join(simCoreRoot, "cross-account")],
+  ]) {
+    const result = spawnSync("sudo", ["-n", command ?? "", ...args], { encoding: "utf8", timeout: 10_000 });
+    assert.equal(result.status, 0, "Could not configure cross-account IPC: " + result.stderr);
+  }
 
   const activationStarted = new Date().toISOString().slice(0, 19).replace("T", " ") + " UTC";
   let unitFilesWritten = false;
@@ -279,10 +307,7 @@ function verifyPackagedWorkerThroughUserUnit(workerUnitScriptPath, selfCheckRepo
   let acceptanceFailure = null;
   try {
     unitFilesWritten = true;
-    for (const entry of [
-      { path: serviceUnitPath, contents: serviceUnit },
-      { path: socketUnitPath, contents: socketUnit },
-    ]) {
+    for (const entry of entries) {
       const writeResult = spawnSync("sudo", ["tee", entry.path], {
         input: entry.contents,
         encoding: "utf8",
@@ -291,10 +316,10 @@ function verifyPackagedWorkerThroughUserUnit(workerUnitScriptPath, selfCheckRepo
       assert.ifError(writeResult.error);
       assert.equal(writeResult.status, 0, "Could not install deployed unit file " + entry.path);
     }
-    runUserSystemctl(["daemon-reload"]);
-    const start = runUserSystemctl(["enable", "--now", workerSocketName], { allowFailure: true });
-    const socket = inspectUserUnit(workerSocketName);
-    const service = inspectUserUnit(workerServiceName);
+    runSystemctl(["daemon-reload"]);
+    const start = runSystemctl(["start", coreUnit], { allowFailure: true });
+    const socket = inspectSystemUnit(workerSocketName);
+    const service = inspectSystemUnit(workerServiceName);
     workerUnitDiagnostic("socket-start", { start: commandDiagnostic(start), socket, service });
     assert.ifError(start.error);
     assert.equal(start.status, 0, "systemctl could not enable and start the Worker socket");
@@ -327,6 +352,9 @@ function verifyPackagedWorkerThroughUserUnit(workerUnitScriptPath, selfCheckRepo
         STARDUST_SANDBOX_TEST_STORAGE_MODE: "existing_mount",
         STARDUST_SANDBOX_TEST_SOCKET_ACTIVATION: "1",
         STARDUST_CI_WORKER_PROBE_ORDER: process.env.STARDUST_CI_WORKER_PROBE_ORDER || "host-first",
+        STARDUST_CI_PACKAGED_SYSTEM_WORKER: "1",
+        STARDUST_CI_CORE_UNIT: coreUnit,
+        STARDUST_CI_CROSS_ACCOUNT_ROOT: join(simCoreRoot, "cross-account"),
       },
       encoding: "utf8",
       timeout: (probeOnly ? 3 : 8) * 60_000,
@@ -341,32 +369,30 @@ function verifyPackagedWorkerThroughUserUnit(workerUnitScriptPath, selfCheckRepo
     });
     workerUnitDiagnostic("worker-check", { probeOnly, exitCode: acceptance.status, signal: acceptance.signal, stages });
     assert.ifError(acceptance.error);
-    assert.equal(acceptance.status, 0, probeOnly ? "Packaged Worker user-unit Podman probe failed" : "Packaged Worker user-unit lifecycle acceptance failed");
+    assert.equal(acceptance.status, 0, probeOnly ? "Packaged Worker system-unit Podman probe failed" : "Packaged Worker system-unit lifecycle acceptance failed");
     assert.match(acceptance.stdout, probeOnly
-      ? /Production user-unit Worker Podman probe passed/ : /Production user-unit Worker acceptance passed/);
+      ? /Production system-unit Worker Podman probe passed/ : /Production system-unit Worker acceptance passed/);
   } catch (error) {
     acceptanceFailure = error instanceof Error ? error : new Error(String(error));
-    // --user-unit would match the caller's UID (root under sudo), not the runner's.
     const journal = spawnSync("sudo", [
       "-n", "journalctl", "--boot", "--no-pager", "--output=short-precise", "--since", activationStarted, "--lines=100",
-      "_UID=" + uid, "_SYSTEMD_USER_UNIT=" + workerServiceName, "_SYSTEMD_USER_UNIT=" + workerSocketName,
-      "+", "_UID=" + uid, "USER_UNIT=" + workerServiceName, "USER_UNIT=" + workerSocketName,
+      "--unit", workerServiceName, "--unit", workerSocketName, "--unit", guardUnit,
     ], { encoding: "utf8", timeout: 15_000, maxBuffer: 512 * 1024 });
     workerUnitDiagnostic("lifecycle-failed", {
-      error: acceptanceFailure.message, socket: inspectUserUnit(workerSocketName),
-      service: inspectUserUnit(workerServiceName), journal: commandDiagnostic(journal),
+      error: acceptanceFailure.message, socket: inspectSystemUnit(workerSocketName),
+      service: inspectSystemUnit(workerServiceName), journal: commandDiagnostic(journal),
     });
   } finally {
     if (unitFilesWritten) {
-      const stopResult = runUserSystemctl(["disable", "--now", workerSocketName, workerServiceName], {
+      const stopResult = runSystemctl(["stop", coreUnit, guardUnit, workerSocketName, workerServiceName], {
         allowFailure: true,
       });
       const cleanupErrors = [];
-      if (stopResult.error) cleanupErrors.push("stopping temporary Worker user units: " + stopResult.error.message);
+      if (stopResult.error) cleanupErrors.push("stopping temporary system Worker units: " + stopResult.error.message);
       if (stopResult.status !== 0) {
-        cleanupErrors.push("systemctl --user disable --now returned " + stopResult.status + ": " + (stopResult.stderr || "").slice(0, 400));
+        cleanupErrors.push("systemctl stop returned " + stopResult.status + ": " + (stopResult.stderr || "").slice(0, 400));
       }
-      const removeResult = spawnSync("sudo", ["rm", "-f", serviceUnitPath, socketUnitPath], {
+      const removeResult = spawnSync("sudo", ["rm", "-f", ...entries.map(entry => entry.path)], {
         encoding: "utf8",
         timeout: 10_000,
       });
@@ -374,10 +400,10 @@ function verifyPackagedWorkerThroughUserUnit(workerUnitScriptPath, selfCheckRepo
       if (removeResult.status !== 0) {
         cleanupErrors.push("sudo rm of temporary Worker unit files returned " + removeResult.status);
       }
-      const reloadResult = runUserSystemctl(["daemon-reload"], { allowFailure: true });
-      if (reloadResult.error) cleanupErrors.push("reloading the user manager: " + reloadResult.error.message);
+      const reloadResult = runSystemctl(["daemon-reload"], { allowFailure: true });
+      if (reloadResult.error) cleanupErrors.push("reloading the system manager: " + reloadResult.error.message);
       if (reloadResult.status !== 0) {
-        cleanupErrors.push("systemctl --user daemon-reload returned " + reloadResult.status);
+        cleanupErrors.push("systemctl daemon-reload returned " + reloadResult.status);
       }
       if (cleanupErrors.length > 0) {
         const cleanupFailure = new Error("Temporary Worker unit cleanup failed: " + cleanupErrors.join("; "));
@@ -619,7 +645,7 @@ function verifyOci() {
   if (workerUnitCheckPath && workerUnits) {
     const workerStateDir = join(runtimeRoot, "worker-state");
     assert.equal(existsSync(workerStateDir), false, "Pre-build probe requires a fresh Worker state directory");
-    verifyPackagedWorkerThroughUserUnit(workerUnitCheckPath, null, workerUnits);
+    verifyPackagedWorkerThroughSystemUnit(workerUnitCheckPath, null, workerUnits);
     if (workerProbeOnly) return;
     // Preserve the A–H check's fresh Worker state fixture while keeping Podman's stores.
     rmSync(workerStateDir, { recursive: true, force: true });
@@ -1259,11 +1285,11 @@ function verifyOci() {
     }
   }
   if (workerUnitCheckPath && workerUnits) {
-    verifyPackagedWorkerThroughUserUnit(workerUnitCheckPath, reportPath, workerUnits);
+    verifyPackagedWorkerThroughSystemUnit(workerUnitCheckPath, reportPath, workerUnits);
     if (process.env.GITHUB_STEP_SUMMARY) {
       appendFileSync(
         process.env.GITHUB_STEP_SUMMARY,
-        "\n### Packaged Worker systemd user-unit lifecycle acceptance passed\n",
+        "\n### Packaged Worker systemd system-unit lifecycle acceptance passed\n",
         "utf8",
       );
     }

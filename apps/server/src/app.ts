@@ -1953,7 +1953,9 @@ export function createStardustServer(options: AppOptions = {}): Server {
             process.platform === "linux" &&
             process.env.STARDUST_MANAGED_ENDPOINT === "1" &&
             management.enabled &&
-            (existsSync("/etc/systemd/system/stardust-sandbox-worker.service") ||
+            (existsSync("/etc/systemd/user/stardust-sandbox-worker.service") ||
+              existsSync("/etc/systemd/user/stardust-sandbox-worker.socket") ||
+              existsSync("/etc/systemd/system/stardust-sandbox-worker.service") ||
               existsSync("/etc/systemd/system/stardust-sandbox-worker.socket"))
           ) {
             for (let attempt = 0; attempt < 12 && !serverClosing; attempt++) {
@@ -1964,7 +1966,7 @@ export function createStardustServer(options: AppOptions = {}): Server {
                   continue;
                 }
                 await management.submit({ operation: "sandbox-repair" });
-                logs.write("INFO", "sandbox", "检测到旧版系统级 Worker 单元，已排队迁移至专用用户级 systemd。", {
+                logs.write("INFO", "sandbox", "检测到旧版 Worker 单元，已排队迁移至系统级非特权 Worker。", {
                   code: "SANDBOX_WORKER_UNIT_MIGRATION_QUEUED",
                 });
                 break;

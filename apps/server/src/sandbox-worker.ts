@@ -902,12 +902,15 @@ if (isMainModule) {
       process.exit(1);
     }
 
+    // Keep Podman children within the system service's own cgroup delegation.
+    const cgroupManager = process.env.STARDUST_SANDBOX_CGROUP_MANAGER === "cgroupfs" ? "cgroupfs" : undefined;
     if (stopContainersOnly) {
       const cleanupRt = new PodmanRuntime({
         durableRuntimeRoot: forbiddenCoreRoot,
         dataRoot: join(resolve(runtimeRoot), "worker-state"),
         sandboxRuntimeRoot: runtimeRoot,
         ...(runRoot ? { sandboxRunRoot: runRoot } : {}),
+        ...(cgroupManager ? { cgroupManager } : {}),
         ...(baseImage ? { baseImage } : {}),
         workerDelegatedAuthMode: true,
       });
@@ -944,6 +947,7 @@ if (isMainModule) {
       idleExitMs,
       useSystemdSocketActivation: socketActivated,
       podmanOptions: {
+        ...(cgroupManager ? { cgroupManager } : {}),
         ...(baseImage ? { baseImage } : {}),
         ...(runRoot ? { sandboxRunRoot: runRoot } : {}),
       },

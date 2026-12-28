@@ -993,8 +993,8 @@ test("7. Core restart task recovery, HTTP API security, WebUI state transitions,
         ["/var/lib/stardust-sandbox", { exists: true, isDirectory: true, dev: 49 }],
         ...(mockInstalled
           ? [
-              ["/etc/systemd/user/stardust-sandbox-worker.service", { exists: true, isFile: true }],
-              ["/etc/systemd/user/stardust-sandbox-worker.socket", { exists: true, isFile: true }],
+              ["/usr/local/lib/systemd/system/stardust-sandbox-worker.service", { exists: true, isFile: true }],
+              ["/usr/local/lib/systemd/system/stardust-sandbox-worker.socket", { exists: true, isFile: true }],
               ["/etc/systemd/system/stardust-sandbox-stop-guard.service", { exists: true, isFile: true }],
               ["/etc/systemd/system/stardust.service.d/sandbox.conf", { exists: true, isFile: true }],
               ["/run/stardust-sandbox/worker.sock", { exists: true, isSocket: true }],
@@ -1847,7 +1847,7 @@ test("11. Refactored Sandbox S1.2 UI: compact layout, expandable details, pendin
         ["/var/lib/stardust-sandbox", { exists: true, isDirectory: true, dev: 49 }],
         ...(isInstalled
           ? [
-              ["/etc/systemd/user/stardust-sandbox-worker.service", { exists: true, isFile: true }],
+              ["/usr/local/lib/systemd/system/stardust-sandbox-worker.service", { exists: true, isFile: true }],
               ["/etc/systemd/system/stardust-sandbox-stop-guard.service", { exists: true, isFile: true }],
               ["/etc/systemd/system/stardust.service.d/sandbox.conf", { exists: true, isFile: true }],
               ["/run/stardust-sandbox/worker.sock", { exists: true, isSocket: true }],
@@ -2628,8 +2628,8 @@ test("12. Real-machine S1.2 deployment regressions: passt (pasta) dependency & r
   // An installation without the system-manager lifecycle guard is incomplete even when both user units exist.
   const installedUnitStats = [
     ["/var/lib/stardust-sandbox", { exists: true, isDirectory: true, dev: 49 }],
-    ["/etc/systemd/user/stardust-sandbox-worker.service", { exists: true, isFile: true }],
-    ["/etc/systemd/user/stardust-sandbox-worker.socket", { exists: true, isFile: true }],
+    ["/usr/local/lib/systemd/system/stardust-sandbox-worker.service", { exists: true, isFile: true }],
+    ["/usr/local/lib/systemd/system/stardust-sandbox-worker.socket", { exists: true, isFile: true }],
     ["/etc/systemd/system/stardust-sandbox-stop-guard.service", { exists: true, isFile: true }],
     ["/etc/systemd/system/stardust.service.d/sandbox.conf", { exists: true, isFile: true }],
     ["/run/stardust-sandbox/worker.sock", { exists: true, isSocket: true }],
@@ -2694,12 +2694,12 @@ test("12. Real-machine S1.2 deployment regressions: passt (pasta) dependency & r
   assert.match(installSh, /d \$socket_dir 2750 \$sandbox_user \$ipc_group -/, "tmpfiles.d must preserve 2750 stardust-sandbox:stardust-sandbox-ipc on /run/stardust-sandbox");
   assert.match(
     installSh,
-    /cat > "\$systemd_user_dir\/\$worker_socket" <<EOF[\s\S]*?SocketMode=0660[\s\S]*?SocketUser=\$sandbox_user[\s\S]*?SocketGroup=\$ipc_group[\s\S]*?Service=\$worker_service[\s\S]*?EOF/,
-    "Worker Socket Activation must be owned by the delegated user manager with the restricted IPC group",
+    /cat > "\$worker_unit_dir\/\$worker_socket" <<EOF[\s\S]*?SocketMode=0660[\s\S]*?SocketUser=\$sandbox_user[\s\S]*?SocketGroup=\$ipc_group[\s\S]*?Service=\$worker_service[\s\S]*?EOF/,
+    "Worker Socket Activation must be owned by the system manager with the restricted IPC group",
   );
-  assert.match(installSh, /Delegate=cpu memory pids/, "Worker user unit must delegate its cgroup subtree");
-  assert.match(installSh, /core_stop_worker_commands="ExecStop=\+\/usr\/sbin\/runuser[\s\S]*?systemctl --user stop \$worker_socket\nExecStop=\+\/usr\/sbin\/runuser[\s\S]*?systemctl --user stop \$worker_service"/, "Core must close Socket Activation before stopping the Worker service");
-  assert.match(installSh, /guard_stop_worker_commands="ExecStop=\/usr\/sbin\/runuser[\s\S]*?systemctl --user stop \$worker_socket\nExecStop=\/usr\/sbin\/runuser[\s\S]*?systemctl --user stop \$worker_service"/, "The system-manager guard must close Socket Activation before stopping the Worker service");
+  assert.match(installSh, /Delegate=cpu memory pids/, "Worker system unit must delegate its cgroup subtree");
+  assert.doesNotMatch(installSh, /ExecStop=\+/);
+  assert.match(installSh, /guard_stop_worker_commands="ExecStop=\/usr\/bin\/systemctl stop \$worker_socket\nExecStop=\/usr\/bin\/systemctl stop \$worker_service"/, "The guard must close socket activation before stopping the Worker");
   assert.match(
     installSh,
     /Description=Coordinate Stardust Sandbox Worker with the system Stardust Core service[\s\S]*?PartOf=stardust\.service[\s\S]*?Before=stardust\.service[\s\S]*?After=user@.+\.service[\s\S]*?Requires=user@.+\.service/,
@@ -2707,10 +2707,10 @@ test("12. Real-machine S1.2 deployment regressions: passt (pasta) dependency & r
   );
   assert.match(
     installSh,
-    /new_dropin_content="\[Unit\]\nWants=\$wants_units[\s\S]*?\$core_stop_worker_commands[\s\S]*?TimeoutStopSec=60s/,
-    "Core must synchronously stop the Worker through its user manager before Core exits",
+    /new_dropin_content="\[Unit\]\nWants=\$wants_units[\s\S]*?TimeoutStopSec=60s/,
+    "Core loads IPC settings and delegates lifecycle control to the guard",
   );
-  assert.doesNotMatch(installSh, /PartOf=stardust\.service[\s\S]{0,120}worker\.service/, "User Worker units must not assume cross-manager PartOf semantics");
+
   assert.doesNotMatch(
     installSh,
     /RuntimeDirectory=stardust-sandbox\b/,
@@ -2722,14 +2722,14 @@ test("12. Real-machine S1.2 deployment regressions: passt (pasta) dependency & r
     "START stage must verify end-to-end Worker socket handshake as the unprivileged Core service user",
   );
   const workerUnitCheck = readFileSync(join(process.cwd(), "scripts", "sandbox", "verify-linux-worker-unit.mjs"), "utf8");
-  assert.match(workerUnitCheck, /systemCommand\("systemctl", \["--user", \.\.\.args\]\)/);
+  assert.match(workerUnitCheck, /systemCommand\("systemctl", args\)/);
   assert.match(workerUnitCheck, /FragmentPath/);
-  assert.match(workerUnitCheck, /assertWorkerCgroup\(processCgroup, unit, manager, pid\)/);
-  for (const operation of ["client.create", "client.execute", "client.freeze", "client.resume", "userSystemctl(\"restart\"", "client.destroy"]) {
+  assert.match(workerUnitCheck, /assertWorkerCgroup\(processCgroup, unit, pid\)/);
+  for (const operation of ["client.create", "client.execute", "client.freeze", "client.resume", "controlSystemctl(\"restart\"", "client.destroy"]) {
     assert.ok(workerUnitCheck.includes(operation), "deployed Worker unit acceptance must exercise " + operation);
   }
   assert.match(installSh, /run_worker_unit_acceptance\(\)/);
-  assert.match(installSh, /runuser -u "\$sandbox_user" -- env[\s\S]*?STARDUST_SANDBOX_SOCKET="\$socket_path"[\s\S]*?"\$worker_unit_check"/);
+  assert.match(installSh, /STARDUST_SANDBOX_TEST_WORKER_UID="[\s\S]*?"\$worker_unit_check"/);
   const appSource = readFileSync(join(process.cwd(), "apps", "server", "src", "app.ts"), "utf8");
   assert.match(appSource, /STARDUST_MANAGED_ENDPOINT === "1"[\s\S]*?stardust-sandbox-worker\.service[\s\S]*?management\.submit\(\{ operation: "sandbox-repair" \}\)/);
   assert.match(appSource, /attempt < 12[\s\S]*?setTimeout\(resolve, 5_000\)/, "Legacy Worker migration must wait for an in-flight lifecycle job without duplicating it");
@@ -2819,19 +2819,21 @@ test("13. start-limit-hit controlled reset-failed recovery & bounded sanitized s
 
   const installSh = readFileSync(join(process.cwd(), "scripts", "sandbox", "install-linux-runtime.sh"), "utf8");
 
-  // 13.1 Verify reset_failed_sandbox_units_safely:
+  // 13.1 Verify stop_worker_unit:
   // - Confirms MainPID==0 / stopped before resetting failed state
   // - Resets ONLY fixed Sandbox units ($worker_service, $worker_socket, $stop_guard_service), never bare `systemctl reset-failed`
   // - Never disables systemd StartLimitIntervalSec / StartLimitBurst
   assert.doesNotMatch(installSh, /StartLimitIntervalSec\s*=\s*0|StartLimitBurst\s*=\s*0/i, "Must NEVER disable systemd start-rate limiting");
   assert.doesNotMatch(installSh, /systemctl\s+reset-failed\s*(?:$|[;&|>\n])/m, "Must NEVER run global unfiltered `systemctl reset-failed`");
-  assert.match(installSh, /reset_failed_sandbox_units_safely\(\)\s*\{[\s\S]*?--property=MainPID[\s\S]*?for fixed_unit in "\$worker_service" "\$worker_socket" "\$stop_guard_service"; do[\s\S]*?systemctl reset-failed "\$fixed_unit"/);
+  assert.match(installSh, /stop_worker_unit\(\)[\s\S]*?--property=MainPID[\s\S]*?\[\[ \$pid == 0 \]\][\s\S]*?reset-failed "\$unit"/);
+  assert.match(installSh, /stop_worker_unit as_sandbox_user_systemctl "\$worker_socket"\n\s*stop_worker_unit as_sandbox_user_systemctl "\$worker_service"[\s\S]*?stop_and_verify_zero_active_containers true[\s\S]*?\/proc\/net\/unix[\s\S]*?rm -f -- "\$systemd_user_dir\/\$worker_service"/);
+  assert.match(installSh, /worker_unit_dir=\/usr\/local\/lib\/systemd\/system/);
 
   // 13.2 Execute the embedded diagnostic collector against mocked user/system systemd and journalctl with start-limit-hit & leaked secrets
   const pyDiagMatch = /<<'PYWORKERDIAG'[^\n]*\n([\s\S]*?)\nPYWORKERDIAG/.exec(installSh);
   assert.ok(pyDiagMatch, "Expected PYWORKERDIAG block in install-linux-runtime.sh");
-  assert.match(installSh, /svc=\$\(as_sandbox_user_systemctl show "\$worker_service"/);
-  assert.match(installSh, /sock=\$\(as_sandbox_user_systemctl show "\$worker_socket"/);
+  assert.match(installSh, /svc=\$\(systemctl show "\$worker_service"/);
+  assert.match(installSh, /sock=\$\(systemctl show "\$worker_socket"/);
 
   const pyCandidates = process.platform === "win32" ? ["python", "python3"] : ["python3", "python"];
   let pyBin = null;
@@ -2876,22 +2878,6 @@ test("13. start-limit-hit controlled reset-failed recovery & bounded sanitized s
       "utf8",
     );
 
-    const runuserPy = join(fakeBinDir, "mock_runuser.py");
-    writeFileSync(
-      runuserPy,
-      [
-        "import subprocess, sys",
-        "args = sys.argv[1:]",
-        `open(${JSON.stringify(queriedArgsFile)}, "a", encoding="utf-8").write("runuser " + " ".join(args) + "\\n")`,
-        "if args[:1] == ['-u']: args = args[3:]",
-        "if args[:1] == ['--']: args = args[1:]",
-        "if args[:1] == ['env']: args = args[1:]",
-        "while args and '=' in args[0] and args[0].split('=', 1)[0].replace('_', 'a').isalnum(): args = args[1:]",
-        "sys.exit(subprocess.run(args, check=False).returncode)",
-      ].join("\n"),
-      "utf8",
-    );
-
     const jctlPy = join(fakeBinDir, "mock_journalctl.py");
     writeFileSync(
       jctlPy,
@@ -2913,42 +2899,8 @@ test("13. start-limit-hit controlled reset-failed recovery & bounded sanitized s
       writeFileSync(join(fakeBinDir, "journalctl"), `#!/bin/sh\nexec "${pyBin}" "${jctlPy}" "$@"\n`, { mode: 0o755 });
     }
 
-    if (process.platform === "win32") {
-      writeFileSync(join(fakeBinDir, "runuser.cmd"), "@echo off\r\n" + JSON.stringify(pyBin) + " " + JSON.stringify(runuserPy) + " %*\r\n", "utf8");
-    } else {
-      writeFileSync(join(fakeBinDir, "runuser"), "#!/bin/sh\nexec " + JSON.stringify(pyBin) + " " + JSON.stringify(runuserPy) + " \"$@\"\n", { mode: 0o755 });
-    }
-
     const diagPyPath = join(workDir, "run_diag.py");
     writeFileSync(diagPyPath, pyDiagMatch[1], "utf8");
-    const pythonWrapperPath = join(workDir, "python-wrapper.py");
-    const accountLookupLog = join(workDir, "account-lookups.log");
-    writeFileSync(
-      pythonWrapperPath,
-      [
-        "import os, runpy, sys, types",
-        "args = sys.argv[1:]",
-        "if args[:1] == ['--missing']: missing_account = True; args = args[1:]",
-        "else: missing_account = False",
-        "if args[:1] == ['-I']: args = args[1:]",
-        "script_path, *script_args = args",
-        "pwd = types.ModuleType('pwd')",
-        "grp = types.ModuleType('grp')",
-        `lookup_log = ${JSON.stringify(accountLookupLog)}`,
-        "def getpwnam(name):",
-        "    with open(lookup_log, 'a', encoding='utf-8') as stream: stream.write('getpwnam ' + name + '\\n')",
-        "    if missing_account or name != 'stardust-sandbox': raise KeyError(name)",
-        "    return types.SimpleNamespace(pw_uid=997, pw_gid=997, pw_name=name)",
-        "def getpwuid(uid): return types.SimpleNamespace(pw_uid=uid, pw_gid=997, pw_name='stardust-sandbox')",
-        "def getgrgid(gid): return types.SimpleNamespace(gr_gid=gid, gr_name='stardust-sandbox-ipc')",
-        "pwd.getpwnam, pwd.getpwuid, grp.getgrgid = getpwnam, getpwuid, getgrgid",
-        "sys.modules['pwd'], sys.modules['grp'] = pwd, grp",
-        "sys.argv = [script_path, *script_args]",
-        "runpy.run_path(script_path, run_name='__main__')",
-      ].join("\n"),
-      "utf8",
-    );
-
     const envWithMockBins = {
       ...process.env,
       PATH: `${fakeBinDir}${process.platform === "win32" ? ";" : ":"}${process.env.PATH ?? ""}`,
@@ -2956,7 +2908,7 @@ test("13. start-limit-hit controlled reset-failed recovery & bounded sanitized s
 
     const diagRes = spawnSync(
       pyBin,
-      ["-I", pythonWrapperPath, "-I", diagPyPath, tokFile, join(workDir, "sockdir"), join(workDir, "sockdir", "worker.sock")],
+      ["-I", diagPyPath, tokFile, join(workDir, "sockdir"), join(workDir, "sockdir", "worker.sock")],
       { env: envWithMockBins, encoding: "utf8", timeout: 10_000 },
     );
     assert.equal(diagRes.status, 0, diagRes.stderr);
@@ -2972,25 +2924,7 @@ test("13. start-limit-hit controlled reset-failed recovery & bounded sanitized s
     assert.match(renderedDiagText, /Start request repeated too quickly/);
     assert.match(renderedBriefText, /Result=start-limit-hit ExecMainCode=1 ExecMainStatus=0/);
     assert.match(renderedBriefText, /Result=service-start-limit-hit/);
-    assert.equal((readFileSync(accountLookupLog, "utf8").match(/getpwnam stardust-sandbox/g) ?? []).length, 3);
-
-    const runuserCalls = readFileSync(queriedArgsFile, "utf8").split(/\r?\n/).filter(line => line.startsWith("runuser "));
-    assert.ok(runuserCalls.length >= 3, "User-unit and journal diagnostics must use the dedicated account");
-    for (const call of runuserCalls) {
-      assert.match(call, /^runuser -u stardust-sandbox -- env XDG_RUNTIME_DIR=\/run\/user\/997 DBUS_SESSION_BUS_ADDRESS=unix:path=\/run\/user\/997\/bus /);
-      assert.match(call.toLowerCase(), /(?:systemctl(?:\.cmd)? --user show|journalctl(?:\.cmd)? --user-unit)/);
-    }
-
-    const missingAccountRun = spawnSync(
-      pyBin,
-      ["-I", pythonWrapperPath, "--missing", "-I", diagPyPath, tokFile, join(workDir, "sockdir"), join(workDir, "sockdir", "worker.sock")],
-      { env: envWithMockBins, encoding: "utf8", timeout: 10_000 },
-    );
-    assert.equal(missingAccountRun.status, 0, missingAccountRun.stderr);
-    assert.match(missingAccountRun.stdout, /Worker service 状态 \(stardust-sandbox-worker\.service\): ActiveState=query-error\(.*stardust-sandbox/);
-    assert.equal((readFileSync(accountLookupLog, "utf8").match(/getpwnam stardust-sandbox/g) ?? []).length, 6);
-    const missingAccountUserCalls = readFileSync(queriedArgsFile, "utf8").split(/\r?\n/).filter(line => line.startsWith("runuser "));
-    assert.equal(missingAccountUserCalls.length, runuserCalls.length, "Missing sandbox account must not invoke user systemd or journal commands");
+    assert.doesNotMatch(readFileSync(queriedArgsFile, "utf8"), /runuser |--user/);
 
     // Verify ZERO secrets survived
     assert.equal(renderedDiagText.includes(rawIpcSecret), false, "IPC token must be redacted from journal output");
@@ -3003,7 +2937,7 @@ test("13. start-limit-hit controlled reset-failed recovery & bounded sanitized s
     for (const qLine of queriedLog) {
       assert.match(
         qLine,
-        /^(?:systemctl (?:--user )?show (?:stardust-sandbox-worker\.service|stardust-sandbox-worker\.socket|stardust-sandbox-stop-guard\.service) |journalctl --user-unit stardust-sandbox-worker\.service )/,
+        /^(?:systemctl (?:--user )?show (?:stardust-sandbox-worker\.service|stardust-sandbox-worker\.socket|stardust-sandbox-stop-guard\.service) |journalctl --unit stardust-sandbox-worker\.service --unit stardust-sandbox-worker\.socket )/,
         `Unexpected command queried: ${qLine}`,
       );
     }

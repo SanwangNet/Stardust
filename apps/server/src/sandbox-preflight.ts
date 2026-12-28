@@ -1057,8 +1057,16 @@ export async function runSandboxDeploymentPreflight(
     host.statPath(runtimeRoot),
     host.statPath(sharedRoot),
     host.statPath("/"),
-    host.statPath("/etc/systemd/user/stardust-sandbox-worker.service"),
-    host.statPath("/etc/systemd/user/stardust-sandbox-worker.socket"),
+    host.statPath("/usr/local/lib/systemd/system/stardust-sandbox-worker.service").then(async (entry) => {
+      if (entry.isFile) return entry;
+      const legacy = await host.statPath("/etc/systemd/user/stardust-sandbox-worker.service");
+      return legacy.isFile ? legacy : host.statPath("/etc/systemd/system/stardust-sandbox-worker.service");
+    }),
+    host.statPath("/usr/local/lib/systemd/system/stardust-sandbox-worker.socket").then(async (entry) => {
+      if (entry.isFile) return entry;
+      const legacy = await host.statPath("/etc/systemd/user/stardust-sandbox-worker.socket");
+      return legacy.isFile ? legacy : host.statPath("/etc/systemd/system/stardust-sandbox-worker.socket");
+    }),
     host.statPath("/etc/systemd/system/stardust-sandbox-stop-guard.service"),
     host.statPath("/etc/systemd/system/stardust.service.d/sandbox.conf"),
     host.statPath(workerSocketPath),

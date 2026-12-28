@@ -13,6 +13,8 @@ const config = {
   runRoot: "/tmp/stardust-run",
   simCoreRoot: '/tmp/core "test"\\data',
   uid: 1001,
+  gid: 1001,
+  ipcGroup: "stardust-ci-ipc",
   imageTag: "localhost/stardust-sandbox-base:ci-verify",
 };
 
@@ -28,23 +30,27 @@ test("CI Worker units serialize raw paths, environment assignments, and Exec arg
   assert.ok(service.includes('Environment="STARDUST_SANDBOX_TOKEN_FILE=/tmp/stardust CI%%/ipc.token"'));
   assert.ok(service.includes(String.raw`Environment="STARDUST_SANDBOX_FORBIDDEN_CORE_ROOT=/tmp/core \"test\"\\data"`));
   const exec = '"/opt/node bin/node" "--experimental-sqlite" "/opt/stardust dist%%/$$release/sandbox-worker.js"';
-  assert.ok(service.includes('ExecStart=' + exec + ' "--idle-exit-ms" "300000"'));
+  assert.ok(service.includes('ExecStart=' + exec + ' "--idle-exit-ms" "5000"'));
   assert.ok(service.includes('ExecStop=' + exec + ' "--stop-active-containers"'));
 });
 
-test("CI Worker units retain the installer lifecycle contract with a private same-account socket", () => {
+test("CI Worker units retain the installer lifecycle contract with cross-account IPC", () => {
   const installer = readFileSync(new URL("../scripts/sandbox/install-linux-runtime.sh", import.meta.url), "utf8")
     .replaceAll("\r\n", "\n");
-  const installedService = installer.split('cat > "$systemd_user_dir/$worker_service" <<EOF')[1].split("\nEOF")[0];
-  const installedSocket = installer.split('cat > "$systemd_user_dir/$worker_socket" <<EOF')[1].split("\nEOF")[0];
+  const installedService = installer.split('cat > "$worker_unit_dir/$worker_service" <<EOF')[1].split("\nEOF")[0];
+  const installedSocket = installer.split('cat > "$worker_unit_dir/$worker_socket" <<EOF')[1].split("\nEOF")[0];
   const { serviceUnit, socketUnit } = renderCiWorkerUnits(config);
-  const sharedServiceFields = /^(?:After|Type|UMask|PrivateTmp|Delegate|KillMode|TimeoutStopSec|Restart|RestartSec|WantedBy)=.*$/gm;
+  const sharedServiceFields = /^(?:Type|UMask|PrivateTmp|Delegate|KillMode|TimeoutStopSec|Restart|RestartSec|WantedBy)=.*$/gm;
   const sharedSocketFields = /^(?:RemoveOnStop|WantedBy)=.*$/gm;
   assert.deepEqual(serviceUnit.match(sharedServiceFields), installedService.match(sharedServiceFields));
   assert.deepEqual(socketUnit.match(sharedSocketFields), installedSocket.match(sharedSocketFields));
   assert.ok(serviceUnit.split("\n").includes("PartOf=" + workerSocketName));
+  assert.match(serviceUnit, /^User=1001\nGroup=1001\nSupplementaryGroups=stardust-ci-ipc$/m);
+  assert.match(serviceUnit, /^Requires=user@1001\.service$/m);
+  assert.match(serviceUnit, /^PrivateTmp=yes$/m);
+  assert.throws(() => renderCiWorkerUnits({ ...config, uid: 0 }));
   assert.ok(socketUnit.split("\n").includes("Service=" + workerServiceName));
-  assert.match(socketUnit, /^DirectoryMode=0700\nSocketMode=0600$/m);
+  assert.match(socketUnit, /^DirectoryMode=2750\nSocketMode=0660\nSocketUser=1001\nSocketGroup=stardust-ci-ipc$/m);
 });
 
 test("CI Worker units reject invalid or ambiguous raw paths and injected directives", () => {

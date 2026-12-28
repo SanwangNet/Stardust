@@ -1761,8 +1761,8 @@ test("12. Post-BUILD_IMAGE failure & Socket Activation recovery: overview auto-r
     },
     statPath: async (p) => {
       if (
-        p === "/etc/systemd/user/stardust-sandbox-worker.service" ||
-        p === "/etc/systemd/user/stardust-sandbox-worker.socket" ||
+        p === "/usr/local/lib/systemd/system/stardust-sandbox-worker.service" ||
+        p === "/usr/local/lib/systemd/system/stardust-sandbox-worker.socket" ||
         p === "/etc/systemd/system/stardust-sandbox-stop-guard.service" ||
         p === "/etc/systemd/system/stardust.service.d/sandbox.conf"
       ) {
