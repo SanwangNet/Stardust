@@ -370,6 +370,7 @@ function verifyPackagedWorkerThroughSystemUnit(workerUnitScriptPath, selfCheckRe
         STARDUST_SANDBOX_TOKEN_FILE: tokenFilePath,
         STARDUST_SANDBOX_RUNTIME_ROOT: runtimeRoot,
         STARDUST_SANDBOX_RUNROOT: runRoot,
+        STARDUST_SANDBOX_BASE_IMAGE: imageTag,
         STARDUST_SANDBOX_TEST_CORE_DATA_ROOT: coreDataRoot,
         STARDUST_SANDBOX_SELFCHECK_REPORT_PATH: selfCheckReportPath ?? "",
         STARDUST_SANDBOX_TEST_STORAGE_MODE: "existing_mount",
@@ -760,6 +761,7 @@ function verifyOci() {
   }>} */ (JSON.parse(inspectRes.stdout));
   const img = inspectArr[0];
   assert.ok(img, "podman image inspect returned empty array");
+  assert.ok(img.Id, "Built OCI base image must have an image ID");
   const sizeBytes = Number(img.Size ?? img.VirtualSize ?? 0);
   const sizeMiB = (sizeBytes / (1024 * 1024)).toFixed(2);
   assert.ok(sizeBytes > 40 * 1024 * 1024, `Unexpectedly tiny image size: ${sizeBytes} bytes`);
@@ -1092,6 +1094,7 @@ function verifyOci() {
   const reportJson = /** @type {SandboxVerificationReport} */ (JSON.parse(readFileSync(reportPath, "utf8")));
   assert.equal(reportJson.format, 1);
   assert.equal(reportJson.baseImage, imageTag);
+  assert.equal(reportJson.baseImageId, img.Id, "A–H report must attest the built OCI image ID");
   assert.ok(Array.isArray(reportJson.scenarios), "Report scenarios must be an array");
 
   const failedScenarios = reportJson.scenarios.filter((s) => !s.passed);

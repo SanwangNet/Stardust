@@ -129,12 +129,13 @@ function createWorkerPodmanHarness(overrides = {}) {
   let volumeBackingType = overrides.volumeBackingType ?? "dedicated_block_device";
   let graphDevId = overrides.graphDevId ?? 2050;
   let baseImageDigest = overrides.baseImageId ?? "sha256:s321-official-debian13-digest";
+  const baseImage = overrides.baseImage ?? DEFAULT_SANDBOX_BASE_IMAGE;
   let podmanVersion = overrides.podmanVersion ?? "5.4.0";
   let workerUid = overrides.workerUid ?? 1997;
 
   const images = new Map([
     [
-      DEFAULT_SANDBOX_BASE_IMAGE,
+      baseImage,
       {
         Id: baseImageDigest,
         Size: 185 * 1024 ** 2,
@@ -440,7 +441,7 @@ function createWorkerPodmanHarness(overrides = {}) {
     },
     setBaseImageDigest: (val) => {
       baseImageDigest = val;
-      images.set(DEFAULT_SANDBOX_BASE_IMAGE, { Id: val, Size: 185 * 1024 ** 2 });
+      images.set(baseImage, { Id: val, Size: 185 * 1024 ** 2 });
     },
     setPodmanVersion: (val) => {
       podmanVersion = val;
@@ -452,6 +453,7 @@ function createWorkerPodmanHarness(overrides = {}) {
 }
 
 test("1. S3.2.1 Production split-brain fix: existing Format v1 report in Core dataRoot converges Core & Worker to available/verified over real IPC and runs full Agent lifecycle without allowDegradedForAdminVerify", async (t) => {
+  const baseImage = "localhost/stardust-sandbox-base:ci-verify-18293";
   const workDir = makeTempDir("stardust-s321-prod-");
   const coreShared = join(workDir, "core-shared");
   const workerRtRoot = join(workDir, "worker-rt");
@@ -465,6 +467,7 @@ test("1. S3.2.1 Production split-brain fix: existing Format v1 report in Core da
   writeFileSync(tokenFile, `${sharedToken}\n`, { mode: 0o600 });
 
   const harness = createWorkerPodmanHarness({
+    baseImage,
     graphRoot: join(workerRtRoot, "graphroot"),
     graphDevId: 2050,
   });
@@ -477,18 +480,20 @@ test("1. S3.2.1 Production split-brain fix: existing Format v1 report in Core da
     allowedMountParent: join(coreShared, "storage"),
     forbiddenCoreRoot: coreShared,
     podmanOptions: {
+      baseImage,
       runner: harness.runner,
       hostInspector: harness.hostInspector,
     },
   });
   await worker.start();
 
-  const client = new WorkerSandboxRuntimeClient({
+  const clientOptions = {
     durableRuntimeRoot: coreShared,
     socketPath: ipc.socketPath,
     tokenFilePath: tokenFile,
     allowWindowsNamedPipeForTest: ipc.allowWindowsNamedPipeForTest,
-  });
+  };
+  const client = new WorkerSandboxRuntimeClient({ ...clientOptions, baseImage });
 
   const db = new DatabaseSync(join(coreShared, "data", "scheduler.sqlite"));
   let nowMs = 1_700_000_000_000;
@@ -553,8 +558,16 @@ test("1. S3.2.1 Production split-brain fix: existing Format v1 report in Core da
   const verifiedCaps = await client.probe();
   assert.equal(verifiedCaps.status, "available");
   assert.equal(verifiedCaps.probeMode, "verified");
+  assert.equal(verifiedCaps.baseImageName, baseImage);
   assert.equal(worker.underlyingRuntime.getCachedCapabilities().status, "available");
   assert.equal(worker.underlyingRuntime.getCachedCapabilities().probeMode, "verified");
+
+  const wrongImageCore = new WorkerSandboxRuntimeClient({ ...clientOptions, baseImage: DEFAULT_SANDBOX_BASE_IMAGE });
+  const wrongImageCaps = await wrongImageCore.probe();
+  assert.equal(wrongImageCaps.status, "degraded", "Core must fail closed when its configured tag differs from the report");
+  assert.equal(wrongImageCaps.probeMode, "lightweight");
+  assert.ok(wrongImageCaps.warnings.some(warning => warning.code === "VERIFICATION_REPORT_STALE"));
+  assert.equal(worker.underlyingRuntime.getCachedCapabilities().status, "available");
 
   scheduler = new SandboxScheduler({
     db,

@@ -309,16 +309,21 @@ async function runCrossAccountClient([dataRoot, socketPath, tokenFilePath]) {
     console.log(JSON.stringify({ uid, imported: true }));
     return;
   }
+  const baseImage = process.env.STARDUST_SANDBOX_BASE_IMAGE?.trim();
+  assert.ok(baseImage, "Cross-account RPC requires an explicit STARDUST_SANDBOX_BASE_IMAGE");
   const caps = await new WorkerSandboxRuntimeClient({
-    durableRuntimeRoot: dataRoot, socketPath, tokenFilePath,
+    durableRuntimeRoot: dataRoot, socketPath, tokenFilePath, baseImage,
   }).probe();
   console.log(JSON.stringify({ uid, connected: caps.workerBridge.connected,
-    activation: caps.workerBridge.socketActivation, workerPid: caps.workerBridge.workerPid }));
+    activation: caps.workerBridge.socketActivation, workerPid: caps.workerBridge.workerPid,
+    baseImageName: caps.baseImageName }));
 }
 
 async function verifyWorkerLifecycle(workerUid, setStage, probeOnly) {
   const { WorkerSandboxRuntimeClient } = await import(clientModule.href);
   const { sanitizeDiagnosticLine: sanitize } = await import(new URL("../../podman-runtime.js", import.meta.url).href);
+  const { DEFAULT_SANDBOX_BASE_IMAGE, evaluateSandboxVerificationState } =
+    await import(new URL("../../sandbox-runtime.js", import.meta.url).href);
   const unitName = workerUnit;
   const socketPath = process.env.STARDUST_SANDBOX_SOCKET?.trim();
   const tokenFilePath = process.env.STARDUST_SANDBOX_TOKEN_FILE?.trim();
@@ -326,7 +331,11 @@ async function verifyWorkerLifecycle(workerUid, setStage, probeOnly) {
   const coreDataRoot = process.env.STARDUST_SANDBOX_TEST_CORE_DATA_ROOT?.trim();
   const selfCheckReportPath = process.env.STARDUST_SANDBOX_SELFCHECK_REPORT_PATH?.trim();
   const storageMode = process.env.STARDUST_SANDBOX_TEST_STORAGE_MODE?.trim();
+  const ci = process.env.STARDUST_CI_PACKAGED_SYSTEM_WORKER === "1";
+  const configuredImage = process.env.STARDUST_SANDBOX_BASE_IMAGE?.trim();
+  const baseImage = configuredImage || DEFAULT_SANDBOX_BASE_IMAGE;
   assert.ok(socketPath && tokenFilePath && runtimeRoot, "Run with the deployed Worker environment values.");
+  if (ci) assert.ok(configuredImage, "CI Worker acceptance requires an explicit STARDUST_SANDBOX_BASE_IMAGE");
   assert.ok(coreDataRoot && (probeOnly || selfCheckReportPath), "Run with an isolated Core directory and, for lifecycle acceptance, a completed A–H report.");
   assert.ok(["existing_mount", "loopback_image"].includes(storageMode), "Worker acceptance requires dedicated runtime-volume protection.");
   assert.ok(!coreDataRoot.startsWith(runtimeRoot + "/"), "Test Core data must be outside the Worker runtime root.");
@@ -351,6 +360,7 @@ async function verifyWorkerLifecycle(workerUid, setStage, probeOnly) {
     durableRuntimeRoot: coreDataRoot,
     socketPath,
     tokenFilePath,
+    baseImage,
   });
   const signal = AbortSignal.timeout(180_000);
   setStage("activation");
@@ -384,6 +394,7 @@ async function verifyWorkerLifecycle(workerUid, setStage, probeOnly) {
     runRoot: initialCapabilities.runRoot,
     storageDriver: initialCapabilities.storageDriver,
     cgroupVersion: initialCapabilities.cgroupVersion,
+    baseImageName: sanitize(initialCapabilities.baseImageName, 320),
     baseImagePresent: initialCapabilities.baseImagePresent,
     failureReasons: initialCapabilities.failureReasons.slice(0, 12).map(reason => ({
       code: sanitize(reason.code, 80), message: sanitize(reason.message, 800),
@@ -409,10 +420,12 @@ async function verifyWorkerLifecycle(workerUid, setStage, probeOnly) {
     process: await processView(workerPid, paths), pause: await pauseState(xdg, runRoot) });
   if (order === "worker-first") directOK = await directPodmanProbe(directEnv, graphRoot, runRoot, sanitize, false);
   assertPodmanProbe(initialCapabilities, probeOnly);
+  assert.equal(initialCapabilities.baseImageName, baseImage, "Worker and Core must use the same CI image tag");
   if (probeOnly && process.env.STARDUST_CI_CROSS_ACCOUNT_ROOT) {
     const { STARDUST_CI_CROSS_ACCOUNT_VERIFIER: coreVerifier, STARDUST_CI_CROSS_ACCOUNT_UID: coreUid } = process.env;
     assert.ok(isAbsolute(coreVerifier ?? ""), "Cross-account probe requires the preflighted verifier");
-    const output = systemCommand("sudo", ["-n", "-u", "stardust-ci-core", "--", process.execPath,
+    const output = systemCommand("sudo", ["-n", "-u", "stardust-ci-core", "--",
+      "/usr/bin/env", "STARDUST_SANDBOX_BASE_IMAGE=" + baseImage, process.execPath,
       "--experimental-sqlite", coreVerifier, "--cross-account-client",
       process.env.STARDUST_CI_CROSS_ACCOUNT_ROOT, socketPath, tokenFilePath], "/");
     const core = JSON.parse(output.split("\n").at(-1));
@@ -421,6 +434,7 @@ async function verifyWorkerLifecycle(workerUid, setStage, probeOnly) {
     assert.equal(core.connected, true, "Core account failed Worker IPC authentication");
     assert.equal(core.activation, true);
     assert.equal(core.workerPid, workerPid);
+    assert.equal(core.baseImageName, baseImage, "Cross-account Core must probe the same CI image");
     diagnostic("cross-account-rpc", core);
     // Run a separate unit so systemd's ExecStartPre cleanup cannot kill a
     // rootless pause process before the actual socket-activated Worker starts.
@@ -449,7 +463,12 @@ async function verifyWorkerLifecycle(workerUid, setStage, probeOnly) {
   assert.equal(rawReportStat.mode & 0o777, 0o600, "A–H report must retain private Core permissions");
   const rawReport = JSON.parse(await readFile(selfCheckReportPath, "utf8"));
   assert.equal(rawReport.overallPassed, true, "Worker unit acceptance requires a successful real A–H self-check report");
-  assert.equal(rawReport.baseImage, initialCapabilities.baseImageName, "A–H report must attest the currently installed base image");
+  assert.equal(rawReport.baseImage, baseImage, "A–H report must attest the CI base image tag");
+  if (ci) assert.ok(rawReport.baseImageId, "A–H report must attest the built OCI image ID");
+  if (rawReport.baseImageId) {
+    assert.equal(rawReport.baseImageId, initialCapabilities.baseImageId, "A–H report and Worker must identify the same OCI image");
+  }
+  const baseImageId = rawReport.baseImageId ?? initialCapabilities.baseImageId ?? null;
   assert.deepEqual(
     rawReport.scenarios?.map(scenario => scenario.id),
     ["A", "B", "C", "D", "E", "F", "G", "H"],
@@ -461,8 +480,7 @@ async function verifyWorkerLifecycle(workerUid, setStage, probeOnly) {
   const reportPath = client.verificationReportFilePath;
   const report = {
     ...rawReport,
-    baseImage: initialCapabilities.baseImageName,
-    baseImageId: initialCapabilities.baseImageId ?? rawReport.baseImageId ?? null,
+    baseImageId,
     podmanVersion: initialCapabilities.podmanVersion ?? rawReport.podmanVersion,
     capabilities: {
       ...rawReport.capabilities,
@@ -474,7 +492,7 @@ async function verifyWorkerLifecycle(workerUid, setStage, probeOnly) {
     },
     environmentIdentity: {
       installationId,
-      baseImageId: initialCapabilities.baseImageId ?? rawReport.baseImageId ?? null,
+      baseImageId,
       podmanVersion: initialCapabilities.podmanVersion ?? rawReport.podmanVersion ?? null,
       runtimeUid: workerUid,
       subuidRange: null,
@@ -494,6 +512,64 @@ async function verifyWorkerLifecycle(workerUid, setStage, probeOnly) {
   assert.equal(await lstat(`${runtimeRoot}/worker-state/sandbox-verification-report.json`).then(() => true, () => false), false);
 
   const capabilities = await client.probe({ mode: "lightweight", signal });
+  const { inspectVerificationReportFile } = await import(new URL("../../sandbox-worker-protocol.js", import.meta.url).href);
+  const envelope = await inspectVerificationReportFile(reportPath);
+  const verification = evaluateSandboxVerificationState({
+    ...envelope,
+    selfCheckRunning: false,
+    current: {
+      runtimeInstalled: capabilities.podmanInstalled,
+      installationId,
+      baseImage,
+      baseImagePresent: capabilities.baseImagePresent,
+      baseImageId: capabilities.baseImageId ?? null,
+      podmanVersion: capabilities.podmanVersion,
+      runtimeUid: capabilities.runtimeUser.uid,
+      storageDriver: capabilities.storageDriver,
+      cgroupVersion: capabilities.cgroupVersion,
+      dedicatedVolumeMounted: capabilities.diskProtection.dedicatedVolumeMounted,
+      graphRootDev: capabilities.diskProtection.graphRootDev ?? null,
+    },
+  });
+  const sanitizeItem = ({ code, message, exitCode }) => ({
+    code: sanitize(code, 80), message: sanitize(message, 800),
+    ...(Number.isInteger(exitCode) || exitCode === null ? { exitCode } : {}),
+  });
+  diagnostic("verification-admission", {
+    status: capabilities.status,
+    probeMode: capabilities.probeMode,
+    warnings: capabilities.warnings.map(sanitizeItem),
+    failureReasons: capabilities.failureReasons.map(sanitizeItem),
+    image: {
+      expectedTag: sanitize(baseImage),
+      workerTag: sanitize(capabilities.baseImageName),
+      reportTag: sanitize(rawReport.baseImage),
+      present: capabilities.baseImagePresent,
+      workerIdMatchesReport: (capabilities.baseImageId ?? null) === baseImageId,
+    },
+    diskProtection: { ...capabilities.diskProtection, detail: sanitize(capabilities.diskProtection.detail, 800) },
+    resourceControls: {
+      cgroupVersion: capabilities.cgroupVersion,
+      controllers: capabilities.cgroupControllers.map(name => sanitize(name, 80)),
+      delegated: capabilities.systemdCompatibility.cgroupDelegated,
+      cpuLimit: capabilities.cpuLimitAvailable,
+      memoryLimit: capabilities.memoryLimitAvailable,
+      pidsLimit: capabilities.pidsLimitAvailable,
+      freezeResume: capabilities.freezeResumeAvailable,
+      readonlyMount: capabilities.readonlyMountAvailable,
+      networkIsolation: capabilities.networkIsolationAvailable,
+      persistence: capabilities.persistenceAvailable,
+    },
+    verificationReport: {
+      present: envelope.reportFilePresent,
+      status: verification.status,
+      provenanceTrusted: verification.provenanceTrusted,
+      provenanceError: verification.provenanceError ? sanitize(verification.provenanceError, 800) : null,
+      staleReasons: verification.staleReasons.map(reason => sanitize(reason, 800)),
+    },
+  });
+  assert.equal(capabilities.baseImageName, baseImage);
+  assert.equal(capabilities.baseImageId ?? null, baseImageId);
   assert.equal(capabilities.status, "available");
   assert.equal(capabilities.probeMode, "verified");
   assert.equal(capabilities.workerBridge.connected, true);
