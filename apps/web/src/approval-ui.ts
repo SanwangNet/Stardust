@@ -3,20 +3,64 @@ type Approval = { source: "web" | "qq"; scope?: "private" | "group"; conversatio
 /** One bounded poller serves the active conversation and the independent QQ queue. */
 export function initializeApprovals(currentConversation: () => string): { refresh(): void } {
   const root = document.getElementById("approval-card")!, status = document.getElementById("approval-status")!;
-  let token = "", items: Approval[] = [], selected = 0, revision = 0, signature = "", timer: number | undefined, pending = false;
+  const connection = document.getElementById("approval-connection-status")!;
+  let token = "", items: Approval[] = [], selected = 0, signature = "", timer: number | undefined, pending = false;
+  let activePoll: AbortController | undefined;
+  let viewConversation = currentConversation(), viewRevision = 0;
   let tracking: Approval | undefined;
   const visible = () => document.visibilityState === "visible" && !document.querySelector<HTMLElement>('[data-page="/model/chat"]')?.hidden;
   const element = (tag: string, text: string, className?: string) => { const node = document.createElement(tag); node.textContent = text; if (className) node.className = className; return node; };
   function button(text: string, action: () => void, primary = false): HTMLButtonElement { const b = document.createElement("button"); b.type = "button"; b.textContent = text; b.className = primary ? "setup-primary" : "setup-secondary"; b.addEventListener("click", action); return b; }
+  function cancelPoll(): void {
+    activePoll?.abort();
+    activePoll = undefined;
+  }
+  function updateConversation(): void {
+    const conversation = currentConversation();
+    if (conversation === viewConversation) return;
+    cancelPoll();
+    viewConversation = conversation;
+    ++viewRevision;
+    signature = "";
+    items = [];
+    selected = 0;
+    status.textContent = "";
+    render();
+  }
+  function setConnectionStatus(message: string): void {
+    if (connection.textContent !== message) connection.textContent = message;
+  }
   async function poll(): Promise<void> {
-    if (!visible() || pending) return;
-    const current = ++revision, conversation = currentConversation();
+    if (!visible()) return;
+    updateConversation();
+    if (pending || activePoll) return;
+    const controller = new AbortController(), { signal } = controller, conversation = viewConversation;
+    activePoll = controller;
+    const isCurrent = () => !signal.aborted && visible() && conversation === currentConversation();
+    const checkCurrent = () => { if (!isCurrent()) throw new Error("STALE_POLL"); };
+
+    async function readApproval(path: string): Promise<Response> {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (!token) {
+          const session = await fetch("/api/v1/control-session", { cache: "no-store", signal });
+          if (!session.ok) throw new Error("UNAVAILABLE");
+          const sessionToken = ((await session.json()) as { token: string }).token;
+          checkCurrent();
+          token = sessionToken;
+        }
+        const response = await fetch(path, { cache: "no-store", signal, headers: { "X-Stardust-Control-Token": token } });
+        checkCurrent();
+        if (response.status !== 403) return response;
+        token = "";
+      }
+      throw new Error("UNAVAILABLE");
+    }
+
     try {
-      if (!token) { const session = await fetch("/api/v1/control-session", { cache: "no-store" }); if (!session.ok) throw new Error("UNAVAILABLE"); token = ((await session.json()) as { token: string }).token; }
-      const response = await fetch(`/api/v1/approvals?conversationId=${encodeURIComponent(conversation)}`, { cache: "no-store", headers: { "X-Stardust-Control-Token": token } });
-      if (!response.ok) { if (response.status === 403) token = ""; throw new Error("UNAVAILABLE"); }
+      const response = await readApproval(`/api/v1/approvals?conversationId=${encodeURIComponent(conversation)}`);
+      if (!response.ok) throw new Error("UNAVAILABLE");
       const next = ((await response.json()) as { items: Approval[] }).items;
-      if (current !== revision || conversation !== currentConversation()) return;
+      if (!isCurrent()) return;
       const previous = items[selected];
       const nextSignature = JSON.stringify(next);
       if (nextSignature !== signature) {
@@ -25,28 +69,52 @@ export function initializeApprovals(currentConversation: () => string): { refres
       }
       if (tracking && (tracking.source === "qq" || tracking.conversationId === conversation)) {
         const params = new URLSearchParams({ source: tracking.source, runId: tracking.runId, callId: tracking.callId, ...(tracking.conversationId ? { conversationId: tracking.conversationId } : {}) });
-        const checked = await fetch(`/api/v1/approvals/status?${params}`, { cache: "no-store", headers: { "X-Stardust-Control-Token": token } });
-        if (current !== revision || conversation !== currentConversation()) return;
+        const checked = await readApproval(`/api/v1/approvals/status?${params}`);
+        if (!isCurrent()) return;
         if (checked.ok) {
           const result = ((await checked.json()) as { result: { status: string; code?: string } }).result;
-          if (current !== revision || conversation !== currentConversation()) return;
+          if (!isCurrent()) return;
           const labels: Record<string, string> = { executing: "正在执行…", sent: "Tool 已完成。", completed: "Tool 已完成。", denied: "已拒绝本次操作。", feedback: "说明已交给对应的 Agent。", expired: "审批已过期。", cancelled: "请求已取消。", unavailable: "Tool 不可用。", rejected: "平台拒绝了操作。", failed: "Tool 执行失败。", unknown_outcome: "执行结果未知，未自动重试。" };
           status.textContent = `${labels[result.status] ?? "正在处理…"}${result.code ? `（${result.code}）` : ""}`;
           if (result.status !== "executing" && result.status !== "waiting") tracking = undefined;
-        } else { status.textContent = "无法确认操作结果，请查看对应会话。"; tracking = undefined; }
+        } else if (checked.status === 400 || checked.status === 409) {
+          status.textContent = "无法确认操作结果，请查看对应会话。";
+          tracking = undefined;
+        } else {
+          throw new Error("UNAVAILABLE");
+        }
       }
-    } catch { if (current === revision) status.textContent = "无法读取审批，请检查本机控制端连接。"; }
+      setConnectionStatus("");
+    } catch {
+      if (isCurrent()) setConnectionStatus("无法读取审批，请检查本机控制端连接。");
+    } finally {
+      if (activePoll === controller) activePoll = undefined;
+    }
   }
   async function decide(item: Approval, decision: "approve" | "deny" | "feedback", feedback?: string): Promise<void> {
-    if (pending) return; pending = true; root.querySelectorAll("button, textarea").forEach(node => { (node as HTMLButtonElement).disabled = true; });
+    if (pending || !visible() || !items.includes(item) || viewConversation !== currentConversation()) return;
+    cancelPoll();
+    const revision = viewRevision;
+    const isCurrent = () => revision === viewRevision && viewConversation === currentConversation();
+    pending = true;
+    root.querySelectorAll("button, textarea").forEach(node => { (node as HTMLButtonElement).disabled = true; });
     status.textContent = "正在提交…";
     try {
       const response = await fetch("/api/v1/approvals/decision", { method: "POST", headers: { "Content-Type": "application/json", "X-Stardust-Control-Token": token }, body: JSON.stringify({ source: item.source, runId: item.runId, callId: item.callId, decision, ...(item.source === "web" ? { conversationId: item.conversationId, requestId: item.requestId } : {}), ...(feedback === undefined ? {} : { feedback }) }) });
-      if (!response.ok) throw new Error("UNAVAILABLE");
+      if (!response.ok) {
+        if (response.status === 403) token = "";
+        throw new Error("UNAVAILABLE");
+      }
+      if (!isCurrent()) return;
       tracking = item;
       status.textContent = decision === "approve" ? "已允许本次操作，正在处理。" : decision === "feedback" ? "说明已交给对应的 Agent。" : "已拒绝本次操作。";
       items = items.filter(value => value.runId !== item.runId || value.callId !== item.callId); signature = ""; selected = Math.min(selected, Math.max(0, items.length - 1)); render();
-    } catch { status.textContent = "审批未完成，可能已过期或不可用；请刷新状态。"; signature = ""; }
+    } catch {
+      if (isCurrent()) {
+        status.textContent = "审批未完成，可能已过期或不可用；请刷新状态。";
+        signature = "";
+      }
+    }
     finally { pending = false; void poll(); }
   }
   function render(): void {
@@ -67,13 +135,13 @@ export function initializeApprovals(currentConversation: () => string): { refres
     actions.append(allow, button("拒绝", () => { void decide(item, "deny"); }), button("补充说明", () => { feedback.hidden = false; textarea.focus(); })); card.append(actions, feedback); root.append(card);
   }
   function updateTimer(): void {
-    if (!visible()) { if (timer !== undefined) window.clearInterval(timer); timer = undefined; ++revision; return; }
+    if (!visible()) { if (timer !== undefined) window.clearInterval(timer); timer = undefined; cancelPoll(); return; }
     if (timer === undefined) timer = window.setInterval(() => { void poll(); }, 2500);
     void poll();
   }
-  window.addEventListener("hashchange", updateTimer); document.addEventListener("visibilitychange", updateTimer);
+  document.addEventListener("visibilitychange", updateTimer);
   // Navigation updates its hidden state in the same hashchange turn.
-  window.addEventListener("hashchange", () => window.setTimeout(updateTimer, 0));
+  window.addEventListener("hashchange", () => { cancelPoll(); window.setTimeout(updateTimer, 0); });
   window.setTimeout(updateTimer, 0);
-  return { refresh() { ++revision; signature = ""; items = []; selected = 0; status.textContent = ""; render(); void poll(); } };
+  return { refresh() { updateConversation(); void poll(); } };
 }

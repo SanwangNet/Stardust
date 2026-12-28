@@ -595,7 +595,7 @@ input::placeholder, textarea::placeholder { color: var(--muted); opacity: .85; f
 .approval-actions, .approval-feedback { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
 .approval-feedback[hidden] { display: none; }
 .approval-feedback textarea { width: 100%; min-width: 0; padding: 9px; border: 1px solid var(--line); background: var(--panel); color: var(--text); font: inherit; }
-#approval-status { margin: 0 20px; font-size: 12px; color: var(--muted); }
+#approval-status, #approval-connection-status { margin: 0 20px; font-size: 12px; color: var(--muted); }
 /* Directory pages scroll as a unit, so the transparent workspace title never floats over the filters. */
 .space-shell.is-space:has(> .page-stage > .people-page:not([hidden])) > .page-heading { position: static; }
 .people-content { display: grid; gap: 14px; min-width: 0; padding: 0 10px 20px; }
