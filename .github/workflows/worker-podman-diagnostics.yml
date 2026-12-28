@@ -50,3 +50,28 @@ jobs:
           name: worker-podman-${{ matrix.order }}
           path: ${{ runner.temp }}/stardust-worker-unit-diagnostics.jsonl
           if-no-files-found: warn
+  namespace-probe:
+    name: Namespace control ${{ matrix.case }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        case: [A, B, C, D, E]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Set up Rootless Podman and the delegated user manager
+        run: bash scripts/sandbox/setup-linux-worker-ci.sh
+      - name: Test Podman within one namespace and systemd configuration
+        env:
+          PROBE_CASE: ${{ matrix.case }}
+        run: bash scripts/sandbox/diagnose-podman-namespaces-ci.sh "$PROBE_CASE"
+      - name: Archive namespace and AppArmor diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: worker-podman-namespace-${{ matrix.case }}
+          path: ${{ runner.temp }}/stardust-namespace-${{ matrix.case }}/
+          if-no-files-found: warn
