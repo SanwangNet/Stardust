@@ -296,6 +296,7 @@ function verifyPackagedWorkerThroughUserUnit(workerUnitScriptPath, selfCheckRepo
         STARDUST_SANDBOX_TEST_CORE_DATA_ROOT: coreDataRoot,
         STARDUST_SANDBOX_SELFCHECK_REPORT_PATH: selfCheckReportPath,
         STARDUST_SANDBOX_TEST_STORAGE_MODE: "existing_mount",
+        STARDUST_SANDBOX_TEST_SOCKET_ACTIVATION: "1",
       },
       encoding: "utf8",
       timeout: 8 * 60_000,
@@ -542,6 +543,23 @@ function inspectAndAssertDiskProtection(params) {
 }
 
 try {
+  if (workerUnitCheckPath) {
+    const uid = process.getuid?.();
+    assert.ok(typeof uid === "number" && uid > 0, "Worker preflight requires a non-root Linux user");
+    const preflight = spawnSync(process.execPath, [workerUnitCheckPath, "--preflight"], {
+      env: {
+        ...process.env,
+        XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR || "/run/user/" + uid,
+        DBUS_SESSION_BUS_ADDRESS:
+          process.env.DBUS_SESSION_BUS_ADDRESS || "unix:path=/run/user/" + uid + "/bus",
+      },
+      stdio: "inherit",
+      timeout: 120_000,
+    });
+    assert.ifError(preflight.error);
+    assert.equal(preflight.status, 0, "Packaged Worker systemd/cgroup preflight failed");
+  }
+
   // 0. Early fail-fast disk protection check BEFORE expensive OCI base image build & A–H container self-check
   inspectAndAssertDiskProtection({
     stage: "0-before-oci-build",

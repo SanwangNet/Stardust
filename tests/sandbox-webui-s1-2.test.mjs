@@ -2722,9 +2722,9 @@ test("12. Real-machine S1.2 deployment regressions: passt (pasta) dependency & r
     "START stage must verify end-to-end Worker socket handshake as the unprivileged Core service user",
   );
   const workerUnitCheck = readFileSync(join(process.cwd(), "scripts", "sandbox", "verify-linux-worker-unit.mjs"), "utf8");
-  assert.match(workerUnitCheck, /systemctl --user/);
+  assert.match(workerUnitCheck, /systemCommand\("systemctl", \["--user", \.\.\.args\]\)/);
   assert.match(workerUnitCheck, /FragmentPath/);
-  assert.match(workerUnitCheck, /includes\("\/user-" \+ process\.getuid\(\) \+ "\.slice\/user@" \+ process\.getuid\(\) \+ "\.service\/"\)/);
+  assert.match(workerUnitCheck, /assertWorkerCgroup\(processCgroup, unit, manager, pid\)/);
   for (const operation of ["client.create", "client.execute", "client.freeze", "client.resume", "userSystemctl(\"restart\"", "client.destroy"]) {
     assert.ok(workerUnitCheck.includes(operation), "deployed Worker unit acceptance must exercise " + operation);
   }

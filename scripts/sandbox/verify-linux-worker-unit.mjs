@@ -1,9 +1,11 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
-import { chmod, lstat, mkdir, readFile, realpath, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { access, chmod, lstat, mkdir, readFile, realpath, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { isAbsolute } from "node:path";
+import { release as osRelease } from "node:os";
+import { isAbsolute, posix } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 export async function verifyWorkerUnitFragment(fragmentPath, installedPath) {
@@ -17,17 +19,179 @@ export async function verifyWorkerUnitFragment(fragmentPath, installedPath) {
 }
 
 const isMain = import.meta.main ?? (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url);
-if (isMain) await verifyWorkerUnitLifecycle();
 
-async function verifyWorkerUnitLifecycle() {
+const workerUnit = "stardust-sandbox-worker.service";
+const workerSocket = "stardust-sandbox-worker.socket";
+const cgroupMount = "/sys/fs/cgroup";
+const requiredControllers = ["cpu", "memory", "pids"];
+const properties = [
+  "LoadState", "ActiveState", "SubState", "Result", "FragmentPath", "DropInPaths",
+  "NeedDaemonReload", "Delegate", "DelegateControllers", "ControlGroup", "MainPID",
+  "ExecMainCode", "ExecMainStatus", "ConditionResult",
+].join(",");
 
+export function parseSystemdProperties(output) {
+  return Object.fromEntries(output.split(/\r?\n/).filter(line => line.includes("=")).map(line => {
+    const separator = line.indexOf("=");
+    return [line.slice(0, separator), line.slice(separator + 1)];
+  }));
+}
+
+function controllerNames(value) {
+  return value?.trim().split(/\s+/).filter(Boolean) ?? [];
+}
+
+function requireControllers(controllers, label) {
+  const missing = requiredControllers.filter(name => !controllers.includes(name));
+  assert.equal(missing.length, 0, `${label} missing controllers: ${missing.join(", ")}`);
+}
+
+export function assertUnitDelegation(unit, label) {
+  assert.equal(unit.LoadState, "loaded", `${label} must be loaded`);
+  assert.notEqual(unit.NeedDaemonReload, "yes", `${label} configuration changed since daemon-reload`);
+  assert.equal(unit.Delegate, "yes", `${label} effective Delegate must be yes`);
+  // Older systemd versions may omit this property. An explicit empty list is meaningful.
+  if (unit.DelegateControllers !== undefined) {
+    requireControllers(controllerNames(unit.DelegateControllers), `${label} DelegateControllers`);
+  }
+}
+
+export function unifiedCgroup(output) {
+  return output.split(/\r?\n/).find(line => line.startsWith("0::"))?.slice(3) ?? "";
+}
+
+export function assertWorkerCgroup(processCgroup, unit, manager, pid) {
+  assert.ok(Number.isInteger(pid) && pid > 1, "Invalid Worker RPC PID");
+  assert.equal(unit.ActiveState, "active", "Worker service must be active");
+  assert.equal(Number(unit.MainPID), pid, "Worker RPC PID must match systemd MainPID");
+  const group = unit.ControlGroup;
+  assert.ok(manager.ControlGroup && group?.startsWith(manager.ControlGroup + "/") &&
+    posix.basename(group) === workerUnit, "Worker unit cgroup must be under the delegated user manager");
+  assert.ok(processCgroup === group || processCgroup.startsWith(group + "/"),
+    "Worker process must be in the service cgroup or its delegated subtree");
+}
+
+function systemCommand(binary, args) {
+  const result = spawnSync(binary, args, { encoding: "utf8", timeout: 30_000 });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, `${binary} ${args.join(" ")} failed: ${result.stderr.trim().slice(0, 800)}`);
+  return result.stdout.trimEnd();
+}
+
+function userSystemctl(...args) {
+  return systemCommand("systemctl", ["--user", ...args]);
+}
+
+function snapshot(run, name) {
+  return parseSystemdProperties(run("show", name, "--all", "--property=" + properties));
+}
+
+async function readCgroup(group) {
+  assert.ok(group.startsWith("/") && posix.normalize(group) === group, `Invalid cgroup path: ${group}`);
+  const directory = cgroupMount + group;
+  const [controllers, subtreeControl, writable] = await Promise.all([
+    readFile(directory + "/cgroup.controllers", "utf8"),
+    readFile(directory + "/cgroup.subtree_control", "utf8"),
+    access(directory, constants.W_OK).then(() => true, () => false),
+  ]);
+  return { path: group, controllers: controllerNames(controllers), subtreeControl: controllerNames(subtreeControl), writable };
+}
+
+function diagnostic(stage, data) {
+  console.log("[Stardust Worker unit] " + JSON.stringify({ stage, ...data }));
+}
+
+async function verifyWorkerEnvironment() {
+  const host = { uid: process.getuid(), kernel: osRelease() };
+  try {
+    host.systemd = systemCommand("systemctl", ["--version"]).split("\n")[0];
+    const mountInfo = await readFile("/proc/self/mountinfo", "utf8");
+    const mount = mountInfo.split("\n").map(line => line.split(" - ")).find(([location, fs]) =>
+      location.split(" ")[4] === cgroupMount && fs?.startsWith("cgroup2 "));
+    host.cgroupMount = mount?.join(" - ") ?? null;
+    assert.ok(mount && mount[0].split(" ")[3] === "/", "A unified cgroup v2 mount is required at /sys/fs/cgroup");
+    host.rootControllers = controllerNames(await readFile(cgroupMount + "/cgroup.controllers", "utf8"));
+    requireControllers(host.rootControllers, "Host cgroup v2");
+    const managerName = `user@${host.uid}.service`;
+    const systemSystemctl = (...args) => systemCommand("systemctl", args);
+    const manager = snapshot(systemSystemctl, managerName);
+    host.manager = manager;
+    host.managerDelegateConfig = collectDiagnostic(() => readDelegateDirectives(systemSystemctl, managerName));
+    assertUnitDelegation(manager, managerName);
+    assert.equal(manager.ActiveState, "active", "User systemd manager must be active");
+    assert.ok(manager.ControlGroup && posix.basename(manager.ControlGroup) === managerName,
+      "User systemd manager must have its own cgroup");
+    host.managerCgroup = await readCgroup(manager.ControlGroup);
+    requireControllers(host.managerCgroup.controllers, "User manager cgroup");
+    assert.ok(host.managerCgroup.writable, "User manager cgroup must be writable by the Worker account");
+    host.userManagerVersion = parseSystemdProperties(userSystemctl("show", "--property=Version")).Version;
+    assert.ok(host.userManagerVersion, "Could not query the user systemd manager");
+    diagnostic("preflight", host);
+    return manager;
+  } catch (error) {
+    diagnostic("preflight-failed", { ...host, error: error.message });
+    throw error;
+  }
+}
+
+function readDelegateDirectives(run, unit) {
+  const output = run("cat", unit);
+  return output.split(/\r?\n/).filter(line => /^# \/|^\s*\[|^\s*(?:Delegate(?:Subgroup)?|DisableControllers)\s*=/.test(line));
+}
+
+function collectDiagnostic(read) {
+  try { return read(); }
+  catch (error) { return { error: error.message }; }
+}
+
+async function verifyRunningWorker(stage, unit, manager, pid) {
+  assert.ok(Number.isInteger(pid) && pid > 1, "Invalid Worker RPC PID");
+  const processCgroup = unifiedCgroup(await readFile(`/proc/${pid}/cgroup`, "utf8"));
+  diagnostic(stage, { unit, pid, processCgroup });
+  assertWorkerCgroup(processCgroup, unit, manager, pid);
+  const cgroup = await readCgroup(unit.ControlGroup);
+  diagnostic(stage + "-cgroup", cgroup);
+  await verifyInstalledWorker(unit);
+  assertUnitDelegation(unit, workerUnit);
+  requireControllers(cgroup.controllers, "Worker service cgroup");
+  assert.ok(cgroup.writable, "Worker service cgroup must be writable by the Worker account");
+}
+
+async function verifyInstalledWorker(unit) {
+  // Ubuntu may load this unit through /etc/xdg/systemd/user, a directory symlink.
+  const installed = await verifyWorkerUnitFragment(unit.FragmentPath ?? "", `/etc/systemd/user/${workerUnit}`);
+  assert.equal(installed.uid, 0, "Installed Worker unit must be owned by root");
+  assert.equal(installed.mode & 0o022, 0, "Installed Worker unit must not be group- or world-writable");
+}
+
+if (isMain) {
   if (process.platform !== "linux" || process.getuid?.() === 0) {
     throw new Error("Run as the unprivileged account that owns the deployed Worker unit on Linux.");
   }
+  if (process.argv[2] === "--preflight") await verifyWorkerEnvironment();
+  else await verifyWorkerUnitLifecycle();
+}
 
+async function verifyWorkerUnitLifecycle() {
+  const manager = await verifyWorkerEnvironment();
+  let stage = "before-activation";
+  try {
+    await verifyWorkerLifecycle(manager, value => { stage = value; });
+  } catch (error) {
+    diagnostic(stage + "-failed", {
+      error: error.message,
+      worker: collectDiagnostic(() => snapshot(userSystemctl, workerUnit)),
+      socket: collectDiagnostic(() => snapshot(userSystemctl, workerSocket)),
+      workerDelegateConfig: collectDiagnostic(() => readDelegateDirectives(userSystemctl, workerUnit)),
+    });
+    throw error;
+  }
+}
+
+async function verifyWorkerLifecycle(manager, setStage) {
   const clientModulePath = fileURLToPath(new URL("../../sandbox-worker-client.js", import.meta.url));
   const { WorkerSandboxRuntimeClient } = await import(pathToFileURL(clientModulePath).href);
-  const unitName = "stardust-sandbox-worker.service";
+  const unitName = workerUnit;
   const socketPath = process.env.STARDUST_SANDBOX_SOCKET?.trim();
   const tokenFilePath = process.env.STARDUST_SANDBOX_TOKEN_FILE?.trim();
   const runtimeRoot = process.env.STARDUST_SANDBOX_RUNTIME_ROOT?.trim();
@@ -39,23 +203,16 @@ async function verifyWorkerUnitLifecycle() {
   assert.ok(["existing_mount", "loopback_image"].includes(storageMode), "Worker acceptance requires dedicated runtime-volume protection.");
   assert.ok(!coreDataRoot.startsWith(runtimeRoot + "/"), "Test Core data must be outside the Worker runtime root.");
 
-  function userSystemctl(...args) {
-    const result = spawnSync("systemctl", ["--user", ...args], { encoding: "utf8", timeout: 60_000 });
-    assert.equal(result.status, 0, `systemctl --user ${args.join(" ")} failed: ${(result.stderr || "").slice(0, 800)}`);
-    return result.stdout.trim();
+  const before = snapshot(userSystemctl, unitName);
+  const expectSocket = process.env.STARDUST_SANDBOX_TEST_SOCKET_ACTIVATION === "1";
+  const socketBefore = collectDiagnostic(() => snapshot(userSystemctl, workerSocket));
+  diagnostic("before-activation", { worker: before, socket: socketBefore,
+    workerDelegateConfig: collectDiagnostic(() => readDelegateDirectives(userSystemctl, unitName)) });
+  if (expectSocket) {
+    assert.equal(socketBefore.SubState, "listening", "Worker socket must be listening before the first RPC");
+    assert.equal(before.ActiveState, "inactive", "Worker must be inactive before socket activation");
   }
-
-  function getProperty(output, key) {
-    return output.split(/\r?\n/).find(line => line.startsWith(`${key}=`))?.slice(key.length + 1) ?? "";
-  }
-
-  const unitProps = userSystemctl("show", unitName, "--property=FragmentPath,Delegate,ControlGroup");
-  const fragmentPath = getProperty(unitProps, "FragmentPath");
-  // Ubuntu may load this unit through /etc/xdg/systemd/user, a directory symlink.
-  const installedUnit = await verifyWorkerUnitFragment(fragmentPath, `/etc/systemd/user/${unitName}`);
-  assert.equal(installedUnit.uid, 0, "Installed Worker unit must be owned by root");
-  assert.equal(installedUnit.mode & 0o022, 0, "Installed Worker unit must not be group- or world-writable");
-  assert.match(getProperty(unitProps, "Delegate").toLowerCase(), /^(?:yes|.+(?:cpu|memory|pids).+)$/);
+  await verifyInstalledWorker(before);
 
   const client = new WorkerSandboxRuntimeClient({
     durableRuntimeRoot: coreDataRoot,
@@ -63,12 +220,28 @@ async function verifyWorkerUnitLifecycle() {
     tokenFilePath,
   });
   const signal = AbortSignal.timeout(180_000);
+  setStage("activation");
   const initialCapabilities = await client.probe({ mode: "lightweight", signal });
+  diagnostic("activation-probe", {
+    status: initialCapabilities.status,
+    connected: initialCapabilities.workerBridge.connected,
+    workerPid: initialCapabilities.workerBridge.workerPid,
+    socketActivation: initialCapabilities.workerBridge.socketActivation,
+    failureCodes: initialCapabilities.failureReasons.map(reason => reason.code),
+  });
   assert.equal(initialCapabilities.workerBridge.connected, true);
   assert.equal(initialCapabilities.podmanInstalled, true);
   assert.equal(initialCapabilities.baseImagePresent, true);
   assert.notEqual(initialCapabilities.diskProtection.effectiveProtectionLevel, "none");
+  if (expectSocket) assert.equal(initialCapabilities.workerBridge.socketActivation, true);
+  const workerPid = initialCapabilities.workerBridge.workerPid;
+  assert.ok(Number.isInteger(workerPid) && workerPid > 1);
+  const running = snapshot(userSystemctl, unitName);
+  diagnostic("activation-properties", { beforeDelegate: before.Delegate ?? null, runningDelegate: running.Delegate ?? null,
+    socket: collectDiagnostic(() => snapshot(userSystemctl, workerSocket)) });
+  await verifyRunningWorker("after-activation", running, manager, workerPid);
 
+  setStage("verification-report");
   const rawReportStat = await lstat(selfCheckReportPath);
   assert.equal(rawReportStat.isFile(), true, "A–H report must be a regular file");
   assert.equal(rawReportStat.isSymbolicLink(), false, "A–H report must not be a symlink");
@@ -126,49 +299,64 @@ async function verifyWorkerUnitLifecycle() {
   assert.equal(capabilities.probeMode, "verified");
   assert.equal(capabilities.workerBridge.connected, true);
 
-  const workerPid = capabilities.workerBridge.workerPid;
-  assert.ok(Number.isInteger(workerPid) && workerPid > 1);
-  const cgroupText = await readFile(`/proc/${workerPid}/cgroup`, "utf8");
-  assert.match(cgroupText, new RegExp(`/user-${process.getuid()}\\.slice/user@${process.getuid()}\\.service/`));
-  assert.match(cgroupText, /stardust-sandbox-worker\.service/);
+  await verifyRunningWorker("verified-worker", snapshot(userSystemctl, unitName), manager, capabilities.workerBridge.workerPid);
 
   const sandboxId = `sbx-unit-${randomUUID().replaceAll("-", "").slice(0, 20)}`;
   let created = false;
+  let lifecycleFailure;
   try {
+    setStage("create-exec");
     created = true;
     await client.create({ id: sandboxId, displayName: "systemd delegated Worker acceptance", networkMode: "none", signal });
     await client.start(sandboxId, { signal });
     const firstExec = await client.execute(sandboxId, { argv: ["/bin/true"], signal });
     assert.equal(firstExec.exitCode, 0);
 
+    setStage("freeze-wake");
     await client.freeze(sandboxId, { signal });
     assert.equal((await client.inspect(sandboxId, { signal })).state, "frozen");
     await client.resume(sandboxId, { signal });
     const resumedExec = await client.execute(sandboxId, { argv: ["/bin/true"], signal });
     assert.equal(resumedExec.exitCode, 0);
 
+    setStage("restart");
     userSystemctl("restart", unitName);
-    for (let attempt = 0; attempt < 20; attempt++) {
-      const recovered = await client.probe({ mode: "lightweight", signal });
-      if (recovered.workerBridge.connected && recovered.status === "available") break;
-      await new Promise(resolve => setTimeout(resolve, 250));
-    }
-    const afterRestart = await client.probe({ mode: "lightweight", signal });
-    assert.equal(afterRestart.workerBridge.connected, true);
-    assert.equal(afterRestart.status, "available");
-    assert.ok(Number.isInteger(afterRestart.workerBridge.workerPid) && afterRestart.workerBridge.workerPid > 1);
-    const restartedWorkerCgroup = await readFile("/proc/" + afterRestart.workerBridge.workerPid + "/cgroup", "utf8");
-    assert.ok(restartedWorkerCgroup.includes("/user-" + process.getuid() + ".slice/user@" + process.getuid() + ".service/"));
-    assert.ok(restartedWorkerCgroup.includes("stardust-sandbox-worker.service"));
+    const { unit, bridge } = await waitForRestart(client, capabilities.workerBridge.workerPid, signal);
+    if (expectSocket) assert.equal(bridge.socketActivation, true);
+    await verifyRunningWorker("after-restart", unit, manager, bridge.workerPid);
+    setStage("restart-exec-destroy");
     await client.start(sandboxId, { signal });
     const restartExec = await client.execute(sandboxId, { argv: ["/bin/true"], signal });
     assert.equal(restartExec.exitCode, 0);
     await client.destroy(sandboxId, { signal });
     created = false;
     console.log("Production user-unit Worker acceptance passed: create, exec, freeze, wake, restart, exec, destroy.");
+  } catch (error) {
+    lifecycleFailure = error;
+    throw error;
   } finally {
     if (created) {
-      await client.destroy(sandboxId, { signal });
+      try {
+        await client.destroy(sandboxId, { signal: AbortSignal.timeout(15_000) });
+      } catch (error) {
+        if (!lifecycleFailure) throw error;
+        diagnostic("cleanup-failed", { error: error.message });
+      }
     }
   }
+}
+
+async function waitForRestart(client, previousPid, signal) {
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(25_000)]);
+  let last;
+  for (let attempt = 0; attempt < 20 && !deadline.aborted; attempt++) {
+    const { status, workerBridge: bridge } = await client.probe({ mode: "lightweight", signal: deadline });
+    const unit = snapshot(userSystemctl, workerUnit);
+    last = { status, connected: bridge.connected, workerPid: bridge.workerPid, unit };
+    if (bridge.connected && status === "available" && bridge.workerPid !== previousPid &&
+        unit.ActiveState === "active" && Number(unit.MainPID) === bridge.workerPid) return { unit, bridge };
+    await new Promise(resolve => setTimeout(resolve, 250));
+  }
+  diagnostic("restart-not-ready", { last });
+  throw new Error("A new, verified Worker did not become ready after systemd restart");
 }

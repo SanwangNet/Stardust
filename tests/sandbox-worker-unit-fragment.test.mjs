@@ -3,7 +3,43 @@ import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { verifyWorkerUnitFragment } from "../scripts/sandbox/verify-linux-worker-unit.mjs";
+import {
+  assertUnitDelegation,
+  assertWorkerCgroup,
+  parseSystemdProperties,
+  unifiedCgroup,
+  verifyWorkerUnitFragment,
+} from "../scripts/sandbox/verify-linux-worker-unit.mjs";
+
+test("systemd delegation requires an affirmative bool and the requested controllers when reported", () => {
+  const unit = parseSystemdProperties(
+    "LoadState=loaded\r\nActiveState=inactive\r\nDelegate=yes\r\nDelegateControllers=pids  cpu memory\r\n"
+    + "DropInPaths=/etc/systemd/user/worker.service.d/extra=1.conf\r\n",
+  );
+  assert.equal(unit.DropInPaths, "/etc/systemd/user/worker.service.d/extra=1.conf");
+  assert.doesNotThrow(() => assertUnitDelegation(unit, "Worker"));
+  assert.throws(() => assertUnitDelegation({ ...unit, Delegate: "no" }, "Worker"), /Delegate must be yes/);
+  assert.throws(() => assertUnitDelegation({ ...unit, Delegate: "cpu memory pids" }, "Worker"), /Delegate must be yes/);
+  assert.throws(() => assertUnitDelegation({ ...unit, DelegateControllers: "" }, "Worker"), /missing controllers/);
+  assert.throws(() => assertUnitDelegation({ ...unit, DelegateControllers: "cpuset memory pids" }, "Worker"), /cpu/);
+  assert.throws(() => assertUnitDelegation({ ...unit, LoadState: "not-found" }, "Worker"), /must be loaded/);
+  assert.throws(() => assertUnitDelegation({ ...unit, NeedDaemonReload: "yes" }, "Worker"), /daemon-reload/);
+  const { DelegateControllers, ...oldSystemd } = unit;
+  assert.doesNotThrow(() => assertUnitDelegation(oldSystemd, "Worker"));
+});
+
+test("Worker RPC PID and unified cgroup must match the active systemd unit under the user manager", () => {
+  const manager = { ControlGroup: "/user.slice/user-1001.slice/user@1001.service" };
+  const group = manager.ControlGroup + "/app.slice/stardust-sandbox-worker.service";
+  const unit = { ActiveState: "active", MainPID: "123", ControlGroup: group };
+  assert.equal(unifiedCgroup(`9:cpu:/legacy\n0::${group}/supervisor\n`), group + "/supervisor");
+  assert.doesNotThrow(() => assertWorkerCgroup(group + "/supervisor", unit, manager, 123));
+  assert.throws(() => assertWorkerCgroup(group + "-other", unit, manager, 123), /service cgroup/);
+  assert.throws(() => assertWorkerCgroup(unifiedCgroup("9:cpu:/legacy"), unit, manager, 123), /service cgroup/);
+  assert.throws(() => assertWorkerCgroup(group, unit, manager, 124), /MainPID/);
+  assert.throws(() => assertWorkerCgroup(group, { ...unit, ActiveState: "inactive" }, manager, 123), /must be active/);
+  assert.throws(() => assertWorkerCgroup(group, unit, { ControlGroup: "/user.slice/user-1002.slice/user@1002.service" }, 123), /user manager/);
+});
 
 test("Worker FragmentPath accepts the installed unit and its XDG directory alias", async t => {
   const root = await mkdtemp(join(tmpdir(), "stardust-worker-fragment-"));
