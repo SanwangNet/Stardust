@@ -84,7 +84,8 @@ jobs:
           sudo loginctl enable-linger "$(id -un)"
           sudo systemctl restart "user@$(id -u).service"
           loop_img="$RUNNER_TEMP/stardust-ci-sbx.ext4"
-          loop_mnt="/tmp/sd-sbx-mnt"
+          # The packaged Worker uses PrivateTmp=yes and must see the runtime mount.
+          loop_mnt="$RUNNER_TEMP/sd-sbx-mnt"
           inspect_py="$RUNNER_TEMP/stardust-ci-loop-inspect.py"
           solidify_py="$RUNNER_TEMP/stardust-ci-loop-solidify.py"
           rm -rf "$loop_mnt" "$loop_img" "$inspect_py" "$solidify_py"
@@ -286,6 +287,15 @@ jobs:
           node --experimental-sqlite scripts/verify-base-image-oci.mjs \
             "$RUNNER_TEMP/stardust-unpacked/apps/server/dist/verify-linux-scheduler.mjs" \
             "$RUNNER_TEMP/stardust-unpacked/apps/server/dist/sandbox/scripts/verify-linux-worker-unit.mjs"
+      - name: Archive OCI build log and Worker unit diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sandbox-oci-worker-diagnostics
+          path: |
+            ${{ runner.temp }}/stardust-oci-build.log
+            ${{ runner.temp }}/stardust-worker-unit-diagnostics.jsonl
+          if-no-files-found: ignore
       - name: Archive structured Sandbox A-H self-check report
         if: always()
         uses: actions/upload-artifact@v4

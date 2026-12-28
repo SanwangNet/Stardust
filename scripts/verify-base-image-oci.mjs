@@ -35,6 +35,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { renderCiWorkerUnits, workerServiceName, workerSocketName } from "./sandbox/render-ci-worker-units.mjs";
 
 /**
  * @typedef {import("../apps/server/src/sandbox-runtime.js").SandboxVerificationReport} SandboxVerificationReport
@@ -74,12 +75,24 @@ assert.ok(detectedPodmanBin, "未找到真实的 /usr/bin/podman 或 /usr/local/
 const podmanBin = detectedPodmanBin;
 
 const baseTmp = existsSync("/tmp") ? "/tmp" : tmpdir();
+// The deployed Worker must see the same runtime and Podman state with PrivateTmp=yes.
+const fixtureParentDir = workerUnitCheckPath
+  ? realpathSync(process.env.RUNNER_TEMP || process.env.XDG_RUNTIME_DIR || "/run/user/" + process.getuid?.())
+  : baseTmp;
 const dedicatedMountEnv = process.env.STARDUST_CI_DEDICATED_RUNTIME_MOUNT?.trim() || "";
 const runtimeParentDir =
   dedicatedMountEnv && existsSync(dedicatedMountEnv) ? realpathSync(dedicatedMountEnv) : baseTmp;
+if (workerUnitCheckPath) {
+  assert.ok(dedicatedMountEnv && existsSync(dedicatedMountEnv),
+    "Production user-unit acceptance requires an existing dedicated runtime volume");
+  for (const path of [runtimeParentDir, fixtureParentDir, workerUnitCheckPath, realpathSync(process.execPath)]) {
+    assert.ok(!["/tmp", "/var/tmp"].some(dir => path === dir || path.startsWith(dir + "/")),
+      "Worker acceptance path is hidden by PrivateTmp=yes: " + path);
+  }
+}
 const runtimeRoot = realpathSync(mkdtempSync(join(runtimeParentDir, "stardust-oci-rt-")));
-const simCoreRoot = realpathSync(mkdtempSync(join(baseTmp, "stardust-oci-simcore-")));
-const runRoot = realpathSync(mkdtempSync(join(baseTmp, "sd-oci-run-")));
+const simCoreRoot = realpathSync(mkdtempSync(join(fixtureParentDir, "stardust-oci-simcore-")));
+const runRoot = realpathSync(mkdtempSync(join(fixtureParentDir, "sd-oci-run-")));
 const graphRoot = join(runtimeRoot, "graphroot");
 const imageTag = `localhost/stardust-sandbox-base:ci-verify-${process.pid}`;
 const containerName = `stardust-oci-verify-${process.pid}`;
@@ -132,18 +145,22 @@ function runPodman(args, opts = {}) {
   return res;
 }
 
-/** @param {string[]} args @param {{ allowFailure?: boolean }} [options] */
-function runUserSystemctl(args, options = {}) {
-  const uid = process.getuid?.();
-  assert.ok(typeof uid === "number" && uid > 0, "Worker unit acceptance requires a non-root Linux user");
-  const env = {
+/** @param {number} uid */
+function userSystemdEnvironment(uid) {
+  return {
     ...process.env,
     XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR || "/run/user/" + uid,
     DBUS_SESSION_BUS_ADDRESS:
       process.env.DBUS_SESSION_BUS_ADDRESS || "unix:path=/run/user/" + uid + "/bus",
   };
+}
+
+/** @param {string[]} args @param {{ allowFailure?: boolean }} [options] */
+function runUserSystemctl(args, options = {}) {
+  const uid = process.getuid?.();
+  assert.ok(typeof uid === "number" && uid > 0, "Worker unit acceptance requires a non-root Linux user");
   const result = spawnSync("systemctl", ["--user", ...args], {
-    env,
+    env: userSystemdEnvironment(uid),
     encoding: "utf8",
     timeout: 60_000,
   });
@@ -158,31 +175,81 @@ function runUserSystemctl(args, options = {}) {
   return result;
 }
 
-/** @param {string} value */
-function systemdQuote(value) {
-  assert.equal(/[\r\n]/.test(value), false, "systemd unit values must not contain line breaks");
-  return "\"" + value.replaceAll("\\", "\\\\").replaceAll("\"", "\\\"") + "\"";
+/** @param {string} stage @param {object} details */
+function workerUnitDiagnostic(stage, details) {
+  const record = JSON.stringify({ stage, ...details });
+  console.log("[Stardust OCI Worker unit] " + record);
+  if (process.env.RUNNER_TEMP) {
+    appendFileSync(join(process.env.RUNNER_TEMP, "stardust-worker-unit-diagnostics.jsonl"), record + "\n");
+  }
 }
 
-/** @param {string} workerUnitScriptPath @param {string} selfCheckReportPath */
-function verifyPackagedWorkerThroughUserUnit(workerUnitScriptPath, selfCheckReportPath) {
+/** @param {import("node:child_process").SpawnSyncReturns<string>} result */
+function commandDiagnostic(result) {
+  return { status: result.status, signal: result.signal, error: result.error?.message,
+    stdout: result.stdout?.trimEnd(), stderr: result.stderr?.trimEnd() };
+}
+
+/** @param {string} workerUnitScriptPath */
+function preparePackagedWorkerUnits(workerUnitScriptPath) {
   const uid = process.getuid?.();
   assert.ok(typeof uid === "number" && uid > 0, "Worker unit acceptance requires a non-root Linux user");
-  const nodeExecutable = process.execPath;
-  assert.ok(nodeExecutable, "Node.js executable path is unavailable");
-  const unitName = "stardust-sandbox-worker";
   const workerScriptPath = resolve(dirname(workerUnitScriptPath), "..", "..", "sandbox-worker.js");
+  assert.ok(existsSync(workerScriptPath), "Missing built Worker entrypoint: " + workerScriptPath);
+  const nodeExecutable = process.execPath;
   const packagedDistDir = dirname(workerScriptPath);
-  assert.equal(existsSync(workerScriptPath), true, "Missing built Worker entrypoint: " + workerScriptPath);
-  assert.ok(dedicatedMountEnv, "Production user-unit acceptance requires the dedicated runtime volume used by the real A–H report");
-
   const ipcDir = join(runtimeRoot, "worker-unit-ipc");
   const socketPath = join(ipcDir, "worker.sock");
   const tokenFilePath = join(ipcDir, "ipc.token");
-  const unitDirectory = "/etc/systemd/user";
+  const { serviceUnit, socketUnit } = renderCiWorkerUnits({
+    nodeExecutable, workerScriptPath, workingDirectory: resolve(packagedDistDir, "..", "..", ".."),
+    socketPath, tokenFilePath, runtimeRoot, runRoot, simCoreRoot, uid, imageTag,
+  });
+  const verificationDir = mkdtempSync(join(runtimeRoot, "worker-units-"));
+  try {
+    const service = join(verificationDir, workerServiceName);
+    const socket = join(verificationDir, workerSocketName);
+    writeFileSync(service, serviceUnit);
+    writeFileSync(socket, socketUnit);
+    const result = spawnSync("systemd-analyze", ["--user", "--recursive-errors=one", "verify", service, socket], {
+      env: userSystemdEnvironment(uid), encoding: "utf8", timeout: 30_000,
+    });
+    workerUnitDiagnostic("syntax-preflight", { serviceUnit, socketUnit, ...commandDiagnostic(result) });
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, "systemd-analyze rejected the generated Worker units");
+    // Some systemd versions log ignored directives without failing verification.
+    assert.doesNotMatch(result.stderr ?? "", /stardust-sandbox-worker\.(?:service|socket)/,
+      "systemd-analyze reported a diagnostic for a generated Worker unit");
+  } finally {
+    rmSync(verificationDir, { recursive: true, force: true });
+  }
+  return { uid, nodeExecutable, packagedDistDir, ipcDir, socketPath, tokenFilePath, serviceUnit, socketUnit };
+}
+
+/** @param {string} unitName */
+function inspectUserUnit(unitName) {
+  const properties = [
+    "LoadState", "ActiveState", "SubState", "Result", "Listen", "ConditionResult", "Conditions",
+    "FragmentPath", "DropInPaths", "NeedDaemonReload", "Delegate", "DelegateControllers", "ControlGroup", "MainPID",
+  ];
+  const result = runUserSystemctl(["show", "--all", "--property=" + properties.join(","), unitName], { allowFailure: true });
+  const values = Object.fromEntries((result.stdout ?? "").split("\n").filter(line => line.includes("=")).map(line => {
+    const separator = line.indexOf("=");
+    return [line.slice(0, separator), line.slice(separator + 1)];
+  }));
+  return { ...commandDiagnostic(result), properties: values };
+}
+
+/**
+ * @param {string} workerUnitScriptPath
+ * @param {string} selfCheckReportPath
+ * @param {ReturnType<typeof preparePackagedWorkerUnits>} units
+ */
+function verifyPackagedWorkerThroughUserUnit(workerUnitScriptPath, selfCheckReportPath, units) {
+  const { uid, nodeExecutable, packagedDistDir, ipcDir, socketPath, tokenFilePath, serviceUnit, socketUnit } = units;
   const coreDataRoot = join(simCoreRoot, "worker-unit-core", "data");
-  const serviceUnitPath = join(unitDirectory, unitName + ".service");
-  const socketUnitPath = join(unitDirectory, unitName + ".socket");
+  const serviceUnitPath = join("/etc/systemd/user", workerServiceName);
+  const socketUnitPath = join("/etc/systemd/user", workerSocketName);
   mkdirSync(ipcDir, { recursive: true, mode: 0o700 });
   mkdirSync(join(runtimeRoot, "home"), { recursive: true, mode: 0o700 });
   mkdirSync(join(runtimeRoot, "xdg-data"), { recursive: true, mode: 0o700 });
@@ -202,63 +269,7 @@ function verifyPackagedWorkerThroughUserUnit(workerUnitScriptPath, selfCheckRepo
   assert.ifError(existingSocketUnit.error);
   assert.equal(existingSocketUnit.status, 0, "Refusing to replace an existing user Worker socket unit");
 
-  const serviceUnit = [
-    "[Unit]",
-    "Description=Stardust Sandbox Runtime Worker (Rootless Podman Bridge)",
-    "PartOf=" + unitName + ".socket",
-    "ConditionPathExists=" + systemdQuote(workerScriptPath),
-    "",
-    "[Service]",
-    "Type=simple",
-    "WorkingDirectory=" + systemdQuote(packagedDistDir),
-    "UMask=0007",
-    "Environment=" + systemdQuote("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"),
-    "Environment=" + systemdQuote("HOME=" + join(runtimeRoot, "home")),
-    "Environment=" + systemdQuote("XDG_RUNTIME_DIR=/run/user/" + uid),
-    "Environment=" + systemdQuote("DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/" + uid + "/bus"),
-    "Environment=" + systemdQuote("XDG_DATA_HOME=" + join(runtimeRoot, "xdg-data")),
-    "Environment=" + systemdQuote("XDG_CONFIG_HOME=" + join(runtimeRoot, "xdg-config")),
-    "Environment=" + systemdQuote("TMPDIR=" + join(runtimeRoot, "tmp")),
-    "Environment=" + systemdQuote("STARDUST_SANDBOX_SOCKET=" + socketPath),
-    "Environment=" + systemdQuote("STARDUST_SANDBOX_TOKEN_FILE=" + tokenFilePath),
-    "Environment=" + systemdQuote("STARDUST_SANDBOX_RUNTIME_ROOT=" + runtimeRoot),
-    "Environment=" + systemdQuote("STARDUST_SANDBOX_RUNROOT=" + runRoot),
-    "Environment=" + systemdQuote("STARDUST_SANDBOX_BASE_IMAGE=" + imageTag),
-    "Environment=" + systemdQuote("STARDUST_SANDBOX_MOUNT_PARENT=" + join(simCoreRoot, "shared", "storage")),
-    "Environment=" + systemdQuote("STARDUST_SANDBOX_FORBIDDEN_CORE_ROOT=" + simCoreRoot),
-    "PrivateTmp=yes",
-    "Delegate=cpu memory pids",
-    "KillMode=control-group",
-    "TimeoutStopSec=60s",
-    "Restart=on-failure",
-    "RestartSec=2s",
-    "ExecStart=" + [process.execPath, "--experimental-sqlite", workerScriptPath].map(systemdQuote).join(" "),
-    "ExecStop=" +
-      [process.execPath, "--experimental-sqlite", workerScriptPath, "--stop-active-containers"]
-        .map(systemdQuote)
-        .join(" "),
-    "",
-    "[Install]",
-    "WantedBy=sockets.target",
-    "",
-  ].join("\n");
-  const socketUnit = [
-    "[Unit]",
-    "Description=Stardust Sandbox Runtime Worker Unix Socket",
-    "ConditionPathExists=" + systemdQuote(workerScriptPath),
-    "",
-    "[Socket]",
-    "ListenStream=" + systemdQuote(socketPath),
-    "DirectoryMode=0700",
-    "SocketMode=0600",
-    "RemoveOnStop=yes",
-    "Service=" + unitName + ".service",
-    "",
-    "[Install]",
-    "WantedBy=sockets.target",
-    "",
-  ].join("\n");
-
+  const activationStarted = new Date().toISOString().slice(0, 19).replace("T", " ") + " UTC";
   let unitFilesWritten = false;
   /** @type {Error | null} */
   let acceptanceFailure = null;
@@ -277,7 +288,18 @@ function verifyPackagedWorkerThroughUserUnit(workerUnitScriptPath, selfCheckRepo
       assert.equal(writeResult.status, 0, "Could not install deployed unit file " + entry.path);
     }
     runUserSystemctl(["daemon-reload"]);
-    runUserSystemctl(["enable", "--now", unitName + ".socket"]);
+    const start = runUserSystemctl(["enable", "--now", workerSocketName], { allowFailure: true });
+    const socket = inspectUserUnit(workerSocketName);
+    const service = inspectUserUnit(workerServiceName);
+    workerUnitDiagnostic("socket-start", { start: commandDiagnostic(start), socket, service });
+    assert.ifError(start.error);
+    assert.equal(start.status, 0, "systemctl could not enable and start the Worker socket");
+    assert.equal(socket.status, 0, "systemctl could not inspect the Worker socket");
+    assert.equal(socket.properties.LoadState, "loaded", "Worker socket must be loaded");
+    assert.equal(socket.properties.ConditionResult, "yes", "Worker socket condition must pass");
+    assert.equal(socket.properties.ActiveState, "active", "Worker socket must be active");
+    assert.equal(socket.properties.SubState, "listening", "Worker socket must be listening before the first RPC");
+    assert.equal(socket.properties.Listen, socketPath + " (Stream)", "Worker socket must listen at the configured Unix path");
 
     console.log("[Stardust OCI Verify] 生产等价验收：通过已部署的用户级 systemd Worker unit 执行完整生命周期…");
     const acceptance = spawnSync(nodeExecutable, ["--experimental-sqlite", workerUnitScriptPath], {
@@ -309,9 +331,16 @@ function verifyPackagedWorkerThroughUserUnit(workerUnitScriptPath, selfCheckRepo
     assert.match(acceptance.stdout, /Production user-unit Worker acceptance passed/);
   } catch (error) {
     acceptanceFailure = error instanceof Error ? error : new Error(String(error));
+    const journal = spawnSync("sudo", ["-n", "journalctl", "--boot", "--no-pager", "--output=short-precise",
+      "--since", activationStarted, "--lines=100", "--user-unit", workerServiceName, "--user-unit", workerSocketName],
+    { encoding: "utf8", timeout: 15_000, maxBuffer: 512 * 1024 });
+    workerUnitDiagnostic("lifecycle-failed", {
+      error: acceptanceFailure.message, socket: inspectUserUnit(workerSocketName),
+      service: inspectUserUnit(workerServiceName), journal: commandDiagnostic(journal),
+    });
   } finally {
     if (unitFilesWritten) {
-      const stopResult = runUserSystemctl(["disable", "--now", unitName + ".socket", unitName + ".service"], {
+      const stopResult = runUserSystemctl(["disable", "--now", workerSocketName, workerServiceName], {
         allowFailure: true,
       });
       const cleanupErrors = [];
@@ -543,6 +572,7 @@ function inspectAndAssertDiskProtection(params) {
 }
 
 try {
+  const workerUnits = workerUnitCheckPath ? preparePackagedWorkerUnits(workerUnitCheckPath) : null;
   if (workerUnitCheckPath) {
     const uid = process.getuid?.();
     assert.ok(typeof uid === "number" && uid > 0, "Worker preflight requires a non-root Linux user");
@@ -589,12 +619,20 @@ try {
     timeout: 15 * 60_000,
     maxBuffer: 32 * 1024 * 1024,
   });
-  if (buildRes.stdout) process.stdout.write(buildRes.stdout);
-  if (buildRes.stderr) process.stderr.write(buildRes.stderr);
+  const buildLogDir = process.env.RUNNER_TEMP;
+  if (buildLogDir) {
+    const buildLogPath = join(buildLogDir, "stardust-oci-build.log");
+    writeFileSync(buildLogPath, "STDOUT:\n" + buildRes.stdout + "\nSTDERR:\n" + buildRes.stderr);
+    console.log("[Stardust OCI Verify] Full image build log: " + buildLogPath);
+  } else {
+    if (buildRes.stdout) process.stdout.write(buildRes.stdout);
+    if (buildRes.stderr) process.stderr.write(buildRes.stderr);
+  }
+  assert.ifError(buildRes.error);
   assert.equal(
     buildRes.status,
     0,
-    `Official base image build failed (exit=${buildRes.status}):\n${buildRes.stderr || buildRes.stdout}`,
+    `Official base image build failed (exit=${buildRes.status}):\n${(buildRes.stderr || buildRes.stdout || "").slice(-8000)}`,
   );
   assert.match(
     buildRes.stdout ?? "",
@@ -1192,8 +1230,8 @@ try {
       );
     }
   }
-  if (workerUnitCheckPath) {
-    verifyPackagedWorkerThroughUserUnit(workerUnitCheckPath, reportPath);
+  if (workerUnitCheckPath && workerUnits) {
+    verifyPackagedWorkerThroughUserUnit(workerUnitCheckPath, reportPath, workerUnits);
     if (process.env.GITHUB_STEP_SUMMARY) {
       appendFileSync(
         process.env.GITHUB_STEP_SUMMARY,

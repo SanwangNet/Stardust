@@ -27,7 +27,7 @@ const requiredControllers = ["cpu", "memory", "pids"];
 const properties = [
   "LoadState", "ActiveState", "SubState", "Result", "FragmentPath", "DropInPaths",
   "NeedDaemonReload", "Delegate", "DelegateControllers", "ControlGroup", "MainPID",
-  "ExecMainCode", "ExecMainStatus", "ConditionResult",
+  "ExecMainCode", "ExecMainStatus", "ConditionResult", "Listen",
 ].join(",");
 
 export function parseSystemdProperties(output) {
